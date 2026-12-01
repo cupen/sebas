@@ -42,8 +42,9 @@ const CLAUDE_SUBAGENT_MODEL_ENV: &str = "CLAUDE_CODE_SUBAGENT_MODEL";
 /// **不落盘**），返回注入 `EmbeddedPiDriver` 的内存凭据快照。
 ///
 /// 每次装配（启动建注册表 + 每次 spawn 的 re-registration）都重解析：
-/// provider 轮换因此只影响之后创建的会话。空注册表 → 不写桥、无凭据
-/// （native 槽位如实不可达），也**不触碰** sebas 私有目录。
+/// provider 轮换因此只影响之后创建的会话。空注册表 → 无凭据（native 槽位如
+/// 实不可达）；桥文件仍走一次 [`write_bridge`]（空条目时它会清掉陈旧桥，
+/// 避免旧端点残留）。
 pub async fn resolve_pi_credentials(
     router_cfg: Option<&RouterConfig>,
 ) -> Vec<sebas_pi_embedded::ProviderCredential> {
@@ -52,12 +53,11 @@ pub async fn resolve_pi_credentials(
     let (entries, diagnostics) = pi_bridge_entries(&state, &persisted, router_cfg);
     for d in &diagnostics {
         tracing::warn!(detail = %d, "pi bridge: provider 跳过");
-            }
-    if !entries.is_empty() {
-        let dir = crate::pi_provider_bridge::pi_agent_dir();
-        if let Err(e) = crate::pi_provider_bridge::write_bridge(&dir, &entries) {
-            tracing::warn!(error = %e, dir = %dir.display(), "pi bridge 写入失败");
-            }
+    }
+    // 总是写桥：非空 → 写 baseUrl；空 → 删除陈旧文件（provider 注销后不留旧端点）。
+    let dir = crate::pi_provider_bridge::pi_agent_dir();
+    if let Err(e) = crate::pi_provider_bridge::write_bridge(&dir, &entries) {
+        tracing::warn!(error = %e, dir = %dir.display(), "pi bridge 写入失败");
     }
     entries
         .into_iter()
@@ -70,19 +70,30 @@ pub async fn resolve_pi_credentials(
 /// agent-workbench）。
 pub const PI_NO_PROVIDER_CAUSE: &str = "未配置 provider — 到 Settings → Models 配置";
 
-/// （4.5）内置 PI 槽位可用性：至少一个 provider 能解析出 endpoint + key。
+/// （4.5 / 3c-fix）内置 PI 槽位可用性**纯函数**：给定已加载的 provider 注册表
+/// 判定「至少一个 provider 能解析出 endpoint + key」。core 执行体与 CLI
+/// （`sebas agent-kinds list`，无进程级 state engine）共用同一口径。
 ///
 /// 纯注册表判定——不探测 `pi` 二进制、不跑 `pi auth check`。返回
 /// `(ok, cause)`；`ok=false` 时 cause 恒为 [`PI_NO_PROVIDER_CAUSE`]。
-pub async fn pi_provider_ready(router_cfg: Option<&RouterConfig>) -> (bool, Option<String>) {
-    let persisted = sebas_dispatch::state_store::load_async().await;
-    let state = ProviderRuntimeState::from(&persisted);
-    let (entries, _diagnostics) = pi_bridge_entries(&state, &persisted, router_cfg);
+pub fn pi_provider_ready_with(
+    persisted: &sebas_dispatch::state_store::PersistedState,
+    router_cfg: Option<&RouterConfig>,
+) -> (bool, Option<String>) {
+    let state = ProviderRuntimeState::from(persisted);
+    let (entries, _diagnostics) = pi_bridge_entries(&state, persisted, router_cfg);
     if entries.is_empty() {
         (false, Some(PI_NO_PROVIDER_CAUSE.to_string()))
     } else {
         (true, None)
     }
+}
+
+/// （4.5）内置 PI 槽位可用性：从进程内 state engine 读注册表后按
+/// [`pi_provider_ready_with`] 判定。CLI 面没有 engine，改用只读库快照 + 纯函数。
+pub async fn pi_provider_ready(router_cfg: Option<&RouterConfig>) -> (bool, Option<String>) {
+    let persisted = sebas_dispatch::state_store::load_async().await;
+    pi_provider_ready_with(&persisted, router_cfg)
 }
 
 /// （1.2）provider 注册表 → pi 桥条目。返回 `(entries, diagnostics)`。
@@ -2457,7 +2468,18 @@ base_url_anthropic = "https://api.anthropic.com"
         assert!(body.contains("https://api.deepseek.com/anthropic"));
         assert!(!body.contains("sk-ds-mem"), "密钥不得落盘: {body}");
 
+        // 注册表清空 → 无凭据，且陈旧桥必须被清掉（write_bridge 空条目即删）。
         drop(store);
+        let empty = write_overlay(home.path(), r#"{"providers":{}}"#);
+        let creds = resolve_pi_credentials(None).await;
+        assert!(creds.is_empty(), "空注册表 → 无内存凭据: {creds:?}");
+        assert!(
+            !bridge.exists(),
+            "provider 注销后陈旧桥文件必须删除: {}",
+            bridge.display()
+        );
+        drop(empty);
+
         // SAFETY: ENV_LOCK held.
         match saved_home {
             Some(v) => unsafe { std::env::set_var("SEBAS_HOME", v) },

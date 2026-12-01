@@ -78,13 +78,17 @@ pub async fn run(args: ListArgs) -> Result<()> {
         kinds.push(discover_agent(src).await);
     }
     if !pi_ids.is_empty() {
-        // provider 注册表判定（Router 模式需要 `[router]` 段）。
+        // provider 注册表判定（Router 模式需要 `[router]` 段）。CLI 进程没有
+        // 进程级 state engine：只读打开 settings.db 取快照（3c-fix），与 core
+        // 执行体共用 `pi_provider_ready_with` 同一口径；库不可用 = 空注册表。
         let router_cfg = if sebas_router::config::declares_router_section(&raw) {
             sebas_router::config::RouterConfig::parse(&raw).ok()
         } else {
             None
         };
-        let (ok, cause) = crate::spawn_env::pi_provider_ready(router_cfg.as_ref()).await;
+        let persisted = crate::agent_store::load_persisted_state_readonly().unwrap_or_default();
+        let (ok, cause) =
+            crate::spawn_env::pi_provider_ready_with(&persisted, router_cfg.as_ref());
         for kind in kinds.iter_mut().filter(|k| pi_ids.contains(&k.id)) {
             kind.reachable = ok;
             kind.cause.clone_from(&cause);

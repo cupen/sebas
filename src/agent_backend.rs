@@ -1972,10 +1972,11 @@ impl SessionBackend for DualSessionBackend {
             }
         };
         let acp = to_body("acp", self.acp.reachability().await);
-        // （make-pi-the-builtin-agent 1.2，design D2）内置槽位可达性改按 pi 口径：
-        // pi 二进制在场（复用 `discover_agent` 探测）即可选；`pi auth check`
-        // 非 ready 作为 advisory cause（不阻塞可选），未安装时 cause 指向安装面。
-        // 不再读 `NativeAgentBackend::reachability`（内核凭据维度已从内置槽位消失）。
+        // （embed-pi-agent-runtime 4.5）内置槽位是进程内 embedded pi：可达性
+        // 只看 provider 注册表（至少一个 provider 能解析 endpoint + key），
+        // 不探测二进制、不跑 `pi auth check`；不可达 cause 指向 Settings →
+        // Models。不再读 `NativeAgentBackend::reachability`（内核凭据维度已从
+        // 内置槽位消失）。
         let native = self.native_body().await;
         Some(vec![acp, native])
     }

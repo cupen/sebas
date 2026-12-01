@@ -1156,7 +1156,10 @@ impl Config {
     /// 「pi agent configuration ignores launch keys」）。
     ///
     /// `sessions_dir` / `work_dir` / `display` / 超时键仍按原义生效。
-    fn warn_ignored_pi_launch_keys(&self) {
+    ///
+    /// `pub(crate)`：core 的配置在 `main` 里先于 `init_tracing` 解析（告警会
+    /// 被静默丢弃），`run::run` 须在 subscriber 装好后再调一次（3c-fix）。
+    pub(crate) fn warn_ignored_pi_launch_keys(&self) {
         for (name, agent) in &self.acp.agents {
             let AgentConfig::Pi(pi) = agent else {
                 continue;

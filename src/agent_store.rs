@@ -326,6 +326,16 @@ pub fn load_store_rows_readonly() -> Vec<sebas_models::agent::AgentRow> {
     crate::sebas_state::repo::load_agents(&mut conn).unwrap_or_default()
 }
 
+/// 只读读出 settings.db 的 provider 注册表快照（`sebas agent-kinds list` 判定
+/// pi 可用性的数据源）。CLI 进程没有 state engine，也不许对权威库做任何写。
+///
+/// 库打不开 / 表未建（旧状态目录）→ `None`（调用方按空注册表如实报不可达）。
+pub fn load_persisted_state_readonly() -> Option<sebas_dispatch::state_store::PersistedState> {
+    let path = sebas_domain::state_paths::Database::Settings.resolve();
+    let mut conn = sebas_db::conn::open_readonly(&path).ok()?;
+    crate::sebas_state::repo::load_persisted_state(&mut conn).ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

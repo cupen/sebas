@@ -180,10 +180,12 @@ pub enum StatePath {
     /// `[watchdog.storage] data_dir` 键照旧优先。
     UpgradeDataDir,
     /// pi 驱动的**私有** agent 目录（`<home>/pi-agent/`）：sebas 在此生成
-    /// `models.json` 桥（provider 级 baseUrl 覆盖 + 内置模型），spawn pi 时把
-    /// `PI_CODING_AGENT_DIR` 指向它。与操作员 `~/.pi/agent` 互不触碰——
-    /// 「一个文件一个写入者」在桥文件这条路径上由「sebas 写自己目录」承担
-    /// （make-pi-ride-sebas-provider D1/D2）。无覆盖变量。
+    /// `models.json` 桥（provider 级 baseUrl 覆盖 + 内置模型），embedded pi
+    /// 驱动把会话的 `global_dir` 钉在此处（`SessionOptions::
+    /// workspace_trust_guard`），密钥只经内存注入、不落盘。与操作员
+    /// `~/.pi/agent` 互不触碰——「一个文件一个写入者」在桥文件这条路径上由
+    /// 「sebas 写自己目录」承担（make-pi-ride-sebas-provider D1/D2；
+    /// embed-pi-agent-runtime D2/D4）。无覆盖变量。
     PiAgentDir,
 }
 

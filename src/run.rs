@@ -118,6 +118,9 @@ pub async fn run(
     // deterministic instead of panicking when both providers are compiled.
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     init_tracing(&cfg);
+    // （embed-pi-agent-runtime 4.4 / 3c-fix）`main` 在 init_tracing 之前解析
+    // 配置，解析期的「已忽略」告警会被静默丢弃——subscriber 装好后补报一次。
+    cfg.warn_ignored_pi_launch_keys();
 
     // openspec/specs/cli-service/spec.md startup checks: directories writable + ACP binary reachable.
     // Friendly Config error, no panic; runs before any network/spawn work.
