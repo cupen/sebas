@@ -157,7 +157,12 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let project = tmp.path().join("encoded-cwd");
         let id = "abcdef01-2345-6789-abcd-ef0123456789";
-        let path = write_session(&project, "2026-01-01T00-00-00.000Z_abcdef01.jsonl", id, Some("anthropic"));
+        let path = write_session(
+            &project,
+            "2026-01-01T00-00-00.000Z_abcdef01.jsonl",
+            id,
+            Some("anthropic"),
+        );
         let found = locate_session(tmp.path(), id).expect("found");
         assert_eq!(found.path, path);
         assert_eq!(found.provider.as_deref(), Some("anthropic"));
@@ -181,7 +186,11 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path().join("p");
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("2026-01-01T00-00-00.000Z_deadbeef.jsonl"), "{not json\n").unwrap();
+        std::fs::write(
+            dir.join("2026-01-01T00-00-00.000Z_deadbeef.jsonl"),
+            "{not json\n",
+        )
+        .unwrap();
         assert!(locate_session(tmp.path(), "deadbeef-1111").is_none());
     }
 

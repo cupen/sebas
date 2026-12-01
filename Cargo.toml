@@ -7,6 +7,10 @@ rust-version = "1.97"
 [workspace]
 resolver = "2"
 members = ["sebas-im", "sebas-dispatch", "sebas-feishu", "sebas-acp", "sebas-router", "sebas-webui", "sebas-ipc", "sebas-startup", "sebas-node", "sebas-node-link", "xtask", "sebas-agent", "sebas-channels", "sebas-schema-derive", "sebas-domain", "sebas-db", "sebas-models", "sebas-pi-embedded"]
+# vendor 目录里的 path 依赖默认会被自动收编为 workspace 成员，进而以它自己的
+# default features（含 ftui → nightly-only E0554）参与 `cargo check --workspace`。
+# 显式排除：只经 `sebas-pi-embedded`（default-features=false）消费。
+exclude = ["vendor/pi_agent_rust"]
 
 [workspace.dependencies]
 # （embed-pi-agent-runtime 1.1 / design D1）pi agent 运行时以进程内库形态编入。

@@ -24,16 +24,14 @@ use crate::resume::{self, LocatedSession};
 use crate::translate::{
     self, Translator, build_model_info, model_provider_index, resolve_model_ref, set_model_failure,
 };
-use futures::StreamExt;
+use futures::{FutureExt, StreamExt};
 use pi::auth::{AuthCredential, AuthStorage};
-use pi::sdk::{
-    AbortHandle, AgentEvent, AgentSessionHandle, ModelRegistry, SessionOptions,
-};
+use pi::sdk::{AbortHandle, AgentEvent, AgentSessionHandle, ModelRegistry, SessionOptions};
 use pi::workspace_trust::{TrustInputs, WorkspaceTrustGuard, establish};
 use sebas_acp::agent_driver::{AgentDriver, DriverConfig, DriverError, DriverHandle};
 use sebas_acp::{AcpCommand, AcpEvent, AcpModelInfo};
 use std::collections::{HashMap, VecDeque};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -115,9 +113,9 @@ impl EmbeddedPiDriver {
     }
 
     fn resolved_global_dir(&self) -> PathBuf {
-        self.global_dir.clone().unwrap_or_else(|| {
-            sebas_domain::state_paths::StatePath::PiAgentDir.resolve()
-        })
+        self.global_dir
+            .clone()
+            .unwrap_or_else(|| sebas_domain::state_paths::StatePath::PiAgentDir.resolve())
     }
 
     fn resolved_sessions_dir(&self) -> PathBuf {
@@ -220,13 +218,13 @@ impl AgentDriver for EmbeddedPiDriver {
             .map_err(|e| DriverError::Other(anyhow::anyhow!("spawn pi session thread: {e}")))?;
 
         // 同步握手：等待线程建好会话（startup timeout 兜底）。
+        // 线程侧只回传一种 `Result<InitOutcome, String>`：外层是超时、
+        // 中间是 spawn_blocking 的 JoinError、内层是通道 RecvError。
         let timeout = cfg.startup_timeout.max(Duration::from_millis(1));
-        let init = tokio::time::timeout(
-            timeout,
-            tokio::task::spawn_blocking(move || init_rx.recv()),
-        )
-        .await;
-        let init = match init {
+        let init =
+            tokio::time::timeout(timeout, tokio::task::spawn_blocking(move || init_rx.recv()))
+                .await;
+        let outcome = match init {
             Err(_) => {
                 let _ = bridge_tx.unbounded_send(BridgeMsg::Shutdown);
                 return Err(DriverError::Timeout(timeout));
@@ -236,16 +234,15 @@ impl AgentDriver for EmbeddedPiDriver {
                     "pi session handshake task failed: {join}"
                 )));
             }
-            Ok(Ok(None)) => {
+            Ok(Ok(Err(recv))) => {
                 return Err(DriverError::Other(anyhow::anyhow!(
-                    "pi session thread exited before completing the handshake"
+                    "pi session thread exited before completing the handshake: {recv}"
                 )));
             }
-            Ok(Ok(Some(result))) => result,
-        };
-        let outcome = match init {
-            Ok(outcome) => outcome,
-            Err(message) => return Err(DriverError::Other(anyhow::anyhow!(message))),
+            Ok(Ok(Ok(Ok(outcome)))) => outcome,
+            Ok(Ok(Ok(Err(message)))) => {
+                return Err(DriverError::Other(anyhow::anyhow!(message)));
+            }
         };
 
         drop(evt_unbounded_tx);
@@ -323,7 +320,7 @@ fn thread_entry(
             request,
             init_tx,
             evt_tx,
-            terminal_sent,
+            Arc::clone(&terminal_sent),
             bridge_rx,
         ))
     }));
@@ -345,7 +342,7 @@ fn thread_entry(
                 "pi session panicked; contained to this session",
             );
             let _ = panic_init_tx.send(Err(format!("pi session panicked: {message}")));
-            terminal_sent.store(true, Ordering::SeqCst);
+            panic_terminal.store(true, Ordering::SeqCst);
             let _ = panic_evt_tx.send(AcpEvent::Error {
                 session_id: panic_session_id.clone(),
                 message: format!("pi 会话 panic: {message}"),
@@ -429,8 +426,7 @@ async fn build_session(request: &SessionRequest) -> Result<BuiltSession, String>
         (Some(provider), Some(model)) => Some((provider.as_str(), model.as_str())),
         _ => None,
     };
-    let (provider, model, api_key) =
-        pick_model(&registry, &request.credentials, header)?;
+    let (provider, model, api_key) = pick_model(&registry, &request.credentials, header)?;
 
     let trust_inputs = TrustInputs {
         cli_trust: false,
@@ -439,8 +435,10 @@ async fn build_session(request: &SessionRequest) -> Result<BuiltSession, String>
         interactive: false,
     };
     let trust_store = global_dir.join("workspace-trust.json");
-    let trust_state = establish(&request.work_dir, &trust_store, &trust_inputs, |_| Ok(false))
-        .map_err(|e| format!("establish pi workspace trust: {e}"))?;
+    let trust_state = establish(&request.work_dir, &trust_store, &trust_inputs, |_| {
+        Ok(false)
+    })
+    .map_err(|e| format!("establish pi workspace trust: {e}"))?;
     let guard = WorkspaceTrustGuard::from_established(
         &request.work_dir,
         &trust_state,
@@ -537,16 +535,15 @@ fn pick_model(
         let key = credential_for(provider)
             .or_else(|| entry.api_key.clone())
             .ok_or_else(|| format!("no in-memory credential for provider {provider:?}"))?;
-        return Ok((
-            entry.model.provider.clone(),
-            entry.model.id.clone(),
-            key,
-        ));
+        return Ok((entry.model.provider.clone(), entry.model.id.clone(), key));
     }
 
     for credential in credentials {
         if let Some(entry) = registry.models().iter().find(|entry| {
-            entry.model.provider.eq_ignore_ascii_case(&credential.provider)
+            entry
+                .model
+                .provider
+                .eq_ignore_ascii_case(&credential.provider)
         }) {
             return Ok((
                 entry.model.provider.clone(),
@@ -556,7 +553,11 @@ fn pick_model(
         }
     }
 
-    if let Some(entry) = registry.models().iter().find(|entry| entry.api_key.is_some()) {
+    if let Some(entry) = registry
+        .models()
+        .iter()
+        .find(|entry| entry.api_key.is_some())
+    {
         return Ok((
             entry.model.provider.clone(),
             entry.model.id.clone(),
@@ -564,10 +565,7 @@ fn pick_model(
         ));
     }
 
-    let providers: Vec<&str> = credentials
-        .iter()
-        .map(|c| c.provider.as_str())
-        .collect();
+    let providers: Vec<&str> = credentials.iter().map(|c| c.provider.as_str()).collect();
     Err(format!(
         "no usable pi model for providers {providers:?} (models.json: {})",
         registry.models().len()
@@ -587,13 +585,7 @@ fn send_event(
     terminal_sent: &AtomicBool,
     event: AcpEvent,
 ) -> bool {
-    if matches!(
-        &event,
-        AcpEvent::Error {
-            terminal: true,
-            ..
-        }
-    ) {
+    if matches!(&event, AcpEvent::Error { terminal: true, .. }) {
         terminal_sent.store(true, Ordering::SeqCst);
     }
     evt_tx.send(event).is_ok()
@@ -602,7 +594,6 @@ fn send_event(
 enum IdleAction {
     Prompt(String),
     Continue,
-    Shutdown,
 }
 
 async fn command_loop(
@@ -618,7 +609,6 @@ async fn command_loop(
                     run_turn(handle, prompt, &mut bridge_rx, &mut queued, context).await;
                 }
                 IdleAction::Continue => {}
-                IdleAction::Shutdown => return Ok(()),
             }
         }
         match bridge_rx.next().await {
@@ -657,9 +647,7 @@ async fn handle_idle_command(
             };
             match handle.set_model(&provider, &bare).await {
                 Ok(()) => {
-                    context
-                        .model_index
-                        .insert(bare, provider);
+                    context.model_index.insert(bare, provider);
                     let _ = send_event(
                         &context.evt_tx,
                         &context.terminal_sent,
@@ -738,13 +726,13 @@ async fn run_turn(
     };
 
     let (abort, signal) = AbortHandle::new();
-    let mut turn = Box::pin(handle.prompt_with_abort(prompt, signal, callback));
+    let mut turn = Box::pin(handle.prompt_with_abort(prompt, signal, callback)).fuse();
     let mut cancelled = false;
 
     let outcome = loop {
         futures::select! {
-            result = turn.as_mut() => break result,
-            message = bridge_rx.next() => {
+            result = &mut turn => break result,
+            message = bridge_rx.next().fuse() => {
                 match message {
                     None | Some(BridgeMsg::Shutdown) => {
                         abort.abort();
@@ -793,6 +781,7 @@ async fn run_loop(
     mut cancel_rx: tokio::sync::oneshot::Receiver<()>,
     mut exit_rx: tokio::sync::oneshot::Receiver<()>,
 ) {
+    let mut thread_exited = false;
     loop {
         tokio::select! {
             biased;
@@ -800,7 +789,6 @@ async fn run_loop(
                 let _ = bridge_tx.unbounded_send(BridgeMsg::Shutdown);
                 break;
             }
-            _ = &mut exit_rx => break,
             event = evt_rx.recv() => {
                 let Some(event) = event else {
                     let _ = bridge_tx.unbounded_send(BridgeMsg::Shutdown);
@@ -827,12 +815,17 @@ async fn run_loop(
                     }
                 }
             }
+            _ = &mut exit_rx => {
+                thread_exited = true;
+                break;
+            }
         }
     }
     drop(bridge_tx);
-    if tokio::time::timeout(THREAD_EXIT_TIMEOUT, &mut exit_rx)
-        .await
-        .is_err()
+    if !thread_exited
+        && tokio::time::timeout(THREAD_EXIT_TIMEOUT, &mut exit_rx)
+            .await
+            .is_err()
     {
         tracing::warn!("pi session thread did not exit within {THREAD_EXIT_TIMEOUT:?}");
     }
@@ -841,6 +834,114 @@ async fn run_loop(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sebas_acp::{AcpCommand, AcpEvent};
+
+    /// 测试会话：与 `SessionManager` 同形的接线（cmd/evt/cancel/run）。
+    struct TestSession {
+        cmd_tx: mpsc::Sender<AcpCommand>,
+        evt_rx: mpsc::Receiver<AcpEvent>,
+        cancel_tx: Option<tokio::sync::oneshot::Sender<()>>,
+        run_task: Option<tokio::task::JoinHandle<()>>,
+    }
+
+    impl TestSession {
+        async fn send(&self, command: AcpCommand) {
+            self.cmd_tx.send(command).await.expect("cmd channel");
+        }
+
+        async fn next_event(&mut self, timeout: Duration) -> Option<AcpEvent> {
+            tokio::time::timeout(timeout, self.evt_rx.recv())
+                .await
+                .ok()
+                .flatten()
+        }
+
+        async fn collect_until_terminal(&mut self, timeout: Duration) -> Vec<AcpEvent> {
+            let mut events = Vec::new();
+            let deadline = tokio::time::Instant::now() + timeout;
+            loop {
+                let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+                let Some(event) = self.next_event(left).await else {
+                    return events;
+                };
+                let terminal = matches!(event, AcpEvent::Error { terminal: true, .. });
+                events.push(event);
+                if terminal {
+                    return events;
+                }
+            }
+        }
+
+        async fn cancel_and_join(&mut self, timeout: Duration) -> bool {
+            if let Some(tx) = self.cancel_tx.take() {
+                let _ = tx.send(());
+            }
+            match self.run_task.take() {
+                Some(task) => tokio::time::timeout(timeout, task).await.is_ok(),
+                None => true,
+            }
+        }
+    }
+
+    /// 建一个只落临时目录的场景：`models.json` 指向不可拨的占位端点（这些
+    /// 用例不发上游请求），凭据全在内存。
+    fn panic_fixture() -> (tempfile::TempDir, EmbeddedPiDriver) {
+        let root = tempfile::tempdir().expect("temp dir");
+        let global = root.path().join("pi-agent");
+        let sessions = root.path().join("sessions");
+        let work = root.path().join("work");
+        for dir in [&global, &sessions, &work] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::write(
+            global.join("models.json"),
+            serde_json::json!({
+                "providers": {"anthropic": {"baseUrl": "http://127.0.0.1:1", "apiKey": "dummy"}}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let driver = EmbeddedPiDriver::new(
+            Some(sessions.to_string_lossy().into_owned()),
+            Some(work.to_string_lossy().into_owned()),
+        )
+        .with_global_dir(global)
+        .with_credentials(vec![ProviderCredential::new("anthropic", "dummy")]);
+        (root, driver)
+    }
+
+    async fn spawn_test_session(
+        driver: &EmbeddedPiDriver,
+        work_dir: std::path::PathBuf,
+        routing_id: &str,
+    ) -> TestSession {
+        let (evt_tx, evt_rx) = mpsc::channel(64);
+        let (cmd_tx, cmd_rx) = mpsc::channel(8);
+        let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
+        let cfg = DriverConfig {
+            kind_slug: "pi".into(),
+            command: Vec::new(),
+            work_dir: Some(work_dir.to_string_lossy().into_owned()),
+            extra_env: Vec::new(),
+            session_id: routing_id.to_string(),
+            load_session_id: None,
+            resume: false,
+            startup_timeout: Duration::from_secs(60),
+            evt_tx,
+            cmd_rx,
+            cancel_rx,
+            pending_perms: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            terminal_sent: Arc::new(AtomicBool::new(false)),
+        };
+        let mut handle = driver.spawn(cfg).await.expect("spawn test session");
+        let run = std::mem::replace(&mut handle.run, Box::pin(std::future::pending()));
+        TestSession {
+            cmd_tx,
+            evt_rx,
+            cancel_tx: Some(cancel_tx),
+            run_task: Some(tokio::spawn(run)),
+        }
+    }
 
     /// 环境变量类断言走子进程：本进程不 `set_var`（并行测试里改全局 env 会
     /// 污染其它用例），而是把测试二进制自己以标记 env 重跑一次。
@@ -876,5 +977,61 @@ mod tests {
             .status()
             .expect("spawn probe child");
         assert!(status.success(), "probe child failed: {status}");
+    }
+
+    /// 3.4：一个会话内 panic 只把该会话打成终态错误，另一个会话继续可用。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn panic_in_session_is_contained() {
+        let (root, driver) = panic_fixture();
+        let work = root.path().join("work");
+        let mut panicking = spawn_test_session(&driver, work.clone(), "route-panic").await;
+        let mut survivor = spawn_test_session(&driver, work, "route-survivor").await;
+
+        panicking
+            .send(AcpCommand::CreateSession {
+                session_id: "route-panic".into(),
+                prompt: crate::TEST_PANIC_PROMPT.into(),
+            })
+            .await;
+        let events = panicking
+            .collect_until_terminal(Duration::from_secs(60))
+            .await;
+        let terminal = events.iter().find_map(|event| match event {
+            AcpEvent::Error {
+                message,
+                terminal: true,
+                ..
+            } => Some(message.clone()),
+            _ => None,
+        });
+        let terminal = terminal.expect("panic must surface as a terminal Error");
+        assert!(
+            terminal.contains("panic"),
+            "terminal error should name the panic: {terminal}"
+        );
+        assert!(
+            panicking.cancel_and_join(Duration::from_secs(20)).await,
+            "panicking session run future must finish"
+        );
+
+        // 宿主与另一个会话不受影响：SetMode 仍能收到非终态回执。
+        survivor
+            .send(AcpCommand::SetMode {
+                session_id: "route-survivor".into(),
+                mode: "allow".into(),
+            })
+            .await;
+        let event = survivor
+            .next_event(Duration::from_secs(20))
+            .await
+            .expect("survivor session still responds");
+        assert!(
+            matches!(&event, AcpEvent::Error { terminal: false, message, .. } if message.contains("不支持")),
+            "survivor session must be alive: {event:?}"
+        );
+        assert!(
+            survivor.cancel_and_join(Duration::from_secs(20)).await,
+            "survivor session must shut down cleanly"
+        );
     }
 }

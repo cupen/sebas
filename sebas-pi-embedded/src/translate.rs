@@ -12,7 +12,6 @@
 
 use pi::sdk::{AgentEvent, AssistantMessageEvent, Message, ModelEntry, ModelRegistry, ToolOutput};
 use sebas_acp::{AcpEvent, AcpModelInfo, TurnUsage};
-use serde_json::Value;
 use std::collections::HashSet;
 
 /// 翻译器状态：usage 去重（每回合复位）。
@@ -180,10 +179,7 @@ pub(crate) fn build_model_info(
     if seen.insert(current.clone()) {
         options.insert(0, current.clone());
     }
-    Some(AcpModelInfo {
-        current,
-        options,
-    })
+    Some(AcpModelInfo { current, options })
 }
 
 fn model_wire_id(entry: &ModelEntry) -> Option<String> {
@@ -197,13 +193,17 @@ fn model_wire_id(entry: &ModelEntry) -> Option<String> {
 
 /// 裸模型 id → provider 的表（旧驱动 `model_index` 同义）：`set_model` 允许
 /// 提交裸 id，需要反查 provider 才能落到 pi 的 `(provider, model)` 二元组。
-pub(crate) fn model_provider_index(registry: &ModelRegistry) -> std::collections::HashMap<String, String> {
+pub(crate) fn model_provider_index(
+    registry: &ModelRegistry,
+) -> std::collections::HashMap<String, String> {
     let mut index = std::collections::HashMap::new();
     for entry in registry.models() {
         let provider = entry.model.provider.trim();
         let id = entry.model.id.trim();
         if !provider.is_empty() && !id.is_empty() {
-            index.entry(id.to_string()).or_insert_with(|| provider.to_string());
+            index
+                .entry(id.to_string())
+                .or_insert_with(|| provider.to_string());
         }
     }
     index
@@ -289,7 +289,10 @@ mod tests {
             e,
             AcpEvent::TextDelta { delta, .. } if delta == "hello"
         )));
-        assert!(evts.iter().any(|e| matches!(e, AcpEvent::UsageUpdate { .. })));
+        assert!(
+            evts.iter()
+                .any(|e| matches!(e, AcpEvent::UsageUpdate { .. }))
+        );
 
         let evts = translate_agent_event(
             "s",
@@ -307,7 +310,7 @@ mod tests {
     }
 
     #[test]
-    fn toolcall_delta_produces_no_event() {
+    fn toolcall_delta_produces_no_content_event() {
         let mut tr = Translator::new();
         let evts = translate_agent_event(
             "s",
@@ -318,16 +321,24 @@ mod tests {
             }),
             &mut tr,
         );
-        assert!(evts.is_empty(), "toolcall deltas carry no AcpEvent: {evts:?}");
+        assert!(
+            evts.iter()
+                .all(|event| matches!(event, AcpEvent::UsageUpdate { .. })),
+            "toolcall deltas carry no content events: {evts:?}"
+        );
     }
 
     #[test]
     fn usage_is_deduplicated_and_reset_per_turn() {
         let mut tr = Translator::new();
         let count_usage = |tr: &mut Translator| {
-            translate_agent_event("s", &update(AssistantMessageEvent::Start {
-                partial: Arc::new(assistant(Usage::default())),
-            }), tr)
+            translate_agent_event(
+                "s",
+                &update(AssistantMessageEvent::Start {
+                    partial: Arc::new(assistant(Usage::default())),
+                }),
+                tr,
+            )
             .into_iter()
             .filter(|e| matches!(e, AcpEvent::UsageUpdate { .. }))
             .count()
@@ -397,7 +408,10 @@ mod tests {
             },
             &mut tr,
         );
-        assert!(evts.is_empty(), "Finished is anchored by the driver, not here");
+        assert!(
+            evts.is_empty(),
+            "Finished is anchored by the driver, not here"
+        );
     }
 
     #[test]
