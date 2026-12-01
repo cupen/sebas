@@ -484,6 +484,36 @@ env posture 结论。
   PATH 垫 `claude` → `fake-claude`），验证配方自身逻辑；面向真实上游的那一次
   必须由 operator 亲手跑。
 
+## QA 验收（qa/，一键）
+
+上线级 e2e 验收环境：`python qa/run.py`（`--keep` 留现场、`--skip-image` 快跑复用镜像）。
+退出码即结论，CI 可直接复用；报告落 `qa/reports/<run>/report.md`。结论三态：
+**通过 / 通过·须人工裁决（命中豁免，如 schema 迁移）/ 不通过**。
+
+七层（对应 skill 的构建/集成/e2e 三层）：产物镜像（生产 Dockerfile 同管线）→ 后端
+`cargo test --workspace` → 前端 `pnpm test` → 进程级旅程 → 验收旅程 → GUI（Playwright
+react 装配）→ 产物冒烟（起镜像打 `/health`/登录/注册项目/任务面）。
+
+- **隔离**：命名空间 `qa-sebas`（容器/卷/网络），端口 9890（GUI 装配自带 9893 + 5290 由
+  其 webServer 管），凭据只来自 `qa/env/.env.qa`（占位值）；`down -v` 全清。容器内
+  `SEBAS_HOME=/root/.sebas-qa`（独立卷），项目目录在 `/work` 卷内。
+- **派生而非手搓**：`qa/env/compose.yaml` 派生自生产 `Dockerfile`；`qa/env/Dockerfile`
+  只加一个 `git` 层（`bd init` 的硬依赖——runtime 镜像没有 git，容器部署下任务中心
+  因此不可用，宿主部署天然有）。`bd` 经 `compose.bd.yaml`、**桩 agent**
+  （`qa/env/stub-agent.sh`，只满足 core 启动期的「至少一个可达 agent」校验，spawn 如实
+  失败）经 compose 只读挂入——两者都不烘进镜像，产物本体 = 生产同管线镜像。
+- **受限网络**：第 1 层在容器内取依赖，daemon 注入的 `socks5h://` 代理 cargo 不认、容器
+  又优先解析到不可达的 IPv6 时会静默挂起；用
+  `QA_BUILD_NETWORK=host QA_BUILD_PROXY=http://127.0.0.1:<port> python qa/run.py`
+  解锁（报告记环境事件，产物不变）。
+- **同构度边界**：第 4/5/6 层是 debug 二进制 + Vite 源（既有套件装配），发布形态
+  由第 1/7 层守住；产物冒烟不跑会话回合（镜像不带 agent CLI，与生产一致）。
+- **覆盖清单**（功能 → 旅程 → 用例）在 `qa/README.md`，每次验收顺手补缺口；已知缺口
+  （`KNOWN_GAPS`）与已知间歇（`KNOWN_FLAKES`：GUI 新项目首次认领超时、e2e webui 端口
+  TOCTOU）都由 `qa/run.py` 同步进报告——失败时先对号再判缺陷。
+- 验收期**不改产品代码**：产品失败如实报告交裁决；环境问题（端口/构建上下文/依赖）
+  可就地修并记入报告「环境事件」。
+
 ## Skills 仓与 sync（add-agent-skills）
 
 - 仓即文件系统：`[skills] dir`（缺省 `~/.agents/skills`），一 skill 一目录 +

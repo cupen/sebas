@@ -1,0 +1,49 @@
+name: qa-sebas
+# 派生自仓库生产定义（不另起炉灶）：
+#   Dockerfile          —— 镜像 = 生产同一构建管线（release sebas + 内建前端 dist）
+#   debian:stable-slim  —— 同一运行时基座（只用 ca-certificates + tzdata）
+# 与生产的差异只有 qa 参数：命名空间 / 端口 / 卷 / SEBAS_HOME / 配置 / 登录引导。
+#
+# 生产镜像的 CMD 是 `core --config /app/config.toml`（不服务 WebUI，WebUI 在
+# 生产由 watchdog/AppImage 拉起）；容器内没有 watchdog，因此这里显式
+# `--webui`，并按容器形态必须的 `--webui-host 0.0.0.0`（见 cli.rs CoreArgs）。
+# 非 loopback bind 会触发安全门：auth 必须开且有用户——用户由 .env.qa 的
+# SEBAS_WEBUI_USER / SEBAS_WEBUI_PASSWORD 在首启引导（幂等）。
+networks:
+  qa-net: {}
+
+services:
+  app:
+    # qa-sebas:qa-deps = 生产镜像（qa-sebas:qa，由 run.py 第 1 层构建）+
+    # git（bd init 的硬依赖）。产物本体仍是生产同管线产出的镜像。
+    build:
+      context: ../..
+      dockerfile: qa/env/Dockerfile
+    image: qa-sebas:qa-deps
+    pull_policy: never
+    env_file: [.env.qa]
+    command:
+      - core
+      - --config
+      - /app/config.toml
+      - --webui
+      - --webui-host
+      - 0.0.0.0
+      - --webui-port
+      - "9890"
+    ports: ["9890:9890"]
+    volumes:
+      - ./config.toml.qa:/app/config.toml:ro
+      # 桩 agent：只满足 core 启动期的「至少一个可达 agent」校验（runtime 镜像
+      # 不带真实 agent CLI，与生产一致）；任何 spawn 都非零退出。不烘进镜像，
+      # 与 bd 同理。
+      - ./stub-agent.sh:/usr/local/bin/qa-stub-agent:ro
+      - qa-sebas-home:/root/.sebas-qa   # SEBAS_HOME：全部自有落点派生于此，down -v 全清
+      - qa-sebas-work:/work             # workspace root：项目注册与 bd init 的唯一边界
+    # 探活由 qa/run.py 的 HTTP 门禁负责（runtime 镜像不带 wget/curl，compose
+    # healthcheck 无从写就；`up -d` 后等 /health 才是真就绪信号）。
+    networks: [qa-net]
+
+volumes:
+  qa-sebas-home: {}
+  qa-sebas-work: {}
