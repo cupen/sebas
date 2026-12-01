@@ -1,0 +1,39 @@
+# qa 验收环境的配置（与生产 config.toml 同一结构，只换 qa 值）。
+# 挂载进容器 /app/config.toml；本地降级路径（无容器引擎）由 run.py 把
+# /root/.sebas-qa 与 /work 替换成一次性 <run> 目录后使用同一份文件。
+
+[feishu]
+enabled = false                     # qa 不接飞书：零外部 SaaS 依赖
+
+# 镜像不带真实 agent CLI（与生产镜像一致，agent 由部署方提供），但 core 启动期
+# 要求至少一个可达 agent（default_kind 探测链：显式 default → 单 agent → pi →
+# claude），零 agent 会硬失败。这里显式登记一个**桩 agent**（qa/env/Dockerfile
+# 装进镜像；本地降级路径由 run.py 生成同内容脚本），只满足启动校验，任何 spawn
+# 都如实失败——产物冒烟不跑会话回合（会话链路见 run.py 的第 4/5/6 层）。
+[acp]
+default = "qa"
+
+[acp.agents.qa]
+driver = "claude"
+path = "/usr/local/bin/qa-stub-agent"
+
+[media]
+download_dir = "/root/.sebas-qa/cache/downloads"
+
+[workspace]
+root = "/work"                      # 项目注册 / 会话面 / browse-dirs 的唯一边界
+
+[skills]
+dir = "/root/.sebas-qa/skills"      # 不落 ~/.agents/skills（操作员真实仓）
+
+[service.core]
+channel_path = "/root/.sebas-qa/run/core-channel.sock"
+
+[service.webui]
+enabled = false                     # bare core 自带 webui（--webui），无 watchdog
+auth = true                         # 容器内 bind 0.0.0.0，安全门要求 auth 开
+host = "0.0.0.0"
+port = 9890
+
+[provider.anthropic]
+api_key = "sk-qa-dummy"             # 占位：qa 不拨真实上游，router 不在路径上
