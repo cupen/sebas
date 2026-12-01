@@ -58,7 +58,7 @@ See proposal.md — Why. 现状要点：
 
 - `pi_provider_bridge` 继续写 `<SEBAS_HOME>/pi-agent/models.json`（provider 级 `baseUrl`）。`PI_CODING_AGENT_DIR` 语义改由 `SessionOptions` 承担：pi 的 `Config::global_dir()` 默认读 `PI_CODING_AGENT_DIR` env——这是**进程级 env**，embedded 不能改（会污染其它会话/并发 spawn）。
 - 解法（已核实 SDK 源码 0.9.0 L4731）：`SessionOptions::workspace_trust_guard = Some(WorkspaceTrustGuard::from_established(cwd, &state, &inputs, &global_dir, None))`，SDK 优先取 `guard.global_dir()` 而非 `Config::global_dir()`。`state = workspace_trust::establish(cwd, &store_path, &TrustInputs { cli_trust: false, trust_all_workspaces: true, env_override: None, interactive: false }, |_| Ok(false))` → `trusted = true`（`TrustAllConfig`），零 prompt。`global_dir = StatePath::PiAgentDir`（即现有 `<SEBAS_HOME>/pi-agent`），auth.json/models.json/settings 都从它派生；**不读 `PI_CODING_AGENT_DIR`、不写进程 env**。
-- 注意：`workspace_trust` 模块是 `pi::sdk` 稳定面之外的 `doc(hidden)` 项——`SessionOptions::workspace_trust_guard` 的字段类型在 `sdk` 签名里可见但模块路径不在 `sdk` 再导出清单；实施时若不可从 `pi::sdk` 命名，需经 `sdk` 的 `pub use` 补一个类型别名（上游 PR）或直接走 `pi::workspace_trust`（`doc(hidden)` 但 `pub`，可用）。记入 tasks 0.x 验证项。
+- 注意：`workspace_trust` 模块是 `pi::sdk` 稳定面之外的 `doc(hidden)` 项——`SessionOptions::workspace_trust_guard` 的字段类型在 `sdk` 签名里可见但模块路径不在 `sdk` 再导出清单。**1.4 探针实测（rev c81d0b8）**：`pi::sdk` 不导出 `WorkspaceTrustGuard`；下游可经 `pi::workspace_trust::WorkspaceTrustGuard`（`doc(hidden)` 但 `pub`）命名，`establish`/`TrustInputs` 同路径可用，无需上游补别名。
 - 密钥：`SessionOptions::api_key` 是**单 key** override（绑定当前 provider）；多 provider 场景用 SDK 的 `adopt_auth_storage`/`update_shared_auth_storage` 把 `AuthStorage::empty_at(<sebas pi-agent dir>/auth.json)` 在内存里 `set(provider, ApiKey{key})` 后注入——**不调用 `save()`**。真值只存在于该会话的内存。
 - `${SEBAS_PI_KEY_n}` 插值与 spawn env 注入路径退役；`pi_provider_bridge::spawn_env` 删除。
 - 备选「仍写 `${VAR}` 占位 + 在 spawn 期短暂设 env」：并发 spawn 竞态 + env 可被同进程其它线程读到；否决。
@@ -93,7 +93,7 @@ See proposal.md — Why. 现状要点：
 ## Risks / Trade-offs
 
 - [第三方单人维护、消费未发布 main] → Cargo.lock 钉 rev；tasks 含「切回 crates.io」跟进项；上游发版前不升级 rev，升级需跑全套 pi 旅程。
-- [main 在 stable 上可编译——**尚未实测**（规划期 GitHub 传输层多次中断：git reset / blob-less 回源断 / tarball 无 range，均未拿到完整源码）。已核实的是间接证据：main `Cargo.toml` 用 `fsqlite 0.5.1`；`fsqlite-vfs 0.5.1` 的 `cache_hint.rs` 用 stable `_mm_prefetch`；`0.4.13+`/`0.5.x` 包内无 `#![feature(core_intrinsics)]`] → tasks 1.1 是整个 change 的**首要闸门**：`cargo check` 不过则依赖路线重议（候选：等上游发版 / `[patch]` 替换 0.9.0 的 fsqlite pins），不得在未通过前推进 2.x 以后任务。
+- [main 在 stable 上可编译——**已实测**（rev `c81d0b8` + 下述 3 行补丁）：fsqlite 解析为 0.5.1，无 E0554；但 rustc 1.100 对 `src/tools/structured_json.rs` 的 `native::run` 调用报 E0631——上游 pinned nightly-2026-08-31 能过、1.100 不过的**推断差异**，不是 nightly 依赖。根因三因素：`jaq_std::input::funs()` 泛型 `D` 在 `.map()` 位置不再反推；fn item 的 `&'static str` 字段不再协变到 `&_`；闭包内 `D` 仍需显式。修法 3 行：`funs::<QueryData>()` + 两处 `.map(|f| native::run::<QueryData>(f))`。补丁在本地克隆分支 `sebas-stable-fix`（`/data/workbench/repos-ai/pi_agent_rust`，commit `c4d8b62b`），上游最新 HEAD `44aeed69` 未含此修复] → sebas 以 **vendor + `[patch]`** 消费：源码进 `vendor/pi_agent_rust`（含补丁），`[patch."https://github.com/Dicklesworthstone/pi_agent_rust"]` 指向它；同时向上游提 PR，合并后删 vendor 切回 git rev（tasks 7.5 跟进）。
 - [依赖图 ~660 crate（QuickJS/swc/ast-grep/fsqlite），构建时间与二进制体积上升] → 独立 crate 隔离编译影响；Docker 构建层缓存；记录基线体积/时长。
 - [`[patch.crates-io] rquickjs-sys` 对下游不生效] → 不加载扩展（`extension_paths` 空），QuickJS 仅需编过；编不过则升级 rev 或 `[patch]` 同款补丁。
 - [SDK 稳定面仅 `pi::sdk`；`pi::auth`/`Config` 为 `doc(hidden)`] → 只用 `sdk` 公开项；需要 `AuthStorage` 时经 `AgentSessionHandle::adopt_auth_storage` 的参数类型（`sdk` 签名暴露的 `crate::auth::AuthStorage` 路径）引用，若不可命名则走 Open Question 前置任务。

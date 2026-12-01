@@ -2,18 +2,29 @@
 name = "sebas"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.90"
+rust-version = "1.97"
 
 [workspace]
 resolver = "2"
-members = ["sebas-im", "sebas-dispatch", "sebas-feishu", "sebas-acp", "sebas-router", "sebas-webui", "sebas-ipc", "sebas-startup", "sebas-node", "sebas-node-link", "xtask", "sebas-agent", "sebas-channels", "sebas-schema-derive", "sebas-domain", "sebas-db", "sebas-models"]
+members = ["sebas-im", "sebas-dispatch", "sebas-feishu", "sebas-acp", "sebas-router", "sebas-webui", "sebas-ipc", "sebas-startup", "sebas-node", "sebas-node-link", "xtask", "sebas-agent", "sebas-channels", "sebas-schema-derive", "sebas-domain", "sebas-db", "sebas-models", "sebas-pi-embedded"]
+
+[workspace.dependencies]
+# （embed-pi-agent-runtime 1.1 / design D1）pi agent 运行时以进程内库形态编入。
+# crates.io 0.9.0 的 fsqlite 0.4.10 pins 在 x86_64 触发 E0554（nightly-only
+# core_intrinsics）；上游 main（rev c81d0b8）已升 fsqlite 0.5.x 并把 MSRV 抬到
+# 1.97，但在 rustc 1.100 上仍有一处 HRTB 推断不过（见 vendor 内补丁）。故按
+# 上游 `include` 清单 vendor 该 rev + 3 行修复，经下方 [patch] 接入；上游
+# 发版且含修复后切回 git/版本号并删 vendor。
+pi_agent_rust = { path = "vendor/pi_agent_rust", default-features = false }
 
 # Debug profile: 产物最小化
 [profile.dev]
 opt-level = "z"        # 体积优先
 # lto = true             # 跨 crate LTO
 codegen-units = 1      # 单 codegen unit，最大化内联/去重
-panic = "abort"        # 去掉 unwinding 表与 landing pads
+# （embed-pi-agent-runtime 1.2 / design D3）dev 默认 unwind：pi 进程内 panic
+# 需被会话线程的 catch_unwind 接住；panic=abort 会让任何 pi panic 直接终止
+# 整个 core（QA/e2e 用的就是 dev 构建）。release 不动。
 strip = true           # 移除符号表
 debug = false          # 不带 debug info
 

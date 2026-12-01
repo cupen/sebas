@@ -1,0 +1,550 @@
+[package]
+name = "pi_agent_rust"
+version = "0.9.0"
+edition = "2024"
+rust-version = "1.97"
+description = "Native AI coding agent CLI - Rust port of Pi Agent"
+authors = ["Jeffrey Emanuel"]
+license-file = "LICENSE"
+repository = "https://github.com/Dicklesworthstone/pi_agent_rust"
+homepage = "https://github.com/Dicklesworthstone/pi_agent_rust"
+documentation = "https://docs.rs/pi_agent_rust"
+readme = "README.md"
+keywords = ["ai", "cli", "coding-agent", "llm", "anthropic"]
+categories = ["command-line-utilities", "development-tools"]
+autobins = false
+# Binary organization per bd-uuwgi.1/bd-uuwgi.2 classification:
+# - SHIPPING: src/main.rs (pi) - main CLI binary
+# - INTERNAL/OPT-IN: src/bin/pi_legacy_capture.rs (pending RULE 1 approval)
+# - DEV-ONLY: moved to examples/ (23 files: ext_*, test_*, debug utilities)
+include = [
+    "/docs/extension-artifact-provenance.json",
+    # Compile-time unit-test evidence referenced by src/tools.rs. Keeping it in
+    # the source package lets `cargo test` compile after crates.io extraction.
+    "/docs/evidence/tool-output-context-cache.jsonl",
+    "/docs/wit/extension.wit",
+    "/docs/provider-upstream-model-ids-snapshot.json",
+    "/docs/schema/extension_protocol.json",
+    "/legacy_pi_mono_code/pi-mono/packages/ai/src/models.generated.ts",
+    # Compile-time unit-test fixture referenced by src/doctor.rs.
+    "/tests/fixtures/agent_mail/schema_corrupt_health.json",
+    "/Cargo.toml",
+    "/LICENSE",
+    "/README.md",
+    # Trust root embedded by the native self-updater.
+    "/minisign.pub",
+    # Compressed by build.rs and embedded by src/embedded_assets.rs; without it
+    # the `cargo publish --dry-run` verify step cannot build the packaged tarball.
+    "/CHANGELOG.md",
+    "/build.rs",
+    "/src/**",
+]
+
+[lib]
+name = "pi"
+path = "src/lib.rs"
+
+[dependencies]
+# CLI
+clap = { version = "4.5.60", features = ["derive", "env", "string"] }
+clap_complete = "4.5.66"
+
+# Async runtime
+asupersync = { version = "0.6.2", default-features = false, features = ["tls-webpki-roots", "tls-native-roots", "test-internals"] }
+futures = "0.3"
+async-trait = "0.1"
+
+# URL reads (bd-cv653.2.2): HTML reader-mode conversion + PDF text extraction
+# htmd is lean and always on; pdf-extract adds heavyweight PDF parsing deps so
+# it stays opt-in (`full` includes it).
+htmd = "0.6.0"
+pdf-extract = { version = "0.12", optional = true }
+# Native archive/document reads. Reuse the existing flate2 backend without
+# enabling ZIP encryption, additional codecs, or the write-only zopfli backend.
+zip = { version = "=9.8.1", default-features = false, features = ["deflate-flate2"] }
+quick-xml = { version = "=0.42.0", default-features = false, features = ["escape-html"] }
+
+# URL parsing/building
+url = "2"
+
+# Signals
+ctrlc = "3.5.2"
+
+# PTY allocation for isatty-requiring bash commands (bd-cv653.1.7)
+portable-pty = "0.9"
+
+# Serialization
+serde = { version = "1", features = ["derive", "rc"] }
+serde_json = { version = "1", features = ["raw_value"] }
+json5 = "1.3.1"
+
+# Native jq-compatible Read filters run in resource-bounded Pi workers.
+jaq-core = "=3.1.2"
+jaq-std = "=3.0.4"
+jaq-json = "=2.0.3"
+jaq-fmts = { version = "=0.1.1", default-features = false, features = ["tabular"] }
+
+# Error handling
+anyhow = "1.0.104"
+thiserror = "2"
+
+# Terminal output (rich_rust for beautiful TUI).
+# rich_rust is shared by non-TUI code paths (plain styled stdout/markdown
+# rendering in src/tui.rs and elsewhere), so it stays unconditional.
+rich_rust = { version = "0.2.4", features = ["markdown"] }
+# crossterm is the low-level terminal driver used exclusively by the
+# interactive front-end, so it is gated behind the `tui` feature.
+crossterm = { version = "0.29", optional = true }
+enable-ansi-support = "0.3"
+
+# Interactive TUI (charmed_rust - bubbletea/lipgloss/bubbles/glamour).
+# These are used exclusively by the interactive terminal front-end and are
+# gated behind the `tui` feature so SDK/library consumers can build the lib
+# with `--no-default-features` without pulling in the terminal stack.
+# bubbletea and bubbles are pinned to exactly 0.2.0. The 0.2.1..0.2.4 renderer
+# diffs only changed rows and overwrites the soft-wrapped tail of a line longer
+# than the terminal width, which hides the end of long classic-TUI status
+# lines (bd-charmed-bubbletea-024-wrapped-tail-drtao; pinned by
+# e2e_tui_share_rejects_public_argument_without_invoking_gh). A caret
+# requirement let a lockfile refresh move them to 0.2.4 once already
+# (bada02307). Lift the pin when a charmed_rust release fixes the renderer.
+bubbletea = { package = "charmed-bubbletea", version = "=0.2.0", optional = true }
+lipgloss = { package = "charmed-lipgloss", version = "0.2.0", optional = true }
+bubbles = { package = "charmed-bubbles", version = "=0.2.0", optional = true }
+# 0.2.4 is the first release that re-pads table cells truncated at a
+# wide-char boundary (charmed_rust 4150912, GH #195).
+glamour = { package = "charmed-glamour", version = "0.2.4", optional = true }
+# unicode-width / textwrap are TUI-layout helpers consumed only by the
+# interactive render code, so they are gated with the rest of the TUI stack.
+unicode-width = { version = "0.2", optional = true }
+textwrap = { version = "0.16", optional = true }
+arboard = { version = "3.6.1", optional = true }
+
+# Default FrankenTUI stack (bd-cv653.9.1); --classic selects charmed_rust.
+# 0.9.0 includes the styled WordChar progress fix needed by GH #255:
+# a wide grapheme that cannot fit the remainder of a nonempty row must
+# flush that row before retrying, or live thinking and session replay hang.
+# Keep the crossterm backend and existing feature set; this is not a switch
+# to the native backend or an opt-in to the facade's heavier defaults.
+ftui = { version = "0.11.0", default-features = false, features = ["runtime", "crossterm"], optional = true }
+# Markdown rendering for the ftui conversation view. Direct dep because the
+# facade's `extras` feature enables no ftui-extras features (markdown stays
+# off); default-features off keeps the heavy extras (charts, doom, ...) out.
+ftui-extras = { version = "0.11.0", default-features = false, features = ["markdown"], optional = true }
+
+# Filesystem
+dirs = "7"
+tempfile = "3.25.0"
+fs4 = "1.1"
+glob = "0.3"
+ignore = "0.4"
+globset = "0.4"
+grep-regex = "0.1"
+grep-searcher = "0.1"
+# Typed subagent results (bd-cv653.5.1): validate child yields against
+# per-task output schemas.
+jsonschema = { version = "0.62.0", default-features = false }
+rustix = { version = "1.1.4", features = ["fs", "process"] }
+crossbeam-queue = "0.3"
+# default-features off: pi's session storage needs only the core engine.
+# Effective since fsqlite 0.3.5 (frankensqlite#356): `native` no longer
+# force-enables the extension vtabs, and serde_json's `preserve_order` no
+# longer leaks into pi's dependency graph (bd-nhm45). Size note: the vtab
+# decoupling reclaimed ~nothing (lto=true had already dead-stripped them);
+# the 26 MiB budget (src/perf_build.rs BINARY_SIZE_RELEASE_BUDGET_MB) stands
+# with darwin-arm64 release at 24.59 MiB (bd-2ohw2).
+# MOVED 0.3.5 -> 0.3.13 -> 0.3.14 on 2026-09-01: 0.3.12/0.3.13 carry the
+# fsqlite GH#399 cross-process WAL corruption-fix wave (reader-slot
+# registration, checkpoint horizon gating, generation-boundary pool drop)
+# plus the 0.3.6-0.3.11 correctness train; 0.3.14 adds the FTS5 stock-compat
+# writer fix (GH#404 — pi uses the fts5 feature), the GH#402 checkpoint
+# backfill watermark (super-linear autocommit cost with schema size), and
+# PRAGMA wal_checkpoint cumulative-nBackfill stock parity.
+# MOVED 0.3.14 (locked 0.3.18) -> 0.4.10 on 2026-10-12: pi's use of the API
+# (Connection, Row, SqliteValue, FrankenError) compiles unchanged. 0.4 is
+# built on asupersync 0.5, the version pi itself uses, so the second copy of
+# asupersync (0.4.11) and its franken-kernel/decision/evidence 0.4.11
+# companions leave the dependency graph.
+fsqlite = { version = "0.5.1", default-features = false, features = ["native", "fts5"] }
+# The pinned engine's prepare API excludes DDL and transaction statements.
+# Use its own parser/AST for side-effect-free validation of Bun statements and
+# structural sandbox admission; both crates are already engine dependencies.
+fsqlite-ast = "=0.5.1"
+fsqlite-parser = "=0.5.1"
+fsqlite-types = "=0.5.1"
+
+# Time
+chrono = { version = "0.4", features = ["serde"] }
+
+# Logging
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+# Utilities
+uuid = { version = "1.21.0", features = ["v4"] }
+memchr = "2.8.0"
+signal-hook = "0.4.4"
+base64 = "0.23"
+blake2 = "=0.11.0"
+flate2 = "1.1.9"
+toml = "1.2.2"
+sha2 = "0.11"
+sha1 = "0.11"
+md-5 = "0.11"
+hmac = "0.13"
+pbkdf2 = { version = "0.13.0", features = ["hmac"] }
+scrypt = { version = "0.12.0", default-features = false }
+getrandom = "0.4.1"
+regex = "1.12.3"
+ring = "0.17.14"
+semver = "1.0.27"
+crc32c = "0.6"
+ast-grep-core = "0.51"
+ast-grep-language = { version = "0.51", default-features = false, features = [
+    "tree-sitter-bash",
+    "tree-sitter-python",
+    "tree-sitter-javascript",
+    "tree-sitter-typescript",
+    "tree-sitter-ruby",
+    "tree-sitter-rust",
+    "tree-sitter-go",
+] }
+unicode-normalization = "0.1"
+# PiJS grapheme boundaries use the same Unicode tables already locked for the TUI.
+unicode-segmentation = "=1.13.3"
+xxhash-rust = { version = "0.8", features = ["xxh32"] }
+similar = "3"
+sysinfo = "0.40.4"
+# BPE token counting tables (bd-cv653.7.2.1); enabled via the `bpe-tokens`
+# feature.
+tiktoken-rs = { version = "0.12.0", optional = true }
+rquickjs = { version = "0.12.2", features = ["futures", "loader"] }
+# Sampling profiler (bd-cv653.7.12.1); opt-in via the `profiler` feature —
+# internal signal handling is wrapped by the crate, keeping this crate's
+# forbid(unsafe_code) intact.
+pprof = { version = "0.15", optional = true }
+swc_common = "28.0.0"
+swc_ecma_codegen = "34.0.0"
+swc_ecma_ast = "31.0.0"
+swc_ecma_parser = "48.0.0"
+swc_ecma_transforms_base = "52.0.0"
+swc_ecma_transforms_typescript = "58.0.0"
+swc_ecma_visit = "31.0.0"
+wasmtime = { version = "51.0.0", features = ["component-model"], optional = true }
+filetime = "0.2.27"
+
+# Image processing (optional). Formats limited to what the read tool
+# actually decodes (jpg/png/gif/webp — see its schema docs) plus rayon for
+# decode parallelism: the default-formats set would pull avif → ravif →
+# rav1e → paste, adding two RUSTSEC inventory warnings (unmaintained
+# `paste`, bd-kytip) and megabytes of AV1 encoder against the size budget.
+image = { version = "0.25", optional = true, default-features = false, features = [
+    "jpeg",
+    "png",
+    "gif",
+    "webp",
+    "rayon",
+] }
+
+[build-dependencies]
+crc32c = "0.6.8"
+flate2 = "1.1.9"
+vergen = { version = "10.0.4", features = ["build", "cargo", "rustc"] }
+
+[dev-dependencies]
+arbitrary = { version = "1", features = ["derive"] }
+pretty_assertions = "1"
+insta = { version = "1", features = ["filters"] }
+tempfile = "3.25.0"
+asupersync = { version = "0.6.2", default-features = false, features = ["test-internals"] }
+criterion = { version = "0.8.2", features = ["html_reports"] }
+jsonschema = { version = "0.62.0", default-features = false }
+proptest = "1.10.0"
+wat = "1.255.0"
+toml = "1.2.2"
+# Pinned to the reviewed upstream root-stack configurability change from
+# tokio-rs/loom#412. Loom 0.7.2 hard-codes the model root coroutine to 4 KiB,
+# which overflows before these hostcall models can begin exploring. The exact
+# revision is immutable and remains test-only until upstream publishes it.
+loom = { version = "0.7.2", git = "https://github.com/ongardie-atomix/loom", rev = "2b7c402034cc041b5e325384c67bb43bff93c048" }
+
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+tikv-jemallocator = { version = "0.7", optional = true }
+
+# portable-pty already uses this version. Its safe descriptor duplication lets
+# foreground PTY readers become nonblocking while retaining terminal EOF handling.
+[target.'cfg(unix)'.dependencies]
+filedescriptor = "=0.8.3"
+
+# FreeBSD: third-party libs live under /usr/local and rquickjs-sys doesn't
+# ship pre-generated bindings for this target, so regenerate at build time
+# via the `bindgen` feature (uses /usr/bin/clang from the base system).
+[target.'cfg(target_os = "freebsd")'.dependencies]
+rquickjs = { version = "0.12.2", features = ["futures", "loader", "bindgen"] }
+
+# Android (including Termux on-device): rquickjs-sys 0.11 ships pre-generated
+# bindings for aarch64-linux-android only for some Cargo versions and not
+# others; the canonical fix is to regenerate via the `bindgen` feature so we
+# stop depending on a missing bindings/aarch64-linux-android.rs in the
+# upstream crate. Termux ships clang under $PREFIX/bin which bindgen picks
+# up automatically.
+[target.'cfg(target_os = "android")'.dependencies]
+rquickjs = { version = "0.12.2", features = ["futures", "loader", "bindgen"] }
+
+# Windows child-tree kill discipline (bd-9jgrt item 1): Job objects close the
+# snapshot-vs-kill race that the parent-chain walk cannot. win32job keeps our
+# crate unsafe-free while encapsulating the Win32 FFI.
+[target.'cfg(windows)'.dependencies]
+# The native text clipboard is available in the Windows TUI without arboard.
+clipboard-win = { version = "5.4.3", optional = true }
+win32job = "2.0.3"
+# Nonblocking job-pipe readers; one process-wide reactor owns IOCP completions.
+mio = { version = "1.2.4", features = ["os-ext"] }
+# `GetFileInformationByHandle` without `unsafe`: std's own accessors for the
+# volume serial number and file index are behind the unstable
+# `windows_by_handle` feature, which this crate cannot use because it also has
+# to build on stable. See `src/file_identity.rs`.
+winapi-util = "0.1.11"
+
+[features]
+default = ["sqlite-sessions", "tui", "bpe-tokens", "ftui"]
+full = [
+    "image-resize",
+    "jemalloc",
+    "clipboard",
+    "wasm-host",
+    "sqlite-sessions",
+    "syntax-highlighting",
+    "tui",
+    "url-pdf",
+    "bpe-tokens",
+    "rich_rust/full",
+]
+# BPE token counting (bd-cv653.7.2.1): real O200k/Cl100k tables replace the
+# chars/4 heuristic; default-on, disable for size-critical minimal builds.
+bpe-tokens = ["dep:tiktoken-rs"]
+# PDF extraction for URL reads (bd-cv653.2.2) — opt-in heavyweight parser.
+url-pdf = ["dep:pdf-extract"]
+# Sampling profiler (bd-cv653.7.12.1) — opt-in; adds pprof + inferno deps.
+profiler = ["dep:pprof"]
+
+# Interactive terminal front-end (crossterm + charmed_rust stack). Enabled by
+# default so CLI users get an identical `pi` binary with no action required.
+# Disabling it (`--no-default-features`) lets SDK/library consumers compile the
+# `pi` library without the terminal UI dependencies.
+tui = [
+    "dep:clipboard-win",
+    "dep:crossterm",
+    "dep:bubbletea",
+    "dep:lipgloss",
+    "dep:bubbles",
+    "dep:glamour",
+    "dep:unicode-width",
+    "dep:textwrap",
+]
+# Default FrankenTUI stack. Requires `tui` because the bridge reuses PiMsg
+# and shared interactive helpers while --classic remains available.
+ftui = ["dep:ftui", "dep:ftui-extras", "tui"]
+image-resize = ["image"]
+clipboard = ["dep:arboard"]
+wasm-host = ["dep:wasmtime"]
+sqlite-sessions = []
+syntax-highlighting = ["rich_rust/syntax"]
+ext-conformance = []
+fuzzing = []
+# Internal-only legacy capture utility. This is deliberately non-default so
+# end-user `cargo install` installs only the supported `pi` executable. The
+# single integration test that executes it is gated at the test-function level
+# so the rest of that target remains in ordinary test runs.
+internal-legacy-capture = []
+# Enables deterministic persistence checkpoints used only by causal fault-injection
+# integration tests. Normal builds ignore the corresponding environment variable.
+internal-persistence-fault-injection = []
+# Internal-only MCP fixture server (bd-cv653.6.1): a tiny stdio JSON-RPC
+# binary used by the MCP client e2e lanes. Non-default so end-user installs
+# only get `pi`.
+internal-mcp-fixture = []
+# Opt-in loom model-checking lane. These tests are excluded from default
+# all-target gates because loom explores scheduler interleavings aggressively.
+loom-tests = []
+# Opt-in wall-clock/process timing regressions. These are intentionally
+# excluded from default test gates because scheduler-sensitive coverage should
+# use deterministic clocks.
+manual-timing-tests = []
+# Opt-in research and offline evaluation controllers (ExtensionDispatcher,
+# VOI planner, IPS/WIS/DR off-policy evaluator, IntentGraph/LISR, and
+# io_uring lane policy models) that are not wired into the default shipping CLI.
+experimental-controllers = []
+jemalloc = ["dep:tikv-jemallocator"]
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
+
+# Shipped release binaries: dsr builds `--profile dist`. Same LTO, codegen,
+# panic, strip, and speed optimization settings (`opt-level = 3`) as `release`.
+[profile.dist]
+inherits = "release"
+opt-level = 3
+
+[profile.dev]
+opt-level = 0
+debug = true
+
+# RPC get_state reports contextTokens, a BPE count over the whole active branch
+# on every call. Unoptimized, the tokenizer and its regex engines take seconds
+# on a large session, which buries the RPC latency budgets under debug-build
+# noise. `test` inherits these overrides.
+[profile.dev.package.tiktoken-rs]
+opt-level = 3
+
+[profile.dev.package.fancy-regex]
+opt-level = 3
+
+[profile.dev.package.regex]
+opt-level = 3
+
+[profile.dev.package.regex-automata]
+opt-level = 3
+
+[profile.dev.package.regex-syntax]
+opt-level = 3
+
+[profile.dev.package.bstr]
+opt-level = 3
+
+[profile.dev.package.base64]
+opt-level = 3
+
+[profile.dev.package.rustc-hash]
+opt-level = 3
+
+[profile.test]
+# Full-suite RCH workers have limited artifact storage; keep test binaries
+# debuggable enough for line traces without emitting full debug sections.
+debug = "line-tables-only"
+incremental = false
+
+# Performance benchmarking profile: optimized with bounded remote-build latency.
+[profile.perf]
+inherits = "release"
+opt-level = 3
+lto = "thin"
+codegen-units = 8
+debug = 1
+strip = false
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+nursery = { level = "warn", priority = -1 }
+# Allow some common patterns
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+module_name_repetitions = "allow"
+
+# Both of the following arrived with the nightly-2026-08-31 pin (e403485b3),
+# which was a fleet-wide housekeeping change that touched no source and, as
+# rust-toolchain.toml's own comment warns can happen, strengthened the
+# pedantic/nursery groups underneath us. Between them they were 294 of the 296
+# errors blocking `cargo clippy -- -D warnings`, i.e. the entire quality gate.
+# Decided deliberately rather than reverted (bd-39x9z).
+#
+# One deviation from bd-39x9z's acceptance, recorded rather than glossed: that
+# bead asked for per-module suppression rather than crate-wide if this route was
+# taken. The owner chose the allow directly, and per-module would mean an inner
+# attribute in each of the ~78 affected files, which scatters the reasoning
+# across the tree instead of stating it once where the lint policy lives. One
+# documented place is easier to revisit than 78 undocumented ones.
+
+# 288 hits, essentially all in test assertions. The lint wants
+#   assert_eq!(plan_tool_effect_batches(&effect_plan(&cases)), [] as [agent::ToolEffectBatch; 0])
+# in place of
+#   assert!(plan_tool_effect_batches(&effect_plan(&cases)).is_empty())
+# which needs the element type spelled out at every site, is longer, and reads
+# worse. Its real argument — that assert_eq! shows the value on failure — is
+# fair, but not worth 288 rewrites of that shape. Prefer assert_eq! in NEW
+# assertions where the value is cheap to render.
+assert_is_empty = "allow"
+
+# 6 hits. The lint wants f64::mul_add, which is a FUSED multiply-add with no
+# intermediate rounding, so applying it changes results bit-for-bit. The sites
+# are bandit loss/regret accumulation (src/extensions.rs) and risk calibration
+# (src/resource_governor.rs, src/provider.rs), with tests pinning values
+# downstream. Changing risk arithmetic to satisfy a micro-optimisation lint is
+# the wrong trade; a sibling project on the same build fleet allows it too.
+suboptimal_flops = "allow"
+
+# Lint debt allowed for the 0.9.0 release (a release decision; see `bd-jdf1u`). Work since the
+# nightly-2026-08-31 validation run (7b6a53cc0) added clippy warnings that `-D warnings`
+# turns into errors. The kinds below are style or design lints with no correctness
+# impact, so they are allowed here, in one place, as bd-39x9z did, instead of being
+# rewritten under release pressure. Counts are from `cargo clippy --all-targets` with
+# CI's features at efdcaeaf9d; `bd-jdf1u` lists them for burn-down. Correctness-relevant
+# kinds were fixed per site, and machine-applicable ones applied, in the same release.
+# large_futures stays on: clippy.toml raises its size threshold to 64 KiB instead.
+# 55 sites. Narrowing each guard's scope reorders releases; each site needs review.
+significant_drop_tightening = "allow"
+# 31 sites. Splitting long functions is a refactor, not a lint fix.
+too_many_lines = "allow"
+# 17 sites. Changing these parameters to borrows changes signatures.
+needless_pass_by_value = "allow"
+# 1 site. Changing these parameters to shared borrows changes signatures.
+needless_pass_by_ref_mut = "allow"
+# 1 site. Passing these small Copy values by value changes signatures.
+trivially_copy_pass_by_ref = "allow"
+# 11 sites. Making a public fn const is an API commitment, decided per fn.
+missing_const_for_fn = "allow"
+# 14 sites. Making these futures Send is a design change.
+future_not_send = "allow"
+# 9 sites. Returning &'static str changes signatures.
+unnecessary_literal_bound = "allow"
+# 1 site. Unwrapping these return types changes signatures.
+unnecessary_wraps = "allow"
+# 14 sites. Rewording these doc summaries is documentation work.
+too_long_first_doc_paragraph = "allow"
+# 4 sites. Boxing a variant changes the type's layout and its constructors.
+large_enum_variant = "allow"
+# 3 sites. Replacing these bools with enums changes the type.
+struct_excessive_bools = "allow"
+# 1 site. Replacing these bool parameters changes signatures.
+fn_params_excessive_bools = "allow"
+# 1 site. Renaming these fields changes the type.
+struct_field_names = "allow"
+# 2 sites. Naming these types is a refactor, not a lint fix.
+type_complexity = "allow"
+# 2 sites. Replacing Option<Option<T>> changes the type.
+option_option = "allow"
+# 1 site. Rewriting these joins with fmt::Write is a refactor.
+format_collect = "allow"
+# 1 site. Uninhabited enums used as marker types are intended.
+empty_enums = "allow"
+# 10 sites. Rewriting these if-let/else blocks as map_or_else is a style refactor.
+option_if_let_else = "allow"
+# 9 sites. Naming the type in place of Default::default() is style only.
+default_trait_access = "allow"
+# 6 sites. Adding digit separators to these literals is style only.
+unreadable_literal = "allow"
+# 4 sites. Moving these local items above the statements is style only.
+items_after_statements = "allow"
+# 4 sites. Rewriting these early returns with `?` is a style refactor.
+question_mark = "allow"
+# 3 sites. Making these default values lazy is a per-site style change.
+or_fun_call = "allow"
+# 3 sites. Rewriting these matches as let-else is a style refactor.
+manual_let_else = "allow"
+# 3 sites. Switching these assignments to clone_from is a per-site refactor.
+assigning_clones = "allow"
+# 2 sites. Folding these let-then-if sequences is a style refactor.
+useless_let_if_seq = "allow"
+# 2 sites. Naming the variant changes how a new variant would match.
+match_wildcard_for_single_variants = "allow"
+# 1 site. Dropping this collect changes when the iterator runs; decided per site.
+needless_collect = "allow"
+# 1 site. Folding this field assignment into the literal is style only.
+field_reassign_with_default = "allow"

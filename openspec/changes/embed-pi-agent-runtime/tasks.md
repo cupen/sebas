@@ -1,6 +1,6 @@
 ## 1. 依赖与前置验证
 
-- [ ] 1.1 workspace 根 `Cargo.toml` 加 `pi_agent_rust = { git = "https://github.com/Dicklesworthstone/pi_agent_rust", rev = "<main sha>", default-features = false }`（经 `[workspace.dependencies]`），`rust-version` 1.90 → 1.97；`cargo check` 在 stable 上通过并生成 Cargo.lock（含 fsqlite 0.5.x）。验证：`cargo tree -p pi_agent_rust -i fsqlite-pager` 显示 0.5.x；编译无 E0554。
+- [x] 1.1 workspace 根 `Cargo.toml`：`pi_agent_rust = { path = "vendor/pi_agent_rust", default-features = false }`（vendor = 上游 rev `c81d0b8` 按其 `include` 清单复制 + 3 行 rustc 1.100 HRTB 补丁，见 design D1 风险项；vendor 清单只留 lib 目标、删上游 `[patch.crates-io]`），`rust-version` 1.90 → 1.97。**已实测**（consumer 视角 `cargo check -p sebas-pi-embedded`，stable 1.100.0）：pi 本体零错误，`cargo tree -p pi_agent_rust -i fsqlite-pager` = 0.5.1，无 E0554。注意：`cargo check -p pi_agent_rust` 单独 check 会用 pi 自己的 default feature（含 ftui → nightly），闸门必须走 consumer 视角。
 - [ ] 1.2 `[profile.dev]` 删除 `panic = "abort"`（dev 默认 unwind）；release 不动。验证：`cargo test -p sebas-pi-embedded` 下的 panic 捕获单测（3.4）通过。
 - [ ] 1.3 `Dockerfile` builder 镜像确认 ≥ stable 1.97（`rust:1-slim` 当前满足）；`.cargo/config`/CI 镜像若有 pin 同步。验证：`docker build` 到 builder 层成功。
 - [ ] 1.4 探针 crate 验证下游可命名性：从独立 crate 引用 `pi::sdk::{SessionOptions, WorkspaceTrustGuard}` 与 `pi::workspace_trust::{establish, TrustInputs}`，`cargo check` 通过；若 `WorkspaceTrustGuard` 不能从 `sdk` 命名，记录实际可用路径并回写 design D4。验证：探针编译通过 + 路径记录在 design。
