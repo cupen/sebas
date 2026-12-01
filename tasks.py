@@ -13,6 +13,7 @@
 import json
 import os
 import re
+import shlex
 import shutil
 import signal
 import socket
@@ -365,6 +366,145 @@ def clean(c):
     image_tag = f"{IMAGE}:latest"
     c.run(f"docker rmi {image_tag} 2>/dev/null || true", echo=True)
     print(f"🧹 Cleaned: {image_tag}")
+
+
+def _tmux_start(*args):
+    """Run tmux in a clean server, away from the caller's current tmux."""
+    return subprocess.run(
+        ["tmux", "-L", "sebas-start", "-f", os.devnull, *args],
+        text=True,
+        capture_output=True,
+    )
+
+
+@task(
+    help={
+        "port": "Vite port (default: 5274; does not use the operator's 5273)",
+        "backend-port": "WebUI API port (default: 9877; does not use the operator's 9797)",
+        "sandbox": "isolated development home (default: target/sebas-dev)",
+        "session": "tmux session name (default: sebas-dev)",
+    }
+)
+def start(c, port=5274, backend_port=9877, sandbox=None, session="sebas-dev"):
+    """Start a debug backend and Vite in tmux; Ctrl-D in pane 3 stops everything."""
+    if os.name == "nt":
+        raise SystemExit("invoke start requires tmux on a POSIX system")
+    missing = [name for name in ("tmux", "cargo", "pnpm") if not shutil.which(name)]
+    if missing:
+        raise SystemExit(f"Missing required command(s): {', '.join(missing)}")
+    port, backend_port = int(port), int(backend_port)
+    if port == 5273 or backend_port == 9797:
+        raise SystemExit("Use ports other than the operator's Vite 5273 / WebUI 9797")
+    if port == backend_port:
+        raise SystemExit("The Vite and backend ports must be different")
+    for port_number in (port, backend_port):
+        if not 1 <= port_number <= 65535:
+            raise SystemExit("Ports must be between 1 and 65535")
+        with socket.socket() as probe:
+            if probe.connect_ex(("127.0.0.1", port_number)) == 0:
+                raise SystemExit(f"Port {port_number} is already in use")
+    if _tmux_start("has-session", "-t", session).returncode == 0:
+        raise SystemExit(f"tmux session already exists: {session}")
+
+    root = os.path.abspath(os.path.dirname(__file__))
+    sandbox = os.path.abspath(sandbox or os.path.join(root, "target", "sebas-dev"))
+    directories = (
+        sandbox,
+        os.path.join(sandbox, "claude-sessions"),
+        os.path.join(sandbox, "work"),
+        os.path.join(sandbox, "downloads"),
+        os.path.join(sandbox, "agents-skills"),
+    )
+    for directory in directories:
+        os.makedirs(directory, exist_ok=True)
+    config = os.path.join(sandbox, "config.toml")
+    cfg = _cfg_path(sandbox)
+    if not os.path.exists(config):
+        with open(config, "w", encoding="utf-8") as f:
+            f.write(f"""[feishu]
+enabled = false
+
+[acp.agents.claude]
+driver = "claude"
+path = "{_cfg_path(os.path.abspath(_sandbox_bin("fake-claude")))}"
+sessions_dir = "{cfg}/claude-sessions"
+work_dir = "{cfg}/work"
+
+[media]
+download_dir = "{cfg}/downloads"
+
+[workspace]
+root = "{cfg}"
+
+[skills]
+dir = "{cfg}/agents-skills"
+
+[service.core]
+channel_path = "{cfg}/core-channel.sock"
+
+[service.webui]
+enabled = true
+host = "127.0.0.1"
+port = {backend_port}
+auth = false
+
+[router]
+listen = "127.0.0.1:{_router_port_for(backend_port)}"
+usage_db = "{cfg}/usage.db"
+""")
+
+    backend_env = f"env SEBAS_HOME={shlex.quote(sandbox)} HOME={shlex.quote(sandbox)}"
+    for name in ("CARGO_HOME", "RUSTUP_HOME"):
+        if os.environ.get(name):
+            backend_env += f" {name}={shlex.quote(os.environ[name])}"
+    backend_cmd = f"cd {shlex.quote(root)} && {backend_env} cargo run --bin sebas -- run -c {shlex.quote(config)} --debug"
+    frontend_cmd = (
+        f"cd {shlex.quote(os.path.join(root, 'sebas-webui', 'frontend'))} && "
+        f"env SEBAS_WEBUI_BACKEND=http://127.0.0.1:{backend_port} "
+        f"pnpm exec vite --mode sandbox --host 127.0.0.1 --port {port} --strictPort"
+    )
+    shell = shlex.quote(os.environ.get("SHELL") or "/bin/sh")
+    pane3 = (
+        f"printf '\\033[2J\\033[HPane 3 is ready. Ctrl-D here stops the whole session.\\n"
+        f"Frontend: http://127.0.0.1:{port}/\\n'; exec {shell}"
+    )
+    setup = [
+        ("new-session", "-d", "-s", session, "-n", "dev", "-c", root, "-x", "200", "-y", "50", "-P", "-F", "#{pane_id}"),
+        ("split-window", "-h", "-t", f"{session}:0.0", "-c", root, "-P", "-F", "#{pane_id}"),
+        ("split-window", "-v", "-t", f"{session}:0.0", "-c", root, "-P", "-F", "#{pane_id}"),
+        ("split-window", "-v", "-t", f"{session}:0.2", "-c", root, "-P", "-F", "#{pane_id}"),
+    ]
+    try:
+        pane_ids = []
+        for args in setup:
+            result = _tmux_start(*args)
+            if result.returncode:
+                raise SystemExit(result.stderr.strip() or "tmux setup failed")
+            pane_ids.append(result.stdout.strip())
+        pane3_id = pane_ids[3]
+        for pane_id, command in zip(pane_ids, (backend_cmd, frontend_cmd, "", pane3)):
+            if command:
+                result = _tmux_start("send-keys", "-t", pane_id, command, "Enter")
+                if result.returncode:
+                    raise SystemExit(result.stderr.strip() or "tmux command dispatch failed")
+        for args in (
+            ("select-pane", "-t", pane3_id),
+            ("set-option", "-t", session, "base-index", "0"),
+            ("set-option", "-t", session, "pane-base-index", "0"),
+            ("set-hook", "-t", session, "pane-died", "kill-session"),
+            ("set-hook", "-t", session, "pane-exited", "kill-session"),
+        ):
+            result = _tmux_start(*args)
+            if result.returncode:
+                raise SystemExit(result.stderr.strip() or "tmux setup failed")
+        attach = "switch-client" if os.environ.get("TMUX") else "attach-session"
+        result = _tmux_start(attach, "-t", session)
+        if result.returncode:
+            raise SystemExit(result.stderr.strip() or "tmux attach failed")
+    except BaseException:
+        _tmux_start("kill-session", "-t", session)
+        raise
+
 
 @task(help={"case": "Run a single testsuite-e2e case by name (cargo test filter)"})
 def testsuite_e2e(c, case=None):
