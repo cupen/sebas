@@ -1,3 +1,8 @@
+// R3 迁移：pi 子进程驱动（`sebas_acp::PiDriver`）已随 embed-pi-agent-runtime
+// 4.2 退役，本文件为本轮保留编译的停用占位——整 crate 以 `cfg(any())` 关闭，
+// 待 R3 按进程内 embedded 驱动重写（不要在本轮改写用例）。
+#![cfg(any())]
+
 //! pi driver 的会话级集成旅程（add-pi-driver tasks 6.1/6.2，spec `pi-agent`）。
 //!
 //! 走真实生产 seam —— `SessionManager` 注册 PiDriver、`create_session` spawn
@@ -331,7 +336,10 @@ async fn pi_session_completes_a_full_turn() {
         }
     }
     for expected in ["thinking", "text", "tool_start", "tool_end"] {
-        assert!(kinds.contains(&expected.to_string()), "missing {expected}: {kinds:?}");
+        assert!(
+            kinds.contains(&expected.to_string()),
+            "missing {expected}: {kinds:?}"
+        );
     }
     assert_eq!(
         kinds.iter().filter(|k| *k == "finished").count(),
@@ -380,8 +388,14 @@ async fn pi_session_resumes_by_session_flag() {
         )
         .await
         .expect("resume spawns");
-    assert!(outcome.resumed, "resume must attach to the old conversation");
-    assert_eq!(outcome.session_id, "routing-old", "routing id preserved on attach");
+    assert!(
+        outcome.resumed,
+        "resume must attach to the old conversation"
+    );
+    assert_eq!(
+        outcome.session_id, "routing-old",
+        "routing id preserved on attach"
+    );
     assert_eq!(
         outcome.acp_session_id.as_deref(),
         Some("pi-sess-R"),
@@ -444,10 +458,15 @@ async fn pi_model_switch_round_trips() {
     // 失败路径：已知 provider 的坏模型 id → 非终态 Error 带稳定标记。
     mgr.set_model(&sid, "anthropic/bad").await.expect("send ok");
     match recv(&rx).await {
-        AcpEvent::Error { message, terminal, .. } => {
+        AcpEvent::Error {
+            message, terminal, ..
+        } => {
             assert!(!terminal);
             assert!(message.contains("bad"), "{message}");
-            assert!(message.contains(sebas_acp::MODEL_UNCHANGED_MARKER), "{message}");
+            assert!(
+                message.contains(sebas_acp::MODEL_UNCHANGED_MARKER),
+                "{message}"
+            );
         }
         other => panic!("expected non-terminal error, got {other:?}"),
     }
@@ -490,7 +509,12 @@ async fn pi_cancel_settles_before_finished() {
     let (sid, rx) = spawn_pi(&mgr, &exe, "", "pi-sess-C", "cancel").await;
     let _ = recv(&rx).await; // command panel
 
-    mgr.send(&sid, AcpCommand::Cancel { session_id: sid.clone() })
+    mgr.send(
+        &sid,
+        AcpCommand::Cancel {
+            session_id: sid.clone(),
+        },
+    )
         .await
         .expect("cancel sent");
     let mut saw_finished = false;
@@ -503,7 +527,9 @@ async fn pi_cancel_settles_before_finished() {
     }
     assert!(saw_finished, "取消以 Finished 收尾");
     assert!(
-        journal_lines("cancel").iter().any(|l| l.contains(r#""type":"abort""#)),
+        journal_lines("cancel")
+            .iter()
+            .any(|l| l.contains(r#""type":"abort""#)),
         "abort 命令确实下发"
     );
     mgr.kill(&sid).await;
@@ -529,7 +555,9 @@ async fn pi_tolerates_watchdog_set_mode_probe() {
     .await
     .expect("set mode delivered");
     match recv(&rx).await {
-        AcpEvent::Error { message, terminal, .. } => {
+        AcpEvent::Error {
+            message, terminal, ..
+        } => {
             assert!(!terminal, "不支持必须是非终态");
             assert!(message.contains("无权限系统"), "{message}");
         }

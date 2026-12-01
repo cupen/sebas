@@ -374,6 +374,17 @@ pub fn load() -> PersistedState {
     repair_mode(block_on_engine(engine.load_persisted_state()))
 }
 
+/// 读当前状态的异步形态（runtime-safe）：与 [`load`] 同语义（引擎不在场按
+/// default 呈现并 warn，在场时 repair-on-load），但直接 await 引擎而不是走
+/// 同步桥接——可在 current-thread 运行时内安全调用（async 调用方首选）。
+pub async fn load_async() -> PersistedState {
+    let Some(engine) = engine() else {
+        tracing::warn!("{}", unavailable_cause().unwrap_or_default());
+        return PersistedState::default();
+    };
+    repair_mode(engine.load_persisted_state().await)
+}
+
 /// 写状态。引擎不在场时以 typed 错误拒绝——**不写文件**、也不静默丢弃写
 /// （静默成功比失败更危险：调用方会以为已持久化）。
 pub fn save(s: &PersistedState) -> anyhow::Result<()> {

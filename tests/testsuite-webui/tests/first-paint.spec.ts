@@ -80,11 +80,10 @@ test.describe('工作台首屏', () => {
 
       await rail.openNewSessionDialog(projectName)
 
-      // （make-pi-the-builtin-agent 5.2；make-pi-ride-sebas-provider 3.1 修订）
-      // 内置槽位执行体已从自研内核改指 pi（display `PI`）。诚实性合同是
-      // 「下拉行的可用态 = catalog 的真实可达态」：沙箱有 pi 就不置灰、没有
-      // 就置灰并给安装指引。不把某台机器的 PATH 固化进断言——先取
-      // /api/agents 真值，再核对 UI 与之一致。
+      // （embed-pi-agent-runtime 4.5/5.2）内置槽位执行体是进程内 pi（display
+      // `PI`）。诚实性合同是「下拉行的可用态 = catalog 的真实可达态」：可达性
+      // 按 provider 注册表判定，不探测二进制。不把某台机器的 provider 配置
+      // 固化进断言——先取 /api/agents 真值，再核对 UI 与之一致。
       const agentSelect = rail.newSessionDialog().getByRole('combobox', { name: 'Agent' })
       await agentSelect.click()
       const catalog = (await (await page.request.get('/api/agents')).json()) as {
@@ -100,19 +99,18 @@ test.describe('工作台首屏', () => {
       await expect(nativeOption).toContainText('PI')
       if (nativeKind?.reachable === false) {
         await expect(nativeOption).toHaveClass(/ant-select-item-option-disabled/)
-        // spec `webui`「Agent-select dropdown unavailable label reflects the
-        // catalog cause」：可见文案按 cause 归类到补救入口（安装面），且不含
-        // 环境变量标识。**不再**断言固定字面量「未安装 pi」——服务端 cause 是
-        // 唯一事实源（pi 在场而 provider 未配时文案会指 Settings → Models）。
-        await expect(nativeOption).toContainText('设置 → Agent')
-        await expect(nativeOption).not.toContainText('未配 provider')
+        // spec pi-embedded-runtime：不可达 cause 只指向配置面（Settings →
+        // Models），不提安装 / 二进制 / 环境变量名。
+        await expect(nativeOption).toContainText('Settings → Models')
+        await expect(nativeOption).not.toContainText('安装')
+        await expect(nativeOption).not.toContainText('设置 → Agent')
         await expect(nativeOption).not.toContainText('SEBAS_AGENT_PROVIDER_API_KEY')
         await expect(nativeOption).not.toContainText('SEBAS_AGENT_ROUTER_URL')
       } else {
         // 可达即不置灰（置灰就是说谎），也不携带不可达 cause 文案。
         await expect(nativeOption).not.toHaveClass(/ant-select-item-option-disabled/)
         await expect(nativeOption).not.toContainText('不可达')
-        await expect(nativeOption).not.toContainText('设置 → Agent')
+        await expect(nativeOption).not.toContainText('Settings → Models')
       }
 
       // 目录不可得（沙箱无 provider 目录）→ 显式说明，不渲染空下拉。

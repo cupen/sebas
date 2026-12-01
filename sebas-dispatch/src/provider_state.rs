@@ -55,6 +55,13 @@ pub fn load() -> ProviderRuntimeState {
     ProviderRuntimeState::from(&state_store::load())
 }
 
+/// 读当前运行态的异步形态（runtime-safe）：底层走 `state_store::load_async`，
+/// 语义与 [`load`] 相同（库不可用按 default 呈现并 warn），但不经过同步桥接，
+/// 可在 current-thread 运行时内安全调用。
+pub async fn load_async() -> ProviderRuntimeState {
+    ProviderRuntimeState::from(&state_store::load_async().await)
+}
+
 /// 写入状态库（`state_store::save`，单事务提交）。
 ///
 /// **重要**：这个 save 会把当前 PersistedState 整体覆盖（包括 providers +

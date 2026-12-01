@@ -1,3 +1,8 @@
+// R3 迁移：`resolve_pi_bridge_spawn_env` 已随 embed-pi-agent-runtime 4.3 退役
+// （pi 改进程内 embedded、凭据只进内存），本文件为本轮保留编译的停用占位——
+// 整 crate 以 `cfg(any())` 关闭，待 R3 重写为 embedded 凭据装配旅程。
+#![cfg(any())]
+
 //! pi 桥文件端到端（make-pi-ride-sebas-provider 1.1/1.2）：
 //! 注册表 → `resolve_pi_bridge_spawn_env` → 在 **sebas 私有**
 //! `<SEBAS_HOME>/pi-agent/models.json` 落桥 + spawn env 注入。

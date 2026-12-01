@@ -384,107 +384,35 @@ async fn install_opencode_seeds_a_reachable_catalog_row_under_the_private_prefix
     assert!(oc.work_dir.is_none(), "留空走默认: {oc:?}");
 }
 
-// ── spec「pi 一键安装到私有前缀」+「pi 安装后目录行以 pi 驱动就绪」─────────
+// ── spec：pi 已内置（进程内执行体），不是安装配方（5.4）────────────────────
 
 #[tokio::test]
-async fn install_pi_seeds_a_pi_driven_catalog_row_when_node_satisfies_prereq() {
+async fn pi_recipe_is_a_typed_400_saying_it_is_builtin() {
     let f = Fixture::new(true);
-    f.set_path(Some("v22.19.0"));
-    let (app, _rx) = test_app(empty_provider());
-
-    let (status, v) = post_install(&app, serde_json::json!({"recipe": "pi"})).await;
-    assert_eq!(status, StatusCode::OK, "{v}");
-    assert_eq!(v["installed"], true, "{v}");
-    assert_eq!(v["agent_created"], true, "{v}");
-    let expected_bin = f
-        .home()
-        .join("agent-tools")
-        .join("pi")
-        .join("bin")
-        .join("pi");
-    assert_eq!(
-        v["path"].as_str(),
-        Some(expected_bin.to_string_lossy().as_ref()),
-        "response carries the private-prefix pi bin: {v}"
-    );
-    assert_eq!(v["version"], "9.9.9", "{v}");
-
-    // fake npm 收到 pi 包名 argv（绝不真拨 registry）。
-    let argv = f.argv();
-    assert!(
-        argv.iter().any(|a| a == "@earendil-works/pi-coding-agent"),
-        "pi package rides argv: {argv:?}"
-    );
-
-    // 目录联动：pi 行以 pi 驱动就绪（driver tag `pi`、args 空）。
-    let (status, catalog) = get_json(&app, "/api/agents").await;
-    assert_eq!(status, StatusCode::OK, "{catalog}");
-    let row = agent_row(&catalog, "pi");
-    assert_eq!(row["reachable"], true, "{row}");
-    assert_eq!(
-        row["path_raw"].as_str(),
-        Some(expected_bin.to_string_lossy().as_ref())
-    );
-
-    let engine = sebas_dispatch::state_store::engine().expect("engine");
-    let rows = engine.load_agents().await.expect("agents load");
-    let pi = rows.iter().find(|r| r.id == "pi").expect("pi row landed");
-    assert_eq!(pi.driver, "pi");
-    assert!(pi.args.is_none(), "pi args 空: {pi:?}");
-}
-
-// ── spec「Recipe install prerequisites are declared and enforced」──────────
-
-#[tokio::test]
-async fn pi_install_without_node_is_a_typed_400_and_runs_no_npm() {
-    let f = Fixture::new(true);
-    f.set_path(None); // PATH 无 node
     let (app, _rx) = test_app(empty_provider());
 
     let (status, v) = post_install(&app, serde_json::json!({"recipe": "pi"})).await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{v}");
     let err = v["error"].as_str().unwrap_or_default();
-    assert!(err.contains("node"), "error names node: {err}");
+    assert!(err.contains("pi 已内置"), "error says pi is builtin: {err}");
     assert!(
-        err.contains("22.19.0"),
-        "error carries the version floor: {err}"
+        err.contains("Settings → Models"),
+        "error points at the provider config surface: {err}"
     );
-    // 未发起 npm 安装（argv 日志只有/没有 `npm --version`——绝不能有 install）。
-    assert!(
-        !f.argv().iter().any(|a| a == "install"),
-        "prereq failure must not run npm install: {:?}",
-        f.argv()
-    );
-    assert!(stored_ids().await.is_empty(), "no row on prereq failure");
+    // 在 npm 探测 / 安装之前就拒绝：无 argv 日志、无落行、无私有前缀。
+    assert!(!f.argv_log().exists(), "pi must not run npm");
+    assert!(stored_ids().await.is_empty(), "no row for a retired recipe");
     assert!(
         !f.home().join("agent-tools").exists(),
-        "no prefix dir on prereq failure"
+        "no prefix dir for a retired recipe"
     );
 }
 
-#[tokio::test]
-async fn pi_install_with_old_node_is_a_typed_400_and_runs_no_npm() {
-    let f = Fixture::new(true);
-    f.set_path(Some("v22.18.9"));
-    let (app, _rx) = test_app(empty_provider());
-
-    let (status, v) = post_install(&app, serde_json::json!({"recipe": "pi"})).await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "{v}");
-    let err = v["error"].as_str().unwrap_or_default();
-    assert!(err.contains("v22.18.9"), "names the found version: {err}");
-    assert!(err.contains("22.19.0"), "names the floor: {err}");
-    assert!(
-        !f.argv().iter().any(|a| a == "install"),
-        "old node must not run npm install: {:?}",
-        f.argv()
-    );
-    assert!(stored_ids().await.is_empty(), "no row on prereq failure");
-}
+// ── 安装面不再有 Node 前置：PATH 上的 node 版本不参与判定 ──────────────────
 
 #[tokio::test]
-async fn recipes_without_prereq_ignore_node_version() {
-    // claude 无前置：即便 PATH 上的 node 版本偏低，安装照常进行（行为与
-    // change 前逐字一致——不做任何 Node 前置检查）。
+async fn old_node_on_path_does_not_block_install() {
+    // 5.1：配方前置机制随 pi 配方退役；陈旧 node 不再影响安装。
     let f = Fixture::new(true);
     f.set_path(Some("v0.1.0"));
     let (app, _rx) = test_app(empty_provider());
@@ -495,7 +423,7 @@ async fn recipes_without_prereq_ignore_node_version() {
     assert_eq!(v["agent_created"], true, "{v}");
     assert!(
         f.argv().iter().any(|a| a == "install"),
-        "no-prereq recipe still installs: {:?}",
+        "old node on PATH does not gate the install: {:?}",
         f.argv()
     );
 }

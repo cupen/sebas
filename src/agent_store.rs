@@ -77,9 +77,10 @@ pub fn definition_of(agent: &AgentConfig) -> AgentDefinition {
 pub fn config_of_definition(def: &AgentDefinition) -> AgentConfig {
     match def.driver.as_str() {
         "claude" => AgentConfig::Claude(AcpClaudeConfig {
-            path: def.path.clone().unwrap_or_else(|| {
-                sebas_models::agent::DEFAULT_CLAUDE_PATH.to_string()
-            }),
+            path: def
+                .path
+                .clone()
+                .unwrap_or_else(|| sebas_models::agent::DEFAULT_CLAUDE_PATH.to_string()),
             args: def.args.clone(),
             display: def.display.clone(),
             // （fix-webui-qa-round2 2.4）sessions_dir 随定义入表/回填：
@@ -120,11 +121,11 @@ pub fn config_of_definition(def: &AgentDefinition) -> AgentConfig {
 /// 种子导入（design 决策 2）：config `[acp.agents.*]` 中 db 缺失的 id 建
 /// `AgentRow`（source=seed），同 id 已存在跳过 + notice。幂等——二次启动
 /// 零变更。失败不阻断启动（种子只是目录的补全，warn 点名即可）。
-pub async fn seed_agents_from_config(handle: &crate::sebas_state::writer::StateHandle, cfg: &Config) {
-    let Ok(existing) = handle
-        .exec(crate::sebas_state::repo::load_agents)
-        .await
-    else {
+pub async fn seed_agents_from_config(
+    handle: &crate::sebas_state::writer::StateHandle,
+    cfg: &Config,
+) {
+    let Ok(existing) = handle.exec(crate::sebas_state::repo::load_agents).await else {
         tracing::warn!("agents 种子导入读取 agents 表失败（不阻断启动）");
         return;
     };
@@ -195,19 +196,6 @@ pub async fn resolve_builtin_pi_config(cfg: &Config) -> AgentConfig {
     AgentConfig::Pi(AcpPiConfig::default())
 }
 
-/// （1.2）内置槽位的 pi 可达性探测源：从 [`resolve_builtin_pi_config`] 的
-/// launch 定义取 argv[0] 与 driver 标签。缺省（无配置）时 command = `["pi"]`
-/// （`AcpPiConfig::default().path`），探测语义 = PATH 上的 pi 二进制。
-pub async fn builtin_pi_probe_source(cfg: &Config) -> sebas_webui::agent_kinds::AgentKindSource {
-    let agent = resolve_builtin_pi_config(cfg).await;
-    sebas_webui::agent_kinds::AgentKindSource {
-        slug: "pi".to_string(),
-        command: agent.command(),
-        driver: agent.driver_tag().to_string(),
-        display: agent.display(),
-    }
-}
-
 /// （1.1）spawn/resume 的 kind → launch 定义解析，含内置槽位特例：
 /// `pi` 是内置槽位的执行体（native 已在上层改指它，design D1/D6），**恒可解析**
 /// ——`[acp.agents.pi]` / store 行优先，缺则合成缺省 `{driver:"pi"}`；其余 kind
@@ -242,8 +230,9 @@ pub async fn resolve_agent_config(cfg: &Config, kind: &str) -> Option<AgentConfi
     };
     let live_row = |want_ui: bool| {
         store_rows.as_ref().and_then(|rows| {
-            rows.iter()
-                .find(|r| r.id == kind && !r.is_deleted() && r.source == if want_ui { "ui" } else { "seed" })
+            rows.iter().find(|r| {
+                r.id == kind && !r.is_deleted() && r.source == if want_ui { "ui" } else { "seed" }
+            })
         })
     };
     if let Some(row) = live_row(true) {
@@ -261,20 +250,49 @@ pub async fn resolve_agent_config(cfg: &Config, kind: &str) -> Option<AgentConfi
     live_row(false).map(|r| config_of_definition(&r.to_definition()))
 }
 
-/// 把解析出的 agent 定义 upsert 进 `SessionManager` 的注册表（store-only
-/// agent 的驱动实例在此就位；config agent 启动时已在注册表里，重登记是无
-/// 害覆盖）。返回该 kind 的 startup timeout。
-pub fn ensure_registered(mgr: &Arc<SessionManager>, kind: &str, agent: &AgentConfig) -> Duration {
-    let driver: Arc<dyn sebas_acp::AgentDriver> = match agent {
-        // 与 build_agent_registry 同构：claude 驱动携带各自的模型别名表。
+/// （embed-pi-agent-runtime 4.1）按 driver 标签构造执行体实例。
+///
+/// - `claude`：专用驱动，携带该 agent 的模型别名表；
+/// - `acp`：通用 ACP 驱动；
+/// - `pi`：**进程内** `EmbeddedPiDriver`（不 spawn 子进程），凭据在装配时
+///   从 settings.db provider 注册表解析并内存注入（`path`/`args` 不参与）。
+///
+/// `router_cfg` 只服务 pi 的 Router 模式解析（`[router] listen` + auth token）。
+pub(crate) async fn build_driver(
+    agent: &AgentConfig,
+    router_cfg: Option<&sebas_router::config::RouterConfig>,
+) -> Arc<dyn sebas_acp::AgentDriver> {
+    match agent {
         AgentConfig::Claude(c) => {
             Arc::new(sebas_acp::ClaudeDriver::with_models(c.resolved_models()))
         }
         AgentConfig::Acp { .. } => Arc::new(sebas_acp::AcpDriver),
-        AgentConfig::Pi(c) => Arc::new(sebas_acp::PiDriver::with_sessions_dir(Some(
-            c.sessions_dir.clone(),
-        ))),
-    };
+        AgentConfig::Pi(c) => {
+            let credentials = crate::spawn_env::resolve_pi_credentials(router_cfg).await;
+            Arc::new(
+                sebas_pi_embedded::EmbeddedPiDriver::new(
+                    Some(c.sessions_dir.clone()),
+                    c.work_dir.clone(),
+                )
+                .with_credentials(credentials),
+            )
+        }
+    }
+}
+
+/// 把解析出的 agent 定义 upsert 进 `SessionManager` 的注册表（store-only
+/// agent 的驱动实例在此就位；config agent 启动时已在注册表里，重登记是无
+/// 害覆盖）。返回该 kind 的 startup timeout。
+///
+/// （4.1）pi kind 走进程内驱动：每次登记都重解析 provider 凭据，凭据轮换
+/// 只影响之后创建的会话。
+pub async fn ensure_registered(
+    mgr: &Arc<SessionManager>,
+    kind: &str,
+    agent: &AgentConfig,
+    router_cfg: Option<&sebas_router::config::RouterConfig>,
+) -> Duration {
+    let driver = build_driver(agent, router_cfg).await;
     let startup_timeout = agent.startup_timeout();
     mgr.upsert_agent(
         kind,
@@ -613,8 +631,21 @@ mod tests {
             ..Default::default()
         });
         assert!(!mgr.has_agent("opencode"), "登记前 unknown");
-        ensure_registered(&mgr, "opencode", &agent);
+        ensure_registered(&mgr, "opencode", &agent, None).await;
         assert!(mgr.has_agent("opencode"), "登记后 registry 命中");
+    }
+
+    /// （embed-pi-agent-runtime 4.1）pi kind 的驱动装配走进程内
+    /// `EmbeddedPiDriver`：注册成功，且空 provider 注册表时不写桥文件
+    /// （不触碰 sebas 私有目录）。
+    #[tokio::test]
+    async fn pi_kind_registers_the_embedded_driver() {
+        let _engine_guard = sebas_dispatch::test_engine::install_fresh();
+        let mgr = Arc::new(SessionManager::new("claude".into(), Default::default()));
+        let agent = AgentConfig::Pi(AcpPiConfig::default());
+        assert!(!mgr.has_agent("pi"), "登记前 unknown");
+        ensure_registered(&mgr, "pi", &agent, None).await;
+        assert!(mgr.has_agent("pi"), "登记后 registry 命中");
     }
 
     /// 删除墓碑闭环（内存引擎侧）：config 种子 agent 被 UI 删除后——
@@ -769,10 +800,6 @@ mod tests {
             }
             other => panic!("须跟随操作者 pi 定义: {other:?}"),
         }
-        // 探测源跟随同一 argv。
-        let probe = builtin_pi_probe_source(&cfg).await;
-        assert_eq!(probe.driver, "pi");
-        assert_eq!(probe.command[0], "/opt/pi/bin/pi");
     }
 
     /// pi 的 store 行也参与解析（config 缺、store 有）；墓碑行回退缺省

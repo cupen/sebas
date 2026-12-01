@@ -137,37 +137,24 @@ async fn agents_catalog_still_lists_native_when_no_provider_entries() {
     assert_eq!(agents[0]["id"], "native");
 }
 
-/// （make-pi-the-builtin-agent 1.2）内置槽位（native/PI）可用性改按 pi 二进制
-/// 在场判定，**不再**由 provider 凭据决定：catalog 里 native 行的可用性唯一
-/// 来自 execution_bodies 的执行体上报（api.rs agent_kinds：`reachable =
-/// execution_bodies.native.ok`），Settings 配 provider 不在该读取路径上。
-/// pi 未安装时 cause 指向安装面。
+/// （embed-pi-agent-runtime 4.5/5.2）内置槽位（native/PI）可用性以执行体
+/// 上报为唯一真源：`execution_bodies.native`（驱动侧按 provider 注册表判定）
+/// → catalog 的 `reachable` / `cause` 原样透传。cause 只指向配置面
+/// （Settings → Models），不提安装 / 二进制 / env 变量名。
 #[tokio::test]
-async fn provider_config_does_not_flip_native_availability() {
+async fn native_availability_follows_the_execution_body() {
     use sebas_webui::session_backend::{ExecutionBodyStatus, FakeBackend};
 
-    let fake = FakeBackend::new();
-    // pi 未安装时执行体侧的如实上报（src/agent_backend.rs native_body）。
+    // 未配置 provider 时的如实上报（src/agent_backend.rs native_body）。
+    let fake = Arc::new(FakeBackend::new());
     fake.set_execution_bodies(Some(vec![ExecutionBodyStatus {
         name: "native".into(),
         ok: false,
-        cause: Some("pi 未安装——到「设置 → Agent」一键安装 pi".into()),
+        cause: Some("未配置 provider — 到 Settings → Models 配置".into()),
     }]));
-    // 操作者在设置页配全 provider（QA round13 b18 同款：协议 + key + base_url）。
-    fake.set_state_domain(
-        "providers",
-        Some(serde_json::json!({
-            "providers": {
-                "anthropic": {
-                    "name": "anthropic",
-                    "api_key": "sk-provider-configured",
-                    "base_url_anthropic": "https://api.anthropic.com",
-                }
-            }
-        })),
-    );
+    let backend: Arc<dyn sebas_webui::SessionBackend> = fake.clone();
     let app = build_router_with_agent_kind_provider(
-        Arc::new(fake),
+        backend,
         RouterInfo::default(),
         CardConfig::default(),
         Arc::new(CannedProvider {
@@ -175,7 +162,6 @@ async fn provider_config_does_not_flip_native_availability() {
             default_kind: "claude".to_string(),
         }),
     );
-
     let (status, v) = get_json(&app, "/api/agents").await;
     assert_eq!(status, StatusCode::OK);
     let native = v["agents"]
@@ -184,16 +170,26 @@ async fn provider_config_does_not_flip_native_availability() {
         .iter()
         .find(|a| a["id"] == "native")
         .expect("native row always present");
-    // provider 配置在场，native 仍由 pi 安装状态决定：不可用 + 安装指引 cause
-    // 原样透传。
-    assert_eq!(
-        native["reachable"], false,
-        "provider config must not light native up: {native}"
-    );
-    assert_eq!(
-        native["cause"], "pi 未安装——到「设置 → Agent」一键安装 pi",
-        "cause points at the pi install surface, not env: {native}"
-    );
+    assert_eq!(native["reachable"], false, "{native}");
+    let cause = native["cause"].as_str().unwrap_or_default();
+    assert!(cause.contains("Settings → Models"), "{native}");
+    assert!(!cause.contains("安装"), "cause 不提安装面: {native}");
+
+    // 有可用 provider → 执行体上报可达，catalog 行可达且无 cause。
+    fake.set_execution_bodies(Some(vec![ExecutionBodyStatus {
+        name: "native".into(),
+        ok: true,
+        cause: None,
+    }]));
+    let (_, v) = get_json(&app, "/api/agents").await;
+    let native = v["agents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["id"] == "native")
+        .expect("native row always present");
+    assert_eq!(native["reachable"], true, "{native}");
+    assert!(native.get("cause").is_none(), "{native}");
 }
 
 /// preselect-last-used-model 3.2：`/api/about` 载荷携带装配点注入的
@@ -299,11 +295,7 @@ mod store_row_probe {
     #[tokio::test]
     async fn store_row_with_existing_backslash_path_is_reachable() {
         let exe = existing_executable();
-        let app = app_with_store_rows(store_snapshot(
-            "claude-error",
-            &exe.to_string_lossy(),
-        ))
-        .await;
+        let app = app_with_store_rows(store_snapshot("claude-error", &exe.to_string_lossy())).await;
         let (_, v) = get_json(&app, "/api/agents").await;
         let row = v["agents"]
             .as_array()

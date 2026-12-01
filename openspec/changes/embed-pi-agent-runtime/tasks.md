@@ -24,19 +24,19 @@
 
 ## 4. 装配切换与旧驱动退役
 
-- [ ] 4.1 `src/agent_store.rs` 与 `src/run.rs`：`AgentConfig::Pi` 装配改为 `Arc::new(EmbeddedPiDriver::new(sessions_dir, work_dir))`。验证：`cargo test -p sebas agent_store` 绿；现有 builtin pi 解析单测改断言新驱动类型。
-- [ ] 4.2 `sebas-acp` 删除 `pi/` 模块（`driver.rs`/`codec.rs`/`mod.rs`）、`PiDriver`/`DEFAULT_PI_SESSIONS_DIR` 再导出；`DEFAULT_PI_SESSIONS_DIR` 迁至 `sebas-pi-embedded`。验证：`cargo check --workspace` 通过；`grep -rn PiDriver sebas-acp` 为空。
-- [ ] 4.3 `src/spawn_env.rs` 删除 `resolve_pi_bridge_spawn_env` 与 `PI_CODING_AGENT_DIR`/`SEBAS_PI_KEY_n` 注入路径（保留 `#[deprecated]` 旧函数一版或直接删，按编译告警定）；`src/pi_provider_bridge.rs` 删除 `spawn_env`，保留 `write_bridge`/`render_models_json`。验证：`cargo test -p sebas spawn_env` 绿；`grep SEBAS_PI_KEY_ src` 仅剩文档/测试断言。
-- [ ] 4.4 `src/config.rs`：`driver = "pi"` 时若 `path` 非缺省或 `args` 非空，启动 warn「已忽略」；字段保留解析。验证：单测配置含 `path="/x"` 加载成功 + warn 被记录。
-- [ ] 4.5 `src/agent_backend.rs` `native_body`：改为 provider 注册表判定（`ok = 存在可解析 endpoint+key 的 provider`），cause 改「未配置 provider — 到 Settings → Models 配置」；删除 `pi_install_hint` 与 `native_probe` 探测路径。验证：单测 `native_body_follows_provider_presence`（空注册表 → 不可达 + cause；有 provider → 可达）。
+- [x] 4.1 `src/agent_store.rs` 与 `src/run.rs`：`AgentConfig::Pi` 装配改为 `Arc::new(EmbeddedPiDriver::new(sessions_dir, work_dir))`。验证：`cargo test -p sebas agent_store` 绿；现有 builtin pi 解析单测改断言新驱动类型。
+- [x] 4.2 `sebas-acp` 删除 `pi/` 模块（`driver.rs`/`codec.rs`/`mod.rs`）、`PiDriver`/`DEFAULT_PI_SESSIONS_DIR` 再导出；`DEFAULT_PI_SESSIONS_DIR` 迁至 `sebas-pi-embedded`。验证：`cargo check --workspace` 通过；`grep -rn PiDriver sebas-acp` 为空。
+- [x] 4.3 `src/spawn_env.rs` 删除 `resolve_pi_bridge_spawn_env` 与 `PI_CODING_AGENT_DIR`/`SEBAS_PI_KEY_n` 注入路径（保留 `#[deprecated]` 旧函数一版或直接删，按编译告警定）；`src/pi_provider_bridge.rs` 删除 `spawn_env`，保留 `write_bridge`/`render_models_json`。验证：`cargo test -p sebas spawn_env` 绿；`grep SEBAS_PI_KEY_ src` 仅剩文档/测试断言。
+- [x] 4.4 `src/config.rs`：`driver = "pi"` 时若 `path` 非缺省或 `args` 非空，启动 warn「已忽略」；字段保留解析。验证：单测配置含 `path="/x"` 加载成功 + warn 被记录。
+- [x] 4.5 `src/agent_backend.rs` `native_body`：改为 provider 注册表判定（`ok = 存在可解析 endpoint+key 的 provider`），cause 改「未配置 provider — 到 Settings → Models 配置」；删除 `pi_install_hint` 与 `native_probe` 探测路径。验证：单测 `native_body_follows_provider_presence`（空注册表 → 不可达 + cause；有 provider → 可达）。
 
 ## 5. 安装面退役（仅 pi 配方）
 
-- [ ] 5.1 `sebas-webui/src/agent_install.rs` 删除 `RECIPES` 的 pi 行与 `Prerequisite::NodeAtLeast` 分支中 pi 专属文案；claude/opencode 配方不动。验证：`cargo test -p sebas-webui agent_install` 绿，断言 `recipe("pi")` 为 `None`、claude 配方仍在。
-- [ ] 5.2 `sebas-webui/src/agent_kinds.rs` 删除 `pi auth check` 调用与 not_ready 文案、pi 默认二进制名回退；`source_from_store_item` 对 pi 行返回「无命令」。验证：`agent_kinds_test` 中 pi 相关用例改断言不探测二进制。
-- [ ] 5.3 前端：`SettingsPage.tsx`/`settings-modal` 的 `INSTALL_RECIPES` 删 pi 行与「未安装 pi」指引；`agentUnavailableLabel` 对 native 改为 provider 文案。验证：`pnpm test` 组件断言无 pi 安装行；`first-paint.spec.ts` 对应用例更新。
-- [ ] 5.4 `POST /api/agents/install` 对 `recipe=pi` 返回 typed 4xx（配方已退役，提示 pi 已内置）。验证：`agent_install_endpoint_test` 新增用例。
-- [ ] 5.5 `tests/upgrade_dev_test.rs` 与 `testsuite_e2e_test.rs` 的 `agent_auto_install` 模块去掉 pi 安装旅程（保留 claude）。验证：`invoke testsuite-e2e --case agent_auto_install` 通过。
+- [x] 5.1 `sebas-webui/src/agent_install.rs` 删除 `RECIPES` 的 pi 行与 `Prerequisite::NodeAtLeast` 分支中 pi 专属文案；claude/opencode 配方不动。验证：`cargo test -p sebas-webui agent_install` 绿，断言 `recipe("pi")` 为 `None`、claude 配方仍在。
+- [x] 5.2 `sebas-webui/src/agent_kinds.rs` 删除 `pi auth check` 调用与 not_ready 文案、pi 默认二进制名回退；`source_from_store_item` 对 pi 行返回「无命令」。验证：`agent_kinds_test` 中 pi 相关用例改断言不探测二进制。
+- [x] 5.3 前端：`SettingsPage.tsx`/`settings-modal` 的 `INSTALL_RECIPES` 删 pi 行与「未安装 pi」指引；`agentUnavailableLabel` 对 native 改为 provider 文案。验证：`pnpm test` 组件断言无 pi 安装行；`first-paint.spec.ts` 对应用例更新。
+- [x] 5.4 `POST /api/agents/install` 对 `recipe=pi` 返回 typed 4xx（配方已退役，提示 pi 已内置）。验证：`agent_install_endpoint_test` 新增用例。
+- [x] 5.5 `tests/upgrade_dev_test.rs` 与 `testsuite_e2e_test.rs` 的 `agent_auto_install` 模块去掉 pi 安装旅程（保留 claude）。验证：`invoke testsuite-e2e --case agent_auto_install` 通过。
 
 ## 6. 测试迁移
 

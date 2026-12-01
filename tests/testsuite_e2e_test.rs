@@ -11843,50 +11843,12 @@ exit 0
         script
     }
 
-    /// 写一个 fake `node`（unix sh 脚本）：`--version` 打印给定版本串，并把每次
-    /// 调用（argv）记进日志——「前置探测确实发生过」的进程级证据（add-pi-install-
-    /// recipe 4.1：断言 fake node 的 `--version` 被调用过）。返回脚本路径。
-    #[cfg(unix)]
-    fn fake_node(dir: &Path, version: &str, log: &Path) -> std::path::PathBuf {
-        use std::os::unix::fs::PermissionsExt;
-        let script = dir.join("node");
-        let body = format!(
-            r#"#!/bin/sh
-printf '%s\n' "$@" >> "{log}"
-if [ "$1" = "--version" ]; then
-  echo "{version}"
-  exit 0
-fi
-exit 0
-"#,
-            log = log.display(),
-            version = version,
-        );
-        std::fs::write(&script, body).expect("write fake node");
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
-            .expect("chmod fake node");
-        script
-    }
-
     /// PATH 垫法：fake npm 目录前置 + 沙箱 webui 子进程继承的 PATH 兜底
     /// （脚本内 mkdir/chmod 仍需解析）。返回给 `spawn_webui_extra` 的 extra env。
     #[cfg(unix)]
     fn padded_path(npm_dir: &Path) -> String {
         let real = std::env::var("PATH").unwrap_or_default();
         format!("{}:{real}", forward_slash(npm_dir))
-    }
-
-    /// PATH 垫法（多目录前置，按给定顺序）：fake node + fake npm 各占一段，
-    /// 再兜底真实 PATH。返回给 `spawn_webui_extra` 的 extra env。
-    #[cfg(unix)]
-    fn padded_path_dirs(dirs: &[&Path]) -> String {
-        let mut out = String::new();
-        for d in dirs {
-            out.push_str(&forward_slash(d));
-            out.push(':');
-        }
-        out.push_str(&std::env::var("PATH").unwrap_or_default());
-        out
     }
 
     fn catalog_row<'a>(catalog: &'a serde_json::Value, id: &str) -> &'a serde_json::Value {
@@ -12101,218 +12063,6 @@ exit 0
         assert!(
             !sb.path.join("agent-tools").exists(),
             "no private prefix is created when npm is missing"
-        );
-    }
-
-    /// add-pi-install-recipe task 4.1（spec `agent-settings`「pi 一键安装到私有
-    /// 前缀」+「Installing an agent seeds its catalog entry」的 pi 场景）：PATH
-    /// 垫 **fake npm + fake node(v22.19.0)** → `POST /api/agents/install
-    /// {"recipe":"pi"}` → 应答 installed/path 指 `agent-tools/pi/bin/pi`/
-    /// version/agent_created → 目录出现 pi 行（driver_raw=pi、path_raw 指私有
-    /// bin）→ fake npm 的 argv 含官方包名与私有前缀 → **前置证据**：fake node 的
-    /// `--version` 被调用过（node 版本前置真的解析了）。
-    #[cfg(unix)]
-    #[tokio::test]
-    #[ignore = "process-level e2e; run with -- --ignored or invoke testsuite-e2e"]
-    async fn pi_install_seeds_a_pi_row_after_the_node_prerequisite() {
-        let sb = Sandbox::new("testsuite_e2e", "pi-auto-install");
-        let npm_dir = sb.path.join("fake-npm");
-        let node_dir = sb.path.join("fake-node");
-        std::fs::create_dir_all(&npm_dir).expect("mkdir fake-npm");
-        std::fs::create_dir_all(&node_dir).expect("mkdir fake-node");
-        let argv_log = sb.path.join("fake-npm-argv.log");
-        let node_log = sb.path.join("fake-node-argv.log");
-        // pi 的 engines.node >= 22.19.0：fake node 报刚好达标的下限版本。
-        let _npm = fake_npm(&npm_dir, "ok", "1.1.0", &argv_log);
-        let _node = fake_node(&node_dir, "v22.19.0", &node_log);
-        let path_env = padded_path_dirs(&[&node_dir, &npm_dir]);
-
-        let cli = http_client();
-        let _core = sb.spawn_core();
-        let _webui = sb.spawn_webui_extra(&sb.core_secret, &[("PATH", &path_env)]);
-        wait_reachable(&cli, &sb).await;
-        let agents_url = format!("{}/api/agents", sb.webui_url());
-
-        // 安装前：pi 尚不在目录（沙箱 config 只种子了 claude）。
-        let (_, before) = get_json_status(&cli, &agents_url).await.expect("catalog");
-        assert!(
-            !before["agents"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|a| a["id"] == "pi"),
-            "pi must be absent before the install: {before}"
-        );
-
-        let (status, body) = post_json(
-            &cli,
-            &format!("{}/api/agents/install", sb.webui_url()),
-            serde_json::json!({ "recipe": "pi" }),
-        )
-        .await
-        .expect("POST /api/agents/install (pi)");
-        assert_eq!(status, 200, "pi install response: {body}");
-        assert_eq!(body["installed"], true, "{body}");
-        assert_eq!(
-            body["agent_created"], true,
-            "no prior pi definition: {body}"
-        );
-        assert_eq!(body["version"], "1.1.0", "{body}");
-
-        // 落点在 sebas home 下的私有前缀（沙箱内）：agent-tools/pi/bin/pi。
-        let expected_bin = sb
-            .path
-            .join("agent-tools")
-            .join("pi")
-            .join("bin")
-            .join("pi");
-        assert_eq!(
-            body["path"].as_str(),
-            Some(expected_bin.to_string_lossy().as_ref()),
-            "response carries the private-prefix pi bin absolute path: {body}"
-        );
-        assert!(
-            expected_bin.is_file(),
-            "fake npm wrote the pi bin: {expected_bin:?}"
-        );
-
-        // fake npm argv = 「真实 npm 未被触发 + 官方包名与私有前缀上 argv」的证据。
-        let argv: Vec<String> = std::fs::read_to_string(&argv_log)
-            .unwrap_or_default()
-            .lines()
-            .map(str::to_string)
-            .collect();
-        assert!(
-            argv.iter().any(|a| a == "install"),
-            "fake npm ran install: {argv:?}"
-        );
-        assert!(
-            argv.iter()
-                .any(|a| a == &forward_slash(&sb.path.join("agent-tools").join("pi"))),
-            "the private pi prefix rides argv: {argv:?}"
-        );
-        assert!(
-            argv.iter().any(|a| a == "@earendil-works/pi-coding-agent"),
-            "the official pi package name rides argv: {argv:?}"
-        );
-
-        // 前置证据：fake node 的 `--version` 被调用过（node 版本前置真的解析了）。
-        let node_argv: Vec<String> = std::fs::read_to_string(&node_log)
-            .unwrap_or_default()
-            .lines()
-            .map(str::to_string)
-            .collect();
-        assert!(
-            node_argv.iter().any(|a| a == "--version"),
-            "the node prerequisite probe must run `node --version`: {node_argv:?}"
-        );
-
-        // 目录联动：pi 行出现，driver_raw=pi、path_raw 指私有 bin——新建会话
-        // 对话框无需重启即可选用（对话框的数据源正是该目录）。
-        let hint = sb.path.clone();
-        let bin_s = expected_bin.to_string_lossy().to_string();
-        let listed = wait_for(
-            "the freshly installed pi row to appear reachable",
-            Duration::from_secs(15),
-            &hint,
-            {
-                let cli = cli.clone();
-                let url = agents_url.clone();
-                let bin = bin_s.clone();
-                move || {
-                    let cli = cli.clone();
-                    let url = url.clone();
-                    let bin = bin.clone();
-                    Box::pin(async move {
-                        let v = cli
-                            .get(&url)
-                            .send()
-                            .await
-                            .ok()?
-                            .json::<serde_json::Value>()
-                            .await
-                            .ok()?;
-                        let row = v["agents"]
-                            .as_array()?
-                            .iter()
-                            .find(|a| a["id"] == "pi" && a["reachable"] == true)?
-                            .clone();
-                        (row["path_raw"].as_str() == Some(bin.as_str())).then_some(row)
-                    })
-                }
-            },
-        )
-        .await;
-        assert_eq!(
-            listed["driver_raw"], "pi",
-            "the pi row carries driver pi: {listed}"
-        );
-        assert_eq!(listed["path_raw"], bin_s, "{listed}");
-        // pi 配方 args 为空（`--mode rpc` 由驱动层拼装，不进 agent 定义）。
-        assert!(
-            listed.get("args").is_none() || listed["args"] == serde_json::json!([]),
-            "the pi recipe must not seed args: {listed}"
-        );
-    }
-
-    /// add-pi-install-recipe task 4.1（spec「node 版本不足拒绝并给升级指引」的
-    /// 进程级半边）：fake node 报 `v20.0.0`（低于 22.19.0）→ install pi →
-    /// typed 4xx、点名 22.19.0、无 agent-tools 落盘、fake npm 的 install
-    /// **未被调用**（前置拦在 npm 之前）。
-    #[cfg(unix)]
-    #[tokio::test]
-    #[ignore = "process-level e2e; run with -- --ignored or invoke testsuite-e2e"]
-    async fn pi_install_with_old_node_is_a_typed_400_before_any_npm_run() {
-        let sb = Sandbox::new("testsuite_e2e", "pi-auto-install-oldnode");
-        let npm_dir = sb.path.join("fake-npm");
-        let node_dir = sb.path.join("fake-node");
-        std::fs::create_dir_all(&npm_dir).expect("mkdir fake-npm");
-        std::fs::create_dir_all(&node_dir).expect("mkdir fake-node");
-        let argv_log = sb.path.join("fake-npm-argv.log");
-        let node_log = sb.path.join("fake-node-argv.log");
-        let _npm = fake_npm(&npm_dir, "ok", "1.1.0", &argv_log);
-        let _node = fake_node(&node_dir, "v20.0.0", &node_log);
-        let path_env = padded_path_dirs(&[&node_dir, &npm_dir]);
-
-        let cli = http_client();
-        let _core = sb.spawn_core();
-        let _webui = sb.spawn_webui_extra(&sb.core_secret, &[("PATH", &path_env)]);
-        wait_reachable(&cli, &sb).await;
-
-        let (status, body) = post_json(
-            &cli,
-            &format!("{}/api/agents/install", sb.webui_url()),
-            serde_json::json!({ "recipe": "pi" }),
-        )
-        .await
-        .expect("POST /api/agents/install (pi, old node)");
-        assert!(
-            (400..500).contains(&status),
-            "old node is a typed 4xx: {status} {body}"
-        );
-        let err = body["error"].as_str().unwrap_or_default();
-        assert!(
-            err.contains("22.19.0"),
-            "must name the required floor: {err}"
-        );
-        assert!(
-            err.contains("v20.0.0"),
-            "must name the probed version: {err}"
-        );
-
-        // 前置不满足：无私有前缀落盘、npm 的 install 子命令从未被调用。
-        assert!(
-            !sb.path.join("agent-tools").exists(),
-            "no private prefix when the node prerequisite fails"
-        );
-        let argv: Vec<String> = std::fs::read_to_string(&argv_log)
-            .unwrap_or_default()
-            .lines()
-            .map(str::to_string)
-            .collect();
-        assert!(
-            !argv.iter().any(|a| a == "install"),
-            "npm install must not run when the node prereq fails: {argv:?}"
         );
     }
 }
@@ -13074,9 +12824,15 @@ mod task_center {
 
         // 8) fake-claude 回合正常完成；会话详情回显 task_id（9.1 回链数据源）。
         wait_turn_done(&cli, &sb, &detail_url).await;
-        let (status, detail) = get_json_status(&cli, &detail_url).await.expect("session detail");
+        let (status, detail) = get_json_status(&cli, &detail_url)
+            .await
+            .expect("session detail");
         assert_eq!(status, 200);
-        assert_eq!(detail["task_id"], task_id.as_str(), "task_id round-trips: {detail}");
+        assert_eq!(
+            detail["task_id"],
+            task_id.as_str(),
+            "task_id round-trips: {detail}"
+        );
 
         // 9) 关闭会话（终态 Closed + 正常完成回合）→ 引擎 hook 加 in-review。
         let (status, closed_session) = post_json(
@@ -13089,11 +12845,17 @@ mod task_center {
         assert_eq!(status, 200, "close session: {closed_session}");
 
         let task_url = format!("{tasks_url}/{task_id}");
-        let reviewed = wait_task(&cli, &sb, &task_url, "task auto-advances to in-review", |v| {
+        let reviewed = wait_task(
+            &cli,
+            &sb,
+            &task_url,
+            "task auto-advances to in-review",
+            |v| {
             v["labels"]
                 .as_array()
                 .is_some_and(|labels| labels.iter().any(|label| label == "in-review"))
-        })
+            },
+        )
         .await;
         assert_eq!(
             reviewed["status"], "in_progress",
@@ -13112,7 +12874,9 @@ mod task_center {
         assert_eq!(closed["status"], "closed");
         assert_eq!(closed["close_reason"], "reviewed");
 
-        let (status, board) = get_json_status(&cli, &tasks_url).await.expect("board after close");
+        let (status, board) = get_json_status(&cli, &tasks_url)
+            .await
+            .expect("board after close");
         assert_eq!(status, 200);
         let rows = board["tasks"].as_array().expect("task list");
         let row = rows

@@ -5226,6 +5226,7 @@ dependencies = [
  "sebas-models",
  "sebas-node",
  "sebas-node-link",
+ "sebas-pi-embedded",
  "sebas-router",
  "sebas-schema-derive",
  "sebas-startup",

@@ -77,9 +77,9 @@ pub(crate) fn abort_if_provider_error(extra_env: &[(String, String)]) {
 ///
 /// - `claude`：走 [`resolve_spawn_overrides`]（`ANTHROPIC_BASE_URL` /
 ///   `ANTHROPIC_AUTH_TOKEN` 凭据半边 + 由 `mapping` 档位映射派生的模型 env）。
-/// - `pi`（make-pi-the-builtin-agent 2.1）：复用同一 provider 解析，翻成 pi
-///   认识的标准 env 对（`ANTHROPIC_API_KEY`/`ANTHROPIC_BASE_URL` 或
-///   `OPENAI_API_KEY`/`OPENAI_BASE_URL`）；无 argv 追加。
+/// - `pi`（embed-pi-agent-runtime 4.3）：进程内 embedded 驱动自己消费 provider
+///   注册表（会话创建时内存注入凭据），spawn 侧**不产任何 env / argv**——
+///   与其它 ACP agent 同一分支。
 /// - 其它 ACP agent：自管 provider，command 原样（env 空）。
 ///
 /// `mapping`（add-claude-model-slots 2.2）是 spawn 所用 claude agent 的档位
@@ -94,15 +94,6 @@ fn spawn_overrides(
     router_cfg: Option<&RouterConfig>,
     mapping: Option<&sebas_models::agent::ModelSlotMapping>,
 ) -> (Vec<(String, String)>, Vec<String>) {
-    if driver == "pi" {
-        // （make-pi-ride-sebas-provider 1.2/1.4）pi 凭据经 `models.json` 桥：
-        // 写 sebas 私有 `<SEBAS_HOME>/pi-agent/models.json` + 注入
-        // `PI_CODING_AGENT_DIR` / `SEBAS_PI_KEY_n`（spawn 期语义——启动后
-        // 凭据变更不影响在跑会话）。不再喷 `ANTHROPIC_*` env（旧路径已退役，
-        // 实测对 pi 端点重定向无效且属 claude env 名字空间错配）。
-        let (env, _diagnostics) = crate::spawn_env::resolve_pi_bridge_spawn_env(router_cfg);
-        return (env, command);
-    }
     if driver != "claude" {
         return (Vec::new(), command);
     }
@@ -555,16 +546,12 @@ mod tests {
         assert_eq!(extract_provider_error(&env), None);
     }
 
-    /// （make-pi-the-builtin-agent 2.1）kind=pi 走标准 env 注入：不落内核
-    /// `SEBAS_PROVIDER_ERROR` abort 信号，command 原样（无 argv 追加）。
+    /// （embed-pi-agent-runtime 4.3）kind=pi 的 spawn 侧零 env / 零 argv：凭据
+    /// 由进程内 embedded 驱动在会话创建时注入，不再走 spawn env。
     #[test]
-    fn pi_kind_injects_standard_env_without_args() {
+    fn pi_kind_spawns_with_no_env_and_no_argv() {
         let (env, command) = spawn_overrides("pi", vec!["pi".to_string()], None, None);
-        // 无 provider 配置（测试环境 state store 不可用）→ 空 env，pi 用自身配置。
-        assert!(
-            !env.iter().any(|(k, _)| k == SEBAS_PROVIDER_ERROR_ENV),
-            "pi 不落内核 abort 信号: {env:?}"
-        );
+        assert!(env.is_empty(), "pi spawn 侧不产 env: {env:?}");
         assert_eq!(command, vec!["pi".to_string()], "pi 无 argv 追加");
     }
 

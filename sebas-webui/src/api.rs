@@ -824,6 +824,24 @@ pub async fn agent_kinds(State(state): State<WebUiState>) -> Response {
         .execution_bodies()
         .await
         .and_then(|bodies| bodies.into_iter().find(|b| b.name == "native"));
+    // （embed-pi-agent-runtime 5.2）`driver="pi"` 的行是进程内执行体：可达性
+    // 与内置槽位同源（provider 注册表），不探测二进制。config 侧由 provider
+    // 标记，store 侧看行上的 driver。
+    let mut pi_ids: std::collections::BTreeSet<String> =
+        state.agent_kinds.pi_agent_ids().await.into_iter().collect();
+    for row in &store_rows {
+        if row.get("driver").and_then(serde_json::Value::as_str) == Some("pi")
+            && let Some(id) = row.get("id").and_then(serde_json::Value::as_str)
+        {
+            pi_ids.insert(id.to_string());
+        }
+    }
+    if let Some(native) = &native {
+        for agent in agents.iter_mut().filter(|a| pi_ids.contains(&a.id)) {
+            agent.reachable = native.ok;
+            agent.cause.clone_from(&native.cause);
+        }
+    }
     agents.push(crate::agent_kinds::AgentKindInfo {
         id: "native".into(),
         // （make-pi-the-builtin-agent D6）内置槽位 display 改 `PI`：槽位执行体

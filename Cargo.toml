@@ -47,6 +47,9 @@ sebas-im = { path = "sebas-im" }
 sebas-ipc = { path = "sebas-ipc" }
 sebas-feishu = { path = "sebas-feishu" }
 sebas-acp = { path = "sebas-acp" }
+# （embed-pi-agent-runtime 4.1）driver="pi" 的进程内执行体；装配点从这里取
+# `EmbeddedPiDriver` 与内存凭据类型（pi 子进程驱动已退役）。
+sebas-pi-embedded = { path = "sebas-pi-embedded" }
 sebas-router = { path = "sebas-router" }
 sebas-webui = { path = "sebas-webui" }
 sebas-agent = { path = "sebas-agent" }
