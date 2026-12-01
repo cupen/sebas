@@ -26,6 +26,14 @@ export interface ProjectTasks {
   loaded: boolean
   /** 本面板是否持有该项目的 WS 订阅。 */
   watching: boolean
+  /**
+   * 面板是否处于打开状态（mount 意图）。
+   *
+   * 与 `watching` 分开记：`watching` 是「此刻订阅是否活着」，断线/订阅失败
+   * 会置 false；`active` 是「用户还看着这块看板」——WS 重连后据此重订阅，
+   * 已离开的面板不被重新拉起。
+   */
+  active: boolean
 }
 
 export interface TaskState {
@@ -57,6 +65,7 @@ function bucket(projectId: string): ProjectTasks {
     tasks: [],
     loaded: false,
     watching: false,
+    active: false,
   }
 }
 
@@ -105,25 +114,52 @@ export class TaskStore {
   }
 
   /** 进入面板：订阅 + 全量载入（幂等；已订阅则不重复请求）。 */
-  async ensure(projectId: string): Promise<void> {
+  async ensure(projectId: string, force = false): Promise<void> {
     const current = this.store.getState().projects[projectId]
-    if (current?.watching === true) {
+    if (!force && current?.watching === true) {
+      this.patch(projectId, (p) => ({ ...p, active: true }))
       if (!current.loaded) await this.load(projectId)
       return
     }
+    this.patch(projectId, (p) => ({ ...p, active: true }))
+    await this.subscribe(projectId)
+    await this.load(projectId)
+    // 冷启动的 `bd init` 可能慢过 WS 请求超时（客户端先放弃、服务端仍在
+    // 初始化）：全量载入成功说明初始化已完成，补一次订阅（幂等）。仍失败
+    // 就由看板的「实时更新未连接」提示兜底。
+    const after = this.store.getState().projects[projectId]
+    if (after?.active === true && after.watching === false && after.loaded) {
+      await this.subscribe(projectId)
+    }
+  }
+
+  private async subscribe(projectId: string): Promise<void> {
     this.patch(projectId, (p) => ({ ...p, watching: true }))
     try {
       await this.api.watch(projectId)
     } catch (error) {
-      // 订阅失败不阻断 REST 面：面板仍可读，只是不实时。
+      // 订阅失败不阻断 REST 面：面板仍可读，只是不实时。`active` 保持
+      // true——看板顶部据此提示「实时更新未连接」并给出重试。
       this.patch(projectId, (p) => ({ ...p, watching: false }))
       console.warn('tasks.watch failed', error)
     }
-    await this.load(projectId)
+  }
+
+  /**
+   * WS 重连后重订阅（服务端 `tasks.watch` 是**连接级**转发，断线即失效）。
+   *
+   * 只重订阅仍打开着的面板（`active`）：已离开的看板靠下次 `ensure` 拉全量。
+   */
+  async rewatchAll(): Promise<void> {
+    const projects = Object.values(this.store.getState().projects).filter(
+      (project) => project.active,
+    )
+    await Promise.all(projects.map((project) => this.ensure(project.projectId, true)))
   }
 
   /** 离开面板：取消订阅（数据保留，下次进入立即可见并重新拉取）。 */
   async release(projectId: string): Promise<void> {
+    this.patch(projectId, (p) => ({ ...p, active: false }))
     if (this.store.getState().projects[projectId]?.watching !== true) return
     this.patch(projectId, (p) => ({ ...p, watching: false }))
     try {
@@ -197,6 +233,11 @@ export class TaskStore {
         // 未打开的任务面板不缓存事件；打开时以 REST 全量为准。
         return
       }
+      if (project.error !== null && !project.loading) {
+        // 上次全量载入失败过：推送说明后端已恢复，顺手重试一次（否则
+        // 错误态只能靠用户手动刷新）。
+        void this.load(event.project_id)
+      }
       if (!project.loaded) {
         this.pendingFor(event.project_id).set(issue.id, issue)
         return
@@ -249,7 +290,14 @@ export class TaskStore {
 function replaceIssue(tasks: BeadsIssue[], issue: BeadsIssue): BeadsIssue[] {
   const index = tasks.findIndex((item) => item.id === issue.id)
   if (index === -1) return [...tasks, issue]
+  const previous = tasks[index]
   const next = tasks.slice()
-  next[index] = issue
+  // 快照面（WS journal / 动作响应）不带评论正文（只有 `bd show
+  // --include-comments` 带）：新快照缺该键时保留已加载的评论流，否则详情页
+  // 会在任意一次推送后清空。
+  next[index] =
+    issue.comments === undefined && previous.comments !== undefined
+      ? { ...issue, comments: previous.comments }
+      : issue
   return next
 }

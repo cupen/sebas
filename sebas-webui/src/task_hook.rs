@@ -7,8 +7,7 @@
 //! **fire-and-forget**：钩子实现同步返回、内部 `tokio::spawn` 异步执行，失败只
 //! 记日志——`bd` 的慢/失败绝不阻塞会话生命周期主循环（spec 5.3）。
 
-use crate::beads_client::BeadsClient;
-use crate::task_routes::IN_REVIEW_LABEL;
+use crate::beads_client::{BeadsClient, IN_REVIEW_LABEL};
 use sebas_dispatch::{SessionTerminalHook, SessionTerminalTask};
 use std::path::PathBuf;
 use std::sync::Arc;

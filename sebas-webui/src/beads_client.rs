@@ -21,33 +21,40 @@ pub const BD_BIN_ENV: &str = "SEBAS_BD_BIN";
 /// 兜底，不是性能预算。
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// 单次 `bd events tail` 的超时（design D5：200ms，防偶发慢查询卡轮询）。
+/// 单次 `bd events tail` 的超时（design D5 修订：500ms——慢查询偶发擦过
+/// 200ms 会让整轮空转）。
 pub const EVENTS_TAIL_TIMEOUT: Duration = Duration::from_millis(500);
 
+/// 首次访问的惰性初始化超时（`bd init` + `config set` 各一次）。`bd init`
+/// 要建 Dolt 库，冷启动比常规命令慢一个量级；给常规的 10s 会在负载下被
+/// 杀掉子进程，留下半初始化的 `.beads/`。
+pub const INIT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// 评审标签（beads 原生 status 之外用 label 表达 `in_review`——design D4）。
+pub const IN_REVIEW_LABEL: &str = "in-review";
+
 /// `bd` 调用失败的类型化分类（task 1.4）。
-#[derive(Debug, thiserror::Error)]
+///
+/// `Display` 手写（不用 `thiserror` 的格式串）：`CommandFailed` 的原文
+/// 需要 stderr→stdout 的回落，见 [`BeadsError::detail`]。
+#[derive(Debug)]
 pub enum BeadsError {
     /// 二进制不存在 / 不可执行（HTTP 503：部署缺失，不是请求错误）。
-    #[error("bd 未安装或不可执行: {0}")]
     NotInstalled(String),
-    /// 非零退出（HTTP 500：命令失败；具体原因在 stderr 原文里）。
-    #[error("bd 命令失败 (exit {code}): {stderr}")]
+    /// 非零退出（HTTP 500：命令失败）。原文优先 stderr；`bd` 有若干失败
+    /// 只写 stdout（stderr 为空），此时呈现 stdout——否则错误体是空的。
     CommandFailed {
         code: i32,
         stdout: String,
         stderr: String,
     },
     /// stdout 不是期望的 JSON 形状（HTTP 500：CLI 契约漂移）。
-    #[error("bd 输出无法解析为 JSON: {0}")]
     Parse(String),
     /// 命令超时（HTTP 503：`bd` 暂时不可用，可重试）。
-    #[error("bd 命令超时")]
     Timeout,
     /// `--claim` 撞上他人的活认领（HTTP 409，点名当前持有者）。
-    #[error("任务已被 {holder} 认领")]
     AlreadyClaimed { holder: String },
     /// 目标 issue 不存在（HTTP 404）。
-    #[error("任务不存在: {id}")]
     NotFound { id: String },
     /// events journal 已被保留期裁剪（读到这里之前的序号不再可用）。
     ///
@@ -55,14 +62,49 @@ pub enum BeadsError {
     /// Refresh 收敛）；`head` = 历史最高分配序号——**手动 Refresh 的恢复
     /// 基线**（P2-2：截断时 `--since 0` 必失败，只有 `head` 能把游标
     /// 钉到「从现在开始」）。
-    #[error("beads events journal 已截断（floor={floor}, head={head}）")]
     JournalTruncated { floor: i64, head: i64 },
 }
+
+impl std::fmt::Display for BeadsError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotInstalled(detail) => write!(f, "bd 未安装或不可执行: {detail}"),
+            Self::CommandFailed { code, .. } => {
+                write!(f, "bd 命令失败 (exit {code}): {}", self.detail())
+            }
+            Self::Parse(detail) => write!(f, "bd 输出无法解析为 JSON: {detail}"),
+            Self::Timeout => write!(f, "bd 命令超时"),
+            Self::AlreadyClaimed { holder } => write!(f, "任务已被 {holder} 认领"),
+            Self::NotFound { id } => write!(f, "任务不存在: {id}"),
+            Self::JournalTruncated { floor, head } => write!(
+                f,
+                "beads events journal 已截断（floor={floor}, head={head}）"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for BeadsError {}
 
 impl BeadsError {
     /// 失败是「暂时性」的（轮询循环据此退避而非放弃）。
     pub fn is_transient(&self) -> bool {
         matches!(self, BeadsError::Timeout | BeadsError::CommandFailed { .. })
+    }
+
+    /// 失败原文（stderr 优先，空则回落到 stdout）：错误呈现与日志的唯一口径。
+    pub fn detail(&self) -> String {
+        match self {
+            BeadsError::CommandFailed { stdout, stderr, .. } => {
+                let stderr = stderr.trim();
+                if stderr.is_empty() {
+                    stdout.trim().to_string()
+                } else {
+                    stderr.to_string()
+                }
+            }
+            other => other.to_string(),
+        }
     }
 }
 
@@ -348,16 +390,17 @@ impl BeadsClient {
             self.run_in_dir(
                 project_dir,
                 &["init", "--prefix", &prefix, "--non-interactive"],
-                DEFAULT_TIMEOUT,
+                INIT_TIMEOUT,
             )
             .await?;
         }
         // 无论新建还是已存在，都强制打开 events journal（实时泵的数据源）。
+        // 同一把初始化锁内串行执行——并发的 `config set` 会撞 Dolt 写锁。
         self.run(
             project_dir,
             None,
             &["config", "set", "events-journal", "true"],
-            DEFAULT_TIMEOUT,
+            INIT_TIMEOUT,
         )
         .await?;
         Ok(())
@@ -443,13 +486,16 @@ impl BeadsClient {
         Ok(issue)
     }
 
-    /// `bd update <id> --claim --json`（task 3.4）。原子认领：被自己认领
-    /// 幂等成功；被他人活认领 → [`BeadsError::AlreadyClaimed`]。
+    /// `bd update <id> --claim --remove-label in-review --json`（task 3.4）。
+    /// 原子认领：被自己认领幂等成功；被他人活认领 → [`BeadsError::AlreadyClaimed`]。
+    ///
+    /// 认领同时摘除 `in-review` 标签：评审中的任务被重新认领（释放后又
+    /// 有人接手）必须回到「进行中」列，否则标签会把它永久钉在评审列。
     pub async fn claim(&self, dir: &Path, actor: &str, id: &str) -> Result<BeadsIssue, BeadsError> {
         self.run_json_array::<BeadsIssue>(
             dir,
             Some(actor),
-            &["update", id, "--claim"],
+            &["update", id, "--claim", "--remove-label", IN_REVIEW_LABEL],
             DEFAULT_TIMEOUT,
         )
         .await?
@@ -458,16 +504,38 @@ impl BeadsClient {
     }
 
     /// `bd unclaim <id> --json`（task 3.5）：清空 assignee、status 回 `open`。
+    ///
+    /// `bd unclaim` 没有标签参数，摘除 `in-review` 需要**第二条**命令。
+    /// 两条命令非原子：第一条成功、第二条失败时任务仍带标签，但 assignee
+    /// 已清空——下一次认领/评审会再次触发摘除，状态最终收敛。
     pub async fn unclaim(
         &self,
         dir: &Path,
         actor: &str,
         id: &str,
     ) -> Result<BeadsIssue, BeadsError> {
-        self.run_json_array::<BeadsIssue>(dir, Some(actor), &["unclaim", id], DEFAULT_TIMEOUT)
+        let issue = self
+            .run_json_array::<BeadsIssue>(dir, Some(actor), &["unclaim", id], DEFAULT_TIMEOUT)
             .await?
             .pop()
-            .ok_or_else(|| BeadsError::NotFound { id: id.to_string() })
+            .ok_or_else(|| BeadsError::NotFound { id: id.to_string() })?;
+        if issue
+            .labels
+            .iter()
+            .any(|label| label == IN_REVIEW_LABEL)
+        {
+            return self
+                .run_json_array::<BeadsIssue>(
+                    dir,
+                    Some(actor),
+                    &["update", id, "--remove-label", IN_REVIEW_LABEL],
+                    DEFAULT_TIMEOUT,
+                )
+                .await?
+                .pop()
+                .ok_or_else(|| BeadsError::NotFound { id: id.to_string() });
+        }
+        Ok(issue)
     }
 
     /// `bd assign <id> <name> --json`（task 3.6）。
@@ -972,5 +1040,68 @@ exit 1"#;
             log.contains("--prefix proj"),
             "前缀取 basename 前 4 字符: {log}"
         );
+    }
+
+    /// 认领与释放都必须摘除 `in-review` 标签，否则评审中的任务被重新认领
+    /// 后会一直停在「评审中」列（看板按标签优先判列）。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn claim_strips_the_in_review_label() {
+        let (dir, bin) = fake_bd(
+            r#"cat <<'EOF'
+[{"id":"tsk-1","title":"T","status":"in_progress","assignee":"bob","labels":[]}]
+EOF"#,
+        );
+        let client = BeadsClient::with_bin(bin);
+        let issue = client.claim(&project(&dir), "bob", "tsk-1").await.unwrap();
+        assert_eq!(issue.assignee.as_deref(), Some("bob"));
+        let log = std::fs::read_to_string(dir.path().join("invocations.log")).unwrap();
+        assert!(
+            log.contains("update tsk-1 --claim --remove-label in-review"),
+            "{log}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unclaim_strips_the_in_review_label() {
+        // 第一次 `unclaim` 仍带着标签（bd 的 unclaim 不碰 label），第二次
+        // `update --remove-label` 摘除——调用方拿到的是摘除后的快照。
+        let (dir, bin) = fake_bd(
+            r#"case "$*" in
+  *unclaim*) cat <<'EOF'
+[{"id":"tsk-1","title":"T","status":"open","labels":["in-review"]}]
+EOF
+  ;;
+  *) cat <<'EOF'
+[{"id":"tsk-1","title":"T","status":"open","labels":[]}]
+EOF
+  ;;
+esac"#,
+        );
+        let client = BeadsClient::with_bin(bin);
+        let issue = client
+            .unclaim(&project(&dir), "bob", "tsk-1")
+            .await
+            .unwrap();
+        assert!(issue.labels.is_empty(), "{:?}", issue.labels);
+        let log = std::fs::read_to_string(dir.path().join("invocations.log")).unwrap();
+        assert!(log.contains("unclaim tsk-1"), "{log}");
+        assert!(log.contains("update tsk-1 --remove-label in-review"), "{log}");
+    }
+
+    /// `bd` 有若干失败只写 stdout（stderr 为空）：错误体必须回落到 stdout，
+    /// 否则调用方拿到空的「bd 命令失败 (exit 1): 」。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn command_failed_detail_falls_back_to_stdout() {
+        let (dir, bin) = fake_bd("echo 'database is locked'; exit 1");
+        let client = BeadsClient::with_bin(bin);
+        let error = client
+            .list(&project(&dir), &TaskFilter::default())
+            .await
+            .unwrap_err();
+        assert_eq!(error.detail(), "database is locked");
+        assert!(error.to_string().contains("database is locked"), "{error}");
     }
 }

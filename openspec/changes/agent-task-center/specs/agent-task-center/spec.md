@@ -179,7 +179,7 @@ The task detail page's comment stream SHALL be backed by `bd comment` / `bd comm
 
 ### Requirement: Real-time board refresh via WebSocket push
 
-The WebUI backend SHALL poll `bd events tail --since <last_seq>` every 300ms with a 200ms per-call timeout, for each project with an active task panel subscriber. New events SHALL be pushed to subscribed WebSocket clients as `task_updated` messages carrying the full beads issue snapshot from the journal event. The frontend SHALL apply each event as a state replacement for the corresponding task (no `bd show` re-fetch). The polling loop SHALL track `last_seq` per project and SHALL NOT miss or duplicate events.
+The WebUI backend SHALL poll `bd events tail --since <last_seq>` every 300ms with a 500ms per-call timeout, for each project with an active task panel subscriber. New events SHALL be pushed to subscribed WebSocket clients as `task_updated` messages carrying the full beads issue snapshot from the journal event. The frontend SHALL apply each event as a state replacement for the corresponding task (no `bd show` re-fetch). The polling loop SHALL track `last_seq` per project and SHALL NOT miss or duplicate events.
 
 #### Scenario: New event triggers a push
 
@@ -189,7 +189,7 @@ The WebUI backend SHALL poll `bd events tail --since <last_seq>` every 300ms wit
 #### Scenario: End-to-end latency is sub-second
 
 - **WHEN** a mutation is committed to the beads DB
-- **THEN** the corresponding `task_updated` event reaches subscribed clients within 1 second at p95 (spike-measured: p95 = 330ms at 200ms poll interval; production target: ≤ 500ms at 300ms poll interval)
+- **THEN** the corresponding `task_updated` event reaches subscribed clients within 1 second at p95 (spike-measured: p95 = 330ms at a 200ms tail timeout; production uses a 300ms poll interval with a 500ms tail timeout — the timeout must exceed the interval so a slow `bd` call cannot stretch the loop)
 
 #### Scenario: Polling recovers from a transient failure
 

@@ -13,7 +13,9 @@
 
 use crate::api::{api_error, normalize_project_rows};
 use crate::auth::Identity;
-use crate::beads_client::{BeadsError, BeadsIssue, CreateTaskRequest, DEFAULT_TIMEOUT, TaskFilter};
+use crate::beads_client::{
+    BeadsError, BeadsIssue, CreateTaskRequest, DEFAULT_TIMEOUT, IN_REVIEW_LABEL, TaskFilter,
+};
 use crate::server::WebUiState;
 use axum::Json;
 use axum::extract::{Path, State};
@@ -22,9 +24,6 @@ use axum::response::{IntoResponse, Response};
 use serde_json::json;
 use std::collections::BTreeSet;
 use std::path::PathBuf;
-
-/// 评审标签（beads 原生 status 之外用 label 表达 `in_review`——design D4）。
-pub const IN_REVIEW_LABEL: &str = "in-review";
 
 /// 已解析的项目：wire 标识 + 本机目录。
 pub(crate) struct ProjectCtx {
@@ -194,12 +193,12 @@ fn beads_error_response(error: BeadsError) -> Response {
             })),
         )
             .into_response(),
-        BeadsError::CommandFailed { code, stderr, .. } => (
+        BeadsError::CommandFailed { code, .. } => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({
-                "error": format!("bd 命令失败 (exit {code}): {stderr}"),
+                "error": format!("bd 命令失败 (exit {code}): {}", error.detail()),
                 "code": "bd_command_failed",
-                "detail": stderr,
+                "detail": error.detail(),
             })),
         )
             .into_response(),
@@ -215,12 +214,9 @@ fn beads_error_response(error: BeadsError) -> Response {
     }
 }
 
-/// 失败原文（stderr 优先）：初始化错误与命令错误的 detail 同源。
+/// 失败原文（stderr 优先，空则 stdout）：初始化错误与命令错误的 detail 同源。
 fn beads_detail(error: &BeadsError) -> String {
-    match error {
-        BeadsError::CommandFailed { stderr, .. } if !stderr.trim().is_empty() => stderr.clone(),
-        other => other.to_string(),
-    }
+    error.detail()
 }
 
 /// agent 身份集合（P2-1）：config 种子 `[acp.agents.*]` ∪ Settings → Agents
@@ -604,10 +600,10 @@ pub async fn tasks_refresh(State(state): State<WebUiState>, Path(id): Path<Strin
         return response;
     }
     let client = state.tasks.client();
-    let tasks = match client.list(&project.dir, &TaskFilter::default()).await {
-        Ok(tasks) => tasks,
-        Err(error) => return beads_error_response(error),
-    };
+    // 游标**先于**全量列表取：两步之间新建的任务会同时出现在列表里和
+    // `seq ≤ head` 的事件流里（幂等替换），不会被吞；反过来（先 list 再
+    // 取 head）则窗口内新建的任务既不在响应里、其事件又被游标跳过。
+    //
     // journal head = 全量重放的最后一个 seq（`bd` 没有 head 子命令；手动
     // 刷新的代价可接受）。**截断时 `--since 0` 必失败**（P2-2）：错误里
     // 自带的 `head` 就是恢复基线——「从现在开始」照常返回任务列表，而不是
@@ -615,6 +611,10 @@ pub async fn tasks_refresh(State(state): State<WebUiState>, Path(id): Path<Strin
     let head = match client.events_tail(&project.dir, 0, DEFAULT_TIMEOUT).await {
         Ok(records) => records.last().map(|record| record.seq).unwrap_or(0),
         Err(BeadsError::JournalTruncated { head, .. }) => head,
+        Err(error) => return beads_error_response(error),
+    };
+    let tasks = match client.list(&project.dir, &TaskFilter::default()).await {
+        Ok(tasks) => tasks,
         Err(error) => return beads_error_response(error),
     };
     state.tasks.reset_baseline(&project.id, head).await;

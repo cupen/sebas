@@ -158,4 +158,49 @@ describe('TaskStore', () => {
     expect(calls.refresh).toEqual(['p1'])
     expect(store.get('p1').loaded).toBe(true)
   })
+
+  it('re-subscribes open panels after a WS reconnect and skips released ones', async () => {
+    // `tasks.watch` 是连接级转发：重连后旧订阅消失，必须按仍打开的面板重订阅；
+    // 已离开（release）的面板不能被重新拉起。
+    const { api, calls } = seam()
+    const store = new TaskStore(api)
+    await store.ensure('p1')
+    await store.ensure('p2')
+    await store.release('p2')
+    calls.watch.length = 0
+    await store.rewatchAll()
+    expect(calls.watch).toEqual(['p1'])
+  })
+
+  it('surfaces a failed watch as not-watching and recovers on retry', async () => {
+    let fail = true
+    const { api } = seam({
+      watch: async () => {
+        if (fail) throw new Error('beads_init_failed')
+        return undefined
+      },
+    })
+    const store = new TaskStore(api)
+    await store.ensure('p1')
+    expect(store.get('p1').watching).toBe(false)
+    expect(store.get('p1').active).toBe(true)
+    fail = false
+    await store.ensure('p1', true)
+    expect(store.get('p1').watching).toBe(true)
+  })
+
+  it('keeps loaded comments when a snapshot without them replaces the task', () => {
+    // 列表/动作响应/WS journal 都不带评论正文（只有 `bd show
+    // --include-comments` 带）：任意一次推送都不能清空详情页已加载的评论流。
+    const { api } = seam()
+    const store = new TaskStore(api)
+    store.upsert('p1', {
+      ...issue('bd-1'),
+      comments: [{ id: 'c1', issue_id: 'bd-1', author: 'cupen', text: 'hi', created_at: '2026-11-24T12:00:00Z' }],
+    })
+    store.upsert('p1', issue('bd-1', { status: 'in_progress' }))
+    expect(store.get('p1').tasks[0].comments?.map((comment) => comment.text)).toEqual(['hi'])
+    store.upsert('p1', { ...issue('bd-1'), comments: [] })
+    expect(store.get('p1').tasks[0].comments).toEqual([])
+  })
 })

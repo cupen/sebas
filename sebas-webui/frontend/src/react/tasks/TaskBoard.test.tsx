@@ -55,9 +55,12 @@ function renderBoard(
     viewer?: TaskViewer
     onMove?: (issue: BeadsIssue, target: TaskColumn) => Promise<void>
     sessionCounts?: Record<string, number>
+    realtime?: boolean
   } = {},
 ) {
   const onOpen = vi.fn()
+  const onCreate = vi.fn()
+  const onRetryRealtime = vi.fn()
   const onMove = overrides.onMove ?? vi.fn(async () => {})
   const result = render(
     <TaskBoard
@@ -70,9 +73,12 @@ function renderBoard(
       onOpen={onOpen}
       onMove={onMove}
       onRefresh={() => {}}
+      onCreate={onCreate}
+      realtime={overrides.realtime ?? true}
+      onRetryRealtime={onRetryRealtime}
     />,
   )
-  return { ...result, onOpen, onMove }
+  return { ...result, onOpen, onMove, onCreate, onRetryRealtime }
 }
 
 function drag(card: HTMLElement, column: HTMLElement): void {
@@ -185,5 +191,27 @@ describe('TaskBoard', () => {
     await waitFor(() =>
       expect(screen.getByRole('alert').textContent).toContain('已被 claude 认领'),
     )
+  })
+
+  it('refuses dragging an in_progress card straight to done (review is mandatory)', async () => {
+    const move = vi.fn(async () => {})
+    renderBoard([inProgress], { onMove: move })
+    drag(screen.getByTestId('task-card-bd-2'), screen.getByTestId('task-column-done'))
+    expect(await screen.findByRole('alert')).toBeTruthy()
+    expect(screen.getByRole('alert').textContent).toContain('完成前必须先进入评审')
+    expect(move).not.toHaveBeenCalled()
+  })
+
+  it('opens the create-task dialog from the board header', () => {
+    const { onCreate } = renderBoard([])
+    fireEvent.click(screen.getByTestId('task-create'))
+    expect(onCreate).toHaveBeenCalledTimes(1)
+  })
+
+  it('warns when realtime updates are disconnected and offers a retry', () => {
+    const { onRetryRealtime } = renderBoard([unassigned], { realtime: false })
+    expect(screen.getByRole('alert').textContent).toContain('实时更新未连接')
+    fireEvent.click(screen.getByTestId('task-realtime-retry'))
+    expect(onRetryRealtime).toHaveBeenCalledTimes(1)
   })
 })

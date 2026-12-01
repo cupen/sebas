@@ -24,6 +24,14 @@ export interface TaskBoardProps {
   /** 拖动落列：由父层执行 HTTP 动作并更新 store。 */
   onMove: (issue: BeadsIssue, target: TaskColumn) => Promise<void>
   onRefresh: () => void
+  /** 打开「新建任务」弹窗。 */
+  onCreate: () => void
+  /**
+   * 实时推送是否已连接。`false` 且列表已载入时看板提示「不会自动刷新」并
+   * 给出重试入口——订阅失败不能是静默的（列表活、实时死是最难察觉的形态）。
+   */
+  realtime: boolean
+  onRetryRealtime: () => void
 }
 
 /** 三列看板 + 折叠 Done/Cancelled（agent-task-center 7.2/7.4）。 */
@@ -37,6 +45,9 @@ export function TaskBoard({
   onOpen,
   onMove,
   onRefresh,
+  onCreate,
+  realtime,
+  onRetryRealtime,
 }: TaskBoardProps) {
   const [dragging, setDragging] = useState<string | null>(null)
   const [dropError, setDropError] = useState<string | null>(null)
@@ -66,6 +77,10 @@ export function TaskBoard({
     const issue = tasks.find((task) => task.id === id)
     if (issue === undefined) return
     if (taskColumn(issue) === target) return
+    if (target === 'done' && taskColumn(issue) !== 'in_review') {
+      setDropError('完成前必须先进入评审（把卡片拖到「评审中」）')
+      return
+    }
     if (!canDrop(issue, target, viewer)) {
       setDropError(target === 'done' ? '没有关闭该任务的权限（需人身份或指定 reviewer）' : '当前身份不能执行该操作')
       return
@@ -86,11 +101,27 @@ export function TaskBoard({
         <span className={styles.boardHeadText}>任务看板</span>
         <span className={styles.spacer} />
         {loading ? <Spin size="small" /> : null}
+        <Button type="primary" size="small" onClick={onCreate} data-testid="task-create">
+          新建任务
+        </Button>
         <Button size="small" onClick={() => onRefresh()} data-testid="task-refresh">
           刷新
         </Button>
       </div>
       {error !== null ? <Alert type="error" showIcon title={error} role="alert" /> : null}
+      {realtime ? null : (
+        <Alert
+          type="warning"
+          showIcon
+          role="alert"
+          title="实时更新未连接：看板不会自动刷新"
+          action={
+            <Button size="small" onClick={onRetryRealtime} data-testid="task-realtime-retry">
+              重试
+            </Button>
+          }
+        />
+      )}
       {dropError !== null ? (
         <Alert
           type="warning"

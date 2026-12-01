@@ -11,6 +11,7 @@ import {
   type TaskViewer,
 } from './actions.js'
 import { TaskBoard } from './TaskBoard.js'
+import { TaskCreateModal } from './TaskCreateModal.js'
 import { TaskDetail } from './TaskDetail.js'
 import { TaskStore, type TaskColumn } from './task-store.js'
 import { useStore } from '../state/use-store.js'
@@ -53,6 +54,7 @@ export function TaskStage({
   const [detailError, setDetailError] = useState<string | null>(null)
   const [actionBusy, setActionBusy] = useState(false)
   const [actionError, setActionError] = useState<string | null>(null)
+  const [createOpen, setCreateOpen] = useState(false)
 
   // 面板进入 → 订阅 + 载入；离开 → 取消订阅（后端事件泵随接收者消失退出）。
   useEffect(() => {
@@ -176,16 +178,34 @@ export function TaskStage({
   }
 
   return (
-    <TaskBoard
-      tasks={tasks}
-      loading={loading}
-      error={storeError}
-      agentIds={viewer.agentIds}
-      viewer={viewer}
-      sessionCounts={sessionCounts}
-      onOpen={onOpenTask}
-      onMove={onMoveTask}
-      onRefresh={() => void store.refresh(projectId)}
-    />
+    <>
+      <TaskBoard
+        tasks={tasks}
+        loading={loading}
+        error={storeError}
+        agentIds={viewer.agentIds}
+        viewer={viewer}
+        sessionCounts={sessionCounts}
+        onOpen={onOpenTask}
+        onMove={onMoveTask}
+        onRefresh={() => void store.refresh(projectId)}
+        onCreate={() => setCreateOpen(true)}
+        // 首载完成前不提示（尚未订阅成功是正常时序）；载入后仍未订阅才是
+        // 「列表活、实时死」。
+        realtime={!project?.loaded || (project?.watching ?? false)}
+        onRetryRealtime={() => void store.ensure(projectId, true)}
+      />
+      <TaskCreateModal
+        open={createOpen}
+        projectId={projectId}
+        agentIds={viewer.agentIds}
+        onClose={() => setCreateOpen(false)}
+        onCreated={(issue) => {
+          setCreateOpen(false)
+          store.upsert(projectId, issue)
+        }}
+        actions={actions}
+      />
+    </>
   )
 }
