@@ -334,4 +334,35 @@ test.describe('task center GUI', () => {
 
     expect(collector.clean()).toEqual([])
   })
+
+  test('用例 5：看板「新建任务」建出任务并立即落位（不依赖 WS 回推）', async ({ page }) => {
+    const project = await registerTaskProject(page.request, 'create')
+    await openBoard(page, project.name)
+    await expect(page.getByTestId('task-count-unassigned')).toHaveText('0', { timeout: 20_000 })
+
+    const title = `界面建任务 ${Date.now()}`
+    await page.getByTestId('task-create').click()
+    const dialog = page.getByRole('dialog', { name: '新建任务' })
+    await expect(dialog).toBeVisible({ timeout: 15_000 })
+    await dialog.getByLabel('标题').fill(title)
+    await dialog.getByLabel('描述').fill('由看板头部入口创建')
+    await dialog.getByRole('button', { name: /创\s*建/ }).click()
+
+    // 弹窗关闭 + 卡片落进「未认领」列，计数跟随（本地 upsert，不等推送）。
+    await expect(dialog).toHaveCount(0, { timeout: 15_000 })
+    await expect(page.getByTestId('task-column-unassigned').getByText(title)).toBeVisible({
+      timeout: 15_000,
+    })
+    await expect(page.getByTestId('task-count-unassigned')).toHaveText('1')
+
+    // 服务端真相：任务确实写进了 beads。
+    const listed = await page.request.get(`/api/projects/${encodeURIComponent(project.id)}/tasks`)
+    expect(listed.ok()).toBe(true)
+    const { tasks } = (await listed.json()) as { tasks: Issue[] }
+    const stored = tasks.find((task) => task.title === title)
+    expect(stored).toBeTruthy()
+    expect(stored?.status).toBe('open')
+
+    expect(collector.clean()).toEqual([])
+  })
 })

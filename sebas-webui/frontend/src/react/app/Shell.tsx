@@ -386,7 +386,12 @@ export function Shell({ auth, sessions, role, username }: ShellProps) {
       const next = (event as CustomEvent<{ connected: boolean }>).detail.connected
       setConnected(next)
       setWsDown(!next)
-      if (next) void probeReachability()
+      if (next) {
+        void probeReachability()
+        // `tasks.watch` 是连接级转发：重连后旧订阅已随连接消失，必须按仍
+        // 打开的任务面板重新订阅（否则看板停在「实时更新未连接」）。
+        void taskStore.rewatchAll()
+      }
     }
     const onRefetch = () => {
       void sessions.refresh()

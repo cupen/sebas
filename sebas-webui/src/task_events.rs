@@ -59,6 +59,10 @@ pub struct TaskEventHub {
     /// 每个任务端点都多 spawn 一个 `bd config set`。命中缓存仍 stat
     /// `.beads/`——目录被删时重新初始化，不把陈旧标记当现状。
     ensured: Mutex<std::collections::HashSet<String>>,
+    /// 每项目一把初始化锁（单飞）：`bd init` + `config set` 最坏几十秒，
+    /// 并发首访（WS `tasks.watch` 与 REST `GET .../tasks` 同时到）必须
+    /// 串行——两个 `bd` 进程会撞 Dolt 写锁，失败者 stderr 为空。
+    init_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
 }
 
 impl Default for TaskEventHub {
@@ -79,6 +83,7 @@ impl TaskEventHub {
             client,
             pumps: Mutex::new(HashMap::new()),
             ensured: Mutex::new(std::collections::HashSet::new()),
+            init_locks: Mutex::new(HashMap::new()),
         }
     }
 
@@ -89,20 +94,36 @@ impl TaskEventHub {
 
     /// 惰性初始化（spec「首次访问」）：命中缓存且 `.beads/` 仍在即返回，
     /// 否则跑一次 `ensure_initialized` 并记住。
+    ///
+    /// **单飞**：并发的首次访问按项目串行，后到者等锁后双检——否则并发
+    /// 两次 `bd init`/`config set` 会撞 Dolt 写锁，且失败者错误体为空。
     pub async fn ensure_ready(
         &self,
         project_id: &str,
         project_dir: &Path,
     ) -> Result<(), BeadsError> {
-        {
-            let ensured = self.ensured.lock().await;
-            if ensured.contains(project_id) && project_dir.join(".beads").exists() {
-                return Ok(());
-            }
+        if self.is_ready(project_id, project_dir).await {
+            return Ok(());
+        }
+        let lock = {
+            let mut locks = self.init_locks.lock().await;
+            locks
+                .entry(project_id.to_string())
+                .or_insert_with(|| Arc::new(Mutex::new(())))
+                .clone()
+        };
+        let _guard = lock.lock().await;
+        if self.is_ready(project_id, project_dir).await {
+            return Ok(());
         }
         self.client.ensure_initialized(project_dir).await?;
         self.ensured.lock().await.insert(project_id.to_string());
         Ok(())
+    }
+
+    async fn is_ready(&self, project_id: &str, project_dir: &Path) -> bool {
+        let ensured = self.ensured.lock().await;
+        ensured.contains(project_id) && project_dir.join(".beads").exists()
     }
 
     /// 订阅一个项目的事件流；首个订阅者启动泵，后续订阅者复用同一条泵。
@@ -191,7 +212,7 @@ async fn run_pump(
                 tracing::warn!(
                     project_id = %project_id,
                     since,
-                    %error,
+                    detail = %error.detail(),
                     "beads events 轮询失败；同一 last_seq 重试"
                 );
             }
@@ -370,6 +391,49 @@ esac
         hub.ensure_ready("proj-1", &project).await.unwrap();
         let after_delete = std::fs::read_to_string(&calls).unwrap().lines().count();
         assert!(after_delete > after_more, "目录被删必须重新初始化");
+    }
+
+    /// 并发首访必须**单飞**：WS `tasks.watch` 与 REST 列表同时到达时只跑
+    /// 一次 `bd init` + `config set`——否则两个 `bd` 进程撞 Dolt 写锁，失败
+    /// 者 stderr 为空（错误体为空、看板「列表活、实时死」）。
+    #[tokio::test]
+    async fn ensure_ready_is_single_flight_per_project() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("proj");
+        std::fs::create_dir_all(&project).unwrap();
+        let calls = project.join("calls.log");
+        let calls_str = calls.display().to_string();
+        // 慢初始化：给并发窗口留出真实的争用时间。
+        let script = format!(
+            r#"#!/bin/sh
+echo "$@" >> {calls_str}
+sleep 0.2
+case "$*" in
+  *init*) mkdir -p .beads;;
+esac
+"#
+        );
+        let bin = fake_bd(dir.path(), &script);
+        let hub = std::sync::Arc::new(TaskEventHub::with_client(BeadsClient::with_bin(bin)));
+
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let hub = std::sync::Arc::clone(&hub);
+            let project = project.clone();
+            handles.push(tokio::spawn(async move {
+                hub.ensure_ready("proj-1", &project).await
+            }));
+        }
+        for handle in handles {
+            handle.await.unwrap().unwrap();
+        }
+
+        let invocations = std::fs::read_to_string(&calls).unwrap();
+        assert_eq!(
+            invocations.lines().count(),
+            2,
+            "并发首访只允许 init + config set 各一次: {invocations}"
+        );
     }
 
     /// 4.1 生命周期：最后一个订阅者掉线后泵退出（不空转 spawn `bd`）。

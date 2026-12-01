@@ -19,7 +19,16 @@ export const ACTION_LABEL: Record<TaskActionName, string> = {
   cancel: '取消',
 }
 
+/** 建任务表单 → 后端 `bd create` 的入参（assignee/reviewer 走词表校验）。 */
+export interface TaskCreateInput {
+  title: string
+  description?: string | null
+  assignee?: string | null
+  reviewer?: string | null
+}
+
 export interface TaskActionApi {
+  create: (projectId: string, input: TaskCreateInput) => Promise<BeadsIssue>
   claim: (projectId: string, taskId: string) => Promise<BeadsIssue>
   release: (projectId: string, taskId: string) => Promise<BeadsIssue>
   review: (projectId: string, taskId: string) => Promise<BeadsIssue>
@@ -29,6 +38,7 @@ export interface TaskActionApi {
 }
 
 export const defaultTaskActions: TaskActionApi = {
+  create: (projectId, input) => api.taskCreate(projectId, input),
   claim: (projectId, taskId) => api.taskClaim(projectId, taskId),
   release: (projectId, taskId) => api.taskRelease(projectId, taskId),
   review: (projectId, taskId) => api.taskReview(projectId, taskId),
@@ -121,7 +131,7 @@ export async function runTaskAction(
   }
 }
 
-/** 拖拽落点是否合法（Done 需要 close 权限；其余按动作可见性）。 */
+/** 拖拽落点是否合法（Done 需要 close 权限且必须来自「评审中」；其余按动作可见性）。 */
 export function canDrop(
   issue: BeadsIssue,
   target: TaskColumn,
@@ -130,6 +140,9 @@ export function canDrop(
   if (isReadOnlyViewer(viewer)) return false
   const action = actionForDrop(target)
   if (action === null) return false
+  // 状态机（spec「Task lifecycle and state machine」）：`in_review → done`
+  // 是唯一的关闭路径——进行中的卡片不能直接拖进完成（必须先进入评审）。
+  if (target === 'done' && taskColumn(issue) !== 'in_review') return false
   if (action === 'close' && !mayClose(issue, viewer)) return false
   return true
 }
