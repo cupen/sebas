@@ -457,6 +457,10 @@ async fn build_session(request: &SessionRequest) -> Result<BuiltSession, String>
         no_session: false,
         session_path: request.session_path.clone(),
         session_dir: Some(request.sessions_dir.clone()),
+        // 显式钉死 package root（SDK 缺省回落 `Config::package_dir()`，会读
+        // `PI_CODING_AGENT_DIR`/`PI_PACKAGE_DIR` 甚至 `~/.pi`）。prompt 的文档
+        // 发现只允许指向 sebas 自己的全局目录。
+        package_dir: Some(request.global_dir.join("packages")),
         extension_paths: Vec::new(),
         no_context_files: false,
         ..SessionOptions::default()
@@ -532,8 +536,10 @@ fn pick_model(
                 && entry.model.id.eq_ignore_ascii_case(model_id)
         })
     {
+        // 只用内存凭据：`entry.api_key` 来自 models.json，桥写的是
+        // `${SEBAS_PI_KEY_n}` 占位且 models.rs 不解析 `${}`——拿它建会话只会
+        // 把占位串发到上游换 401。
         let key = credential_for(provider)
-            .or_else(|| entry.api_key.clone())
             .ok_or_else(|| format!("no in-memory credential for provider {provider:?}"))?;
         return Ok((entry.model.provider.clone(), entry.model.id.clone(), key));
     }
@@ -553,21 +559,12 @@ fn pick_model(
         }
     }
 
-    if let Some(entry) = registry
-        .models()
-        .iter()
-        .find(|entry| entry.api_key.is_some())
-    {
-        return Ok((
-            entry.model.provider.clone(),
-            entry.model.id.clone(),
-            entry.api_key.clone().unwrap_or_default(),
-        ));
-    }
-
+    // 不再从 registry 的 `entry.api_key` 兜底：它不是用户真值（见上），
+    // 无内存凭据就明确失败，让调用方看到「凭据缺失」而不是上游 401。
     let providers: Vec<&str> = credentials.iter().map(|c| c.provider.as_str()).collect();
     Err(format!(
-        "no usable pi model for providers {providers:?} (models.json: {})",
+        "no usable pi model for providers {providers:?}: no in-memory credentials match any \
+         model from models.json ({} models); refusing to use on-disk apiKey placeholders",
         registry.models().len()
     ))
 }
