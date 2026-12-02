@@ -761,6 +761,9 @@ def _sandbox_env(work):
             "HOME": work,
             # add-workspace-root：env 优先于 config，钉死沙箱边界。
             "SEBAS_WORKSPACE_ROOT": work,
+            # agent-task-center 沙箱纪律：actor 钉定，claim 的 assignee 断言才
+            # 确定（bd 缺省取 git 用户名）。
+            "BEADS_ACTOR": "gui-test",
         }
     )
     # 单进程没有通道密钥；native 内核的 env 只由 native 装配显式注入。

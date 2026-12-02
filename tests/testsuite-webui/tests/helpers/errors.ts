@@ -61,6 +61,10 @@ export class ErrorCollector {
       // chromium logs the failed resource load; the journey asserts the
       // honest empty-state presentation, not network silence.
       if (text.includes('503') && /\/api\/usage\//.test(url)) return
+      // Intentional probe failure (qa-round3 D5): the route-intercepted
+      // provider probe answers 502 BY DESIGN — the journey asserts the long
+      // cause renders in full, not network silence.
+      if (text.includes('502') && /\/api\/providers\/.+\/probe$/.test(url)) return
       // Deliberate SERVER-DEATH window (singleprocess-dead-core journey): the
       // one workbench process is SIGKILLed mid-journey by design — in-flight
       // /api fetches and the page's /ws reconnect both fail with
@@ -70,6 +74,9 @@ export class ErrorCollector {
       // origin so live-suite failures never match.
       if (/net::ERR_CONNECTION_REFUSED/i.test(text) && /127\.0\.0\.1:\d+/.test(url)) return
       if (/^WebSocket connection to 'ws:\/\/127\.0\.0\.1:/.test(text)) return
+      // Same death window through the Vite proxy: the dead target answers the
+      // composer submit with a proxied 502 instead of a refused connection.
+      if (text.includes('502') && /\/api\/sessions\/.+\/message$/.test(url)) return
       // Intentional rejection probe (phase-3 P2): registering a missing path
       // answers 400 and chromium logs it; the journey asserts the inline
       // dialog error and the untouched registry.

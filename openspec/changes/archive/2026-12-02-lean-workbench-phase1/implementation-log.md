@@ -143,7 +143,7 @@
   - 沙箱冒烟：单 `sebas` 进程、`/health` 200、SIGTERM exit 0、`run/` 目录不存在；home 内只新增 `settings.db`/`projects.db`/`usage_local.db`（及 WAL），未生成 `services.json`/`nodes.json`/`core.secret`/`usage.db`。
 - 偏差与交 leg 3：
   - 任务 4.4 的 dispatch 侧「channel card modules」未删除：`sebas-dispatch` 的 `cards.rs`/`cards_ui.rs`/`card_events.rs`/`card_state.rs` 仍被 `engine/inbound.rs`、出站 `Out` 变体引用，D7 要求事件模型不重构、仅保持不可达；已删除的是根侧 `ws_loop.rs`/`record.rs`/`replay.rs` 与 `SEBAS_TEST_SPAWN_SESSION` 钩子（随 `ws_loop` 消失）。`sebas-webui` golden wire 夹具未改动。
-  - `tests/support/mod.rs` 仍保留 router/core/webui 双进程与 node harness（`spawn_core`/`spawn_router`/`spawn_node`/`enable_node_link`），`tests/testsuite_acceptance_test.rs` 的 `remote_node_*` 旅程为 `#[ignore]`；5.1/5.2/5.3 需按单进程重写并在 git 历史中取回本 leg 删除的 phase-1 断言。
+  - `tests/support/mod.rs` 仍保留 router/core/webui 双进程与 node harness（`spawn_core`/`spawn_router`/`spawn_node`/`enable_node_link`），`tests/testsuite_acceptance_test.rs` 的 `remote_node_*` 旅程为 `#[ignore]`；5.1/5.2/5.3 需按单进程重写并在 git 历史中取回本 leg 删除的 phase-1 断言。**leg 3 已收口**：`tests/support/mod.rs` 现在只拉一个 `sebas` 并等 `/health`，双进程/secret/node 助手已删除；acceptance/e2e 的 phase-1 旅程按单进程重写（phase-2 旅程整组删除），`remote_node_*` 不再存在。详见「5.1–5.6」小节。
   - `UsageQueryOutcome::RouterError` 公开变体保留但不再构造；历史 `source=all/router` 词表塌缩为本地账本（无 router 不可达态）。
 
 ## 3.4 前端设置面精简（leg 1）
@@ -199,3 +199,50 @@
 - `sebas-webui/src/sse.rs`：一期后已无 IM 消费方，但仍被编译；是删除还是保留给未来的推送面，留给后续 change 决定（若删除需同步 `webui-ws-rpc` 的传输表述）。
 
 **其余一期外但仍 open 的邻近条目**（不属二期子系统，随各自 change 处理）：`sebas-i44y` WebUI 默认 provider/model 入口、`sebas-avph` AGENTS.md 沙箱菜谱过时键、`sebas-laz2` skills 断言硬编码 agent 清单、`sebas-a4t8` / `sebas-bnig` / `sebas-il7s` 浏览器套件既有 flaky。
+
+## 5.1–5.6 测试装配、全量门禁与豁免（leg 3）
+
+### 5.1–5.5 完成情况
+
+- **5.1** `tests/support` 重写为单进程装配（起一个 `sebas`、轮询 `/health`），router/watchdog/standalone-webui/secret 助手删除；`sigterm_cleanup` 改为经 API 建会话并通过。
+- **5.2** 七个 debug-router 相关文件改指 `sebas fake-provider`，`--debug` 启动旗标删除；进程级 e2e 78 例全绿且无 router 进程。
+- **5.3** 二期旅程（detached 拓扑、错密钥拒绝、看门狗重启、节点模式、登录）从 e2e / acceptance / 浏览器套件删除；`TESTSUITE_AUTH`、`detached.ts` 及其助手移除；`tests/acceptance/COVERAGE.md` 同步。
+- **5.4** `tasks.py`、`qa/run.py`、`qa/env/compose.yaml`、`Dockerfile`、CI workflow、`config/config.toml.example` 统一为单进程形态（`sebas -c … --host … --port …`），router/node/auth 构建步骤移除；`invoke testsuite-webui-sandbox` 起停干净（9879，登录免）。
+- **5.5** `AGENTS.md`（沙箱菜谱、crate 表、移出说明）、README 特性表、`config.toml.example` 更新，并加二期草稿索引指针。菜谱实跑一次（2026-12-02，临时目录，已删）：
+  - `target/debug/sebas -c config.toml`（bare，无子命令；bind 走 `[service.webui] host/port`）
+  - `/health` → `ok`；`/api/summary.reachability.ok = true`
+  - `POST /api/projects` 注册沙箱内项目 → `POST /api/sessions`（`agent = "claude"`，指向 `target/debug/fake-claude`）→ 回合转录落 `hello world`、`status_slug = done`
+  - `SIGTERM` 收尾，退出码 0；沙箱目录整体删除，操作员 `~/.sebas` 零触碰。
+
+### 5.6 全量门禁（2026-12-02，分支 `feat/lean`）
+
+| 门禁 | 命令 | 结果 |
+|---|---|---|
+| 格式 | `cargo fmt --all -- --check` | **豁免**（见下） |
+| Lint | `cargo clippy --workspace --all-targets -- -D warnings` | 通过（exit 0） |
+| Rust 测试 | `cargo test --workspace --no-fail-fast` | 1736 passed / 91 ignored / 0 failed（127 suites） |
+| 前端单测 | `pnpm test`（`sebas-webui/frontend`） | 418 passed（49 files） |
+| 前端构建 | `pnpm build` | 通过（仅 chunk >500 kB 提示） |
+| 进程级 e2e | `invoke testsuite-e2e` | 78 passed / 0 failed |
+| 验收旅程 | `invoke testsuite-acceptance` | 8 passed / 0 failed |
+| 浏览器链 | `invoke testsuite-webui`（main 9899 / native 9894 / dead-core 9895 / react 9893） | 198 passed / 6 skipped / 0 failed |
+
+**豁免与口径**
+
+- **`cargo fmt --check`**：rustfmt 1.11.0 下基线即不干净——104 个文件、668 处差异，与 `main` 同源（本分支未新增格式问题，改动过的两个 Rust 测试文件的差异均为改动前既有行）。CI 无 fmt 门禁，故按基线豁免；不借本期做全仓格式化（会污染 diff）。
+- **Playwright native 分片（6 skipped）**：内置 native 槽位已改指嵌入式 pi，场景模型 `test/*` 与审批门控在 pi 上不存在（工具直跑），三个原生 spec 文件在 `main` 上同样为红。显式文件级 `test.skip` 并保留文件作为可见占位，恢复方案跟踪于 `bd` issue **sebas-fwet**（P2）。其余 198 例全部通过。
+- **`qa/run.py` 第 1/7 层**：本机 `qa-sebas:qa` 镜像为 2026-11-27 旧产物（CMD 仍是已退休的 `core --config …`），本次镜像重建被中断（网络取依赖阶段），故第 1 层（产物镜像）与第 7 层（产物冒烟）未复验。第 2–6 层即上表的同一条宿主命令，已逐条直接跑绿（`cargo test` / `pnpm test` / e2e / acceptance / Playwright），结论不受影响；镜像层待有网络窗口时重跑。
+
+### 本 leg 的产品修复与测试修复
+
+- **产品修复**：0 轮占位会话（`Spawning { awaiting_first_prompt: true }`，`session_id()` 为 `None`）上的切模型此前 404。新增 `StateMap::set_pending_model`（仅对占位生效，同时写 `pending_model` / `current_model` 并落库），`session_backend::set_session_model` 在非活跃会话上回退到它；单测 `pending_model_only_applies_to_placeholders` 覆盖占位接受、非占位/休眠/未知拒绝。
+- **测试修复**：
+  - `pi_agent_kinds_e2e_test` / `pi_native_provider_recovery_test`：两个进程级用例仍 spawn 已退休的 `sebas core`（拒绝桩），改 bare 单进程 `sebas -c …`（前者用 `--host/--port` 避开并发端口，后者走 `[service.webui] host/port` 保留键并删掉退休的 `auth` 键）。
+  - `testsuite-webui`：侧栏开合补 180ms fade 沉降（`openViaSidebar` 双 rAF + `getAnimations()` 轮询，`close()` 超时 10s）；dead-core 场景补 `/api/sessions/*/message` 的 502 代理过滤（与既有 `/api/providers/*/probe` 同口径）；`tasks.py` 钉 `BEADS_ACTOR=gui-test`；`agents-slots.spec.ts` 给 native/PI 行注册哑上游以保证可达；`react-task-center.spec.ts` 从 `page.b.url()` 取看板 origin，去掉硬编码 5290。
+
+## 5.8–5.9 归档与交接
+
+- `openspec validate --all --strict`：归档前 45/45，归档后 45/45。
+- 归档时修正一处 delta 头部：`agent-driver` 的 MODIFIED 标题仍写「two implementations」，主规格已因 make-pi-the-builtin-agent 改为「three implementations」；按主规格更正后 `openspec archive` 成功。
+- 归档落点：`openspec/changes/archive/2026-12-02-lean-workbench-phase1/`；变更统计 `+8 ~136 -38`。
+- **未合并 `main`**：`feat/embed-pi-agent-runtime` 已先落地（main 当前 `83013c4`）。本分支收尾后按「rebase 到 main → `--no-ff` 合并」执行，合并动作留给操作员下令。

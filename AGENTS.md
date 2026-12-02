@@ -433,7 +433,7 @@ in_progress → closed` + `in-review` 标签（`in_review` 不是 status）。
 ### 手动沙箱冒烟（人跑一遍完整旅程）
 
 ```bash
-invoke testsuite-webui-sandbox --auth     # 端口 9879，登录 admin / admin
+invoke testsuite-webui-sandbox           # 端口 9879，免登录（单进程工作台）
 ```
 
 注册一个沙箱内项目 → 打开 Tasks 标签（首次访问自动 `bd init`）→ 新建任务

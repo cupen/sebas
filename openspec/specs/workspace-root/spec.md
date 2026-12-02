@@ -51,32 +51,32 @@
 
 ### Requirement: 每台机器各自生效、互不影响
 
-workspace root SHALL 是每机器独立的：控制平面（WebUI 所在机器）以自己的 root 约束本机项目面；执行节点以自己的 root 约束其上的路径判定。二者取值可以不同，任何一侧的取值 SHALL NOT 影响另一侧的判定。
+workspace root SHALL 是每台机器独立的；本期只有工作台所在的一台机器：工作台以自己的 root 约束本机项目面。任何其他机器上的同名配置 SHALL NOT 影响本机判定。
 
 #### Scenario: 节点根与主控根不同
 
-- **WHEN** 控制平面 workspace root 为 `/home/op/work`，某执行节点 workspace root 为 `/srv/nodes/a/work`
-- **THEN** 主控按 `/home/op/work` 判定本机注册，节点按 `/srv/nodes/a/work` 判定远端注册，互不引用对方取值
+- **WHEN** 操作员为工作台配置 workspace root `/home/op/work`
+- **THEN** 判定仅以 `/home/op/work` 为界；本期不存在执行节点，其他机器上可能存在的 root 取值不参与判定
 
 #### Scenario: 节点未配置不影响主控
 
-- **WHEN** 某执行节点未显式配置 workspace root
-- **THEN** 仅该节点回退到其自身当前工作目录并告警，控制平面的判定不受影响
+- **WHEN** 工作台未显式配置 workspace root
+- **THEN** 工作台回退到其自身当前工作目录并在启动时告警，判定不依赖任何其他机器的取值
 
 ### Requirement: Project registry is persisted in the core state store
 
-The project registry — local projects and projects placed on remote execution nodes alike — SHALL be persisted in the core state store, which SHALL be its only authority. The registry SHALL carry the node dimension for every entry, so that a project's placement is part of its persisted identity rather than a property that exists only on disk somewhere else. Only the core process SHALL write the registry; every other role SHALL read and mutate it through the state methods. No separate project-registry file SHALL be written or read.
+The project registry SHALL be persisted in the workbench's state store, which SHALL be its only authority. Only the workbench process SHALL write the registry; every other surface SHALL read and mutate it through the state methods. No separate project-registry file SHALL be written or read.
 
 #### Scenario: a remote project survives a restart
 
-- **WHEN** a project is added for a remote execution node and the process restarts
-- **THEN** the project is present in the registry with the same node placement
+- **WHEN** a project is added and the workbench process restarts
+- **THEN** the project is present in the registry
 - **AND** it was read from the state store, not from a file
 
 #### Scenario: local and remote projects share one store
 
-- **WHEN** both a local project and a remote-node project are registered
-- **THEN** both are read from the state store in one listing
+- **WHEN** several projects are registered
+- **THEN** all of them are read from the state store in one listing
 - **AND** no project entry is read from a separate file
 
 #### Scenario: no project-registry file is written
@@ -87,34 +87,34 @@ The project registry — local projects and projects placed on remote execution 
 #### Scenario: placement is honoured from the persisted registry
 
 - **WHEN** the registry is read after a restart
-- **THEN** each entry's node placement is taken from the store
-- **AND** a local project is distinguishable from one placed on a node
+- **THEN** each entry's persisted placement is taken from the store
+- **AND** every entry in this phase is placed on the workbench host itself
 
 #### Scenario: a local project keeps its existing serialized spelling
 
-- **WHEN** a local project is listed through any surface
-- **THEN** its node placement serializes exactly as it did before the placement became a persisted column
+- **WHEN** a project is listed through any surface
+- **THEN** its persisted placement serializes exactly as it did before this change
 - **AND** a client that does not care about placement sees an unchanged shape
 
 ### Requirement: Project surfaces degrade honestly when the store is unreachable
 
-A surface that renders projects SHALL present an explicit unavailable state naming the cause when the state store cannot be reached. It SHALL NOT fall back to a file-derived project list, and SHALL NOT present a file-derived or previously cached list as the current registry. Mutating entries SHALL be disabled while the store is unavailable.
+A surface that renders projects SHALL present an explicit unavailable state naming the cause when the state store cannot be read. It SHALL NOT fall back to a file-derived project list, and SHALL NOT present a file-derived or previously cached list as the current registry. Mutating entries SHALL be disabled while the store is unavailable.
 
 #### Scenario: unreachable store shows unavailable, not a file
 
-- **WHEN** the core is not running and a project surface is opened
+- **WHEN** the state store cannot be opened or read and a project surface is opened
 - **THEN** it presents an explicit unavailable state with the cause
 - **AND** it does not show a project list read from a file
 
 #### Scenario: mutations are disabled while unavailable
 
-- **WHEN** the store is unreachable
+- **WHEN** the store is unavailable
 - **THEN** project add, rename, reorder, and remove entry points are disabled
 - **AND** no local file is written as a substitute
 
 #### Scenario: recovery restores the registry
 
-- **WHEN** the store becomes reachable again
+- **WHEN** the store becomes readable again
 - **THEN** the surface shows the registry read from the store
 - **AND** the unavailable state is cleared
 

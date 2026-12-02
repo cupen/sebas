@@ -270,8 +270,9 @@ requirement），子功能 = 二层 `test.describe`，一行 = 一条用例；�
 #### React 入口装配（redesign-webui-with-react-antd 5.1/5.2）
 
 > React 自 5.3 起是生产的唯一入口（`index.html` → `src/react/main.tsx`）。以下
-> 旅程对着这份生产文档跑（Vite 5290/5289/5288 代理到同一套一次性沙箱
-> 9893/9892/9891），含 `/sessions/{key}` 深链，无专用预览文档；
+> 旅程对着这份生产文档跑（主套件 Vite 5294 → 沙箱 9899；React 装配
+> Vite 5290 → 9893；native 装配由 9894 直接服务构建产物），含
+> `/sessions/{key}` 深链，无专用预览文档；
 > 选择器只用角色、可访问名称与稳定 `data-testid`（`tests/helpers/pages/react.ts`）。
 > `invoke testsuite-webui` 默认链已加入这两套装配，也可 `--case react` 单跑。
 > 登录 / 首启 root 两套装配随鉴权能力移入二期草稿，不在本账本登记。

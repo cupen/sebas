@@ -10,38 +10,31 @@
 The turn-usage record shape (timestamp, model, provider, status, input,
 output, cache_read, cache_creation token counts, latency) and the
 timeseries query/response shapes SHALL be defined once in the neutral
-domain layer and consumed by both the router-side aggregation and the
-core-side aggregation, such that identical record sets fed to either
-implementation produce identical bucket structures. Each writer's table
-row struct SHALL remain owned by its own crate.
+domain layer and consumed by the local usage aggregation. This phase has a
+single data source — the local ledger — so "both aggregations" reduces to
+the workbench's in-process aggregation over that ledger; the shapes stay
+identical to the persisted rows.
 
 #### Scenario: identical records aggregate identically on both sides
 
-- **WHEN** the same set of usage records is aggregated by the
-  router-side implementation and the core-side implementation with the
-  same granularity, window, and tz_offset
-- **THEN** both produce bucket structures with equal bucket keys, equal
-  per-model token sums, and equal request counts
+- **WHEN** the same usage records are aggregated through the local ledger
+- **THEN** the aggregation uses the shared query/response shapes and no
+  per-side record copy is introduced
 
 #### Scenario: local rows carry the shared record fields
 
-- **WHEN** a local turn is recorded and read back
-- **THEN** it carries every field of the shared record shape (including
-  null-able token counts preserved as null, not zero)
+- **WHEN** a local usage row is written for an agent turn
+- **THEN** it carries exactly the shared record fields (no extra
+  presentation-only column) and reads back through the shared type
 
 ### Requirement: ACP turn usage is persisted locally
 
-For every ACP agent turn whose driver reports token usage, core SHALL
-persist exactly one local usage row at turn completion, carrying the
-reported model and the four token counts. Turns that report no token
-counts SHALL still contribute a row's request count in aggregations (via
-the recorded row) while contributing nothing to token sums. The
-in-memory session chip semantics (feishu footer, webui usage badge) SHALL
-remain unchanged.
+ACP agent sessions SHALL be recorded in the local ledger: one row per
+completed turn carrying the upstream usage, exactly once.
 
 #### Scenario: ACP turn lands one local row
 
-- **WHEN** an ACP session completes a turn whose driver reported
+- **WHEN** an ACP session turn completes with upstream usage reporting
   input 10 / output 50 for model `claude-sonnet`
 - **THEN** exactly one local usage row exists for that turn with those
   token counts, and a subsequent local-source timeseries aggregation
@@ -49,7 +42,7 @@ remain unchanged.
 
 #### Scenario: core restart does not lose local history
 
-- **WHEN** ACP turns have been recorded locally and the core process
+- **WHEN** ACP turns have been recorded locally and the workbench process
   restarts
 - **THEN** the previously persisted rows still appear in local-source
   aggregations
@@ -57,8 +50,8 @@ remain unchanged.
 ### Requirement: Native turn usage is extracted and persisted locally
 
 The native kernel SHALL parse the usage fields of upstream responses
-(Anthropic and OpenAI shapes) for each turn and core SHALL persist one
-local usage row per completed native turn, same shape as ACP rows. Turns
+(Anthropic and OpenAI shapes) for each turn and the workbench SHALL persist
+one local usage row per completed native turn, same shape as ACP rows. Turns
 whose upstream responses carry no usage SHALL contribute request count
 only.
 
@@ -77,43 +70,42 @@ only.
 
 ### Requirement: Turns routed through the router are not recorded locally
 
-Core SHALL NOT record a local usage row for an agent turn whose upstream
-path is the router (native sessions spawned with the router URL). ACP
-agent sessions never dial through the router and SHALL always be recorded
-locally. As a result, a request is counted by exactly one source.
+This phase has no router: every agent turn — ACP or native — reaches its
+provider directly and SHALL be recorded in the local ledger exactly once.
+There is no upstream path that bypasses the local ledger, so the
+double-counting rule this requirement used to encode has no case to
+exclude.
 
 #### Scenario: native via router counts once, in the router source
 
-- **WHEN** the router is enabled and a native session turn completes
-  through the router
-- **THEN** the router-side aggregation includes the request and no local
-  row exists for it, so an all-source aggregation counts it exactly once
+- **WHEN** a native session completes a turn
+- **THEN** exactly one local row exists for it and the local aggregation
+  counts the request once; no router-side source exists to hold a second
+  copy
 
 #### Scenario: ACP session never double counts
 
-- **WHEN** an ACP session turn completes while the router is enabled
-- **THEN** only a local row exists for the turn (the router saw no such
-  request)
+- **WHEN** an ACP session turn completes
+- **THEN** only one local row exists for the turn
 
 ### Requirement: Local usage store ownership and retention
 
 Local usage rows SHALL live in a dedicated store owned and written
-exclusively by core (never by router, never opened by router), located by
-the sebas-home mapping with an explicit env override available. The store
-SHALL use the shared persistence layer for its connection recipe, schema
-sync, and single-writer execution model. Retention SHALL use two gates
-(age and row cap) with defaults equal to the router side (30 days,
-200 000 rows) and a background prune interval; prune actions SHALL be
-logged with counts.
+exclusively by the workbench process, located by the sebas-home mapping
+with an explicit env override available. The store SHALL use the shared
+persistence layer for its connection recipe, schema sync, and single-writer
+execution model. Retention SHALL use two gates (age and row cap) with the
+existing defaults (30 days, 200 000 rows) and a background prune interval;
+prune actions SHALL be logged with counts.
 
 #### Scenario: store lands inside sebas home
 
-- **WHEN** core runs with only `SEBAS_HOME` pinned
-- **THEN** the local usage store is created inside that home (and nowhere
-  outside it), and the env override redirects it when set
+- **WHEN** no explicit override is set
+- **THEN** the local usage store resolves inside the sebas home and is
+  created there on first write
 
 #### Scenario: retention prunes aged local rows
 
-- **WHEN** a local usage row is older than the retention window and the
-  prune interval elapses
-- **THEN** the row is deleted and the prune is logged with a count
+- **WHEN** rows older than the age gate exist
+- **THEN** the prune removes them, logs the counts, and keeps rows inside
+  the gates

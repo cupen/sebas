@@ -8,91 +8,83 @@ several projects' agents are driven concurrently.
 
 ### Requirement: Project as the organizing unit
 
-A project SHALL be a directory path on a named execution node, normally a git
-repository root; the host running the workbench is itself one such node. The
-workbench SHALL present projects as the top-level unit, SHALL name the node each
-project lives on, and every agent session SHALL be reachable through exactly one
-project grouping. Whether a path is usable SHALL be judged by the node the
-project names, not by the workbench host.
+A project SHALL be a directory path on the machine the workbench runs on,
+normally a git repository root. The workbench SHALL present projects as the
+top-level unit, and every agent session SHALL be reachable through exactly one
+project grouping. Whether a path is usable SHALL be judged by the workbench
+host.
 
 #### Scenario: register a project
 
-- **WHEN** the operator supplies a directory path for a named node and the path
-  is an existing directory on that node
-- **THEN** it is registered as a project, appears in the project list naming its
-  node, and survives a WebUI restart
+- **WHEN** the operator supplies a directory path and the path is an existing
+  directory on the workbench host
+- **THEN** it is registered as a project, appears in the project list, and
+  survives a workbench restart
 
 #### Scenario: path does not exist
 
-- **WHEN** the operator supplies a path that is not an existing directory on the
-  named node
-- **THEN** registration is rejected with a message naming the node, the path and
-  what is wrong with it, and no project is created
+- **WHEN** the operator supplies a path that is not an existing directory
+- **THEN** registration is rejected with a message naming the path and what is
+  wrong with it, and no project is created
 
 #### Scenario: duplicate registration
 
-- **WHEN** the operator registers a path that is already a project on the same
-  node
+- **WHEN** the operator registers a path that is already a project
 - **THEN** no second project is created and the existing one is surfaced
 
 #### Scenario: the same path on two nodes is two projects
 
-- **WHEN** the operator registers the same path against two different nodes
-- **THEN** two distinct project entries exist, each naming its node, and neither
-  is treated as the other
+- **WHEN** the operator registers a path that is already a project
+- **THEN** exactly one project entry exists — remote nodes no longer exist in this
+  phase, so one path can never become two projects
 
 #### Scenario: local registration stays implicit
 
-- **WHEN** the operator registers a path without naming a node
-- **THEN** it is registered against the local node, preserving the behavior of
-  existing registrations
+- **WHEN** the operator registers a path
+- **THEN** it is registered against the workbench host — the only machine in this
+  phase — with no node naming step
 
 ### Requirement: Project registry persistence is WebUI-owned
 
-The project registry SHALL persist to its own file, separate from the router's
-state file. The WebUI SHALL NOT write the router state file, because that file
-is rewritten atomically in full by the core on every mutation and concurrent
-writers would discard each other's changes.
+The project registry SHALL persist across restarts of the workbench process,
+in persistence owned by the web UI. The web UI SHALL NOT write any other
+subsystem's persistence, and no other subsystem SHALL rewrite the registry.
 
 #### Scenario: registry survives restart
 
-- **WHEN** the WebUI process is restarted after projects were registered
+- **WHEN** the workbench process is restarted after projects were registered
 - **THEN** the same projects are listed
 
 #### Scenario: core state untouched
 
 - **WHEN** a project is registered, renamed, or removed
-- **THEN** the router state file is not modified
+- **THEN** the session core's own persisted state (session mappings, transcripts)
+  is not modified by that mutation
 
 #### Scenario: unreadable registry
 
-- **WHEN** the registry file is absent or cannot be parsed
+- **WHEN** the registry is absent or cannot be parsed
 - **THEN** the workbench starts with an empty project list and reports that the
   registry could not be read, rather than failing to start
 
 ### Requirement: Session attribution
 
-A session SHALL record the node and project directory it runs in, and SHALL
-group under the project entry that matches both. A session with no recorded
-project directory — which is every Feishu-originated session, the only source
-of project-less sessions since webui creation always binds a project — SHALL
-stay out of the project rail entirely (no Inbox group exists; see「History
-group is the archive」in project-session-actions): its conversation is
-presented by its originating surface, and it SHALL be placed on the configured
-default execution node.
+A session SHALL record the project directory it runs in, and SHALL group under
+the project entry that matches it. Every session is created from the workbench
+and binds a project, so a session SHALL NOT be attributed to any origin
+outside the workbench.
 
 #### Scenario: workbench-started session attributed
 
 - **WHEN** the operator starts a session from a project
-- **THEN** that session records the project's node and directory and appears
-  under that project
+- **THEN** that session records the project's directory and appears under that
+  project
 
 #### Scenario: Feishu session stays on its originating surface
 
-- **WHEN** a session originates in Feishu and has no project directory
-- **THEN** it appears in no rail grouping and is not attributed to any
-  registered project; its conversation remains on the Feishu surface
-- **AND** it runs on the default execution node
+- **WHEN** the operator looks for a session attributed to a chat channel
+- **THEN** no such session exists in this phase — every session originates in the
+  workbench and is attributed to its project directory
 
 #### Scenario: removing a project does not close its sessions
 
@@ -170,62 +162,83 @@ page was hidden, or while the operator was scrolled away from the live edge.
 
 ### Requirement: Composer promises only what the process can do
 
-The composer SHALL deliver every accepted submission to the core over the session channel, in every process configuration, and SHALL NOT accept a message it cannot deliver. When the channel reports the core unreachable, the composer SHALL render disabled with that cause stated, and SHALL become enabled again on reconnection without a manual reload.
+The composer SHALL deliver every accepted submission to the session core, and
+SHALL NOT accept a message it cannot deliver. When the browser's connection to
+the workbench process is down, the composer SHALL render disabled with that
+cause stated, and SHALL become enabled again on reconnection without a manual
+reload.
 
-The composer SHALL always be in follow-up mode targeting the webui-side focused-session pointer; it SHALL NOT offer session creation — creation lives in the rail's creation dialog. Focusing a session — via the `/api/sessions/{key}/switch` endpoint, the rail creation dialog, or by visiting the session's deep-link page — SHALL update the pointer so that a composer submission follows the focused session. When no session is focused, the workbench SHALL present the no-focus empty state, the composer SHALL render no creation controls, and an explicit hint SHALL direct the operator to the rail's creation entry.
+The composer SHALL always be in follow-up mode targeting the workbench-side
+focused-session pointer; it SHALL NOT offer session creation — creation lives
+in the rail's creation dialog. Focusing a session — via the
+`/api/sessions/{key}/switch` endpoint, the rail creation dialog, or by visiting
+the session's deep-link page — SHALL update the pointer so that a composer
+submission follows the focused session. When no session is focused, the
+workbench SHALL present the no-focus empty state, the composer SHALL render no
+creation controls, and an explicit hint SHALL direct the operator to the rail's
+creation entry.
 
 #### Scenario: composer drives in either configuration
 
-- **WHEN** the workbench runs detached or in-process and the core is reachable
-- **THEN** the composer is enabled and a sent message reaches the agent in both
+- **WHEN** the workbench runs (its single in-process configuration) and the
+  operator submits from the composer
+- **THEN** the composer is enabled and the sent message reaches the agent
 
 #### Scenario: core unreachable disables with a cause
 
-- **WHEN** the session channel reports the core unreachable
-- **THEN** the composer is disabled and states that the core is not connected, rather than presenting an enabled control
+- **WHEN** the browser's connection to the workbench process is down
+- **THEN** the composer is disabled and states that the workbench is
+  unreachable, rather than presenting an enabled control
 
 #### Scenario: no silent discard
 
-- **WHEN** the core is unreachable
+- **WHEN** the workbench is unreachable from the browser
 - **THEN** no code path accepts a composer submission and reports success
 
 #### Scenario: recovery needs no reload
 
-- **WHEN** the core returns after being unreachable while the page stays open
+- **WHEN** the connection returns after being down while the page stays open
 - **THEN** the composer becomes enabled again without the operator reloading
 
 #### Scenario: focus follows switch and deep-link
 
-- **WHEN** the operator switches to a session (switch endpoint or deep-link page) and then submits the composer
+- **WHEN** the operator switches to a session (switch endpoint or deep-link
+  page) and then submits the composer
 - **THEN** the submission is delivered to that focused session
 
 #### Scenario: no focus means creation mode
 
-- **WHEN** no session is focused (fresh workbench, or the focused session was just closed)
-- **THEN** the workbench presents the no-focus empty state, the composer renders no creation controls and no agent selector, and an explicit hint directs the operator to the rail's creation entry instead of offering in-composer creation
+- **WHEN** no session is focused (fresh workbench, or the focused session was
+  just closed)
+- **THEN** the workbench presents the no-focus empty state, the composer
+  renders no creation controls and no agent selector, and an explicit hint
+  directs the operator to the rail's creation entry instead of offering
+  in-composer creation
 
 #### Scenario: creation mode requires an explicit agent
 
-- **WHEN** the rail creation dialog is open and the operator has not chosen an agent
-- **THEN** the dialog's confirm control is disabled until an agent is chosen from the `/api/agents` list — the composer itself renders no agent choice
+- **WHEN** the rail creation dialog is open and the operator has not chosen an
+  agent
+- **THEN** the dialog's confirm control is disabled until an agent is chosen
+  from the `/api/agents` list — the composer itself renders no agent choice
 
 #### Scenario: no creation chip in the composer
 
 - **WHEN** a session is focused and the operator looks at the composer toolbar
-- **THEN** no "new session" control is rendered — a new session can only be started from the rail's creation dialog
+- **THEN** no "new session" control is rendered — a new session can only be
+  started from the rail's creation dialog
 
 ### Requirement: Session origin is visible
 
-Each session SHALL show whether it originated in Feishu or in the workbench, so
-the operator can tell which surface a conversation started on. **Deferred**：
-origin 标签尚未在任何视图渲染（会话行携带 `channel` 字段，UI 未消费）——当前
-仅能经会话键形状间接推断；落一个 origin 徽标属小改动。
+Each session SHALL state the surface it originated on, so the operator can
+tell where a conversation started. In this phase every session originates in
+the workbench: chat-channel origins no longer exist, and a session SHALL NOT
+be presented as chat-originated.
 
 #### Scenario: origin shown per session
 
 - **WHEN** a session is displayed
-- **THEN** its origin is stated as Feishu or workbench（deferred：当前渲染缺位，
-  见上）
+- **THEN** its origin is stated as the workbench
 
 ### Requirement: Project view states real working-copy context
 
@@ -253,28 +266,30 @@ SHALL resolve its launch configuration from the pi agent's configured definition
 Session creation, the turn loop, the tool set, model switching, and cancellation for
 this slot SHALL run in the `pi --mode rpc` child process via the pi driver, under pi's
 own semantics: no permission requests or approval cards (pi has no permission system),
-pi's tool set and usage reporting, and pi's session persistence. The sebas-agent
-in-process kernel SHALL remain in the codebase solely for legacy `agent-*` sessions
-(resume and archive read paths); newly created `native` sessions SHALL NOT run on the
-kernel.
+pi's tool set and usage reporting, and pi's session persistence. The slot's
+availability SHALL be stated from its launch prerequisites — the pi binary and the
+providers configured in the workbench that it rides for model access — not from any
+routing layer. The sebas-agent in-process kernel SHALL remain in the codebase solely
+for legacy `agent-*` sessions (resume and archive read paths); newly created `native`
+sessions SHALL NOT run on the kernel.
 
 #### Scenario: WebUI session on the native kernel
 
-- **WHEN** a WebUI create-session request carries `agent = "native"`
+- **WHEN** a workbench create-session request carries `agent = "native"`
 - **THEN** the session runs in a pi child process (`pi --mode rpc`) instead of the
-  in-process kernel, appears in the WebUI snapshot with project_dir honored and zero
-  turns until the first prompt
+  in-process kernel, appears in the workbench snapshot with project_dir honored and
+  zero turns until the first prompt
 
 #### Scenario: Feishu session on the native kernel
 
-- **WHEN** feishu is enabled and a feishu inbound message routes to the built-in slot
-- **THEN** the session executes on the pi driver and exists in the same shared
-  snapshot visible to the WebUI, with its tool traces and completion text readable
-  via the WebUI turn-content API
+- **WHEN** a session is created on the built-in slot in this phase
+- **THEN** it executes on the pi driver and exists in the same snapshot visible to
+  the workbench, with its tool traces and completion text readable via the
+  turn-content API — chat-channel-originated sessions no longer exist
 
 #### Scenario: Default execution body stays ACP
 
-- **WHEN** no execution-body hint is present (feishu or WebUI default)
+- **WHEN** no execution-body hint is present (the workbench default)
 - **THEN** the session executes on the ACP bridge as today, preserving behavior
 
 #### Scenario: built-in slot follows the pi agent definition
@@ -292,17 +307,17 @@ kernel.
 
 ### Requirement: Gated call approval on the native kernel
 
-The native kernel SHALL surface gated tool calls (bash / write / edit / apply_patch in Ask mode) as approval requests rather than executing them. When the WebUI is present, the approval SHALL be presented through the WebUI review-card channel; the operator's decision (allow-once / allow-session / deny with reason) SHALL round-trip to the kernel's approver. Failure to answer SHALL fail closed (the call is not executed).
+The native kernel SHALL surface gated tool calls (bash / write / edit / apply_patch in Ask mode) as approval requests rather than executing them. When a browser is connected to the workbench, the approval SHALL be presented as an approval card in the web UI; the operator's decision (allow-once / allow-session / deny with reason) SHALL round-trip to the kernel's approver. Failure to answer SHALL fail closed (the call is not executed).
 
 #### Scenario: WebUI answers a native gated call
 
-- **WHEN** a native session requests approval for a gated tool call
-- **THEN** the WebUI review card presents it with decision options
+- **WHEN** a native session requests approval for a gated tool call while a browser is connected
+- **THEN** the workbench presents it as an approval card with decision options
 - **AND** an allow-once decision lets only that call through, a deny rejects it, and no answer leaves it unexecuted
 
 #### Scenario: No WebUI attached to a native gated call
 
-- **WHEN** a native session requests approval but no WebUI consumer is attached
+- **WHEN** a native session requests approval but no browser is connected
 - **THEN** the request is denied (fail-closed) and the tool call is not executed
 
 ### Requirement: Add project via directory browser
@@ -384,7 +399,7 @@ The rail session row's overflow menu SHALL be the ONLY operator-facing archive e
 
 ### Requirement: History group is the archive
 
-The History group SHALL contain only archived sessions, listed newest-first by archive time. Each archived entry SHALL present the operator label that was current at archive time（改名后归档的会话 SHALL 显示新名，不得回退到更早的自动标题）. The rail SHALL render one group per registered project and SHALL NOT render an Inbox group: every session the webui presents belongs to a project, and the only project-less sessions are Feishu-originated ones, which remain out of the rail entirely and are presented by their originating surface. The History group SHALL show the total count of archived sessions and be collapsible.
+The History group SHALL contain only archived sessions, listed newest-first by archive time. Each archived entry SHALL present the operator label that was current at archive time（改名后归档的会话 SHALL 显示新名，不得回退到更早的自动标题）. The rail SHALL render one group per registered project and SHALL NOT render an Inbox group: every session the workbench presents belongs to a project. The History group SHALL show the total count of archived sessions and be collapsible.
 
 #### Scenario: History holds only archived sessions
 
@@ -409,7 +424,9 @@ The History group SHALL contain only archived sessions, listed newest-first by a
 #### Scenario: Inbox for unbound sessions
 
 - **WHEN** a session has no project directory
-- **THEN** the only such sessions are Feishu-originated ones: it appears in no rail group — the Inbox group does not exist — and History does not list it either; every webui-created session belongs to a project and is listed under it
+- **THEN** no such session exists in this phase — every session belongs to a
+  project, the Inbox group does not exist, and History lists only archived
+  sessions
 
 ### Requirement: Archive expiry
 
@@ -947,27 +964,6 @@ the focus pointer.
 - **WHEN** the operator focuses a session whose child is running
 - **THEN** close, archive and that session's gated-call review cards are reachable from the workbench
 
-### Requirement: Execution node availability is stated, not discovered
-
-The workbench SHALL show, for each project and session, the node it belongs to
-and whether that node is currently online. A node that is offline SHALL be
-presented as offline with its cause stated, and the composer SHALL prevent
-starting a session against a project whose node is offline rather than failing
-on submission. Availability SHALL recover without the operator reloading the
-page.
-
-#### Scenario: offline node is visible before submission
-
-- **WHEN** a project's node is offline and the operator opens that project
-- **THEN** the project is marked with its node offline and the cause, and
-  starting a session from it is prevented at the composer
-
-#### Scenario: availability recovers without reload
-
-- **WHEN** the node comes back online while the page stays open
-- **THEN** the project is offered again and starting a session becomes possible
-  without a reload
-
 ### Requirement: Desired and effective session mode are both visible
 
 A session's desired permission mode and its effective mode SHALL both be visible in the workbench, and the composer mode control SHALL offer the session mode set (ask / edit / allow / auto) with the current desired mode selected.
@@ -993,16 +989,16 @@ When two offered mode values map to the same effective behavior on the session's
 
 ### Requirement: Parked remote approvals surface in the workbench
 
-Permission requests that stayed parked while the control plane was away SHALL be surfaced to the operator on return, grouped so that a session waiting on a decision is distinguishable from one that is working. A session waiting on a parked decision SHALL be presented as waiting, not as running. The workbench SHALL rebuild the permission review surface from the read model when a waiting session is opened or reloaded, merging it with realtime push by `request_id` so no request is rendered twice and no push for an already-decided request resurrects a card.
+Permission requests that stayed parked while no browser was connected to the workbench SHALL be surfaced to the operator on return, grouped so that a session waiting on a decision is distinguishable from one that is working. A session waiting on a parked decision SHALL be presented as waiting, not as running. The workbench SHALL rebuild the permission review surface from the read model when a waiting session is opened or reloaded, merging it with realtime push by `request_id` so no request is rendered twice and no push for an already-decided request resurrects a card.
 
 #### Scenario: returning operator sees what is waiting
 
-- **WHEN** the operator returns to a control plane that was away while requests were parked
+- **WHEN** the operator reopens the workbench after it ran with no browser connected while requests were parked
 - **THEN** every session waiting on a decision is presented as waiting, with its parked requests reachable
 
 #### Scenario: waiting is not reported as working
 
-- **WHEN** a remote session is blocked on an unanswered permission request
+- **WHEN** a session is blocked on an unanswered permission request
 - **THEN** the workbench does not present it as actively working
 
 #### Scenario: 刷新后审批面从读模型重建
@@ -1077,7 +1073,7 @@ The composer's submit control SHALL reflect the state of the input and the focus
 - the focused session's child is starting (spawn requested or in flight, no live turn yet) with the input non-empty: the control SHALL render a starting affordance that is visually distinct from the queued affordance — the submission is staged for the starting child, and the workbench SHALL NOT present it as queued behind a running turn;
 - when the turn ends (or the cancel completes), the control SHALL return to the send affordance.
 
-"Turn in flight" SHALL mean the core-side truth that a turn occupies the session — a working phase OR a spawn window OR a turn parked on a pending permission request OR the accepted-receipt phase (the operator's submission has been accepted and recorded as the newest transcript entry while no agent output entry has landed yet) — and SHALL NOT be derived from a display-only status slug that renames those states (e.g. waiting). While the turn is in flight only because the session awaits the operator's permission decision, the control SHALL additionally indicate that the session is waiting on the operator, so submitting reads as queueing behind an answerable prompt rather than disappearing into an unexplained queue.
+"Turn in flight" SHALL mean the workbench's own truth that a turn occupies the session — a working phase OR a spawn window OR a turn parked on a pending permission request OR the accepted-receipt phase (the operator's submission has been accepted and recorded as the newest transcript entry while no agent output entry has landed yet) — and SHALL NOT be derived from a display-only status slug that renames those states (e.g. waiting). While the turn is in flight only because the session awaits the operator's permission decision, the control SHALL additionally indicate that the session is waiting on the operator, so submitting reads as queueing behind an answerable prompt rather than disappearing into an unexplained queue.
 
 #### Scenario: empty input is disabled
 
@@ -1434,7 +1430,7 @@ Session-lived status SHALL be presented exactly once, on the rail: each session 
 #### Scenario: project header has no session-count or status-badge copies
 
 - **WHEN** the operator views the workbench with sessions in any state
-- **THEN** the project header renders the project name, execution node chip, and branch pill, and SHALL NOT render a `X sessions` count, an `active`/`idle` pill, or a `<sebas-status-badge>` inside the focused-session link
+- **THEN** the project header renders the project name and branch pill, and SHALL NOT render a `X sessions` count, an `active`/`idle` pill, or a `<sebas-status-badge>` inside the focused-session link
 
 #### Scenario: queued messages do not leak into session chrome
 
@@ -1457,7 +1453,7 @@ The workbench's floating surfaces SHALL be separated by the compact spacing toke
 
 ### Requirement: Sessions belong to a project
 
-Every session presented by the webui SHALL belong to a registered project. Creating a session SHALL require a target project: `POST /api/sessions` without a usable `project_id` (omitted, `null`, blank, or unknown) SHALL be rejected with a typed 400 naming `project_id` — no project-less session SHALL ever come into existence through any path, and no Inbox group SHALL be reintroduced. A session's project ownership SHALL be part of its identity: a spawn failure SHALL NOT detach the session from its project or from the agent that was asked to serve it. The one exception is Feishu-originated sessions, which have no project directory by nature and are presented by their originating surface (see the `feishu-option` capability).
+Every session presented by the workbench SHALL belong to a registered project. Creating a session SHALL require a target project: `POST /api/sessions` without a usable `project_id` (omitted, `null`, blank, or unknown) SHALL be rejected with a typed 400 naming `project_id` — no project-less session SHALL ever come into existence through any path, and no Inbox group SHALL be reintroduced. A session's project ownership SHALL be part of its identity: a spawn failure SHALL NOT detach the session from its project or from the agent that was asked to serve it.
 
 #### Scenario: Creation without a project is rejected
 
@@ -1468,7 +1464,7 @@ Every session presented by the webui SHALL belong to a registered project. Creat
 #### Scenario: Creation with a project binds every layer
 
 - **WHEN** a create-session request names a registered project
-- **THEN** the session's working directory and execution node are resolved server-side from that project's registration
+- **THEN** the session's working directory is resolved server-side from that project's registration
 - **AND** the created session appears under that project in the workbench rail
 
 #### Scenario: A failed spawn keeps the session's ownership
@@ -1480,7 +1476,7 @@ Every session presented by the webui SHALL belong to a registered project. Creat
 
 #### Scenario: Project-less persisted sessions are dropped
 
-- **WHEN** the session state is restored or dumped and an entry carries no project directory on a non-Feishu channel
+- **WHEN** the session state is restored and an entry carries no project directory
 - **THEN** that entry is dropped with a warning rather than loaded or persisted
 - **AND** internal archive records (`closed-*`, acp-session-mapping) are exempt and keep their original mapping's project identity
 

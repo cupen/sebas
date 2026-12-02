@@ -1,6 +1,6 @@
 ## MODIFIED Requirements
 
-### Requirement: AgentDriver abstraction with two implementations
+### Requirement: AgentDriver abstraction with three implementations
 
 The system SHALL define an `AgentDriver` trait that abstracts driving one third-party coding-agent subprocess: `spawn(config)` producing a session handle that streams `AcpEvent`s, accepts `AcpCommand`s, and cancels on demand. The system SHALL provide three implementations: a `ClaudeDriver` that keeps driving Claude Code through `cc-agent-sdk`, an `AcpDriver` that spawns a native ACP agent (e.g. `gemini --acp`) and speaks the Agent Client Protocol v1 through the `agent-client-protocol` crate, and a `PiDriver` that spawns `pi --mode rpc` and speaks pi's headless RPC protocol (stdio JSONL) — pi 官方无 ACP 支持（讨论 #4444 未立项），故不走通用 ACP 驱动。All three implementations SHALL emit the same `AcpEvent`/`AcpCommand` vocabulary, so downstream consumers need no driver-specific branches.
 

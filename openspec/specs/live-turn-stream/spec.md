@@ -7,11 +7,34 @@
 
 ### Requirement: Turn content streams to the browser
 
-core SHALL 把本机会话执行体产生的回合事件（文本增量、思考增量、工具开始/进度/结束）经核心通道转发给 webui；webui SHALL 把它们作为新 WebSocket 事件广播给所有已连接客户端。文本与思考增量 SHALL 在传输侧按时间窗（约 250ms，含大小上限的立即冲刷）合并后发送——传输合并 SHALL NOT 改变落库的回合条目内容（日志仍是唯一事实）。事件 SHALL 携带会话标识与回合内定位信息（回合位置、条目位置、事件序号），浏览器据此把内容追加进正确的对话块。前端 SHALL 容忍乱序、重复与迟到的流事件：以快照重取为收敛基准，流事件只是增量补充。回合进行中，正文增量 SHALL 在合并窗口内可见，而不是等回合结束。
+The workbench process SHALL turn the turn events produced by the local
+session driver (text deltas, thinking deltas, tool start/progress/end) into
+WebSocket events broadcast to every connected client. There is no separate
+core process and no channel hop: the producer and the WebSocket server live
+in the same process. Text and thinking deltas SHALL be coalesced on the
+transport side within a time window (about 250 ms, with an immediate flush
+at a size cap) — coalescing SHALL NOT change the persisted turn entries; the
+log remains the only truth. Events SHALL carry the session identifier and
+intra-turn positioning (turn position, entry position, event sequence) so
+the browser appends content to the right block. The front end SHALL tolerate
+out-of-order, duplicate, and late stream events: snapshot refetch is the
+convergence baseline and stream events are only increments. Body deltas
+SHALL be visible within the coalescing window while the turn is running, not
+only after it ends.
 
-执行体 SHALL 在生成过程中产生增量事件：支持 partial 流的 agent 驱动（如 claude）SHALL 启用 token 级部分消息并映射为文本增量，不得只在完整消息/块边界发事件；native 执行体在任何呈现面（webui、IM 桥）SHALL 逐增量转发文本事件，不得攒积到回合结束或工具边界才整块上屏。webui 面与 IM 面对同一执行体的流式粒度 SHALL 一致。
+The driver SHALL emit increments during generation: an agent driver that
+supports partial streams (such as claude) SHALL enable token-level partial
+messages and map them to text deltas rather than emitting only at
+message/block boundaries. The native execution body SHALL forward text
+increments one by one to the workbench WebSocket surface, not accumulate
+them until turn end or a tool boundary. This phase has no IM surface, so the
+former webui/IM parity clause reduces to the webui stream alone.
 
-慢消费者丢帧 SHALL 可收敛：任一推送层（webui WS、核心通道）检测到订阅落后（broadcast Lagged）时，SHALL 向该客户端发出重新同步信号并继续连接；客户端收到重新同步信号后 SHALL 重取受影响会话的快照，不得静默丢弃增量后等待下一次无关刷新。
+Slow consumers SHALL converge: when the WebSocket push layer detects a
+lagged subscription (`broadcast` Lagged) it SHALL send a resync signal to
+that client and keep the connection; on receiving the signal the client
+SHALL refetch the affected session snapshot and SHALL NOT silently drop
+increments until some unrelated refresh.
 
 #### Scenario: text streams during a turn
 
@@ -26,7 +49,7 @@ core SHALL 把本机会话执行体产生的回合事件（文本增量、思考
 #### Scenario: native session streams on webui like on IM
 
 - **WHEN** a native-kind session produces text deltas
-- **THEN** the webui receives the same per-delta stream the IM bridge receives, instead of one block at turn/tool boundaries
+- **THEN** the workbench WebSocket surface receives the per-delta stream directly, instead of one block at turn/tool boundaries; the IM bridge no longer exists in this phase
 
 #### Scenario: tool cards appear live
 
@@ -74,10 +97,11 @@ core SHALL 把本机会话执行体产生的回合事件（文本增量、思考
 
 ### Requirement: Submission acknowledgment is bounded
 
-用户在任一提交面（composer 文本、斜杠命令、显式激活）提交后，该提交面 SHALL 在
-5 秒内呈现可见反馈——排队指示、pending 堆栈条目或回合开始帧三者任一。超过 5 秒
-无任何可见反馈即违反本要求，无论后端最终是否处理该提交。反馈允许前端乐观呈现
-（本地先显示排队，后端确认后再对齐）。
+Submission SHALL be acknowledged within a bounded time even when the backend
+is slow: the composer SHALL show a visible accepted/queued indicator within
+5 seconds, then align with the in-process dispatch once the turn actually
+starts. The former channel-confirmation hop does not exist, so the bound
+applies to the in-process dispatch handoff.
 
 #### Scenario: 提交即时可见
 
@@ -86,7 +110,7 @@ core SHALL 把本机会话执行体产生的回合事件（文本增量、思考
 
 #### Scenario: 慢后端不吞反馈
 
-- **WHEN** 核心通道对提交的确认延迟超过 5 秒
+- **WHEN** 回合启动前的处理延迟超过 5 秒
 - **THEN** 提交面仍在 5 秒内呈现本地排队指示（乐观呈现即满足），后端确认后对齐
 
 ### Requirement: 零输出判定在终态时点求值

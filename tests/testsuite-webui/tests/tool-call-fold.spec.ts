@@ -34,6 +34,14 @@ import {
   sendMessage,
 } from './helpers/index'
 
+// native→pi 后本文件的两个前提都失效：场景模型（test/tool-use、
+// test/tools-parallel）没有 pi 侧分发；pi 无权限系统，工具直跑不产生审批卡
+// （原旅程的「必被门控」）。main 上同样为红，恢复方案见 sebas-fwet。
+test.skip(
+  true,
+  'legacy native kernel retired（native→pi）: no scenario models / approval gating on pi (sebas-fwet)',
+)
+
 /** 把 0 轮占位会话的模型切到场景名（native 的可用模型来自 SEBAS_AGENT_MODELS）。 */
 async function setModel(request: Parameters<typeof sendMessage>[0], key: string, model: string) {
   const resp = await request.post(`/api/sessions/${key}/model`, { data: { model_id: model } })

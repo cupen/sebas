@@ -6,41 +6,6 @@ usage 的时序聚合查询面：把本地账本 usage_local.db 里逐请求的 
 
 ## Requirements
 
-### Requirement: Router timeseries aggregation endpoint
-
-router SHALL expose `GET /admin/usage/timeseries` behind the existing admin
-authentication layer, accepting `granularity` (`day` | `hour`), `days`
-(1–30, default 14, day granularity only), and `tz_offset` (minutes east of
-UTC). The response SHALL aggregate the persisted usage records grouped by
-model within time buckets: each bucket SHALL report per-model sums of
-input, output, cache_read, and cache_creation tokens, plus request count.
-Records whose token counts were not observed (null) SHALL contribute
-nothing to token sums. Buckets SHALL cover the full requested window
-zero-filled: day granularity returns every date in the window, hour
-granularity returns hours 0–23 of the current day. The response SHALL NOT
-contain key material or request content.
-
-#### Scenario: two models aggregate into separate day buckets
-
-- **WHEN** usage records exist for models `claude-sonnet` (input 10,
-  output 50) and `gpt-4o-mini` (input 5, output 8) on the same day, and
-  `GET /admin/usage/timeseries?granularity=day` is called
-- **THEN** that date's bucket reports both models with their own token
-  sums, and every other date in the window appears zero-filled
-
-#### Scenario: unobserved tokens contribute nothing
-
-- **WHEN** a record with null token counts (upstream error response) falls
-  in the window
-- **THEN** its bucket's token sums are unchanged, and its request count
-  includes the record
-
-#### Scenario: endpoint requires admin auth
-
-- **WHEN** `GET /admin/usage/timeseries` is called from a non-loopback
-  address without the admin bearer token
-- **THEN** the response is 401, identical to other `/admin/*` endpoints
-
 ### Requirement: Timezone-aware bucketing
 
 Day and hour bucket boundaries SHALL be computed in the timezone offset
@@ -69,76 +34,100 @@ earlier days are only available through day granularity.
 #### Scenario: hour query ignores yesterday
 
 - **WHEN** records exist yesterday and today, and
-  `GET /admin/usage/timeseries?granularity=hour&tz_offset=480` is called
+  `GET /api/usage/timeseries?granularity=hour&tz_offset=480` is called
 - **THEN** the response contains exactly 24 buckets for today (in the
   requested offset) and no data from yesterday
 
 ### Requirement: Core usage proxy endpoint
 
-core SHALL expose `GET /api/usage/timeseries` for authenticated WebUI
-sessions (all roles) with a `source` parameter (`router` | `local` |
-`all`, default `all`). For `source=router` core SHALL forward the query
-parameters to the router's aggregation endpoint over loopback HTTP with
-the admin bearer credential and return the aggregation response
-unchanged, resolving the router address from configuration and tolerating
-router absence as before. For `source=local` core SHALL aggregate its
-local usage store directly. For `source=all` core SHALL aggregate the
-local store AND, when the router is reachable, merge the router
-aggregation into the same bucket structure (per-model rows carry
-per-source subtotals); when the router is unreachable the response SHALL
-still succeed with the local contribution intact and SHALL carry a
-structured router-unreachable cause so clients can flag the missing
-source honestly.
+The workbench process SHALL expose `GET /api/usage/timeseries` and SHALL
+aggregate the local usage ledger directly in-process: no proxy hop, no
+aggregation endpoint in another process, no admin credential, and no
+secondary source. The endpoint SHALL NOT require authentication. It SHALL
+accept `granularity` (`day` | `hour`), `days` (1–30, default 14, day
+granularity only), and `tz_offset` (minutes east of UTC), and SHALL
+aggregate the persisted local usage records grouped by model within time
+buckets: each bucket SHALL report per-model sums of input, output,
+cache_read, and cache_creation tokens, plus request count. Records whose
+token counts were not observed (null) SHALL contribute nothing to token
+sums while still counting toward request count. Buckets SHALL cover the
+full requested window zero-filled: day granularity returns every date in
+the window, hour granularity returns hours 0–23 of the current day. The
+response SHALL NOT contain key material or request content.
 
 #### Scenario: authenticated request returns aggregation
 
-- **WHEN** a logged-in session calls `GET /api/usage/timeseries?source=router`
-  while the router is running
-- **THEN** the response carries the router's aggregation payload unchanged
-
-#### Scenario: router unreachable reports a cause
-
-- **WHEN** `source=router` is requested explicitly while the router
-  process is not running
-- **THEN** the response is a structured error naming the cause, returned
-  promptly without hanging, and other `/api/*` endpoints are unaffected
-
-#### Scenario: source=local aggregates without the router
-
-- **WHEN** `source=local` is requested while the router is not running
-- **THEN** the response is a complete aggregation of the local store with
-  no error
-
-#### Scenario: source=all merges both sources with per-source subtotals
-
-- **WHEN** `source=all` is requested and both the local store and the
-  router store hold rows for the same day and model
-- **THEN** that bucket's model row reports the combined sums plus
-  per-source subtotals, and the same request is never counted twice
-
-#### Scenario: source=all tolerates router absence
-
-- **WHEN** `source=all` is requested while the router is unreachable
-- **THEN** the response succeeds with the local contribution intact and
-  carries the structured router-unreachable cause
+- **WHEN** a client calls `GET /api/usage/timeseries?granularity=day&tz_offset=480`
+  while the workbench process is running
+- **THEN** the response carries the aggregation computed from the local usage
+  ledger; authentication is not a precondition (there is no login in this phase)
 
 #### Scenario: unauthenticated request is rejected
 
-- **WHEN** an unauthenticated client calls `/api/usage/timeseries`
-- **THEN** the response is the same auth rejection as other `/api/*`
-  endpoints
+- **WHEN** a client calls `/api/usage/timeseries` without a session cookie
+- **THEN** the request is served — no auth rejection exists in this phase; the
+  only rejection is the request-source guard (Host / same-origin)
+
+#### Scenario: router unreachable reports a cause
+
+- **WHEN** `GET /api/usage/timeseries` is called
+- **THEN** no router process is contacted and no router-unreachable state can
+  arise: the response is computed in-process, or fails with the local store's
+  own unavailability cause
+
+#### Scenario: aggregation is served from the local ledger in-process
+
+- **WHEN** a client calls `GET /api/usage/timeseries` (without any cookie)
+- **THEN** the same process serving the workbench computes the response
+  from the local usage ledger and returns it
+- **AND** no other process is contacted and no admin credential is used
+
+#### Scenario: two models aggregate into separate day buckets
+
+- **WHEN** usage records exist for models `claude-sonnet` (input 10,
+  output 50) and `gpt-4o-mini` (input 5, output 8) on the same day, and
+  `GET /api/usage/timeseries?granularity=day` is called
+- **THEN** that date's bucket reports both models with their own token
+  sums, and every other date in the window appears zero-filled
+
+#### Scenario: unobserved tokens contribute nothing
+
+- **WHEN** a record with null token counts (upstream error response) falls
+  in the window
+- **THEN** its bucket's token sums are unchanged, and its request count
+  includes the record
+
+#### Scenario: no unreachable-source state exists
+
+- **WHEN** the aggregation is requested while no other data source exists
+- **THEN** the response either succeeds with the ledger's buckets or fails
+  with the store's own unavailability cause
+- **AND** no router-unreachable or partial-source state is ever reported
+
+#### Scenario: source=local aggregates without the router
+
+- **WHEN** the workbench serves `GET /api/usage/timeseries`（本阶段没有 `source` 参数）
+- **THEN** 本地账本是唯一数据源，响应即完整的本地聚合且无错误
+
+#### Scenario: source=all merges both sources with per-source subtotals
+
+- **WHEN** `GET /api/usage/timeseries` 被调用（本阶段没有第二个数据源可合并）
+- **THEN** 响应仅含本地账本的聚合，没有分源小计也没有重复计数——router 数据源不存在
+
+#### Scenario: source=all tolerates router absence
+
+- **WHEN** `GET /api/usage/timeseries` 在没有其它进程时被调用
+- **THEN** 响应由本地账本成功产出，不带任何 router 不可达 cause——router 缺失在本阶段不是概念
 
 ### Requirement: WebUI usage view
 
-The WebUI SHALL provide a usage view (route `/usage`, reachable from the
-sidebar) that renders the timeseries as a line chart: one line per model,
-with a day/hour granularity toggle, a token dimension selector (total,
-input, output, cache), and a source selector (all, router, local). The
-view SHALL show summary numbers for the current window and SHALL
-distinguish the honest empty states: no usage data versus router
-unreachable; with `source=all` a router-unreachable cause SHALL be shown
-as a partial-data notice while local data still renders. The view SHALL
-require an authenticated session, like other views.
+The workbench SHALL provide a usage view (route `/usage`, reachable from
+the sidebar) that renders the timeseries of the local usage ledger as a
+line chart: one line per model, with a day/hour granularity toggle and a
+token dimension selector (total, input, output, cache). The view SHALL
+show summary numbers for the current window and SHALL distinguish the
+honest empty state (no usage data, all-zero buckets) from a load error.
+The view SHALL NOT require authentication.
 
 #### Scenario: day view renders per-model lines
 
@@ -152,25 +141,33 @@ require an authenticated session, like other views.
 - **WHEN** the user switches the granularity toggle from day to hour
 - **THEN** the chart re-renders with the 24 hourly buckets of today
 
-#### Scenario: source selector switches the aggregation
-
-- **WHEN** the user switches the source selector from all to local
-- **THEN** the chart re-renders from the local-source aggregation only
-
 #### Scenario: router unreachable empty state
 
-- **WHEN** the aggregation request returns the router-unreachable cause
-  with `source=router`
-- **THEN** the view presents a router-unreachable notice (not a bare
-  error), distinct from the no-data empty state shown when aggregation
-  succeeds with all-zero buckets
+- **WHEN** the aggregation fails because the local usage store is unavailable
+- **THEN** the view presents that unavailable-store notice (not a bare error),
+  distinct from the no-data empty state shown when aggregation succeeds with
+  all-zero buckets; no router-unreachable notice exists in this phase
+
+#### Scenario: no-data empty state
+
+- **WHEN** the aggregation succeeds with all-zero buckets
+- **THEN** the view presents the no-data empty state, distinct from an
+  error presentation
+
+#### Scenario: view opens without login
+
+- **WHEN** the browser opens `/usage` without any session cookie
+- **THEN** the view renders as an operator view
+
+#### Scenario: source selector switches the aggregation
+
+- **WHEN** the operator opens the usage view（本阶段没有来源选择器）
+- **THEN** 图表只呈现本地账本的聚合——没有第二个数据源可切换
 
 #### Scenario: partial data notice under source=all
 
-- **WHEN** the view is on `source=all` and the response carries the
-  router-unreachable cause with local data present
-- **THEN** the chart still renders the local data and the view shows a
-  partial-data notice naming the missing router source
+- **WHEN** usage 视图渲染
+- **THEN** 不呈现局部数据警示条——没有第二个数据源，其缺失无从报告
 
 #### Scenario: summary cards follow the selected window
 
@@ -190,15 +187,12 @@ require an authenticated session, like other views.
 #### Scenario: 相邻刻度不重复
 
 - **WHEN** 窗口内数值很小（如最大值 ≤5）使默认刻度生成出等值相邻标签
-- **THEN** y 轴实际呈现的刻度序列相邻互异（如 0/1/2/3/4 或 0/1），不存在
-  相邻重复（1/1/1/0/0 形态绝迹）
+- **THEN** y 轴实际呈现的刻度序列相邻互异（如 0/1/2/3/4 或 0/1），不存在相邻重复（1/1/1/0/0 形态绝迹）
 
 #### Scenario: 纯 ACP 流量窗口呈现无数据空态
 
-- **WHEN** 聚合窗口内只有 ACP 直连会话产生了 token（router 用量记录为零）
-- **THEN** 视图呈现「无用量数据」空态，并带「数据来自 router 流量」口径
-  说明行
-- **AND** 视图不渲染空图、不呈现 router 不可达错误
+- **WHEN** 聚合窗口内只有 ACP 直连会话产生了 token
+- **THEN** 本地账本已记录这些回合的用量，故视图照常呈现该窗口的数据，不进入「无用量数据」空态
 
 ### Requirement: 会话级 token 用量可见
 

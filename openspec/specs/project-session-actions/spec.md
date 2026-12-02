@@ -151,7 +151,7 @@ Clicking an archived session in the History group SHALL open a read-only archive
 
 ### Requirement: History group is the archive
 
-The History group SHALL contain only archived sessions, listed newest-first by archive time. The rail SHALL NOT render an Inbox group: sessions with no project directory — whose only source is the Feishu channel, since webui creation paths always bind a project — SHALL NOT be listed in the rail; they remain accessible through their originating surface (Feishu) and the sessions API. The History group SHALL show the total count of archived sessions and be collapsible.
+The History group SHALL contain only archived sessions, listed newest-first by archive time. The rail SHALL NOT render an Inbox group: every session the workbench presents belongs to a registered project, so no session is listed outside a project group. The History group SHALL show the total count of archived sessions and be collapsible.
 
 #### Scenario: History holds only archived sessions
 
@@ -165,8 +165,10 @@ The History group SHALL contain only archived sessions, listed newest-first by a
 
 #### Scenario: unbound sessions stay out of the rail
 
-- **WHEN** a session has no project directory (a Feishu-originated session)
-- **THEN** it appears in no rail group — the Inbox group no longer exists — and History does not list it either; its conversation continues on its originating surface
+- **WHEN** a session has no project directory
+- **THEN** no such session can exist in this phase: creation paths always bind a
+  project, so the rail lists no unbound session, the Inbox group stays
+  nonexistent, and History lists only archived sessions
 
 ### Requirement: Archive expiry
 

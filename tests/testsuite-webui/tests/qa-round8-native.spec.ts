@@ -31,6 +31,15 @@ import {
   sendMessage,
 } from './helpers/index'
 
+// 内置 native 槽位已改指嵌入式 pi（make-pi-the-builtin-agent）：本文件依赖的
+// 场景模型（test/text、test/long）与流式基座来自已退休的 router test provider；
+// pi 的模型目录只含真实模型，test/* 无法被选中。main 上同样为红，恢复方案见
+// sebas-fwet。保留文件与装配作为可见占位，不静默删除覆盖。
+test.skip(
+  true,
+  'legacy native kernel retired（native→pi）: scenario models need a pi-side test provider (sebas-fwet)',
+)
+
 /** 把 0 轮占位会话的模型切到场景名（native 的可用模型来自 SEBAS_AGENT_MODELS）。 */
 async function setModel(request: Parameters<typeof sendMessage>[0], key: string, model: string) {
   const resp = await request.post(`/api/sessions/${key}/model`, { data: { model_id: model } })

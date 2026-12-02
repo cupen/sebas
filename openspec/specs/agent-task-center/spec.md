@@ -7,7 +7,7 @@ Provides a project-scoped task collaboration layer that lets human operators and
 
 ### Requirement: Task lifecycle and state machine
 
-A task SHALL progress through the states `open → in_progress → in_review → done`, with `cancelled` as a terminal escape. `open → in_progress` SHALL happen via a claim; `in_progress → in_review` SHALL happen via the session-terminal hook (see「Session-terminal hook advances task」) or an explicit operator action; `in_review → done` SHALL be restricted (see「Close is gated to humans and the designated reviewer」). The state machine SHALL be expressed in beads' native status vocabulary plus an `in-review` label: `open`/`in_progress` are beads statuses, `in_review` is the presence of the `in-review` label on an `in_progress` issue, `done` is `bd close`, and `cancelled` is `bd close --reason cancelled`.
+A task SHALL progress through the states `open → in_progress → in_review → done`, with `cancelled` as a terminal escape. `open → in_progress` SHALL happen via a claim; `in_progress → in_review` SHALL happen via the session-terminal hook (see「Session-terminal hook advances task」) or an explicit operator action; `in_review → done` SHALL happen through a close issued from the workbench. Because this phase has no login, no caller identity exists to restrict the close: the reviewer metadata stays recorded and displayed for a later phase, but it is not enforced. The state machine SHALL be expressed in beads' native status vocabulary plus an `in-review` label: `open`/`in_progress` are beads statuses, `in_review` is the presence of the `in-review` label on an `in_progress` issue, `done` is `bd close`, and `cancelled` is `bd close --reason cancelled`.
 
 #### Scenario: New task enters the public queue
 
@@ -26,8 +26,8 @@ A task SHALL progress through the states `open → in_progress → in_review →
 
 #### Scenario: Done removes the issue from the active board
 
-- **WHEN** a human or the designated reviewer closes an in-review task
-- **THEN** the beads issue is closed via `bd close`, the `in-review` label no longer matters, and the task appears in the collapsed "Done / Cancelled" region
+- **WHEN** the operator closes an in-review task from the workbench
+- **THEN** the beads issue is closed via `bd close`, the `in-review` label no longer matters, and the task appears in the collapsed "Done / Cancelled" region — no identity check gates the close in this phase
 
 #### Scenario: Cancellation records the reason
 
@@ -55,11 +55,11 @@ Claim SHALL be implemented as `bd update <id> --claim`, inheriting beads' atomic
 
 ### Requirement: Assignee vocabulary is validated at the WebUI boundary
 
-The assignee field SHALL be one of: a registered WebUI username, or a configured agent kind (the set exposed by `/api/agents`). The WebUI SHALL validate the assignee before invoking `bd update --assignee` and SHALL reject unknown principals with 400. The same vocabulary applies to the `reviewer` field stored in issue metadata.
+The assignee field SHALL be one of the configured agent kinds (the set exposed by `/api/agents`). This phase has no login and therefore no username vocabulary; a registered-WebUI-username principal is not part of the accepted set. The WebUI SHALL validate the assignee before invoking `bd update --assignee` and SHALL reject unknown principals with 400. The same vocabulary applies to the `reviewer` field stored in issue metadata.
 
 #### Scenario: Unknown assignee is rejected
 
-- **WHEN** an operator submits an assign or claim request naming an unregistered user or unknown agent kind
+- **WHEN** an operator submits an assign or claim request naming an unknown agent kind
 - **THEN** the WebUI returns 400 with the unrecognized principal named and no `bd` invocation occurs
 
 #### Scenario: Agent kind is a valid assignee
@@ -69,21 +69,21 @@ The assignee field SHALL be one of: a registered WebUI username, or a configured
 
 ### Requirement: Close is gated to humans and the designated reviewer
 
-`bd close <id>` SHALL only be invocable through the WebUI by a human operator or by the agent kind named in the issue's `reviewer` metadata field (set at task creation). Any other agent kind calling close SHALL receive 403. Humans bypass the reviewer restriction.
+This phase has no login, so the workbench cannot tell a human from an agent and no caller identity reaches the close path: the close path SHALL NOT perform an identity check, and `bd close <id>` is invocable from the workbench on that basis. The reviewer metadata SHALL be recorded and displayed but SHALL NOT be enforced. The gate described here (only a human operator or the agent kind named in the issue's `reviewer` metadata may close, any other agent kind receives 403) returns with the multi-user phase that introduces the identity it depends on.
 
 #### Scenario: Reviewer agent may close
 
-- **WHEN** the issue's reviewer metadata names `claude` and `claude` calls close
+- **WHEN** the issue's reviewer metadata names `claude` and a close is issued for it from the workbench
 - **THEN** the close proceeds and the task transitions to done
 
 #### Scenario: Non-reviewer agent is refused
 
-- **WHEN** the issue's reviewer metadata names `claude` and `codex` calls close
-- **THEN** the WebUI returns 403 and the beads issue is not modified
+- **WHEN** the issue's reviewer metadata names `claude` and a different agent kind issues the close
+- **THEN** this phase cannot tell the two callers apart, so the close proceeds; the 403 refusal is restored with the identity-introducing phase
 
 #### Scenario: Human always may close
 
-- **WHEN** any authenticated human operator calls close on an in-review task
+- **WHEN** any operator calls close on an in-review task
 - **THEN** the close proceeds regardless of the reviewer metadata
 
 ### Requirement: Beads repository initialization is lazy and automatic
@@ -121,8 +121,8 @@ The task panel SHALL render three columns — `Unassigned`, `In progress`, `In r
 
 #### Scenario: Drag to done requires the close permission
 
-- **WHEN** an agent-kind principal attempts to drag a card from `In review` to `Done` and is not the designated reviewer
-- **THEN** the WebUI refuses the drag and shows the same 403 reason the close endpoint would return
+- **WHEN** a card is dragged from `In review` to `Done`
+- **THEN** the WebUI performs the close — this phase has no caller identity, so no reviewer permission check refuses the drag; the check returns with the multi-user phase
 
 ### Requirement: Task card displays collaboration context
 
@@ -140,7 +140,7 @@ Each card on the board SHALL show: title (two-line truncation with tooltip), ass
 
 ### Requirement: Task detail is a two-column page
 
-The task detail page SHALL render a left main column (title, markdown description, comment stream) and a right sidebar (metadata: status/assignee/reviewer/created_at; action buttons; linked-session list). Action buttons SHALL be conditionally rendered by the current state and the caller's identity. A "Start a session for this task" button SHALL always be present for authorized callers and SHALL open the existing session-creation dialog (titled "Advance task bd-XX: <title>") with `task_id` attached.
+The task detail page SHALL render a left main column (title, markdown description, comment stream) and a right sidebar (metadata: status/assignee/reviewer/created_at; action buttons; linked-session list). Action buttons SHALL be conditionally rendered by the current state; with no login in this phase there is no caller identity to narrow them further. A "Start a session for this task" button SHALL always be present and SHALL open the existing session-creation dialog (titled "Advance task bd-XX: <title>") with `task_id` attached.
 
 #### Scenario: Detail page layout
 
@@ -149,13 +149,13 @@ The task detail page SHALL render a left main column (title, markdown descriptio
 
 #### Scenario: Action buttons follow state and identity
 
-- **WHEN** the viewer is the assignee of an in_progress task
-- **THEN** the action buttons are "Release" and "Enter review"; the close button is hidden
+- **WHEN** a task is in progress
+- **THEN** the action buttons are "Release", "Enter review" and "Mark done"/"Cancel" as the state allows; no identity is available to hide the close action in this phase, so the identity-based narrowing returns with the multi-user phase
 
 #### Scenario: Close is hidden from non-reviewer agents
 
-- **WHEN** an agent that is not the designated reviewer views an in-review task
-- **THEN** no "Mark done" button is rendered; only "Cancel" is available if permitted
+- **WHEN** an in-review task is opened
+- **THEN** the "Mark done" and "Cancel" actions are rendered — this phase cannot distinguish a non-reviewer agent, so nothing is hidden on that basis; hiding returns with the multi-user phase
 
 #### Scenario: Start session opens the creation dialog
 
@@ -164,17 +164,17 @@ The task detail page SHALL render a left main column (title, markdown descriptio
 
 ### Requirement: Task comment stream is beads-backed
 
-The task detail page's comment stream SHALL be backed by `bd comment` / `bd comments`. Each comment SHALL display author (with the same human/agent avatar convention as the assignee), timestamp, and markdown body. Agents MAY post comments via the same endpoint the WebUI exposes to humans; the comment author SHALL be the calling principal.
+The task detail page's comment stream SHALL be backed by `bd comment` / `bd comments`. Each comment SHALL display author (with the same human/agent avatar convention as the assignee), timestamp, and markdown body. Agents MAY post comments via the same endpoint the WebUI exposes to humans; the comment author SHALL be the actor recorded by beads — in this phase that is the configured `BEADS_ACTOR` (or beads' default), because no login supplies a caller identity.
 
 #### Scenario: Posting a comment
 
 - **WHEN** an operator or agent posts a comment on a task
-- **THEN** the comment is recorded via `bd comment <id>` with the caller as author and appears in the stream
+- **THEN** the comment is recorded via `bd comment <id>` with the configured beads actor as author and appears in the stream
 
 #### Scenario: Comment stream displays author identity
 
 - **WHEN** the stream renders comments from both a human and an agent
-- **THEN** each comment shows the correct avatar type, and agent comments carry the `agent` chip
+- **THEN** each comment shows the avatar type the recorded actor implies, and agent actors carry the `agent` chip
 
 ### Requirement: Real-time board refresh via WebSocket push
 

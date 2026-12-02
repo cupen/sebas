@@ -40,42 +40,38 @@ The system SHALL treat one directory (default `~/.agents/skills/`, overridable v
 
 ### Requirement: Webui is a viewing and removal window, not an editor
 
-The webui Settings/Skills page SHALL list the store's skills, render each skill's `SKILL.md` (with attachment file browsing), delete an entry, refresh the listing from disk, and trigger projection. The page SHALL NOT offer create or edit affordances: creation and modification flow through the CLI or community tools (`git`, `npx skills add`), after which the user clicks refresh. Deletion and projection (sync) are store- and backend-mutating actions — sync re-projects the store into the backend placements and removes entries it previously projected that are gone from the store — and SHALL be gated to root/admin (the `settings.manage` permission key, consistent with provider management): the server routes for both delete and sync SHALL reject requests from member/viewer with a typed permission error, and the page SHALL NOT render the delete or sync affordance for read-only roles. The rejection SHALL present the same inline permission notice style the project-registration path uses.
+The webui Settings/Skills page SHALL list the store's skills, render each skill's `SKILL.md` (with attachment file browsing), delete an entry, refresh the listing from disk, and trigger projection. The page SHALL NOT offer create or edit affordances: creation and modification flow through the CLI or community tools (`git`, `npx skills add`), after which the operator clicks refresh. Deletion and projection (sync) are store- and backend-mutating actions — sync re-projects the store into the backend placements and removes entries it previously projected that are gone from the store.
 
 #### Scenario: Refresh reflects on-disk community changes
 
 - **WHEN** a skill has been added to `~/.agents/skills/` by `git clone` outside sebas
-- **AND** the user clicks refresh on the Skills page
+- **AND** the operator clicks refresh on the Skills page
 - **THEN** the newly added skill appears in the listing
 
 #### Scenario: Webui delete removes from the store
 
-- **WHEN** the user deletes skill `beads` on the Skills page
+- **WHEN** the operator deletes skill `beads` on the Skills page
 - **THEN** `<store>/beads/` is removed from disk and subsequent listings (webui and CLI) no longer show it
 
 #### Scenario: viewer cannot delete a skill
 
-- **WHEN** a viewer-role user opens the Skills page
-- **THEN** no delete affordance is rendered for any skill entry
-- **AND** a direct delete request from that session is rejected by the server with a permission error
-- **AND** the store directory on disk is unchanged
+- **WHEN** the operator opens the Skills page in this phase (there is no login and there are no roles)
+- **THEN** no role-based gate exists: the delete affordance is available to the operator, a direct delete request is served, and the store directory on disk changes as requested
 
 #### Scenario: member cannot delete a skill
 
-- **WHEN** a member-role user issues a skill delete request
-- **THEN** the server rejects it with the same permission error and the store is unchanged
+- **WHEN** the operator issues a skill delete request in this phase (there is no member role)
+- **THEN** the request is served — no role-based permission error exists — and the store is mutated as requested
 
 #### Scenario: viewer sees no sync affordance
 
-- **WHEN** a viewer-role user opens the Skills page
-- **THEN** the sync control is not rendered alongside the refresh control
-- **AND** the refresh (read-only re-listing) control remains available
+- **WHEN** the operator opens the Skills page in this phase
+- **THEN** the sync control is rendered alongside the refresh control — no role hides it, because there are no roles
 
 #### Scenario: viewer cannot trigger projection
 
-- **WHEN** a viewer-role session issues the sync request directly (API replay with the viewer session cookie)
-- **THEN** the server rejects it with the same typed permission error
-- **AND** no backend placement directory is written or cleaned
+- **WHEN** a client issues the sync request directly
+- **THEN** the request is served — no typed role permission error exists — and the backend placement directories are written or cleaned as the projection dictates
 
 ### Requirement: Manual projection with mirror semantics
 
@@ -108,12 +104,12 @@ Each backend kind SHALL either declare a skill-directory convention (where its c
 
 ### Requirement: Local-machine scope only
 
-Projection SHALL target only backend directories on the local machine. Delivery of skills to remote execution nodes over node-link is out of scope for this capability; the store remains visible to remote-node flows only through the pre-existing operator-materials channel (execution-node spec), which this change does not modify.
+Projection SHALL target only backend directories on the machine the workbench runs on. Skills SHALL NOT be delivered to any other machine: there are no remote execution surfaces in this phase, and neither the store nor its projection SHALL reach beyond the local machine.
 
 #### Scenario: Sync with a remote node configured writes nothing remotely
 
-- **WHEN** a remote execution node is configured and connected
-- **THEN** `sebas skills sync` writes only to local backend directories and emits no node-link traffic for skills purposes
+- **WHEN** the operator runs `sebas skills sync`
+- **THEN** only the local backend directories of the configured dialects are written — remote nodes no longer exist in this phase, so nothing is written or sent to any other machine
 
 ### Requirement: 技能预览只渲染正文
 

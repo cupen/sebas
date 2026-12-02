@@ -8,25 +8,25 @@ Owns the mapping between channel keys and agent sessions: per-key session identi
 ### Requirement: Session identity is per chat and thread
 
 The system SHALL key session mappings by the channel-neutral session identity
-(`ChannelKey`: channel name plus channel-specific opaque reference, see
-`channels` and `openspec/glossary.md`). For the feishu channel the opaque
-reference continues to distinguish chat and topic, so a chat holding multiple
-topics still holds multiple independent mappings. Web UI sessions continue to
-use synthetic references with no thread component, now under the `web` channel.
+(`ChannelKey`: channel name plus a channel-specific opaque reference, see
+`channels` and `openspec/glossary.md`). Each key maps to at most one session,
+and distinct keys map to independent sessions with independent conversation
+history. Workbench sessions use synthetic references with no thread component
+under the `web` channel.
 
 #### Scenario: Two topics in one chat are separate sessions
 
-- **WHEN** messages arrive from two different topics in the same chat
-- **THEN** each topic maps to its own session with its own conversation history
+- **WHEN** submissions arrive under two different channel keys
+- **THEN** each key maps to its own session with its own conversation history
 
 #### Scenario: Main chat maps independently of topics
 
-- **WHEN** a message arrives in the chat's main thread while topics exist in the same chat
-- **THEN** the main thread maps to its own session, separate from any topic session
+- **WHEN** a session is addressed under a fresh key while other keys already hold sessions
+- **THEN** the fresh key maps to its own session, separate from every other key's session
 
 ### Requirement: Lazy spawn on first message
 
-The system SHALL NOT pre-create sessions. The first text message in an unmapped chat (or thread) SHALL atomically create a Spawning placeholder and emit a spawn instruction; subsequent messages SHALL be routed once the session activates. Spawn instruction emission and child activation for one session SHALL be independent of every other session: another session's live turn, in-flight spawn, or queued submissions SHALL NOT delay or suppress this session's spawn instruction or its activation. The webui workbench SHALL be able to hold several sessions with live children at the same time, bounded only by the existing capacity limit. A placeholder that exists without a first message (`awaiting_first_prompt`) SHALL NOT count as a turn in flight: it MUST NOT arm the turn-stall watchdog, MUST NOT be force-settled by it, and MUST NOT have synthetic error entries (such as turn-stall notices) appended to its transcript. The watchdog MAY only consider a session stalled once a real turn — triggered by a message or an explicit activation — has begun.
+The system SHALL NOT pre-create sessions. The first text message on an unmapped session key SHALL atomically create a Spawning placeholder and emit a spawn instruction; subsequent messages SHALL be routed once the session activates. Spawn instruction emission and child activation for one session SHALL be independent of every other session: another session's live turn, in-flight spawn, or queued submissions SHALL NOT delay or suppress this session's spawn instruction or its activation. The webui workbench SHALL be able to hold several sessions with live children at the same time, bounded only by the existing capacity limit. A placeholder that exists without a first message (`awaiting_first_prompt`) SHALL NOT count as a turn in flight: it MUST NOT arm the turn-stall watchdog, MUST NOT be force-settled by it, and MUST NOT have synthetic error entries (such as turn-stall notices) appended to its transcript. The watchdog MAY only consider a session stalled once a real turn — triggered by a message or an explicit activation — has begun.
 
 #### Scenario: First text spawns a session
 
@@ -105,7 +105,7 @@ Sessions persisted across a daemon restart SHALL be restored as Dormant. A Dorma
 
 ### Requirement: Terminal error teardown
 
-On a terminal agent error, the system SHALL, in order: finalize the card with the failure, clear the chat's permission allowlist, clear the reply-target entry, remove the mapping (dropping any pending submissions), drop the card state, and clear the root message id. The next message in that chat SHALL start a fresh session. Dropped pending submissions SHALL be reported to the session's observers as not executed — the drop SHALL never be silent.
+On a terminal agent error, the system SHALL, in order: finalize the turn with a visible failure entry in the transcript, clear the session key's permission grants, remove the mapping (dropping any pending submissions), and clear the key's runtime state. The next message on that key SHALL start a fresh session. Dropped pending submissions SHALL be reported to the session's observers as not executed — the drop SHALL never be silent.
 
 Teardown SHALL clear only the live binding and runtime state. The session's persisted record and transcript SHALL survive teardown: operators SHALL still find the session in the session list, its detail and transcript SHALL remain retrievable, and the terminal turn SHALL remain visible as a failure in that transcript. Removing the session record itself (list disappearance or detail unavailability) SHALL NOT be part of terminal teardown.
 
@@ -114,14 +114,14 @@ A child process that dies mid-turn (crash, non-zero exit, vanished without a res
 #### Scenario: Terminal error cleans up all chat state
 
 - **WHEN** a session dies with a terminal error
-- **THEN** the card receives a failure state, allowlist and reply-target for the key are cleared, and the mapping is removed
+- **THEN** the transcript shows the failure entry, the key's permission grants are cleared, and the mapping is removed
 - **AND** pending submissions awaiting the dead session are dropped, never delivered to a later session
 - **AND** each dropped submission is reported as not executed to observers that were watching the session
 
 #### Scenario: Next message after death spawns fresh
 
 - **WHEN** a text message arrives after the mapping was torn down by a terminal error
-- **THEN** the lazy-spawn path runs as if the chat had never had a session
+- **THEN** the lazy-spawn path runs as if the key had never had a session
 
 #### Scenario: Escalation kill keeps the session browsable
 
@@ -243,32 +243,6 @@ A priority (`/btw`) submission SHALL be observable as such and SHALL remain ahea
 - **WHEN** a client removes or reorders a submission whose turn has already started
 - **THEN** the request is rejected with a typed reason stating that it is already running, and the running turn is unaffected
 
-### Requirement: Remote session lifespan is bound to its node
-
-A session placed on an execution node SHALL keep running while the control plane is absent: a dropped link SHALL NOT terminate it, and a control-plane restart SHALL NOT terminate it. The session's life SHALL instead be bound to the node that runs it — a node restart terminates the sessions it was running, and the control plane SHALL report them as terminated rather than as still running. Reconciliation SHALL NOT create a replacement session for one that is still alive on its node.
-
-#### Scenario: control-plane restart does not end remote sessions
-
-- **WHEN** the control plane restarts while sessions are active on a node
-- **THEN** those sessions keep running on the node
-- **AND** after reconnection the control plane reports them as the same sessions, with their history continued rather than restarted
-
-#### Scenario: link loss does not end remote sessions
-
-- **WHEN** the websocket between the control plane and a node drops and is re-established
-- **THEN** no session on that node is terminated or replaced
-
-#### Scenario: node restart ends its sessions
-
-- **WHEN** a node process restarts
-- **THEN** the sessions it was running are reported as terminated with the node named as the cause
-- **AND** the control plane does not present them as live or as silently resumable
-
-#### Scenario: terminated is not recreated
-
-- **WHEN** the control plane reconciles with a node that no longer holds a session it previously knew
-- **THEN** that session is marked terminated and no new session is created in its place
-
 ### Requirement: Spawn independence is observable in the workbench
 
 While one session is working, the workbench SHALL present other sessions' startup progress from their own lifecycle state: a session whose child is starting SHALL be presented as starting (with its submissions staged), never as queued behind another session's turn, and a session whose spawn failed SHALL present the recorded reason at the surface where the operator submitted. The rail's per-session status SHALL reflect each session's own state without cross-session coupling.
@@ -300,17 +274,17 @@ Each committed change to a session's mapping SHALL be durable in the state store
 
 ### Requirement: Session state vocabulary is shared and closed
 
-The session state vocabulary — the session phase reported by the control plane and by an execution node, and the session mode (`desired` / `effective`) — SHALL be carried by a single shared definition rather than by ad-hoc strings redeclared per layer. The set of accepted values SHALL be closed and their spellings SHALL be fixed: the control plane and the execution node SHALL agree on one value set even though each emits only the subset valid for its own role. An unrecognized value received from a peer SHALL NOT fail deserialization, drop the message, or close the connection; it SHALL be carried as an explicitly-marked unknown value. The user-facing status shown by each channel surface SHALL be derived from the phase by a type-checked mapping, never by matching on string literals.
+The session state vocabulary — the session phase reported by the workbench backend and the session mode (`desired` / `effective`) — SHALL be carried by a single shared definition rather than by ad-hoc strings redeclared per layer. The set of accepted values SHALL be closed and their spellings SHALL be fixed: every producer SHALL draw from one value set even though each surface emits only the subset valid for it. An unrecognized value received on the wire SHALL NOT fail deserialization, drop the message, or close the connection; it SHALL be carried as an explicitly-marked unknown value. The user-facing status shown by the workbench SHALL be derived from the phase by a type-checked mapping, never by matching on string literals.
 
 #### Scenario: Both sides share one value set with fixed spellings
 
-- **WHEN** the control plane reports a session phase and an execution node reports the same session's phase
+- **WHEN** the backend emits a session phase and the workbench renders it
 - **THEN** both values come from the same shared definition
 - **AND** every value retains the exact spelling it had before this vocabulary was typed (including hyphenated forms such as the spawn-failure phase)
 
 #### Scenario: An unknown phase from a newer peer is tolerated
 
-- **WHEN** a peer sends a phase value this build does not know
+- **WHEN** a browser tab from an older build receives a phase value it does not know
 - **THEN** the message is still accepted and the session remains observable
 - **AND** the value is surfaced as an unknown phase rather than causing a deserialization failure or a dropped frame
 
@@ -322,15 +296,15 @@ The session state vocabulary — the session phase reported by the control plane
 
 #### Scenario: Display status is derived, not string-matched
 
-- **WHEN** a channel surface renders a session's status for the user
+- **WHEN** the workbench renders a session's status for the operator
 - **THEN** the status is produced by mapping the shared phase value to the presentation status
 - **AND** a phase whose presentation mapping is missing is a compile-time omission, not a silently wrong label
 
 #### Scenario: Session mode crosses every layer as one type
 
-- **WHEN** a session's desired or effective mode is read, set, or forwarded through the channel, the node link, or the web UI request surface
+- **WHEN** a session's desired or effective mode is read or set through the web UI request surface
 - **THEN** it is carried as the shared mode type rather than as a free-form string
-- **AND** an unrecognized mode from a peer is tolerated as an unknown mode instead of being rejected
+- **AND** an unrecognized mode received on the wire is tolerated as an unknown mode instead of being rejected
 
 ### Requirement: 取消请求即时确认
 

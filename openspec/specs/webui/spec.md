@@ -18,14 +18,14 @@ canonicalise to `/` — those surfaces live in the Settings modal now. The JSON
 API SHALL serve: `GET /api/sessions` and `POST /api/sessions` (create, with
 optional `prompt` field and a required `agent` field naming the target
 agent), `GET /api/sessions/{key}`, `POST /api/sessions/{key}/message`,
-`POST /api/sessions/{key}/cancel` (interrupt the session's in-flight turn
-over the core channel), `POST /api/sessions/{key}/close`,
+`POST /api/sessions/{key}/cancel` (interrupt the session's in-flight turn),
+`POST /api/sessions/{key}/close`,
 `POST /api/sessions/{key}/switch`,
 `POST /api/sessions/{key}/pending/{pending_id}/remove` (remove a
 not-yet-started submission), `POST /api/sessions/{key}/pending/{pending_id}/move`
 (reorder a not-yet-started submission within its own disposition group; body
 `to_index`), `GET /api/summary`, `POST /api/permissions/{request_id}/answer`,
-`GET /api/settings`, `GET /api/about`, `POST /api/sessions/{key}/model`
+`GET /api/about`, `POST /api/sessions/{key}/model`
 (mid-session model switch), `POST /api/sessions/{key}/mode` (mid-session
 permission-mode switch), `POST /api/sessions/{key}/activate` (start the
 child in the background for a placeholder/dormant session), `GET
@@ -37,14 +37,11 @@ name, reachability, optional cause and version), `POST /api/agents` (create),
 `PUT /api/agents/{id}` (update), `DELETE /api/agents/{id}` (delete), and
 `POST /api/agents/install` (body `{recipe}`; one-click npm installation of a
 known agent recipe into the sebas-private prefix under the sebas home, per
-the agent-settings capability — same SettingsManage permission and mutation
-origin posture as the other agent mutations), `GET /api/nodes` (remote
-execution node list),
+the agent-settings capability — same mutation origin posture as the other
+agent mutations),
 the skills surface `GET/POST /api/skills` (store listing; sync trigger) and
 `GET/DELETE /api/skills/{name}`, `GET /api/provider-presets` (read-only preset
-table), `POST /api/auth/login` (the login page itself is rendered by the SPA),
-`GET /api/auth/me`, `POST
-/api/auth/logout`, the project APIs `GET /api/projects` and `POST
+table), the project APIs `GET /api/projects` and `POST
 /api/projects` (register), `POST /api/projects/reorder`, `POST
 /api/projects/{id}/remove`, `GET /api/projects/{id}/branch`, `GET
 /api/fs/browse-dirs` (lazy directory listing for the folder picker, scoped to
@@ -57,19 +54,16 @@ archived session's snapshot), and `GET /ws` (WebSocket session
 stream). Project and session mutations are POST-only and carry the same
 posture as the existing session APIs. The provider management cluster under
 `/api/*` (`GET/POST /api/providers`, `PUT/DELETE /api/providers/{name}`,
-`POST /api/providers/{name}/probe`, `GET /api/provider-defaults`, `POST
-/api/model-aliases` (create/update one alias), `PUT/DELETE
-/api/model-aliases/{alias}`; the alias table is read through the providers
-projection rather than a dedicated list endpoint) SHALL be fulfilled by the WebUI backend from the
-core-owned provider store over the core channel, never by proxying the router
-process; the agent management cluster SHALL likewise be fulfilled from the
-core-owned agents store over the core channel. The retired `/router/api/*` namespace (including `POST
-/router/api/reload`) and the retired `GET /api/router` endpoint SHALL NOT be
-served. Without a reachable core these routes SHALL fail honestly (503) and
-SHALL NOT serve a stale snapshot. The JSON admin API `/api/admin/*` (status,
-events, services, update, update/dry-run, update/dev, rollback, restart) is
-always mounted: without a control-plane adapter its reads report
-`adapter_ok: false` and its mutations return 503 (honest degradation). `GET
+`POST /api/providers/{name}/probe`, `GET /api/provider-defaults`) SHALL be
+fulfilled by the WebUI backend from the provider store in-process, never by
+proxying a separate gateway process; the agent management cluster SHALL
+likewise be fulfilled from the agents store in-process. The retired
+`/router/api/*` namespace (including `POST /router/api/reload`), the retired
+`GET /api/router` endpoint, and the retired login, user, node, alias, admin,
+and settings endpoints (`/api/auth/*`, `/api/users*`, `/api/model-aliases*`,
+`GET /api/nodes`, `/api/admin/*`, `GET /api/settings`) SHALL NOT be served.
+A provider mutation that cannot be applied surfaces its typed rejection; no
+route serves a stale snapshot of the provider data. `GET
 /health` returns the literal `ok`. All browser assets the UI needs to render
 — styles, fonts, Web Awesome, markdown rendering, and syntax highlighting —
 are self-hosted under `/assets/*`; the UI SHALL NOT depend on an external CDN
@@ -117,25 +111,27 @@ position, disposition (`staging` | `turn`) and priority flag.
 
 #### Scenario: admin cluster requires adapter
 
-- **WHEN** the WebUI starts without a control-plane adapter
-- **THEN** `/api/admin/*` reads report `adapter_ok: false` and mutations
-  return 503
+- **WHEN** any request hits `/api/admin/*`
+- **THEN** the response is 404 — the admin cluster no longer exists, so
+  there is no adapter state to report
 
 #### Scenario: router data reflects live state
 
 - **WHEN** a provider is renamed through the provider management surface and
   the browser then requests `GET /api/providers`
-- **THEN** the response lists the new provider name without a WebUI restart
+- **THEN** the response lists the new provider name without a restart
 
 #### Scenario: router mutations unavailable without secret
 
-- **WHEN** the WebUI has no reachable core and a mutation is posted to
-  `/api/providers`
-- **THEN** the response is 503
+- **WHEN** a provider mutation POST cannot be fulfilled by the provider store
+  (for example a duplicate or invalid value)
+- **THEN** the response is a typed rejection and no success is reported
 
 #### Scenario: retired router surface is gone
 
-- **WHEN** any request hits `/router/api/*` or `GET /api/router`
+- **WHEN** any request hits `/router/api/*`, `GET /api/router`, `/api/admin/*`,
+  `/api/auth/*`, `/api/users*`, `/api/model-aliases*`, `GET /api/nodes`, or
+  `GET /api/settings`
 - **THEN** the response is 404
 
 #### Scenario: agents catalog lists configured agents and native
@@ -153,12 +149,12 @@ position, disposition (`staging` | `turn`) and priority flag.
 - **WHEN** the browser creates, updates, or deletes an agent through
   `POST /api/agents`, `PUT /api/agents/{id}`, or `DELETE /api/agents/{id}`
 - **THEN** the mutation commits to the agents store and a subsequent
-  `GET /api/agents` reflects it without a WebUI or core restart
+  `GET /api/agents` reflects it without a restart
 
 #### Scenario: agent install endpoint runs the recipe installer
 
-- **WHEN** `POST /api/agents/install` carries a known `recipe` from a
-  SettingsManage role with a loopback origin
+- **WHEN** `POST /api/agents/install` carries a known `recipe` with a
+  loopback origin
 - **THEN** the WebUI backend performs the npm installation into the
   sebas-private prefix and the response reports the final binary path plus
   whether a catalog row was created; an unknown recipe, a missing npm, or a
@@ -327,16 +323,14 @@ position, disposition (`staging` | `turn`) and priority flag.
 #### Scenario: cancel forwards to the core channel
 
 - **WHEN** `POST /api/sessions/{key}/cancel` is called for an existing
-  session and the core is reachable
-- **THEN** the WebUI forwards the cancel request over the core channel and
-  returns the outcome
+  session with a turn in flight
+- **THEN** the cancel is applied in-process to that session's turn and the
+  outcome is returned
 
 #### Scenario: cancel without the core is honest
 
-- **WHEN** `POST /api/sessions/{key}/cancel` is called while the core is
-  unreachable
-- **THEN** the response is 503 with the degradation cause, and no success is
-  reported
+- **WHEN** `POST /api/sessions/{key}/cancel` is called for an unknown key
+- **THEN** the response is 404 and no success is reported
 
 ### Requirement: 降级与错误表现
 
@@ -348,13 +342,7 @@ refresh visible view data automatically when the connection is restored
 server-side business errors (4xx/5xx with a backend error body) so views can
 react appropriately. List-style views (dashboard, project rail, sessions)
 SHALL render an inline failure state with a retry affordance instead of a
-blank panel when their initial data load fails. The workbench composer's
-submit gate SHALL consume the same WS-pushed core reachability state as the
-global banner (initial get + flip notifications): a reported
-`reachability.ok = false` SHALL disable the composer until a recovery
-notification or a fresh get response reports reachable, and `/api/summary`
-SHALL remain a pure on-demand read endpoint whose availability no longer
-feeds the submit gate.
+blank panel when their initial data load fails.
 
 #### Scenario: ws 断线显示全局横幅
 
@@ -384,60 +372,66 @@ feeds the submit gate.
 
 #### Scenario: summary 轮询失败等同 core 不可达
 
-- **WHEN** the 5s polling is retired and the composer's reachability source
-  is WS push only, while `/api/summary` remains available as an on-demand
-  read endpoint
-- **THEN** the submit gate follows only pushed `core.reachability` state
-  (initial get + flip notifications); an `/api/summary` failure on the
-  on-demand path SHALL no longer disable or enable the submit gate
+- **WHEN** an `/api/summary` request fails on the on-demand read path
+- **THEN** the submit gate is unaffected — the failure surfaces inline (with
+  retry), and no reachability state disables or enables submissions
 
 ### Requirement: Local-only binding
 
-The standalone WebUI SHALL default to a loopback bind (`127.0.0.1:9797`). The legacy `core --webui` path binds hard-coded `127.0.0.1`. A non-loopback `service.webui.host` SHALL be refused with a configuration error unless the authentication switch is enabled and at least one enabled user exists in the user store (see「鉴权开关（auth）与首启用户引导」and「非 loopback bind 与 开关联动」below).
+The workbench SHALL default to a loopback bind (`127.0.0.1:9797`). The bind
+address SHALL stay configurable through `service.webui.host`; binding a
+non-loopback address is permitted and SHALL log a warning that the address
+has no access control (see「非 loopback bind 与开关联动」). No route
+requires authentication.
+
+#### Scenario: default loopback bind
+
+- **WHEN** the configuration sets no `service.webui.host`
+- **THEN** the workbench binds `127.0.0.1:9797`
 
 #### Scenario: non-loopback refused without auth
 
-- **WHEN** the config sets `service.webui.host = "0.0.0.0"` while the user
-store holds no enabled user, or while `auth = false`
-- **THEN** `sebas webui` exits with a configuration error rather than
-binding
+- **WHEN** the configuration sets `service.webui.host = "0.0.0.0"`
+- **THEN** nothing is refused — the bind proceeds without any login
+  precondition, every route is served without login, and the startup log
+  warns that the address has no access control
 
 ### Requirement: 非 loopback bind 与开关联动
 
-当 `service.webui.host` 非 loopback 时，webui SHALL 仅在 `auth = true` （或缺省）且用户库存在至少一个启用用户时才允许绑定启动。零用户时 SHALL 先经环境变量引导（`SEBAS_WEBUI_USER` + `SEBAS_WEBUI_PASSWORD`） 建立 root，否则以配置错误拒绝启动——防止公网下「先访问者注册 root」。开关关闭时无论用户库为何，SHALL 拒绝非 loopback bind （防止误关开关叠加公网暴露）。
+当 `service.webui.host` 非 loopback 时，工作台 SHALL 照常绑定并启动，SHALL 在
+启动日志中输出一条警告：该地址上没有任何访问控制（无登录、无角色）。绑定
+SHALL NOT 以登录开关或用户库状态为前置条件——此类前置已随多用户登录移除。
 
 #### Scenario: 开关关闭拒绝公网 bind
 
-- **WHEN** 配置同时设置 `auth = false` 与 `host = "0.0.0.0"`
-- **THEN** `sebas webui` 以配置错误退出，不绑定端口
+- **WHEN** 配置带有遗留的登录开关值（如 `auth = false`）且 `host = "0.0.0.0"`
+- **THEN** 不再有任何拒绝——登录开关已随多用户登录移除，绑定照常完成并输出
+  「该地址无访问控制」警告；遗留键启动时告警忽略
 
 #### Scenario: 开关打开但零用户拒绝公网 bind
 
-- **WHEN** 配置设置 `auth = true`（或缺省）、`host = "0.0.0.0"`，
-用户库零用户且未设凭据环境变量
-- **THEN** `sebas webui` 以配置错误退出，不绑定端口
+- **WHEN** 用户库零用户（或仍留有旧用户）且 `host = "0.0.0.0"`
+- **THEN** 用户库不参与绑定判定，绑定照常完成；本阶段无登录，也不存在环境变量
+  凭据引导
 
 #### Scenario: 开关打开且凭据存在允许公网 bind
 
-- **WHEN** 配置设置 `auth = true`（或缺省）、`host = "0.0.0.0"`，
-且用户库存在启用用户（含环境变量引导建立的 root）
-- **THEN** `sebas webui` 正常绑定并在日志中提示已启用登录鉴权
+- **WHEN** 配置设置 `host = "0.0.0.0"`
+- **THEN** 绑定正常完成，日志输出「该地址无访问控制」警告（而非「已启用登录鉴权」）
 
 ### Requirement: Mutation posture
 
-Admin mutations SHALL be POST-only (non-POST gets 405) and guarded by an
-origin check: empty origin or loopback origin (`127.0.0.1`, `localhost`,
-`::1`) passes; a non-loopback origin is rejected with 403. Provider
-management mutation routes under `/api/providers*` and
-`/api/model-aliases*` follow the same posture: POST-only with the same origin
-check, and they apply to the core-owned provider store over the core channel
-— no control secret and no router admin API are involved server-side. In the
-shipped UI, browser buttons post with a loopback origin, which is the
-operative authentication path for mutations.
+State-changing workbench API mutations SHALL be POST-only (non-POST gets 405)
+and guarded by an origin check: empty origin or loopback origin (`127.0.0.1`,
+`localhost`, `::1`) passes; a non-loopback origin is rejected with 403.
+Provider management mutation routes under `/api/providers*` follow the same
+posture: POST-only with the same origin check, applying to the provider store
+in-process. In the shipped UI, browser buttons post with a loopback origin,
+which is the operative mutation guard.
 
 #### Scenario: post-only
 
-- **WHEN** a GET hits `/admin/restart`
+- **WHEN** a GET hits `POST /api/sessions/{key}/close`
 - **THEN** the response is 405
 
 #### Scenario: foreign origin rejected
@@ -451,33 +445,21 @@ operative authentication path for mutations.
   non-loopback origin
 - **THEN** the response is 405 (GET) or 403 (foreign origin)
 
-Access to `/api/admin/*` — authentication and role authorization — SHALL be
-governed solely by the「鉴权开关（auth）与首启用户引导」requirement and the
-RBAC permission table (`services.control`) defined in the
-webui-user-management capability; the retired per-control-plane password
-session imposes no additional gate. Honest degradation without a
-control-plane adapter is unchanged.
-
 #### Scenario: control plane needs only the workbench session
 
-- **WHEN** an authenticated `admin`-role session calls `POST
-  /api/admin/restart`
-- **THEN** the mutation proceeds under `services.control` authorization — no
-  second control-plane login or CSRF token is required
+- **WHEN** a mutation POST arrives with a loopback origin
+- **THEN** it is processed with no additional gate — no control plane, login,
+  or role check exists in this phase
 
 ### Requirement: Router-free API surface and IPC-only server edge
 
-The WebUI's HTTP API surface SHALL NOT expose the router process as a concept:
-no route namespace or endpoint named after the router, and no
-WebUI-originated network connection to the router process. The WebUI
-process's only server-side network edge is the core channel (IPC); provider,
-model alias, and defaults data flows exclusively through the core-owned state
-store over that channel, and configuration propagation to the router happens
-solely via the router's own core channel subscription. LLM inference traffic
-(agent execution bodies ↔ router ↔ upstream providers) SHALL NOT transit the
-WebUI. Static deployment facts about the router parsed from configuration at
-startup (listen address, provider count) are not a network edge and MAY
-remain as display metadata.
+The WebUI's HTTP API surface SHALL NOT expose a model-gateway (router)
+concept: no route namespace or endpoint named after the router, and no
+WebUI-originated network connection to any router process. The session core
+and the WebUI run in one process, so the server side has no IPC edge:
+session, provider, and defaults data flows read and write the state store
+in-process. LLM inference traffic SHALL NOT transit the WebUI; agent drivers
+reach upstream providers directly in the provider mode in effect.
 
 #### Scenario: retired router namespace is gone
 
@@ -487,17 +469,16 @@ remain as display metadata.
 #### Scenario: provider change propagates without a WebUI-to-router call
 
 - **WHEN** the operator renames a provider through the WebUI provider surface
-- **THEN** the mutation reaches the core state store over the core channel,
-  the router reloads via its own core channel subscription, and no HTTP call
-  from the WebUI to the router process occurs (the retired reload proxy no
-  longer exists)
+- **THEN** the mutation commits to the state store in-process and takes
+  effect immediately; no HTTP call from the WebUI to any separate process
+  occurs
 
 #### Scenario: reload trigger has no WebUI surface
 
-- **WHEN** the operator wants router configuration to take effect immediately
-- **THEN** no WebUI endpoint exists for that purpose; the trigger is the
-  router's own `POST /admin/reload` (ops/CLI, out of the WebUI's scope) or an
-  automatic core-channel notification
+- **WHEN** the operator wants a gateway configuration change to take effect
+  immediately
+- **THEN** no WebUI endpoint exists for that purpose — the router concept is
+  retired, and provider changes take effect through the in-process store
 
 ### Requirement: Session dashboard and focus semantics
 
@@ -509,7 +490,7 @@ The focused-session pointer SHALL be the single source of truth for the workbenc
 
 `GET /api/summary` SHALL NOT embed the focused session's full transcript; conversation content SHALL be fetched via the per-session detail endpoint with an incremental cursor. The dashboard SHALL rate-limit and dispatch refetches: lightweight events (session metadata, presence) refresh lists, turn content events update only the focused conversation via its cursor — an operator's browser SHALL NOT issue a full refetch storm (multi-request × whole-transcript responses) per streamed frame.
 
-前端 SHALL 在会话重建或 core 重启后作废本地增量游标：当快照响应携带的世代/起始位置与本地游标矛盾（本地游标大于服务端当前日志长度，或会话标识世代变化）时，客户端 SHALL 丢弃本地游标与缓冲、重取全量快照，不得因陈旧游标永久拒收增量。
+前端 SHALL 在会话重建或工作台进程重启后作废本地增量游标：当快照响应携带的世代/起始位置与本地游标矛盾（本地游标大于服务端当前日志长度，或会话标识世代变化）时，客户端 SHALL 丢弃本地游标与缓冲、重取全量快照，不得因陈旧游标永久拒收增量。
 
 对话视图 SHALL 在回合进行中自动跟随流式输出：当操作者已聚焦该会话并处于贴底跟随状态时，新到内容 SHALL 持续滚动可见；未读缝的显隐 SHALL NOT 重建整个对话 DOM（既有条目的展开态 SHALL 保留）。流式期间渲染 SHALL NOT 对未变化的历史条目做整块重解析——正文增量 SHALL 以增量方式合并进当前条目。
 
@@ -518,7 +499,8 @@ The focused-session pointer SHALL be the single source of truth for the workbenc
 #### Scenario: focus is cosmetic
 
 - **WHEN** the user focuses session B in the WebUI while session A is active
-- **THEN** subsequent Feishu messages still route per the core's own session mapping, unchanged
+- **THEN** subsequent submissions still route to their own sessions per the
+  session mapping, unchanged
 
 #### Scenario: switch unknown key
 
@@ -563,11 +545,11 @@ The focused-session pointer SHALL be the single source of truth for the workbenc
 #### Scenario: streamed frame does not trigger full refetch
 
 - **WHEN** a `turn.append` frame arrives
-- **THEN** the dashboard updates the focused conversation from the frame (or a cursor-limited detail fetch), without re-fetching nodes, projects, sessions, and the full summary
+- **THEN** the dashboard updates the focused conversation from the frame (or a cursor-limited detail fetch), without re-fetching projects, sessions, and the full summary
 
 #### Scenario: stale cursor after core restart converges
 
-- **WHEN** the core restarts and the rebuilt session log assigns positions from zero while the browser holds an old high-water cursor
+- **WHEN** the workbench process restarts and the rebuilt session log assigns positions from zero while the browser holds an old high-water cursor
 - **THEN** the browser detects the contradiction, resets its cursor, refetches the full snapshot, and subsequent increments apply normally
 
 #### Scenario: auto-scroll follows streaming at the bottom
@@ -588,94 +570,77 @@ The focused-session pointer SHALL be the single source of truth for the workbenc
 ### Requirement: Web session close
 
 `POST /api/sessions/{key}/close` SHALL kill the ACP child when the mapping
-is active, drop the mapping and card state, clear the chat-level permission
-allowlist and reply target, and clear the focused-session pointer if it
-pointed at the closed session. Dormant mappings drop without a kill. Unknown
-keys return 404. For an active session the workbench asks for confirmation
-inline (the rail row's overflow menu) before sending the close; the close
-endpoint itself performs no server-side confirmation.
+is active, drop the mapping, clear the session's permission allowlist, and
+clear the focused-session pointer if it pointed at the closed session.
+Dormant mappings drop without a kill. Unknown keys return 404. For an active
+session the workbench asks for confirmation inline (the rail row's overflow
+menu) before sending the close; the close endpoint itself performs no
+server-side confirmation.
 
 #### Scenario: close active session
 
 - **WHEN** the user confirms closing an active session from the workbench
 - **THEN** the child process is terminated, the mapping is removed, and the
-  permission allowlist for that chat is cleared
+  permission allowlist for that session is cleared
 
 #### Scenario: close unknown
 
 - **WHEN** the close endpoint is called with an unknown key
 - **THEN** the response is 404 and nothing is mutated
 
-### Requirement: Standalone core-client semantics
-
-The watchdog-spawned (standalone) WebUI SHALL obtain session data and perform
-session mutations exclusively through the core session channel, and SHALL NOT
-construct its own `DispatchHandle`, restore session state from the state file, or
-hold a throwaway session manager. Session create, message send, and close SHALL
-be requests to the core that spawn real ACP sessions and take effect in the
-running core. The in-process `core --webui` path SHALL use an equivalent
-in-process backend so that both paths present the same behavior to the browser.
-
-#### Scenario: standalone message send reaches the core
-
-- **WHEN** the user sends a message through a standalone WebUI's session page
-- **THEN** the request is delivered to the core, which applies it to the real
-  session, and the change is observable in the core rather than only in the
-  WebUI process
-
-#### Scenario: standalone board is live
-
-- **WHEN** the core creates or updates a session while a standalone WebUI page is
-  open
-- **THEN** the WebUI reflects the change without a manual reload, and never
-  renders a session set reconstructed from the state file
-
-#### Scenario: both paths behave alike
-
-- **WHEN** the same page is rendered under `sebas webui` and under
-  `core --webui`
-- **THEN** session data and the availability of session controls are equivalent,
-  differing only in which backend implementation serves them
-
 ### Requirement: Session backend seam
-The WebUI crate SHALL access sessions through a backend abstraction rather than a concrete `DispatchHandle`, in the same shape as the existing admin adapter, so the crate carries no knowledge of whether the core is in-process or across a socket. The crate SHALL NOT depend on the sebas binary crate to obtain a backend; the binary crate SHALL supply the implementation at startup. **补充**：`SessionBackend` 实现 SHALL 在 `reachability()` 中区分 startup failure / auth rejected / runtime disconnect 三类不可达，并在 `/api/summary` 输出中通过 `reachability.kind` 字段显式区分；webui degradation banner SHALL 根据 kind 渲染不同文案（startup failure banner 含 startup-failure cause；runtime disconnect banner 不含）。**补充**：approval_answer 与 set_session_model SHALL 在 webui 端到端走 fake-claude 沙箱验证（happy-path + typed-rejection 路径）；approval_answer 流程 SHALL 经真实审批通道（acp gated tool call → channel ApprovalRequested 帧 → webui review-card → POST `/api/permissions/{rid}/answer` → channel ApprovalAnswer → acp 子进程以 allow/deny 语义继续）。
+
+The WebUI SHALL access sessions through a backend abstraction rather than a
+concrete dispatch handle, so route tests can drive the surface through a fake
+backend. The WebUI crate SHALL NOT depend on the sebas binary crate to obtain
+the backend; the binary crate SHALL supply the single in-process
+implementation at startup. **补充**：approval_answer 与 set_session_model SHALL
+端到端走 fake-claude 沙箱验证（happy-path + typed-rejection 路径）；
+approval_answer 流程 SHALL 经真实审批路径（acp gated tool call → webui
+review-card → POST `/api/permissions/{rid}/answer` → acp 子进程以 allow/deny
+语义继续）。
 
 #### Scenario: WebUI is testable without a core
 
 - **WHEN** the WebUI's route tests run
-- **THEN** they drive routes through a fake backend, with no ACP child, no socket,
-  and no state file
+- **THEN** they drive routes through a fake backend, with no ACP child and no
+  network
 
 #### Scenario: no backend leaks into templates
 
 - **WHEN** a page is rendered
-- **THEN** which backend is in use is not visible in the markup except where the
-  channel's degradation contract requires stating that the core is not connected
+- **THEN** which backend is in use is not visible in the markup
 
 #### Scenario: startup-failure banner via fake-claude sandbox
 
-- **WHEN** 沙箱 backend core 启动时配置错误退出 75（`SEBAS_STARTUP_ERROR_FILE=<tmp>` 写入 `startup-failure: bad config`）、webui 仍连接该 socket
-- **THEN** webui banner SHALL 显示 `core startup failed: bad config` 全串（cause 即该全串，与已落地的 enrich 行为一致）；`GET /api/summary.reachability.kind` SHALL 为 `startup_failed`
+- **WHEN** the workbench process fails at startup (for example a bad
+  configuration)
+- **THEN** it exits non-zero with the cause on stderr; there is no banner, no
+  startup-error latch file, and no `reachability.kind` to report
 
 #### Scenario: runtime disconnect banner distinguishes from startup failure
 
-- **WHEN** 沙箱 backend core 启动后正常运行；测试期间强杀 core 进程；webui 探测
-- **THEN** banner 显示 `core is not connected`（不含 startup failure 字样）；`/api/summary.reachability.kind` SHALL 为 `disconnected`
+- **WHEN** the browser's `/ws` connection drops while the workbench process
+  keeps running
+- **THEN** the loss is presented as the notification layer's persistent
+  connection-lost warn banner; there is no separate
+  startup-failure/disconnect banner taxonomy
+
+#### Scenario: approval_answer end-to-end (detached topology)
+
+- **WHEN** 同一审批流程在单进程沙箱重复执行（fake-claude 触发 gated tool call
+  → review-card → answer → acp 子进程继续）
+- **THEN** allow / deny 各一条旅程全绿（分离部署形态已不存在，无双拓扑对照）
 
 #### Scenario: approval_answer end-to-end (allow path)
 
-- **WHEN** fake-claude 触发 gated tool call（触发词 "perm"）、core 推到 channel ApprovalRequested 帧、webui 渲染 review-card、操作员点 allow
-- **THEN** webui POST `/api/permissions/{rid}/answer` with allow；core 转发 ApprovalAnswer 到 acp 子进程；子进程以 allowed 工具结果呈现；transcript 完成（acp 回合 Done）
+- **WHEN** fake-claude 触发 gated tool call（触发词 "perm"）、后端将审批请求呈现为 webui review-card、操作员点 allow
+- **THEN** webui POST `/api/permissions/{rid}/answer` with allow；审批应答送达 acp 子进程；子进程以 allowed 工具结果呈现；transcript 完成（acp 回合 Done）
 
 #### Scenario: approval_answer end-to-end (deny path)
 
 - **WHEN** fake-claude 触发 gated tool call、操作员点 deny
-- **THEN** webui POST `/api/permissions/{rid}/answer` with deny；core 转发 ApprovalAnswer 到 acp 子进程；子进程以 denied 工具结果呈现；回合 Done
-
-#### Scenario: approval_answer end-to-end (detached topology)
-
-- **WHEN** 同一流程跑在双进程沙箱（独立 core + 独立 webui，harden 5.4 的可复用 harness）：fake-claude 触发 gated tool call → channel ApprovalRequested 帧跨进程到达 webui → review-card → answer → ApprovalAnswer 回 core → acp 子进程继续
-- **THEN** allow / deny 各一条旅程全绿；单进程形态的同名用例保持全绿（两种拓扑不互相代替）
+- **THEN** webui POST `/api/permissions/{rid}/answer` with deny；审批应答送达 acp 子进程；子进程以 denied 工具结果呈现；回合 Done
 
 #### Scenario: approval_answer rejects unknown request_id
 
@@ -685,105 +650,49 @@ The WebUI crate SHALL access sessions through a backend abstraction rather than 
 #### Scenario: set_session_model happy-path via webui
 
 - **WHEN** 沙箱 fake-claude 启动带 `configOptions.model` 多 model、用户 POST `/api/sessions/{key}/model` with `{model_id: "<另一 model>"}`
-- **THEN** 后端走 channel SetSessionModel；acp 子进程回 `ModelChanged` 事件；webui snapshot 同步 `current_model`；前端 UI 显示新 model selected
+- **THEN** 后端将模型切换送达 acp 子进程；子进程回 `ModelChanged` 事件；webui snapshot 同步 `current_model`；前端 UI 显示新 model selected
 
 #### Scenario: set_session_model rejects unknown model
 
 - **WHEN** 用户 POST `/api/sessions/{key}/model` with `{model_id: "<不存在的 model>"}`
-- **THEN** 后端走 channel SetSessionModel；acp 子进程回 `Error`（typed rejection）；webui 端呈现内联错误；session state 不变
+- **THEN** 后端送达切换请求；acp 子进程回 `Error`（typed rejection）；webui 端呈现内联错误；session state 不变
 
 #### Scenario: cross_uid rejection covers live process
 
-- **WHEN** live fork + setuid 到不同账户进程尝试连接 core socket 并发 Snapshot 请求
-- **THEN** 连接被拒；服务端日志写 peer-uid mismatch；不进入 Snapshot 处理路径
+- **WHEN** a request arrives whose `Host` header is not an IP literal or
+  `localhost`
+- **THEN** the response is 403 and the request does not enter route
+  processing (the request-source guard replaces the former socket peer-uid
+  check)
 
 #### Scenario: backend push renders faithfully
 
 - **WHEN** backend 推送 spawn-failure 事件
 - **THEN** 前端立即渲染该事件为 transcript 内显错误，不等待 Removed 事件；会话状态 SHALL 在 backend 推送 Removed 之前已经标记为 spawn-failed
 
-### Requirement: Admin actions via control plane
-Admin mutations SHALL proxy to the watchdog over the control RPC using the `SEBAS_CONTROL_SECRET`, attributed to a local CLI actor — which executes directly without a confirmation round-trip. **补充**：Actions 在原有 update (release)、update dry-run、update dev、rollback、restart core 之外，新增「Services 分区内的 enable/disable/restart」三类——enable/disable 经 `POST /api/admin/services/{name}/enable|disable` 走 `ServiceSet` RPC（仅对辅助服务 webui/router/im 开放；core 恒启动，无 enable/disable 入口）；restart per-process 经既有 watchdog 监督循环（每个受管服务都有 restart 入口）。**补充**：裸 core 形态下所有 admin mutations SHALL 返回 503 "control plane not connected"，Services 分区 SHALL 据此呈现退化。
-
-#### Scenario: restart via admin
-
-- **WHEN** the admin clicks restart on `/admin/update`-style pages with the control secret present
-- **THEN** the watchdog receives `RestartCore` and restarts the core; the WebUI itself stays up
-
-#### Scenario: no control plane
-
-- **WHEN** the standalone WebUI has no `SEBAS_CONTROL_SECRET`
-- **THEN** admin mutation buttons return 503; Services 分区显示「无 watchdog 控制面」横幅
-
-### Requirement: Watchdog lifecycle ownership
-
-The WebUI SHALL be spawned by the watchdog as a separate process (with the control secret) by default — `[service.webui] enabled` defaults to `true` unless explicitly set to `false` — and SHALL survive core restarts. The WebUI SHALL bind to `127.0.0.1:9797` by default; port conflict with a legacy `core --webui` (or any other process) is resolved by kernel-level bind atomicity — the first to bind wins, the second bind fails with a distinct exit code.
-
-#### Scenario: single owner
-
-- **WHEN** the watchdog-spawned WebUI is running and a legacy
-`core --webui` is attempted
-- **THEN** the second start is refused by the ownership guard (port
-already bound)
-
-#### Scenario: default enablement
-
-- **WHEN** the watchdog starts with a configuration that contains no
-`[service.webui]` section
-- **THEN** the watchdog spawns and supervises the WebUI child process
-
-#### Scenario: explicit disable
-
-- **WHEN** the configuration sets `[service.webui] enabled = false`
-- **THEN** the watchdog does not spawn the WebUI and reports it as a
-disabled service
-
 ### Requirement: WebUI bind failure exit code
 
-The WebUI child process SHALL exit with a reserved exit code
-(`EXIT_BIND_FAILED = 75`) when it fails to bind to the configured
-address, so the watchdog supervisor can distinguish bind failures from
-other crashes. The supervisor SHALL recognize this code, log a warning
-naming the service, and mark the WebUI service as `Degraded` instead of
-retrying.
+When the HTTP listener cannot bind to the configured address, the workbench
+process SHALL print the cause on stderr and exit with a non-zero status. It
+SHALL NOT reserve a distinct exit code for bind failures and SHALL NOT write
+any state for a supervisor to consume.
 
 #### Scenario: port already occupied
 
-- **WHEN** the watchdog starts and `127.0.0.1:9797` is already bound by
-  another process
-- **THEN** the WebUI child exits with code 75, the supervisor logs a
-  warning naming the WebUI service, and reports the state as `Degraded`
+- **WHEN** the configured address is already bound by another process
+- **THEN** the process exits non-zero and stderr names the address or port
 
 #### Scenario: recovery via restart
 
-- **WHEN** the WebUI is `Degraded` due to a port conflict, the blocking
-  process exits, and a control-plane request restarts the WebUI service
-- **THEN** the WebUI binds successfully, the supervisor reports `Running`
+- **WHEN** the blocking process exits and the operator starts `sebas` again
+- **THEN** the bind succeeds and the workbench serves normally
 
 #### Scenario: non-bind crash is not degraded
 
-- **WHEN** the WebUI child exits with a code other than 75
-- **THEN** the supervisor treats it as a normal crash and retries with
-  backoff
-
-### Requirement: Supervisor Degraded state
-
-The `ServiceState` enum SHALL have a `Degraded` variant. When a service
-enters `Degraded`, the supervisor SHALL stop spawning and wait for either
-a `Restart` or `Stop` command. A `Restart` command SHALL reset the
-service back to `Restarting` and attempt a new spawn.
-
-#### Scenario: degraded service does not auto-retry
-
-- **WHEN** a service is in `Degraded` state
-- **THEN** the supervisor does not call `spawn()` again until a `Restart`
-  command is received
-
-#### Scenario: restart clears degraded
-
-- **WHEN** a degraded service receives a `Restart` command
-- **THEN** the supervisor sets the state to `Restarting` and calls
-  `spawn()`
+- **WHEN** the process exits non-zero for a cause other than bind failure
+  (for example the sebas home cannot be initialised)
+- **THEN** the cause is printed on stderr; no component distinguishes exit
+  codes and no supervisor state is written
 
 ### Requirement: Archive persistence
 
@@ -973,21 +882,22 @@ control of the provider editor SHALL NOT close the editor.
 
 ### Requirement: Honest session rejection causes
 
-会话创建/驱动被拒时呈现给操作员的原因 SHALL 区分"核心（通道）不可达"与
-"目标执行体不可用"：执行体侧的拒绝（如 native 缺 provider 凭据）SHALL 在
-文案中指名执行体与真实原因，SHALL NOT 复用"核心不可达"（unreachable）字样；
-仅当请求确实无法送达会话权威（通道断开、核心不在）时才呈现不可达语义。
+会话创建/驱动被拒时呈现给操作员的原因 SHALL 指名目标执行体与真实原因（如
+native 缺 provider 凭据），SHALL NOT 以笼统的「不可达」字样掩盖执行体侧的
+具体拒绝。单进程形态下不存在跨进程的核心通道，呈现文案 SHALL NOT 使用
+「核心不可达 / 通道断开」类别。
 
 #### Scenario: native 缺凭据的拒绝不再误报核心不可达
 
-- **WHEN** 核心在运行且通道连通，但 native 执行体未配置 provider 凭据，
-  客户端以 `backend: "native"` 请求创建会话
-- **THEN** 拒绝文案指名 native 执行体与缺凭据原因，且不包含"核心不可达"
+- **WHEN** native 执行体未配置 provider 凭据，客户端以 `agent: "native"`
+  请求创建会话
+- **THEN** 拒绝文案指名 native 执行体与缺凭据原因，且不包含「不可达」字样
 
 #### Scenario: 通道断开仍呈现不可达
 
-- **WHEN** 核心未运行（通道不可达）时请求创建会话
-- **THEN** 拒绝呈现核心不可达语义及其 cause
+- **WHEN** 目标执行体无法承载会话（如 agent 定义缺失或启动失败）
+- **THEN** 拒绝文案指名该执行体与真实原因；SHALL NOT 出现「核心不可达 /
+  通道断开」类别——本阶段不存在跨进程通道
 
 ### Requirement: web_spawn 失败的立即内显
 webui 在为会话派生 acp 子进程（web_spawn）时 SHALL 把 spawn failure 立即 inline 到 transcript 作为可读错误事件，**不**延后到后续 Removed 事件或会话状态变更。错误事件 SHALL 包含失败原因（exit code / stderr 末行 / spawn error message）与时间戳；transcript SHALL 在新子进程的未成功期间持续呈现该错误而不被后续成功 turn 隐式覆盖。Removed 事件仍可作为次要信号补充，但 SHALL NOT 作为 spawn failure 的首次呈现路径。
@@ -1008,7 +918,8 @@ webui 在为会话派生 acp 子进程（web_spawn）时 SHALL 把 spawn failure
 - **THEN** 新 turn 正常进入 transcript；之前的 spawn-failed 错误事件保留为历史（不删除），但会话状态恢复为非 spawn-failed
 
 ### Requirement: 设置弹窗分区与缺省首项
-设置弹窗 SHALL 暴露分区导航，分区 SHALL 按下列顺序排列：`Generic` → `Appearance` →（组间分隔线）`Services` → `Models` → `Agents` →（弹性留白 + 组间分隔线，压底）`Env Vars` · `About`。打开弹窗时缺省聚焦 `Generic` 分区；用户上次停留分区 SHALL 在新会话首次打开时被记住（localStorage），之后打开仍按记忆回到上次分区；记忆中的值若已不存在于分区表（如旧值 `settings`），SHALL 回退到缺省分区。
+
+设置弹窗 SHALL 暴露分区导航，分区 SHALL 按下列顺序排列：`Generic` → `Appearance` →（组间分隔线）`Models` → `Agents` →（弹性留白 + 组间分隔线，压底）`Env Vars` · `About`。打开弹窗时缺省聚焦 `Generic` 分区；用户上次停留分区 SHALL 在新会话首次打开时被记住（localStorage），之后打开仍按记忆回到上次分区；记忆中的值若已不存在于分区表（如旧值 `settings`），SHALL 回退到缺省分区。
 
 导航项 SHALL 提供足够的点击目标与选中可见性：行高约 36px、字号不低于 0.875rem、整行 hover 反馈、当前项以左侧 accent 竖条标示。
 
@@ -1020,7 +931,7 @@ webui 在为会话派生 acp 子进程（web_spawn）时 SHALL 把 spawn failure
 
 `About` 分区 SHALL 分两段呈现：INSTANCE 段在上（工作区根目录 + 复制按钮、当前 default agent kind——读自运行时数据而非写死字面量；不呈现 default provider/model 行——创建预选不再依赖配置默认，见 agent-workbench「Model selector offers the backend catalog before any session」），BUILD 段在下（`/api/about` 的运行时构建信息——`build_time` / `git_branch` / `git_hash` 字段）。BUILD 段 SHALL 在版本 chip 之下依次呈现构建时间行与 Git 信息行：构建时间行以 UTC 口径呈现（`YYYY-MM-DD HH:mm` 分钟精度，附 UTC 标注）；Git 信息行独立一行，以 `分支名@短hash` 形态呈现。构建信息在编译期不可得（无 git 环境）时 SHALL 以 `unknown` 如实呈现，SHALL NOT 隐藏对应行。
 
-原 `Settings` 总览分区移除，其维护动作「全部进程重启」与「重置 Settings」SHALL 一并移除——逐服务 restart 由 Services 分区承载，不做广播式入口。
+原 `Settings` 总览分区移除，其维护动作「全部进程重启」与「重置 Settings」SHALL 一并移除；单进程形态不提供任何进程重启入口（进程生命周期由操作者在命令行管理）。
 
 #### Scenario: 缺省聚焦 Generic 分区
 
@@ -1029,8 +940,8 @@ webui 在为会话派生 acp 子进程（web_spawn）时 SHALL 把 spawn failure
 
 #### Scenario: 历史记忆恢复上次分区
 
-- **WHEN** 操作员上次停留在 `Services` 后关闭弹窗，再打开
-- **THEN** 弹窗缺省聚焦 `Services` 分区
+- **WHEN** 操作员上次停留在 `Models` 后关闭弹窗，再打开
+- **THEN** 弹窗缺省聚焦 `Models` 分区
 
 #### Scenario: 缺省聚焦 Settings 分区
 
@@ -1040,12 +951,12 @@ webui 在为会话派生 acp 子进程（web_spawn）时 SHALL 把 spawn failure
 #### Scenario: 分区顺序与底部只读组
 
 - **WHEN** 设置弹窗渲染左导航
-- **THEN** 分区按 `Generic → Appearance → Services → Models → Agents → Env Vars · About` 排列，`Appearance` 与 `Services` 之间有组间分隔线；`Env Vars` 与 `About` 通过弹性留白压在导航底部、上方有分隔线，与功能区视觉分离
+- **THEN** 分区按 `Generic → Appearance → Models → Agents → Env Vars · About` 排列，`Appearance` 与 `Models` 之间有组间分隔线；`Env Vars` 与 `About` 通过弹性留白压在导航底部、上方有分隔线，与功能区视觉分离
 
 #### Scenario: 分区顺序与 About 压底
 
 - **WHEN** 设置弹窗渲染左导航
-- **THEN** 功能分区按 `Generic → Appearance → Services → Models → Agents` 排列，`About` 与 `Env Vars` 同处底部只读组、整体通过弹性留白压底且上方有分隔线
+- **THEN** 功能分区按 `Generic → Appearance → Models → Agents` 排列，`About` 与 `Env Vars` 同处底部只读组、整体通过弹性留白压底且上方有分隔线
 
 #### Scenario: 聚焦 Agents 分区
 
@@ -1080,46 +991,17 @@ webui 在为会话派生 acp 子进程（web_spawn）时 SHALL 把 spawn failure
 #### Scenario: 高危动作二次确认
 
 - **WHEN** 设置弹窗任意分区渲染
-- **THEN** 不存在「全部进程重启」与「重置 Settings」入口——原高危动作已随 `Settings` 总览分区删除，确认对话框随之消失；逐服务 restart 只在 Services 分区出现
+- **THEN** 不存在「全部进程重启」与「重置 Settings」入口——原高危动作已随 `Settings` 总览分区删除，确认对话框随之消失；单进程形态不提供任何进程重启入口
 
 #### Scenario: BUILD 段呈现构建时间与 Git 信息
 
-- **WHEN** 已认证操作员聚焦 `About` 分区，`/api/about` 返回 `build_time` / `git_branch` / `git_hash`
+- **WHEN** 操作员聚焦 `About` 分区，`/api/about` 返回 `build_time` / `git_branch` / `git_hash`
 - **THEN** BUILD 段在版本 chip 之下呈现构建时间行（`YYYY-MM-DD HH:mm`，附 UTC 标注）与独立一行的 Git 信息（`分支名@短hash`）
 
 #### Scenario: 构建信息缺失时如实呈现 unknown
 
 - **WHEN** 二进制编译环境无 git 可用，构建信息字段为 `unknown`
 - **THEN** BUILD 段照实显示 `unknown`，对应行不隐藏、不报错
-
-### Requirement: 全局核心可达性横幅
-
-app-shell SHALL 提供全局「核心不可达」fatal 通知，其状态由 WS 推送驱动而非轮询：客户端在 `/ws` 连接建立或重连后 SHALL 主动请求当前可达性（`core.reachability.get`），此后随 `core.reachability` 翻转通知即时更新；WS 断线窗口内错过的翻转 SHALL 由重连后的 get 响应收敛。当推送的可达性状态为 `reachability.ok = false` 时，在视口顶部居中通知层呈现驻留横幅，并对工作台整体施加锁定遮罩（交互与浏览一并锁住，工作台内的交互元素不可聚焦、不可激活）；横幅文案 SHALL 按 `reachability.kind` 分档呈现（`startup_failed` / `auth_rejected` / `disconnected` 各成一句），并保留 cause 原文；横幅呈现 role=alert 且 SHALL NOT 可手动关闭。锁定期间可达性推送订阅 SHALL 保持；横幅自身 SHALL 可交互；auth 门禁页（登录 / 首启设置）SHALL 不受锁定影响。可达性恢复通知到达后横幅 SHALL 消失、锁定 SHALL 解除，并 SHALL 弹出一条「核心已恢复」的 info 级通知。
-
-#### Scenario: core 不可达时横幅出现
-
-- **WHEN** core 进程停止或通道不可达（翻转通知到达），浏览器停留在工作台任意页面
-- **THEN** fatal 横幅即时出现且文本按 `reachability.kind` 分档并含 cause 原文，工作台被锁定遮罩覆盖、其中交互元素不可聚焦不可激活
-
-#### Scenario: core 恢复后横幅消失
-
-- **WHEN** core 恢复服务且通道重新握手成功
-- **THEN** 恢复通知到达后无需刷新页面，横幅即时消失、锁定解除，并出现「核心已恢复」info 通知
-
-#### Scenario: 连接建立即获当前态
-
-- **WHEN** 浏览器建立（或断线重连后重建）`/ws` 连接
-- **THEN** 客户端发起可达性 get 请求并以响应初始化横幅与锁定状态，不依赖轮询
-
-#### Scenario: 断线窗口的翻转由重连收敛
-
-- **WHEN** `/ws` 断线期间 core 经历不可达→可达翻转
-- **THEN** 重连后的 get 响应携带当前真实状态，横幅与锁定据此收敛
-
-#### Scenario: auth 门禁页不受锁定影响
-
-- **WHEN** 鉴权启用且操作者处于登录页或首启设置页时 core 不可达
-- **THEN** 登录 / 设置流程照常可交互，不出现工作台锁定遮罩
 
 ### Requirement: Directory listing omits system directories
 
@@ -1172,20 +1054,6 @@ When the resolved workspace root is itself a built-in system directory, the asse
 
 - **WHEN** the workspace root resolves to `/` (or another built-in system directory) and the WebUI assembles
 - **THEN** a warning naming the resolved root is logged at startup, and the server starts and serves normally
-
-### Requirement: 项目注册降级如实提示
-
-`POST /api/projects` 在状态库（核心通道）不可用而落到本地文件注册表时，响应 SHALL 携带降级标记（含 cause 语义），前端 SHALL 就地提示"核心不可达，已写入本地注册表"一类的如实文案；状态库可用时响应不含该标记，前端无降级提示。两者皆失败时保持既有 503 行为。
-
-#### Scenario: 核心不可达时加项目获得降级提示
-
-- **WHEN** 核心通道不可达时通过 UI 注册一个合法项目目录
-- **THEN** 注册成功（201）且响应携带降级标记，项目栏出现该项目并伴随降级提示，用户不再直到新建会话才得知核心不可达
-
-#### Scenario: 核心正常时无降级提示
-
-- **WHEN** 核心通道正常时注册项目
-- **THEN** 响应无降级标记，UI 仅呈现常规成功路径
 
 ### Requirement: Creation-time model applies to ACP sessions
 
@@ -1262,85 +1130,6 @@ be presented as an empty successful list.
 - **THEN** the editor's model list keeps its prior content and the surface shows the
   sanitized reason, not an empty list presented as success
 
-### Requirement: Services 分区与 router 状态归属
-Services 分区 SHALL 以 watchdog 受管子进程为唯一数据源：调用 `GET /api/admin/services` 获取受管服务表，渲染每个进程的 name / desired / actual status / uptime_secs / 最近错误（由 `/api/admin/events` 提供，无事件则不渲染错误行）。受管服务名固定为 `core` / `webui` / `router` / `im`（IM 在配置未启用时不出现；产品对外名称保留「飞书」由前端做 i18n）；名称不属于受管集合的条目（如 watchdog / updater 等监督器内部角色）SHALL NOT 渲染为服务行。core 为恒启动服务：其行 SHALL 呈纯只读——仅呈现名称与状态，SHALL NOT 渲染 enable / disable / restart 任何动作按钮（enable-core-by-default；core 重启只经 CLI 或升级流程）。
-
-非 core 行的动作按钮 SHALL 按 actual status 驱动互斥显示：`running` 只渲染 ■（disable）；`stopped` / `disabled` 只渲染 ▶（enable）；`starting` / `restarting` SHALL 渲染不可点击的过渡占位（保持动作区列宽不变，不闪现启停钮）；`degraded` / `failed-startup` 渲染 ■ + ⟳。⟳（restart）在非过渡态的非 core 行恒可渲染。任一行动作执行期间（busy）该行全部动作 SHALL 禁用。各行动作区 SHALL 定宽：按钮空缺（core 只读行、过渡占位）以等宽占位填充，使所有行的状态圆点与状态文字纵向对齐到同一水平位置。
-
-无 watchdog adapter 时 SHALL 显式呈现 `adapter_ok: false` 横幅、不暴露 enable/disable/restart 按钮；该形态下 `/api/admin/services` 返回空数组且后端响应携带 `adapter_ok: false`。router 的运行状态（desired / actual / uptime）SHALL 仅由本分区呈现；Models 分区 SHALL NOT 呈现 router 网关总览、listen / debug / auth 或任何 router 运行状态，provider 管理面与 router 运行状态在产品语义上分离。
-
-停止 `router` SHALL 走强制出口流：停止请求被拒（存在活跃 routed 会话，响应携带会话计数）时，前端 SHALL 呈现确认对话框——显示活跃会话计数与后果（流式中断），操作员可取消或选择「强制停止」；强制停止 SHALL 以 `force: true` 重发并被服务端放行。前端 SHALL NOT 预先查询活跃会话数（避免竞态窗口），拒绝驱动弹窗即可；并发竞态（确认期间会话增减）由服务端再次执法兜底。
-
-#### Scenario: Services 渲染受管子进程
-
-- **WHEN** watchdog 拉起 core/webui/router/im 四个进程，Services 分区聚焦
-- **THEN** 列表呈现 core / webui / router / im 四行及 desired / actual / uptime；im 在配置未启用时不出现该行；不出现 watchdog / updater 等任何非受管行
-
-#### Scenario: 无 watchdog adapter 退化
-
-- **WHEN** webui 在裸 core 形态下启动（无 SEBAS_CONTROL_SECRET）
-- **THEN** Services 分区显示「无 watchdog 控制面」横幅、列表为空、enable/disable/restart 按钮不渲染
-
-#### Scenario: enable 成功
-
-- **WHEN** 操作员对处于 `stopped` 状态的 `router` 点击 ▶
-- **THEN** 前端 POST `/api/admin/services/router/enable` 收到 200；列表行刷新（desired 变 on）；若后端返回 503 则内联呈现错误且不刷新
-
-#### Scenario: disable 成功
-
-- **WHEN** 操作员对处于 `running` 状态的辅助服务（如 `router`）点击 ■（前提：confirm 弹窗已确认）
-- **THEN** 前端 POST `/api/admin/services/router/disable` 收到 200；列表行刷新；core 行不渲染任何动作按钮
-
-#### Scenario: router 停止被拒呈现强制出口
-
-- **WHEN** 操作员停止 `router` 被拒且响应携带活跃 routed 会话计数
-- **THEN** 前端呈现确认对话框（计数与流式中断后果），操作员选择「强制停止」后以 force 重发并成功，列表行刷新为 stopped
-
-#### Scenario: router 停止被拒后取消
-
-- **WHEN** 操作员在强制出口对话框中取消
-- **THEN** 不发送任何请求，router 行保持原状
-
-#### Scenario: restart 操作
-
-- **WHEN** 操作员对辅助服务（如 `router`）点击 ⟳ 并确认
-- **THEN** 前端 POST `/api/admin/services/router/restart` 收到 200，成功后列表行刷新；core 行不存在 ⟳，restart 对 core 不可达
-
-#### Scenario: core 行完全只读
-
-- **WHEN** core 行渲染（任意状态）
-- **THEN** 该行仅呈现名称与状态，无 ▶ / ■ / ⟳ 任何动作按钮
-
-#### Scenario: running 行启停钮互斥
-
-- **WHEN** 某辅助服务 actual status 为 `running`
-- **THEN** 该行动作区只渲染 ■，不渲染 ▶
-
-#### Scenario: stopped 行启停钮互斥
-
-- **WHEN** 某辅助服务 actual status 为 `stopped` 或 `disabled`
-- **THEN** 该行动作区只渲染 ▶，不渲染 ■
-
-#### Scenario: 过渡态渲染禁用占位
-
-- **WHEN** 某辅助服务 actual status 为 `starting` 或 `restarting`
-- **THEN** 该行动作区渲染不可点击的过渡占位，不渲染 ▶ / ■，动作区列宽与其它行一致
-
-#### Scenario: 降级态渲染恢复与下车道
-
-- **WHEN** 某辅助服务 actual status 为 `degraded` 或 `failed-startup`
-- **THEN** 该行动作区渲染 ■ 与 ⟳，不渲染 ▶
-
-#### Scenario: 状态列纵向对齐
-
-- **WHEN** Services 列表同时渲染 core（无按钮）、running 辅助服务（■ + ⟳）与过渡态服务（占位）
-- **THEN** 三行的状态圆点与状态文字对齐到同一水平位置，动作区以定宽 + 占位填充
-
-#### Scenario: router 状态只在 Services 呈现
-
-- **WHEN** 操作员分别聚焦 Models 与 Services 分区
-- **THEN** Models 分区只呈现 provider 列表与管理入口，不渲染 router 的 listen / debug / auth 或可达性；router 的 desired / actual / uptime 只在 Services 分区呈现，且该分区在无 watchdog adapter 时如实说明不可用
-
 ### Requirement: Session payload carries the conversation
 
 The session payloads the workbench reads — `GET /api/sessions/{key}` and the
@@ -1410,7 +1199,7 @@ entries a client holding position N has not seen.
 
 ### Requirement: 会话创建携带 mode
 
-`POST /api/sessions` SHALL 接受 `mode` 字段，词汇为 `ask / edit / allow / auto`（与节点链路 `SessionMode` 一致）。创建对话框预填 `ask` 并在 wire 上无条件发送 mode 字段——不存在"缺省 = 省略字段"的空路径；协议层仍容忍缺省/null（按 `ask` 以外的执行体默认处理），但 WebUI 自身的创建路径恒发送显式值。未知词汇 SHALL 返回 400 指出非法值，SHALL NOT 静默降级为默认。`mode` 与 `agent`/`model` 一样在创建时记入会话映射；0-turn 占位会话 SHALL 记住请求的 mode，并在首条消息触发 spawn 时应用。远端节点上的 0-turn 占位仍按既有规则如实拒绝。
+`POST /api/sessions` SHALL 接受 `mode` 字段，词汇为 `ask / edit / allow / auto`。创建对话框预填 `ask` 并在 wire 上无条件发送 mode 字段——不存在"缺省 = 省略字段"的空路径；协议层仍容忍缺省/null（按 `ask` 以外的执行体默认处理），但 WebUI 自身的创建路径恒发送显式值。未知词汇 SHALL 返回 400 指出非法值，SHALL NOT 静默降级为默认。`mode` 与 `agent`/`model` 一样在创建时记入会话映射；0-turn 占位会话 SHALL 记住请求的 mode，并在首条消息触发 spawn 时应用。
 
 #### Scenario: 创建会话带 mode=allow
 
@@ -1429,7 +1218,7 @@ entries a client holding position N has not seen.
 
 ### Requirement: 会话中途切换 mode
 
-WebUI SHALL 暴露 `POST /api/sessions/{key}/mode`（请求体 `{"mode": "<ask|edit|allow|auto>"}`，同创建词汇与校验）。切换 SHALL 沿会话放置路径送达执行体：本机 claude 会话经 driver 运行时权限模式切换，远端节点会话经节点链路 SetMode。执行体接受与否 SHALL 经事件流反馈：接受后会话快照的 mode 更新；拒绝或执行体做不到时 SHALL 产生非致命错误事件（UI 显示错误、mode 保持原值），SHALL NOT 终止会话。
+WebUI SHALL 暴露 `POST /api/sessions/{key}/mode`（请求体 `{"mode": "<ask|edit|allow|auto>"}`，同创建词汇与校验）。切换 SHALL 沿会话放置路径送达执行体（claude 会话经 driver 运行时权限模式切换）。执行体接受与否 SHALL 经事件流反馈：接受后会话快照的 mode 更新；拒绝或执行体做不到时 SHALL 产生非致命错误事件（UI 显示错误、mode 保持原值），SHALL NOT 终止会话。
 
 #### Scenario: 本机会话切换成功
 
@@ -1443,7 +1232,7 @@ WebUI SHALL 暴露 `POST /api/sessions/{key}/mode`（请求体 `{"mode": "<ask|e
 
 ### Requirement: 会话 mode 在 dashboard 可见可切
 
-会话 dashboard SHALL 展示当前会话的 mode（含远端会话已有的 desired/effective 呈现），切换入口 SHALL 位于输入框底沿左端，与模型芯片、提交按钮同一工具条，提交后走中途切换端点。会话头部 SHALL NOT 渲染 mode 切换控件。mode 显示对远端节点会话沿用 effective/desired 差异化呈现（effective 缺失时只显 desired）。
+会话 dashboard SHALL 展示当前会话的 mode，切换入口 SHALL 位于输入框底沿左端，与模型芯片、提交按钮同一工具条，提交后走中途切换端点。会话头部 SHALL NOT 渲染 mode 切换控件。
 
 mode 切换下拉（含创建对话框的 mode 下拉）SHALL 支持连续指针交互：选择一项后，再次以鼠标点击 SHALL 重新展开选项列表（组件的展开态视觉与实际行为 SHALL 一致），无需刷新页面或改用键盘。
 
@@ -1464,12 +1253,13 @@ mode 切换下拉（含创建对话框的 mode 下拉）SHALL 支持连续指针
 
 ### Requirement: SessionBackend seam 承载 mode
 
-`SessionBackend` 的 spawn / placeholder / 切换方法 SHALL 携带 mode 维度（与 agent/model/node 同构）：进程内后端把 mode 交给本机执行体映射；分离部署经核心通道 Spawn 帧携带 mode；远端放置把 mode 交给节点投影。 seam 的默认实现对 mode 的降级 SHALL 如实（不支持 mode 的后端不假装生效）。
+`SessionBackend` 的 spawn / placeholder / 切换方法 SHALL 携带 mode 维度（与 agent/model 同构）：进程内后端把 mode 交给执行体映射。 seam 的默认实现对 mode 的降级 SHALL 如实（不支持 mode 的后端不假装生效）。
 
 #### Scenario: 分离部署 wire 携带 mode
 
-- **WHEN** webui 与 core 分离部署、创建会话带 mode
-- **THEN** 核心通道 Spawn 帧携带该 mode，core 侧按同一映射语义放置
+- **WHEN** 创建会话携带 mode
+- **THEN** 进程内后端把该 mode 原样交给执行体映射，无需任何跨进程 wire 翻译
+  （分离部署形态已不存在）
 
 #### Scenario: 不支持 mode 的执行体如实回报
 
@@ -1478,114 +1268,56 @@ mode 切换下拉（含创建对话框的 mode 下拉）SHALL 支持连续指针
 
 ### Requirement: 环境变量只读展示（/api/env）
 
-WebUI SHALL 提供只读端点 `GET /api/env`：读取 **webui 进程自身**的环境变量，返回**策划过**的变量清单（每项含名字、人读解释、按分类的值展示），经既有鉴权。策划清单之外的环境变量（内部管道、测试专用）SHALL NOT 出现在响应中。清单分类与展示语义：
+WebUI SHALL 提供只读端点 `GET /api/env`：读取**工作台进程自身**的环境变量，返回**策划过**的变量清单（每项含名字、人读解释、按分类的值展示）。策划清单之外的环境变量（内部管道、测试专用）SHALL NOT 出现在响应中。清单分类与展示语义：
 
-- **非敏感**（路径与开关，如 `SEBAS_STATE_DB`、`SEBAS_STATE_FILE`、`SEBAS_ROUTER_CONFIG`、`SEBAS_ROUTER_PROVIDER_OVERLAY`、`SEBAS_LOG_LEVEL`、`SEBAS_HANG_TIMEOUT_SECS`、`SEBAS_FEISHU_APP_ID`）：已设置显示实际值；未设置标注「未设置（用默认）」且解释里写明默认值。
-- **敏感**（凭据类，如 `SEBAS_WEBUI_PASSWORD`、`SEBAS_CONTROL_SECRET`、`SEBAS_FEISHU_APP_SECRET`）：SHALL 只显示「已设置 / 未设置」，**值本身 SHALL NOT 出现在响应里**（遮蔽在服务端完成）。
+- **非敏感**（路径与开关，如 `SEBAS_HOME`、`SEBAS_WORKSPACE_ROOT`、`SEBAS_LOG_LEVEL`、`SEBAS_HANG_TIMEOUT_SECS`）：已设置显示实际值；未设置标注「未设置（用默认）」且解释里写明默认值。
+- **敏感**（凭据类，如 `SEBAS_AGENT_PROVIDER_API_KEY`）：SHALL 只显示「已设置 / 未设置」，**值本身 SHALL NOT 出现在响应里**（遮蔽在服务端完成）。
 
-前端 `Env Vars` 分区 SHALL 消费该端点渲染只读表；端点失败（core 无关，纯 webui 面）时分区 SHALL 如实呈现错误状态而非空白或编造数据。
+前端 `Env Vars` 分区 SHALL 消费该端点渲染只读表；端点失败时分区 SHALL 如实呈现错误状态而非空白或编造数据。
 
 #### Scenario: 非敏感变量显示实际值或默认标注
 
-- **WHEN** `GET /api/env` 返回且 `SEBAS_STATE_DB` 已设置
-- **THEN** 该项显示实际路径值；`SEBAS_STATE_FILE` 未设置时该项显示「未设置（用默认）」且解释含默认路径
+- **WHEN** `GET /api/env` 返回且 `SEBAS_HOME` 已设置
+- **THEN** 该项显示实际路径值；`SEBAS_LOG_LEVEL` 未设置时该项显示「未设置（用默认）」且解释含默认值
 
 #### Scenario: 敏感值永不出现在响应
 
-- **WHEN** `SEBAS_FEISHU_APP_SECRET` 已设置且操作员请求 `GET /api/env`
+- **WHEN** `SEBAS_AGENT_PROVIDER_API_KEY` 已设置且操作员请求 `GET /api/env`
 - **THEN** 响应中该项只标「已设置」，任何字段都不含其值明文
 
 #### Scenario: 内部与测试变量不列
 
-- **WHEN** webui 进程环境中存在内部管道或测试专用变量（如 `SEBAS_IPC`、`SEBAS_TEST_SPAWN_SESSION`）
+- **WHEN** 工作台进程环境中存在内部管道或测试专用变量（如 `SEBAS_TEST_SPAWN_SESSION`）
 - **THEN** 它们不出现在 `/api/env` 响应与 Env Vars 分区表中
 
 #### Scenario: 端点经既有鉴权
 
-- **WHEN** webui 鉴权开启且未登录的客户端请求 `GET /api/env`
-- **THEN** 请求被既有鉴权拒绝，与其他 `/api` 端点一致
+- **WHEN** 任意客户端请求 `GET /api/env`
+- **THEN** 请求照常服务——本阶段无鉴权门，仅受请求来源护栏（Host / 同源）约束
 
 #### Scenario: 端点失败如实呈现
 
 - **WHEN** `GET /api/env` 请求失败（非 200）
 - **THEN** Env Vars 分区呈现明确的错误提示，不渲染编造或空表假象
 
-### Requirement: 鉴权开关（auth）与首启用户引导
-
-WebUI SHALL 提供 `[service.webui] auth` 配置开关，默认 `true`。开关为 `true` 时，鉴权门 SHALL 恒在：`/api/*`、`/router/api/*`、`/ws` 需要有效 会话；用户库（auth.db）零用户时 SHALL 不自动生成任何凭据，改为进入 首启引导流程（见 `webui-user-management` 能力：设置页或环境变量建立 root），期间 `GET /api/auth/me` SHALL 报告 `needs_setup: true`。开关为 `false` 时，无论用户库是否存在用户，SHALL 对所有路由（含静态资源） 完全放行，不要求登录且不触发引导；`GET /api/auth/me` SHALL 报告 `enabled: false`（前端据此不渲染登录页）。`sebas auth`（`add`/`passwd`/`list`）在开关关闭时仍可管理用户（为重新启用做准备），但不产生任何强制登录效果。
-
-#### Scenario: 默认打开且有用户
-
-- **WHEN** 配置未写 `auth` 且用户库存在启用用户
-- **THEN** 未带会话的 `/api/summary` 请求返回 401，行为与无开关时一致
-
-#### Scenario: 默认打开且零用户进入设置流程
-
-- **WHEN** 配置未写 `auth`、用户库零用户、且未设凭据环境变量
-- **THEN** `GET /api/auth/me` 返回 `needs_setup: true`（前端渲染首启
-设置页而非登录页），受保护 API 仍对未带会话请求返回 401
-
-#### Scenario: 环境变量引导 root
-
-- **WHEN** 用户库零用户且 `SEBAS_WEBUI_USER` + `SEBAS_WEBUI_PASSWORD`
-非空
-- **THEN** 启动时建立名为该用户名的 root 用户，`needs_setup` 不再出现
-
-#### Scenario: 测试环境关闭
-
-- **WHEN** 配置设置 `service.webui.auth = false`
-- **THEN** 未带任何会话的 `/api/summary` 请求返回 200，全部路由免登录
-- **AND** `GET /api/auth/me` 返回 `{"enabled": false, "authenticated": false}`
-
-#### Scenario: 关闭后重新打开立即生效
-
-- **WHEN** 开关从 `false` 改回 `true` 并重启 webui
-- **THEN** 用户库中已有的用户立即恢复强制登录，无需重建用户
-
-### Requirement: 多用户登录形态
-
-`POST /api/auth/login` SHALL 只接受 `{"username", "password"}` 一种
-形态（缺失字段返回 400）。成功即建立
-绑定该用户的会话 cookie；凭据失败统一 401，不区分「用户不存在」与
-「密码错误」，限速策略不变（按来源 IP）。登录页 SHALL 呈现用户名 +
-密码两个字段。
-
-#### Scenario: 用户名密码登录
-
-- **WHEN** `{"username", "password"}` 提交到 `/api/auth/login` 且凭据
-  正确
-- **THEN** 登录成功并建立绑定该用户的会话，响应携带该用户名
-
-#### Scenario: 失败不泄漏用户存在性
-
-- **WHEN** 提交不存在的用户名或错误密码
-- **THEN** 响应统一为 401，文案不区分两种失败，响应时序无可区分的
-  快慢差
-
-#### Scenario: 登录页两字段
-
-- **WHEN** 前端渲染登录门
-- **THEN** 登录表单有用户名与密码两个输入框，401 就地提示「凭据错误」
-
 ### Requirement: 分级通知层
 
 WebUI SHALL 提供唯一的视口级顶部居中通知层，按四级呈现全局通知：info（蓝色瞬
 时 toast，数秒自动消失）、warn（琥珀色：瞬时来源用自动消失 toast，持续状态用
 驻留横幅）、error（红色瞬时 toast，默认 8 秒自动消失；调用点显式指定驻留
-（duration=0）时仍为驻留条、须操作者手动关闭）、fatal（驻留横幅 + 锁定，语义
-见「全局核心可达性横幅」）。判级 SHALL 由前端按影响面裁定——应用瘫痪 =
+（duration=0）时仍为驻留条、须操作者手动关闭）、fatal（驻留横幅 + 锁定遮罩，
+用于应用整体不可用的持续故障）。判级 SHALL 由前端按影响面裁定——应用瘫痪 =
 fatal、单个视图 / 能力不可用 = error、单个操作失败且可立即重试 = warn、无损
 状态提示 = info；HTTP 状态码只是信号、不直接定级。API 客户端 SHALL 对未豁免
 的请求失败自动按级弹出（操作失败类 → warn），而有内联错误呈现的表单调用点与
-带重试的列表加载 SHALL 豁免统一拦截、维持内联呈现；401 SHALL 走既有登录跳
-转、SHALL NOT 进入通知层。动作回执之外，回合事件 SHALL 同样接入该层：当聚焦
-中的会话以外有会话的回合完成或失败时，通知层 SHALL 弹出一条 info 级通知指明
-该会话（完成）或 error 级通知指明该失败，使操作者停留在其它页面时也能感知后
-台回合的终点；聚焦中的会话其回合终点由转录本身呈现，SHALL NOT 重复弹通知；
-回合终点通知按瞬时条语义呈现（不驻留、不引入新通道）。回合终点通知 SHALL 由
-`/ws` 推送的全局会话事件流（会话状态 / 回合终点事件）驱动，SHALL NOT 依赖前
-台对该会话的轮询、订阅或聚焦历史——本标签页从未聚焦过的会话其回合终点同样触
-发通知。通知层 SHALL 满足：瞬时 toast 栈上限三条、超出挤掉最旧瞬时条（显式
+带重试的列表加载 SHALL 豁免统一拦截、维持内联呈现。动作回执之外，回合事件 SHALL
+同样接入该层：当聚焦中的会话以外有会话的回合完成或失败时，通知层 SHALL 弹出一条
+info 级通知指明该会话（完成）或 error 级通知指明该失败，使操作者停留在其它页面
+时也能感知后台回合的终点；聚焦中的会话其回合终点由转录本身呈现，SHALL NOT 重复
+弹通知；回合终点通知按瞬时条语义呈现（不驻留、不引入新通道）。回合终点通知 SHALL
+由 `/ws` 推送的全局会话事件流（会话状态 / 回合终点事件）驱动，SHALL NOT 依赖前
+台对该会话的轮询、订阅或聚焦历史——本标签页从未聚焦过的会话其回合终点同样触发
+通知。通知层 SHALL 满足：瞬时 toast 栈上限三条、超出挤掉最旧瞬时条（显式
 驻留条不参与挤占；error 默认条按瞬时条参与挤占）；同一文案在去重窗口内 SHALL
 NOT 重复弹出；info / warn / error toast 可提前手动关闭；fatal 横幅不可手动关
 闭。既有「与服务器的连接已断开」横幅 SHALL 收编为本层的持续 warn 驻留横幅，
@@ -1630,8 +1362,9 @@ SHALL 退化为全宽贴顶。
 
 #### Scenario: 鉴权拒绝型断开不亮断连横幅
 
-- **WHEN** 登录态下 `/ws` 因鉴权被拒而断开（而非网络断开），且重连退避在运行
-- **THEN** 不弹出「服务器断开」warn 横幅（避免误导为服务故障）；页面就绪即重连并清空退避，连接恢复后一切照常
+- **WHEN** `/ws` 连接断开
+- **THEN** 一律按持续 warn 驻留横幅呈现——不存在鉴权拒绝型断开的特殊档位
+  （本阶段无鉴权）
 
 #### Scenario: 非聚焦会话回合完成通知
 
@@ -1715,7 +1448,7 @@ display the result. When detection fails or the toolchain is absent, the
 field SHALL state an explicit unavailable reason (for example「未安装」or
 「探测失败」) instead of a bare「未知」placeholder, so the operator can
 distinguish「没装」from「没探测到」. The remainder of the About fields
-(version, uptime, default agent, router listen, provider count) keep their
+(version, uptime, default agent, provider count) keep their
 current behavior; richer build segments remain owned by the
 `add-about-build-info` change.
 
@@ -1989,3 +1722,45 @@ permission-denied presentation. Error banners on the page SHALL distinguish
 - **THEN** the former shows 无权限 wording and the latter shows 加载失败
   wording; a permission denial SHALL NOT replace the whole listing with a
   load-failure banner
+
+### Requirement: Host header must be an IP literal or localhost
+
+Every HTTP request the workbench serves — including the WebSocket upgrade —
+SHALL be answered with 403 unless the request's `Host` header names an IP
+literal or `localhost` (any port allowed). This request-source guard backs
+the no-login posture against DNS rebinding. The WebSocket upgrade SHALL
+additionally apply the same-origin rule: it is served only when the `Origin`
+header's authority equals the `Host` header's authority, or the `Origin` host
+is a loopback address. Both checks apply regardless of the configured bind
+address.
+
+#### Scenario: rebound host name is rejected
+
+- **WHEN** a request carries `Host: attacker.example`
+- **THEN** the response is 403 and the request is not processed further
+
+#### Scenario: loopback browser session is served
+
+- **WHEN** a browser at `http://127.0.0.1:9797` loads the workbench and opens
+  its WebSocket
+- **THEN** the page is served and the `/ws` upgrade succeeds (Host is an IP
+  literal; Origin authority equals Host authority)
+
+#### Scenario: Vite dev proxy origin is served
+
+- **WHEN** the frontend is developed behind the Vite dev proxy (request Host
+  `127.0.0.1:5273`, Origin `http://127.0.0.1:5273`)
+- **THEN** requests and the WebSocket upgrade are served
+
+#### Scenario: LAN address is served
+
+- **WHEN** the workbench is bound to a LAN address and a request carries
+  `Host: 192.168.1.5:9797`
+- **THEN** the request is served — any IP-literal host is accepted (the
+  non-loopback bind logs its no-access-control warning at startup)
+
+#### Scenario: foreign-origin WebSocket upgrade is rejected
+
+- **WHEN** a WebSocket upgrade carries `Origin: http://evil.example` while
+  `Host` is `127.0.0.1:9797`
+- **THEN** the upgrade is answered with 403

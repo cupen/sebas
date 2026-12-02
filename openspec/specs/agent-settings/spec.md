@@ -7,7 +7,7 @@ Settings 里的 agent 目录管理：agent 定义住进 settings.db 并经 UI �
 
 ### Requirement: Agent catalog lives in the state store
 
-The settings database SHALL own the agent catalog: each user-manageable agent is a row in the `agents` table (id, driver tag, launch definition, display name, provenance, timestamps), and the built-in `native` kernel SHALL always appear in the catalog without being stored or deletable. Agent definitions SHALL be delivered to consumers as the `agents` snapshot domain over the core channel, and agent mutations SHALL commit through the same single-writer store discipline as the other settings.db tables.
+The settings database SHALL own the agent catalog: each user-manageable agent is a row in the `agents` table (id, driver tag, launch definition, display name, provenance, timestamps), and the built-in `native` entry SHALL always appear in the catalog without being stored or deletable. Agent definitions SHALL be served to their consumers in-process from that store, and agent mutations SHALL commit through the same single-writer store discipline as the other settings.db tables.
 
 #### Scenario: native kernel is always present
 
@@ -16,7 +16,7 @@ The settings database SHALL own the agent catalog: each user-manageable agent is
 
 #### Scenario: agents survive restart
 
-- **WHEN** an agent is created through the UI and the processes restart
+- **WHEN** an agent is created through the UI and the workbench process restarts
 - **THEN** the agent is still listed with the same definition (persisted in the state store, not process memory)
 
 ### Requirement: Config agents seed the store

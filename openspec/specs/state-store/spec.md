@@ -8,12 +8,12 @@ Owns the SQLite-backed domain state of sebas: where the database lives, how sche
 
 ### Requirement: Database location and single-writer ownership
 
-The domain state SHALL live in a set of purpose-layered SQLite databases inside the single sebas home directory (`SEBAS_HOME`, defaulting to `~/.sebas`), each opened in WAL mode, rather than in one undifferentiated database. Layering SHALL follow a two-level rule: first by **writing process** — each database SHALL have exactly one writer, and a process that is not a database's writer SHALL NOT open it, accessing that state exclusively through the core channel state methods; then, within the core's own databases, by **growth characteristic** — bounded system configuration (providers, model aliases, card and runtime settings, whose row count is decided by hand-written configuration) SHALL be separated from user data that grows with use (projects, the session map, and the session and message content that follows it). Database paths SHALL expand a leading `~/`. All mutations SHALL be applied by the owning process's state store, serialized one at a time per database. Because the databases are layered, an operation that rebuilds or resets one of them SHALL NOT affect the other.
+The domain state SHALL live in a set of purpose-layered SQLite databases inside the single sebas home directory (`SEBAS_HOME`, defaulting to `~/.sebas`), each opened in WAL mode, rather than in one undifferentiated database. Layering SHALL follow a two-level rule: first by **writer** — each database SHALL have exactly one writer (a state store inside the workbench process), and code that is not that database's state store SHALL NOT open it, accessing that state exclusively through the owning state store; then, by **growth characteristic** — bounded system configuration (providers and runtime settings, whose row count is decided by hand-written configuration) SHALL be separated from user data that grows with use (projects, the session map, and the session and message content that follows it). Database paths SHALL expand a leading `~/`. All mutations SHALL be applied by the owning state store, serialized one at a time per database. Because the databases are layered, an operation that rebuilds or resets one of them SHALL NOT affect the other.
 
 #### Scenario: Environment override relocates the database
 
 - **WHEN** the environment variable for one database points to a custom path
-- **THEN** the owning process opens that database at that path
+- **THEN** the owning state store opens that database at that path
 - **AND** the other databases keep resolving inside the sebas home
 
 #### Scenario: Tilde paths expand to home
@@ -23,21 +23,21 @@ The domain state SHALL live in a set of purpose-layered SQLite databases inside 
 
 #### Scenario: Concurrent mutations serialize
 
-- **WHEN** two clients issue state mutations concurrently
-- **THEN** both apply in serialization order and a later snapshot reflects the combined result — never a torn or lost update without an explicit error
+- **WHEN** two callers issue state mutations concurrently
+- **THEN** both apply in serialization order and a later read reflects the combined result — never a torn or lost update without an explicit error
 
 #### Scenario: bounded configuration is separated from growing user data
 
 - **WHEN** the databases are inspected after extended use
-- **THEN** provider, model-alias, and settings rows live in the bounded configuration database
+- **THEN** provider and settings rows live in the bounded configuration database
 - **AND** projects and the session map live in the user-data database
 - **AND** the configuration database's size is not driven by how much the user accumulates
 
 #### Scenario: one database per writer
 
 - **WHEN** the set of databases and their writers is inspected
-- **THEN** each database is written by exactly one process
-- **AND** no database is opened by a process other than its writer
+- **THEN** each database is written by exactly one state store inside the workbench process
+- **AND** no code path opens a database other than through its owning state store
 
 #### Scenario: resetting user data leaves configuration intact
 
@@ -51,47 +51,26 @@ The domain state SHALL live in a set of purpose-layered SQLite databases inside 
 - **THEN** the unavailable domain reports an explicit unavailable state naming the cause
 - **AND** the process does not present substitute or default values as if the state were current
 
-### Requirement: State methods on the core channel
-
-The core channel SHALL expose state methods for snapshot queries (domains `providers` — projected with their model aliases — `settings`, `projects`, `presets`, `sessions`, `router_activity`, and `agents`) and mutations (provider/alias/settings/projects/agents CRUD; `aliases` is its own mutation domain), plus a change subscription that delivers a notification after each committed mutation. Access SHALL be governed by the channel's authentication; unauthorized peers are denied.
-
-#### Scenario: Snapshot reflects committed mutation
-
-- **WHEN** a client performs an alias mutation and then requests a providers snapshot
-- **THEN** the snapshot contains the new alias
-
-#### Scenario: Agents snapshot reflects agent mutation
-
-- **WHEN** a client performs an agents mutation (create, update, or delete) and then requests an agents snapshot
-- **THEN** the snapshot contains the resulting agent rows
-
-#### Scenario: Subscribers are notified after commit
-
-- **WHEN** a provider mutation commits
-- **THEN** subscribed clients receive a change notification scoped to providers
-
-#### Scenario: Unauthorized peer denied
-
-- **WHEN** an unauthenticated peer calls a state method
-- **THEN** the request is denied with an authorization error
-
 ### Requirement: Mutation durability
 
-Every state mutation SHALL be committed to the database before its method response is returned. There is no batching, debounce, or shutdown-only flush. Committed mutations SHALL survive an unclean termination of the core process.
+Every state mutation SHALL be committed to the database before its method response is returned. There is no batching, debounce, or shutdown-only flush. Committed mutations SHALL survive an unclean termination of the workbench process.
 
 #### Scenario: Mutation survives SIGKILL
 
-- **WHEN** a provider mutation's response has returned and core is immediately killed
-- **THEN** after restart the provider snapshot includes the mutation
+- **WHEN** a provider mutation's response has returned and the workbench process is immediately killed
+- **THEN** after restart the provider data read through the state store includes the mutation
 
 ### Requirement: Unavailable store degrades honestly
 
-A client that cannot reach the state store SHALL present an explicit unavailable state naming the cause. It MUST NOT fabricate success, present stale snapshots as current, or silently discard mutations.
+A client that cannot reach the state store — because the workbench process is down or its WebSocket connection is broken — SHALL present an explicit unavailable state naming the cause. It MUST NOT fabricate success, present stale snapshots as current, or silently discard mutations.
 
 #### Scenario: Core unreachable disables state features
 
-- **WHEN** core is not running and a client requests a state snapshot
-- **THEN** the client presents an explicit "core 未连接" state with the cause, and mutation entry points are disabled
+- **WHEN** the workbench process is not running or its WebSocket connection is
+  broken and a client requests a state snapshot
+- **THEN** the client presents an explicit unavailable state naming the cause —
+  a connection/interruption state, not a「core 未连接」category, because there is
+  no separate core process — and mutation entry points are disabled
 
 ### Requirement: Corrupt store is not silently reset
 
@@ -118,17 +97,17 @@ The state store SHALL NOT persist the permission allowlist, outstanding permissi
 
 #### Scenario: Allowlist survives no restart
 
-- **WHEN** the daemon restarts
+- **WHEN** the workbench process restarts
 - **THEN** previously granted session-scoped permissions are gone and the user is prompted again
 
 #### Scenario: Spawn placeholders are never written
 
-- **WHEN** the daemon shuts down while a spawn is in flight
+- **WHEN** the workbench process shuts down while a spawn is in flight
 - **THEN** the persisted state contains no trace of the in-flight spawn
 
 #### Scenario: Session map survives unclean exit
 
-- **WHEN** core is terminated without a graceful shutdown (e.g. SIGKILL) while sessions are active
+- **WHEN** the workbench process is terminated without a graceful shutdown (e.g. SIGKILL) while sessions are active
 - **THEN** the session map at next start reflects every mapping committed before the kill, not the state at the last graceful shutdown
 - **AND** no shutdown-time snapshot of the session map is required to achieve this
 

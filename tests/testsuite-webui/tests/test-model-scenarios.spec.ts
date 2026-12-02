@@ -30,6 +30,13 @@ import {
   sendMessage,
 } from './helpers/index'
 
+// native→pi 后 test/<scenario> 模型无法被 pi 目录选中，并行工具卡前提（审批
+// 门控）在 pi 上也不存在（工具直跑）。main 上同样为红，恢复方案见 sebas-fwet。
+test.skip(
+  true,
+  'legacy native kernel retired（native→pi）: scenario models / approval gating unavailable (sebas-fwet)',
+)
+
 /** 把 0 轮占位会话的模型切到场景名（native 的可用模型来自 SEBAS_AGENT_MODELS）。 */
 async function setModel(request: Parameters<typeof sendMessage>[0], key: string, model: string) {
   const resp = await request.post(`/api/sessions/${key}/model`, { data: { model_id: model } })

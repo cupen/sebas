@@ -4,8 +4,9 @@
 //!
 //! 证据链（spec `pi-embedded-runtime`「Availability reflects provider
 //! configuration」/「availability recovers after configuration」）：
-//! 1. 真实 `sebas core --webui`（临时 `SEBAS_HOME`/`HOME`，端口由 OS 分配，
-//!    绝不用 9797）启动时注册表为空 → `GET /api/agents` 的 `native` 不可达；
+//! 1. 真实工作台进程（单一进程，webui 内嵌；临时 `SEBAS_HOME`/`HOME`，端口由
+//!    OS 分配，绝不用 9797）启动时注册表为空 → `GET /api/agents` 的 `native`
+//!    不可达；
 //! 2. `POST /api/providers` 建一个 anthropic provider（key + endpoint 齐）
 //!    ——**不设默认**（WebUI 本来就没有设置默认的入口）；
 //! 3. 同一进程下一次 `GET /api/agents` → `native` 翻为 `reachable=true`
@@ -72,7 +73,8 @@ fn start_fake_provider(root: &Path) -> (Proc, String, PathBuf) {
     (Proc(child), format!("http://{addr}"), journal)
 }
 
-/// 起真 core（内嵌 webui）。config 刻意**不含** `[provider.*]` / `[router]`。
+/// 起真工作台进程（webui 内嵌恒开）。config 刻意**不含** `[provider.*]` /
+/// `[router]`；bind 地址走 `[service.webui]` 保留键。
 fn start_core(root: &Path) -> (Proc, String) {
     let home = root.join("home");
     std::fs::create_dir_all(&home).expect("mkdir home");
@@ -83,8 +85,7 @@ fn start_core(root: &Path) -> (Proc, String) {
         format!(
             "[log]\nlevel = \"info\"\nfile = \"{}\"\n\n\
              [workspace]\nroot = \"{}\"\n\n\
-             [service.webui]\nenabled = true\nhost = \"127.0.0.1\"\nport = {port}\n\
-             auth = false\n\n\
+             [service.webui]\nhost = \"127.0.0.1\"\nport = {port}\n\n\
              [acp.agents.pi]\ndriver = \"pi\"\n",
             root.join("core.log").display(),
             root.display(),
@@ -94,16 +95,7 @@ fn start_core(root: &Path) -> (Proc, String) {
     let log = std::fs::File::create(root.join("core-stdio.log")).expect("core stdio log");
     let log_err = log.try_clone().expect("clone core stdio log");
     let child = Command::new(env!("CARGO_BIN_EXE_sebas"))
-        .args([
-            "core",
-            "--webui",
-            "--webui-host",
-            "127.0.0.1",
-            "--webui-port",
-            &port.to_string(),
-            "-c",
-            config.to_str().expect("config path"),
-        ])
+        .args(["-c", config.to_str().expect("config path")])
         .env_remove("SEBAS_STATE_DIR")
         .env_remove("SEBAS_SETTINGS_DB")
         .env_remove("SEBAS_PROJECTS_DB")
@@ -114,7 +106,7 @@ fn start_core(root: &Path) -> (Proc, String) {
         .stdout(Stdio::from(log))
         .stderr(Stdio::from(log_err))
         .spawn()
-        .expect("spawn sebas core");
+        .expect("spawn sebas workbench");
     (Proc(child), format!("http://127.0.0.1:{port}"))
 }
 
