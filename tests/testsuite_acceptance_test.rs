@@ -500,44 +500,83 @@ mod model_and_provider {
         );
     }
 
-    /// Built-in-slot (native/PI) journey（make-pi-the-builtin-agent 5.3）：
-    /// `agent: "native"` 的会话现在跑 **pi driver**（`pi --mode rpc` 子进程），
-    /// 不再是自研内核。本旅程用 fake pi 桩（POSIX sh 脚本，讲握手 + 一轮回合）
-    /// 经 `[acp.agents.pi]` seed 接线——零真实凭据、零 Node/pi 依赖，确定性复现。
-    /// 断言：native 槽位的会话 key 为 web 形态、pi 回合产出其正文与自广告模型面。
-    /// （legacy 内核 `agent-*` 会话的 resume 路径由 e2e / feishu 套件覆盖；本
-    /// 套件不再直连内核 provider。）
+    /// Built-in-slot (native/PI) journey（embed-pi-agent-runtime 6.3）：
+    /// `agent: "native"` 的会话跑**进程内** pi（无子进程、无 pi 安装），provider
+    /// 经 BFF 登记、密钥只在内存注入，上游是 `sebas fake-provider`。
+    /// 断言：native 槽位会话 key 为 web 形态、工具环收敛到 fake 上游终文本、
+    /// 模型面来自 provider 注册表。
     #[cfg(unix)]
     #[tokio::test]
     #[ignore = "acceptance journey; run with -- --ignored or invoke testsuite-acceptance"]
     async fn builtin_pi_slot_completes_a_turn_journey() {
-        use std::os::unix::fs::PermissionsExt;
+        use sebas_provider::fake_provider::FINAL_TEXT;
 
         let sb = Sandbox::new("acceptance", "builtin-pi");
         let cli = http_client();
 
-        // fake pi 桩 + `[acp.agents.pi]` seed（内置槽位的 launch 配置来源）。
-        let pi_script = sb.path.join("fake-pi.sh");
-        std::fs::write(&pi_script, FAKE_PI_ACCEPTANCE).expect("write fake pi");
-        std::fs::set_permissions(&pi_script, std::fs::Permissions::from_mode(0o755))
-            .expect("chmod fake pi");
+        // embedded pi 的会话落点 + fake 上游（provider 经 BFF 登记，见下）。
         let pi_sessions = sb.path.join("pi-sessions");
         std::fs::create_dir_all(&pi_sessions).expect("mkdir pi-sessions");
-        sb.set_agent_pi(
-            &support::forward_slash(&pi_script),
-            &support::forward_slash(&pi_sessions),
-        );
+        sb.set_agent_pi_sessions_dir(&support::forward_slash(&pi_sessions));
+        // 首启经 legacy `defaults.json` 把默认 provider 导入状态库——embedded pi
+        // 的桥/凭据解析只枚举 `default_selection` 指向的 provider。
+        std::fs::write(sb.path.join("defaults.json"), r#"{"provider": "piup"}"#)
+            .expect("write defaults.json");
+        let _fake = sb.spawn_fake_provider(None).await;
 
-        let _core = sb.start().await;
+        let (mut core, dashboard) = sb.spawn_core_inprocess_webui(&[]);
+        let dashboard_url = format!("http://127.0.0.1:{dashboard}");
         let hint = sb.path.clone();
+        let health_cli = cli.clone();
+        let health_url = dashboard_url.clone();
+        wait_for("in-process webui health", STARTUP, &hint, move || {
+            let cli = health_cli.clone();
+            let url = health_url.clone();
+            Box::pin(async move {
+                cli.get(format!("{url}/health"))
+                    .send()
+                    .await
+                    .ok()?
+                    .text()
+                    .await
+                    .ok()
+                    .map(|b| b.trim() == "ok")
+                    .filter(|ok| *ok)
+            })
+        })
+        .await;
 
-        // 会话必须从属于项目：注册沙箱场景项目并带上（单进程 webui 与
-        // `$sb.webui_url()` 同一入口）。
-        let project_id = scene_project_id(&cli, &sb).await;
+        // 经 BFF 登记 anthropic provider：端点指 fake 上游、密钥进 core 状态库
+        // （pi 侧经内存凭据注入，不落盘）。
+        let (status, body) = post_json(
+            &cli,
+            &format!("{dashboard_url}/api/providers"),
+            serde_json::json!({
+                "name": "piup",
+                "protocol": "anthropic",
+                "base_url_anthropic": _fake.base_url,
+                "api_key": PI_ACCEPTANCE_KEY,
+            }),
+        )
+        .await
+        .expect("create pi provider via webui BFF");
+        assert_eq!(status, 201, "provider create: {body}");
+
+        // 会话必须从属于项目：先注册沙箱场景项目并带上（进程内 webui 的端口与
+        // `$sb.webui_url()` 不同，注册走 dashboard_url）。
+        let (pstatus, pbody) = post_json(
+            &cli,
+            &format!("{dashboard_url}/api/projects"),
+            serde_json::json!({ "path": support::forward_slash(&sb.path) }),
+        )
+        .await
+        .expect("register scene project");
+        assert_eq!(pstatus, 201, "register scene project: {pbody}");
+        let project_id = pbody["id"].as_str().expect("project id").to_string();
 
         let (status, resp) = post_json(
             &cli,
-            &format!("{}/api/sessions", sb.webui_url()),
+            &format!("{dashboard_url}/api/sessions"),
             serde_json::json!({
                 "prompt": "hello",
                 "agent": "native",
@@ -553,8 +592,8 @@ mod model_and_provider {
             "the native slot runs on pi under a web-form key: {key}"
         );
 
-        let url = format!("{}/api/sessions/{key}", sb.webui_url());
-        // pi 回合完成：fake pi 的正文出现，且模式面来自其 get_available_models。
+        let url = format!("{dashboard_url}/api/sessions/{key}");
+        // 回合完成：fake 上游内置规则驱动工具环收敛到确定性终文本。
         let detail = wait_for("the pi turn to complete", TURN, &hint, move || {
             let cli = cli.clone();
             let url = url.clone();
@@ -573,17 +612,22 @@ mod model_and_provider {
                         .collect::<Vec<_>>()
                         .join("")
                 })?;
-                body_text.contains("pi says hello").then_some(v)
+                body_text.contains(FINAL_TEXT).then_some(v)
             })
         })
         .await;
         assert!(
             detail["available_models"]
                 .as_array()
-                .map(|m| m.iter().any(|x| x.as_str() == Some("anthropic/m-1")))
+                .map(|m| m
+                    .iter()
+                    .filter_map(|x| x.as_str())
+                    .any(|m| m.starts_with("anthropic/")))
                 .unwrap_or(false),
-            "the model surface comes from pi's get_available_models: {detail}"
+            "the model surface comes from the provider registry: {detail}"
         );
+
+        let _ = &mut core;
     }
 }
 

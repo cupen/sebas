@@ -636,7 +636,7 @@ mod tests {
             ..Default::default()
         });
         assert!(!mgr.has_agent("opencode"), "登记前 unknown");
-        ensure_registered(&mgr, "opencode", &agent, None).await;
+        ensure_registered(&mgr, "opencode", &agent).await;
         assert!(mgr.has_agent("opencode"), "登记后 registry 命中");
     }
 
@@ -649,7 +649,7 @@ mod tests {
         let mgr = Arc::new(SessionManager::new("claude".into(), Default::default()));
         let agent = AgentConfig::Pi(AcpPiConfig::default());
         assert!(!mgr.has_agent("pi"), "登记前 unknown");
-        ensure_registered(&mgr, "pi", &agent, None).await;
+        ensure_registered(&mgr, "pi", &agent).await;
         assert!(mgr.has_agent("pi"), "登记后 registry 命中");
     }
 

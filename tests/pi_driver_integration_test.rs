@@ -358,7 +358,7 @@ async fn prompt_turn_streams_events_and_settles_once() {
         "exactly one Finished per settled turn: {events:?}"
     );
     assert!(
-        joined_text(&events).contains(sebas_router::fake_provider::FINAL_TEXT),
+        joined_text(&events).contains(sebas_provider::fake_provider::FINAL_TEXT),
         "the tool loop converges on fake-provider's final text: {:?}",
         joined_text(&events)
     );

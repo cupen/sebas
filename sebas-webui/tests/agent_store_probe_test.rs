@@ -192,11 +192,14 @@ async fn pi_store_row_reachability_mirrors_the_native_execution_body() {
         ok: false,
         cause: Some("未配置 provider — 到 Settings → Models 配置".into()),
     }]));
-    let app = build_router_with_agent_kind_provider(
+    let app = build_router_with(
         fake.clone(),
         RouterInfo::default(),
         CardConfig::default(),
-        Arc::new(EmptyProvider),
+        WebUiOptions {
+            agent_kinds: Arc::new(EmptyProvider),
+            ..Default::default()
+        },
     );
 
     // 空 provider 注册表：pi 行如实不可达，cause 与 native 逐字同源。

@@ -390,7 +390,6 @@ mod tests {
             &cfg,
             &router,
             &mgr,
-            None,
             Out::WebSpawn {
                 key,
                 prompt: "hello".into(),
@@ -471,7 +470,6 @@ mod tests {
             &cfg,
             &router,
             &mgr,
-            None,
             Out::WebSpawn {
                 key: ChannelKey::web_new(),
                 prompt: "store-only hello".into(),
@@ -554,7 +552,6 @@ mod tests {
                 &cfg,
                 &router,
                 &mgr,
-                None,
                 Out::WebSpawn {
                     key: ChannelKey::web_new(),
                     prompt: "hello".into(),

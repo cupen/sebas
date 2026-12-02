@@ -600,10 +600,11 @@ port = {webui_port}
         std::fs::write(&self.config_path, lines.join("\n") + "\n").expect("write config");
     }
 
-    /// （make-pi-the-builtin-agent 6.1）把 `[acp.agents.pi]` 段追加进沙箱 config
-    /// ——内置 `native`（PI）槽位的 launch 配置来源。`path` 指 pi 桩；
-    /// `sessions_dir` 钉进沙箱。必须在 spawn core 之前调用。
-    pub fn set_agent_pi(&self, path: &str, sessions_dir: &str) {
+    /// （embed-pi-agent-runtime 6.3）把内置 `native`（PI）槽位的会话落点钉进
+    /// 沙箱：`[acp.agents.pi] driver = "pi" sessions_dir = …`。pi 已在 core 进程
+    /// 内运行，`path` / `args` 已忽略——不再写 fake pi 桩路径。必须在 spawn core
+    /// 之前调用。
+    pub fn set_agent_pi_sessions_dir(&self, sessions_dir: &str) {
         let toml = std::fs::read_to_string(&self.config_path)
             .unwrap_or_else(|e| panic!("read config {}: {e}", self.config_path.display()));
         let section = format!(

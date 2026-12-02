@@ -542,7 +542,7 @@ mod tests {
     /// 由进程内 embedded 驱动在会话创建时注入，不再走 spawn env。
     #[test]
     fn pi_kind_spawns_with_no_env_and_no_argv() {
-        let (env, command) = spawn_overrides("pi", vec!["pi".to_string()], None, None);
+        let (env, command) = spawn_overrides("pi", vec!["pi".to_string()], None);
         assert!(env.is_empty(), "pi spawn 侧不产 env: {env:?}");
         assert_eq!(command, vec!["pi".to_string()], "pi 无 argv 追加");
     }
@@ -553,7 +553,7 @@ mod tests {
     #[test]
     fn other_acp_kind_gets_untouched_command() {
         let (env, command) =
-            spawn_overrides("acp", vec!["opencode".into(), "acp".into()], None, None);
+            spawn_overrides("acp", vec!["opencode".into(), "acp".into()], None);
         assert!(env.is_empty());
         assert_eq!(command, vec!["opencode".to_string(), "acp".to_string()]);
     }
@@ -577,7 +577,6 @@ mod tests {
         let (env, _command) = spawn_overrides(
             "claude", // driver tag；id 是 "my-claude" 也归这里（dispatch.rs 传 driver_tag）
             vec!["claude".to_string()],
-            None,
             Some(&mapping),
         );
         assert!(

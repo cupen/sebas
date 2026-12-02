@@ -1771,8 +1771,8 @@ mod tests {
         }
         let state = off_state();
         let before = resolve_spawn_overrides(&driver(), &state, None);
-        let first = inherited_provider_env_posture(&state, None);
-        let second = inherited_provider_env_posture(&state, None);
+        let first = inherited_provider_env_posture(&state);
+        let second = inherited_provider_env_posture(&state);
         let after = resolve_spawn_overrides(&driver(), &state, None);
         assert_eq!(first, second, "检测必须幂等：两次结果一致");
         assert_eq!(before, after, "检测不得改变 spawn env/args 产物");
@@ -1834,7 +1834,7 @@ mod tests {
             std::env::set_var("ANTHROPIC_DEFAULT_HAIKU_MODEL", "stale-haiku");
         }
         let state = sebas_dispatch::provider_state::load();
-        let listed = inherited_provider_env_posture(&state, None);
+        let listed = inherited_provider_env_posture(&state);
         // 凭据键（BASE_URL / AUTH_TOKEN）被 Direct 解析覆盖，不入列；模型键
         // 无 provider 派生来源，如实入列。
         assert!(
@@ -1887,7 +1887,7 @@ mod tests {
         );
         let state = direct_state("deepseek");
         let (entries, diags) =
-            pi_bridge_entries(&state, &sebas_dispatch::state_store::load(), None);
+            pi_bridge_entries(&state, &sebas_dispatch::state_store::load());
         assert!(diags.is_empty(), "单 provider 无跳过: {diags:?}");
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].provider, "anthropic");
@@ -1931,7 +1931,7 @@ mod tests {
         }
         let state = direct_state("dashscope");
         let (entries, _diags) =
-            pi_bridge_entries(&state, &sebas_dispatch::state_store::load(), None);
+            pi_bridge_entries(&state, &sebas_dispatch::state_store::load());
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].provider, "openai");
         assert!(
@@ -1960,7 +1960,7 @@ mod tests {
         );
         let state = direct_state("weird");
         let (entries, diags) =
-            pi_bridge_entries(&state, &sebas_dispatch::state_store::load(), None);
+            pi_bridge_entries(&state, &sebas_dispatch::state_store::load());
         assert!(
             entries.is_empty(),
             "无 base_url 的 provider 不进桥: {entries:?}"
@@ -1994,7 +1994,7 @@ mod tests {
         // 默认 = beta（default_selection）；beta 应占 anthropic 块。
         let state = direct_state("beta");
         let (entries, diags) =
-            pi_bridge_entries(&state, &sebas_dispatch::state_store::load(), None);
+            pi_bridge_entries(&state, &sebas_dispatch::state_store::load());
         assert_eq!(entries.len(), 1, "同族只留一条: {entries:?}");
         assert_eq!(entries[0].source_provider, "beta");
         assert!(entries[0].base_url.contains("beta"));
@@ -2016,7 +2016,7 @@ mod tests {
         let _store = write_overlay(dir.path(), r#"{"providers":{}}"#);
         let state = off_state();
         let persisted = sebas_dispatch::state_store::load();
-        let (entries, diags) = pi_bridge_entries(&state, &persisted, None);
+        let (entries, diags) = pi_bridge_entries(&state, &persisted);
         assert!(entries.is_empty());
         assert!(
             diags.iter().any(|d| d.contains("无默认")),
@@ -2055,7 +2055,7 @@ mod tests {
 
         let persisted = sebas_dispatch::state_store::load();
         let state = ProviderRuntimeState::from(&persisted);
-        let (entries, diags) = pi_bridge_entries(&state, &persisted, None);
+        let (entries, diags) = pi_bridge_entries(&state, &persisted);
         assert_eq!(entries.len(), 1, "同族只留一条: {entries:?}");
         assert_eq!(
             entries[0].source_provider, "alpha",
@@ -2066,7 +2066,7 @@ mod tests {
             "降级顺序要进诊断: {diags:?}"
         );
 
-        let (ok, cause) = pi_provider_ready_with(&persisted, None);
+        let (ok, cause) = pi_provider_ready_with(&persisted);
         assert!(ok, "注册表有可解析 provider → 可达: {cause:?}");
         assert!(cause.is_none());
     }
@@ -2092,14 +2092,10 @@ mod tests {
         .expect("off without default");
 
         let persisted = sebas_dispatch::state_store::load();
-        let (entries, _diags) = pi_bridge_entries(
-            &ProviderRuntimeState::from(&persisted),
-            &persisted,
-            None,
-        );
+        let (entries, _diags) = pi_bridge_entries(&ProviderRuntimeState::from(&persisted), &persisted);
         assert!(entries.is_empty(), "无 key 的条目不能进桥: {entries:?}");
 
-        let (ok, cause) = pi_provider_ready_with(&persisted, None);
+        let (ok, cause) = pi_provider_ready_with(&persisted);
         assert!(!ok, "无 key → 不可达");
         assert_eq!(cause.as_deref(), Some(PI_NO_PROVIDER_CAUSE));
     }
@@ -2116,7 +2112,7 @@ mod tests {
             rs.default_selection = None;
         })
         .expect("reset provider state");
-        let (ok, cause) = pi_provider_ready(None).await;
+        let (ok, cause) = pi_provider_ready().await;
         assert!(!ok, "空注册表 → 不可达");
         assert_eq!(cause.as_deref(), Some(PI_NO_PROVIDER_CAUSE));
         drop(empty);
@@ -2139,7 +2135,7 @@ mod tests {
             rs.default_selection = Some(DefaultSelection::new("deepseek"));
         })
         .expect("install direct provider state");
-        let (ok, cause) = pi_provider_ready(None).await;
+        let (ok, cause) = pi_provider_ready().await;
         assert!(ok, "有可解析 provider → 可达: {cause:?}");
         assert!(cause.is_none());
         drop(with_provider);
