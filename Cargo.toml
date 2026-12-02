@@ -75,7 +75,6 @@ chrono = "0.4"
 reqwest = { version = "0.13", features = ["json", "rustls"], default-features = false }
 rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "std"] }
 futures-util = "0.3"
-tokio-tungstenite = "0.24"
 async-trait = "0.1"
 
 sha2 = "0.11"
@@ -98,6 +97,8 @@ libc = "0.2"
 axum = { version = "0.8", features = ["ws"] }
 tower = { version = "0.5", features = ["util"] }
 http-body-util = "0.1"
+# 进程级 e2e / support 的 WS 客户端（生产面走 axum 自带升级）。
+tokio-tungstenite = "0.24"
 
 [[bin]]
 name = "sebas"

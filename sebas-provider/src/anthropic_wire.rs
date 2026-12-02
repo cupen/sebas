@@ -338,7 +338,9 @@ pub fn text_block(text: &str) -> Value {
 /// （无签名块仍是合法块；真实应答带签名，由调用方决定）。
 pub fn thinking_block(thinking: &str, signature: Option<&str>) -> Value {
     match signature {
-        Some(signature) => json!({"type": "thinking", "thinking": thinking, "signature": signature}),
+        Some(signature) => {
+            json!({"type": "thinking", "thinking": thinking, "signature": signature})
+        }
         None => json!({"type": "thinking", "thinking": thinking}),
     }
 }
@@ -434,17 +436,15 @@ mod tests {
                         "thinking" => {
                             block["thinking"] = Value::String(std::mem::take(&mut thinking));
                             if !signature.is_empty() {
-                                block["signature"] =
-                                    Value::String(std::mem::take(&mut signature));
+                                block["signature"] = Value::String(std::mem::take(&mut signature));
                             } else {
                                 block.as_object_mut().expect("object").remove("signature");
                             }
                         }
-                        "tool_use"
-                            if !partial.is_empty() => {
-                                block["input"] =
-                                    serde_json::from_str(&partial).expect("partial_json reassembles");
-                            }
+                        "tool_use" if !partial.is_empty() => {
+                            block["input"] =
+                                serde_json::from_str(&partial).expect("partial_json reassembles");
+                        }
                         _ => {}
                     }
                     while out.len() <= index {
@@ -598,17 +598,16 @@ mod tests {
         let msg = AnthropicMessage::blocks(
             "msg_th",
             "m",
-            vec![
-                thinking_block("why", Some("sig-1")),
-                text_block("answer"),
-            ],
+            vec![thinking_block("why", Some("sig-1")), text_block("answer")],
             "end_turn",
             usage(),
         );
         let sse = msg.sse();
         let (think_at, sig_at, text_at) = (
-            sse.find("\"type\":\"thinking_delta\"").expect("thinking_delta"),
-            sse.find("\"type\":\"signature_delta\"").expect("signature_delta"),
+            sse.find("\"type\":\"thinking_delta\"")
+                .expect("thinking_delta"),
+            sse.find("\"type\":\"signature_delta\"")
+                .expect("signature_delta"),
             sse.find("\"type\":\"text_delta\"").expect("text_delta"),
         );
         assert!(think_at < sig_at, "signature_delta follows thinking_delta");
@@ -686,7 +685,10 @@ mod tests {
         let sse = msg.sse();
         let deltas = sse.matches("\"type\":\"input_json_delta\"").count();
         assert!(deltas > 1, "chunked tool input must shard: {sse}");
-        assert_eq!(assemble_blocks(&sse), vec![tool_use_block("toolu_1", "bash", input)]);
+        assert_eq!(
+            assemble_blocks(&sse),
+            vec![tool_use_block("toolu_1", "bash", input)]
+        );
     }
 
     #[test]
@@ -717,14 +719,9 @@ mod tests {
             text_block("then answer"),
             tool_use_block("toolu_9", "bash", json!({"command": "echo ok"})),
         ];
-        let msg = AnthropicMessage::blocks(
-            "msg_mix",
-            "test/full",
-            content.clone(),
-            "tool_use",
-            usage(),
-        )
-        .with_chunk_size(4);
+        let msg =
+            AnthropicMessage::blocks("msg_mix", "test/full", content.clone(), "tool_use", usage())
+                .with_chunk_size(4);
         let v: Value = serde_json::from_str(&msg.json()).expect("valid JSON");
         assert_eq!(v["content"], Value::Array(content.clone()));
         assert_eq!(assemble_blocks(&msg.sse()), content);
@@ -761,7 +758,10 @@ mod tests {
             usage(),
         )
         .with_chunk_size(3);
-        assert_eq!(assemble_blocks(&msg.sse()), vec![text_block("中文测试字符串")]);
+        assert_eq!(
+            assemble_blocks(&msg.sse()),
+            vec![text_block("中文测试字符串")]
+        );
     }
 
     #[test]

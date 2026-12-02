@@ -144,9 +144,10 @@ pub fn parallel_tool_inputs(tools: &[Value]) -> Vec<(String, Value)> {
             input = json!({ "index": index });
         }
         if out.iter().any(|(_, prev)| *prev == input)
-            && let Some(obj) = input.as_object_mut() {
-                obj.insert("index".to_string(), json!(index));
-            }
+            && let Some(obj) = input.as_object_mut()
+        {
+            obj.insert("index".to_string(), json!(index));
+        }
         out.push((name.to_string(), input));
     }
     out
@@ -354,7 +355,9 @@ mod tests {
         );
         // 无 tools → 纯文本
         assert_eq!(
-            loop_reply(Some(&json!({"messages": [{"role": "user", "content": "hi"}]}))),
+            loop_reply(Some(
+                &json!({"messages": [{"role": "user", "content": "hi"}]})
+            )),
             LoopReply::PlainText
         );
         // 无 tools + 有 tool_result → 终文本

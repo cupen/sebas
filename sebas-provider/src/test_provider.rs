@@ -342,14 +342,21 @@ pub fn anthropic_message(
             if !tools.is_empty() && !agent_loop::has_tool_result(parsed.as_ref()) {
                 match agent_loop::first_tool(&tools) {
                     Some((name, input)) => (
-                        vec![tool_use_block(&format!("{TOOL_USE_ID_PREFIX}1"), &name, input)],
+                        vec![tool_use_block(
+                            &format!("{TOOL_USE_ID_PREFIX}1"),
+                            &name,
+                            input,
+                        )],
                         "tool_use",
                     ),
                     // tools 条目全无名 → 纯文本降级（不报错）。
                     None => (vec![text_block(PLAIN_TEXT)], "end_turn"),
                 }
             } else {
-                (vec![text_block(tool_final_text(parsed.as_ref()))], "end_turn")
+                (
+                    vec![text_block(tool_final_text(parsed.as_ref()))],
+                    "end_turn",
+                )
             }
         }
         Scenario::ToolsParallel => {
@@ -368,7 +375,10 @@ pub fn anthropic_message(
                     (blocks, "tool_use")
                 }
             } else {
-                (vec![text_block(tool_final_text(parsed.as_ref()))], "end_turn")
+                (
+                    vec![text_block(tool_final_text(parsed.as_ref()))],
+                    "end_turn",
+                )
             }
         }
         Scenario::Full => {
@@ -393,7 +403,10 @@ pub fn anthropic_message(
                 }
             } else {
                 // 终文本轮不带 thinking（design 开放问题 2 的实测选择）。
-                (vec![text_block(tool_final_text(parsed.as_ref()))], "end_turn")
+                (
+                    vec![text_block(tool_final_text(parsed.as_ref()))],
+                    "end_turn",
+                )
             }
         }
     };
@@ -482,7 +495,11 @@ fn openai_scenario_response(
             .status(StatusCode::OK)
             .header("content-type", "text/event-stream")
             .body(Body::from(openai_sse_scenario(
-                &message, &text, &tool_calls, finish, proto,
+                &message,
+                &text,
+                &tool_calls,
+                finish,
+                proto,
             )))
             .expect("static response parts valid")
     } else {
@@ -490,7 +507,10 @@ fn openai_scenario_response(
             .status(StatusCode::OK)
             .header("content-type", "application/json")
             .body(Body::from(openai_json_scenario(
-                &message, &text, &tool_calls, finish,
+                &message,
+                &text,
+                &tool_calls,
+                finish,
             )))
             .expect("static response parts valid")
     }
@@ -810,7 +830,8 @@ mod tests {
         ] {
             for stream in [false, true] {
                 let old = text_of(test_response(proto, "hi", stream)).await;
-                let new = text_of(scenario_response(proto, Scenario::Echo, None, "hi", stream)).await;
+                let new =
+                    text_of(scenario_response(proto, Scenario::Echo, None, "hi", stream)).await;
                 assert_eq!(old, new, "{proto:?} stream={stream}");
             }
         }
@@ -852,7 +873,10 @@ mod tests {
         assert_eq!(v["stop_reason"], "tool_use");
         assert_eq!(v["content"][0]["type"], "tool_use");
         assert_eq!(v["content"][0]["name"], "Bash", "首个声明工具");
-        assert_eq!(v["content"][0]["input"]["command"], agent_loop::GATED_COMMAND_PREFIX);
+        assert_eq!(
+            v["content"][0]["input"]["command"],
+            agent_loop::GATED_COMMAND_PREFIX
+        );
         assert_eq!(v["content"][0]["id"], "toolu_test_1");
 
         // 有 tool_result → 终文本。
@@ -870,7 +894,13 @@ mod tests {
 
         // 无 tools → 纯文本降级（不报错）。
         let b = body(r#"{"model":"test/tool-use","messages":[{"role":"user","content":"hi"}]}"#);
-        let resp = scenario_response(WireProtocol::Anthropic, Scenario::ToolUse, Some(&b), "hi", false);
+        let resp = scenario_response(
+            WireProtocol::Anthropic,
+            Scenario::ToolUse,
+            Some(&b),
+            "hi",
+            false,
+        );
         let v = json_of(resp).await;
         assert_eq!(v["stop_reason"], "end_turn");
         assert_eq!(v["content"][0]["text"], PLAIN_TEXT);
@@ -956,7 +986,13 @@ mod tests {
         // design D2：无 tools → 纯文本降级（不报错）——连 thinking 都不发，
         // 场景职责单一（混排只在工具环成立时出现）。
         let b = body(r#"{"model":"test/full","messages":[{"role":"user","content":"hi"}]}"#);
-        let resp = scenario_response(WireProtocol::Anthropic, Scenario::Full, Some(&b), "hi", false);
+        let resp = scenario_response(
+            WireProtocol::Anthropic,
+            Scenario::Full,
+            Some(&b),
+            "hi",
+            false,
+        );
         let v = json_of(resp).await;
         let kinds: Vec<&str> = v["content"]
             .as_array()
@@ -1034,15 +1070,36 @@ mod tests {
     #[tokio::test]
     async fn long_scenario_is_deterministic_and_assembles_from_stream() {
         let b = body(r#"{"model":"test/long"}"#);
-        let j1 = json_of(scenario_response(WireProtocol::Anthropic, Scenario::Long, Some(&b), "hi", false)).await;
-        let j2 = json_of(scenario_response(WireProtocol::Anthropic, Scenario::Long, Some(&b), "hi", false)).await;
+        let j1 = json_of(scenario_response(
+            WireProtocol::Anthropic,
+            Scenario::Long,
+            Some(&b),
+            "hi",
+            false,
+        ))
+        .await;
+        let j2 = json_of(scenario_response(
+            WireProtocol::Anthropic,
+            Scenario::Long,
+            Some(&b),
+            "hi",
+            false,
+        ))
+        .await;
         assert_eq!(j1, j2, "same request → same response");
         let text = j1["content"][0]["text"].as_str().expect("text");
         assert!(text.starts_with(LONG_TEXT_HEADER));
         assert!(text.len() > 1000, "long body: {} bytes", text.len());
 
         // 流式拼接 == 非流式正文（逐字）。
-        let sse = text_of(scenario_response(WireProtocol::Anthropic, Scenario::Long, Some(&b), "hi", true)).await;
+        let sse = text_of(scenario_response(
+            WireProtocol::Anthropic,
+            Scenario::Long,
+            Some(&b),
+            "hi",
+            true,
+        ))
+        .await;
         let mut assembled = String::new();
         for line in sse.lines() {
             let Some(data) = line.strip_prefix("data: ") else {
@@ -1062,11 +1119,25 @@ mod tests {
     #[tokio::test]
     async fn empty_scenario_completes_without_content() {
         let b = body(r#"{"model":"test/empty"}"#);
-        let v = json_of(scenario_response(WireProtocol::Anthropic, Scenario::Empty, Some(&b), "hi", false)).await;
+        let v = json_of(scenario_response(
+            WireProtocol::Anthropic,
+            Scenario::Empty,
+            Some(&b),
+            "hi",
+            false,
+        ))
+        .await;
         assert_eq!(v["content"], serde_json::json!([]));
         assert_eq!(v["stop_reason"], "end_turn");
         assert_eq!(v["usage"]["input_tokens"], 0);
-        let sse = text_of(scenario_response(WireProtocol::Anthropic, Scenario::Empty, Some(&b), "hi", true)).await;
+        let sse = text_of(scenario_response(
+            WireProtocol::Anthropic,
+            Scenario::Empty,
+            Some(&b),
+            "hi",
+            true,
+        ))
+        .await;
         assert!(!sse.contains("content_block_start"));
         assert!(sse.contains("message_stop"));
     }
@@ -1074,7 +1145,13 @@ mod tests {
     #[tokio::test]
     async fn error_scenario_answers_anthropic_error_body() {
         let b = body(r#"{"model":"test/error"}"#);
-        let resp = scenario_response(WireProtocol::Anthropic, Scenario::Error, Some(&b), "hi", false);
+        let resp = scenario_response(
+            WireProtocol::Anthropic,
+            Scenario::Error,
+            Some(&b),
+            "hi",
+            false,
+        );
         assert!(resp.status().is_server_error());
         let v = json_of(resp).await;
         assert_eq!(v["type"], "error");
@@ -1112,7 +1189,12 @@ mod tests {
             let u = s.usage();
             assert!(!u.is_zero(), "{s:?} must report non-zero usage");
             assert!(
-                seen.insert((u.input_tokens, u.output_tokens, u.cache_read_input_tokens, u.cache_creation_input_tokens)),
+                seen.insert((
+                    u.input_tokens,
+                    u.output_tokens,
+                    u.cache_read_input_tokens,
+                    u.cache_creation_input_tokens
+                )),
                 "{s:?} usage collides with another scenario"
             );
             // 字段互不相同：断言字段错位立即可见（design D6）。
@@ -1135,9 +1217,22 @@ mod tests {
     #[tokio::test]
     async fn scenario_json_and_sse_report_the_same_usage() {
         let b = body(r#"{"model":"test/thinking"}"#);
-        let v = json_of(scenario_response(WireProtocol::Anthropic, Scenario::Thinking, Some(&b), "hi", false)).await;
-        assert_eq!(v["usage"]["input_tokens"], Scenario::Thinking.usage().input_tokens);
-        assert_eq!(v["usage"]["output_tokens"], Scenario::Thinking.usage().output_tokens);
+        let v = json_of(scenario_response(
+            WireProtocol::Anthropic,
+            Scenario::Thinking,
+            Some(&b),
+            "hi",
+            false,
+        ))
+        .await;
+        assert_eq!(
+            v["usage"]["input_tokens"],
+            Scenario::Thinking.usage().input_tokens
+        );
+        assert_eq!(
+            v["usage"]["output_tokens"],
+            Scenario::Thinking.usage().output_tokens
+        );
         assert_eq!(
             v["usage"]["cache_read_input_tokens"],
             Scenario::Thinking.usage().cache_read_input_tokens
@@ -1146,7 +1241,14 @@ mod tests {
             v["usage"]["cache_creation_input_tokens"],
             Scenario::Thinking.usage().cache_creation_input_tokens
         );
-        let sse = text_of(scenario_response(WireProtocol::Anthropic, Scenario::Thinking, Some(&b), "hi", true)).await;
+        let sse = text_of(scenario_response(
+            WireProtocol::Anthropic,
+            Scenario::Thinking,
+            Some(&b),
+            "hi",
+            true,
+        ))
+        .await;
         assert!(sse.contains(&format!(
             "\"output_tokens\":{}",
             Scenario::Thinking.usage().output_tokens
@@ -1166,9 +1268,9 @@ mod tests {
     #[tokio::test]
     async fn loop_shape_matches_fake_provider_rules() {
         // 偏好命中与首个一致的工具表 → 连 tool 名与 input 都相同。
-        let same_shape =
-            r#"{"model":"m","tools":[{"name":"Read","input_schema":{"type":"object","required":["path"],"properties":{"path":{"type":"string"}}}}],"messages":[{"role":"user","content":"hi"}]}"#;
-        let body_bytes = body(&same_shape.replace("\"model\":\"m\"", "\"model\":\"test/tool-use\""));
+        let same_shape = r#"{"model":"m","tools":[{"name":"Read","input_schema":{"type":"object","required":["path"],"properties":{"path":{"type":"string"}}}}],"messages":[{"role":"user","content":"hi"}]}"#;
+        let body_bytes =
+            body(&same_shape.replace("\"model\":\"m\"", "\"model\":\"test/tool-use\""));
         let parsed: Value = serde_json::from_str(same_shape).expect("json");
         let (fake_content, fake_stop) = crate::fake_provider::builtin_response(Some(&parsed));
         let v = json_of(scenario_response(
@@ -1214,8 +1316,9 @@ mod tests {
 
         // 无 tools → 两侧都是纯文本（end_turn）。
         let plain = r#"{"model":"test/tool-use","messages":[{"role":"user","content":"hi"}]}"#;
-        let (fake_content, fake_stop) =
-            crate::fake_provider::builtin_response(Some(&serde_json::from_str(plain).expect("json")));
+        let (fake_content, fake_stop) = crate::fake_provider::builtin_response(Some(
+            &serde_json::from_str(plain).expect("json"),
+        ));
         let v = json_of(scenario_response(
             WireProtocol::Anthropic,
             Scenario::ToolUse,
@@ -1249,7 +1352,10 @@ mod tests {
         assert_eq!(v["content"][0]["type"], fake_content[0]["type"]);
         assert_eq!(v["stop_reason"], fake_stop);
         // 两侧 input 都是确定性对象，且 test 侧的命令可触发审批。
-        assert_eq!(v["content"][0]["input"]["command"], agent_loop::GATED_COMMAND_PREFIX);
+        assert_eq!(
+            v["content"][0]["input"]["command"],
+            agent_loop::GATED_COMMAND_PREFIX
+        );
         assert_eq!(fake_content[0]["input"]["path"], "ok");
     }
 
@@ -1277,7 +1383,13 @@ mod tests {
     #[tokio::test]
     async fn openai_family_maps_tool_use_to_tool_calls() {
         let b = tools_body(TWO_TOOLS, false);
-        let resp = scenario_response(WireProtocol::OpenAiChat, Scenario::ToolUse, Some(&b), "hi", false);
+        let resp = scenario_response(
+            WireProtocol::OpenAiChat,
+            Scenario::ToolUse,
+            Some(&b),
+            "hi",
+            false,
+        );
         let v = json_of(resp).await;
         assert_eq!(v["choices"][0]["finish_reason"], "tool_calls");
         let calls = v["choices"][0]["message"]["tool_calls"]
@@ -1291,13 +1403,22 @@ mod tests {
                 .expect("arguments string")
                 .contains("command")
         );
-        assert_eq!(v["usage"]["prompt_tokens"], Scenario::ToolUse.usage().input_tokens);
+        assert_eq!(
+            v["usage"]["prompt_tokens"],
+            Scenario::ToolUse.usage().input_tokens
+        );
     }
 
     #[tokio::test]
     async fn openai_sse_carries_scenario_text_and_done() {
         let b = body(r#"{"model":"test/text","stream":true}"#);
-        let resp = scenario_response(WireProtocol::OpenAiChat, Scenario::Text, Some(&b), "hello", true);
+        let resp = scenario_response(
+            WireProtocol::OpenAiChat,
+            Scenario::Text,
+            Some(&b),
+            "hello",
+            true,
+        );
         let s = text_of(resp).await;
         assert!(s.contains("data: [DONE]"));
         assert!(s.contains("I'm test provider. I received your message \\\"hello\\\"."));
@@ -1309,7 +1430,13 @@ mod tests {
     async fn long_stream_response_drips_frames_over_time() {
         use futures_util::StreamExt;
         let b = body(r#"{"model":"test/long"}"#);
-        let resp = scenario_response(WireProtocol::Anthropic, Scenario::Long, Some(&b), "hi", true);
+        let resp = scenario_response(
+            WireProtocol::Anthropic,
+            Scenario::Long,
+            Some(&b),
+            "hi",
+            true,
+        );
         assert_eq!(
             resp.headers().get("content-type").unwrap(),
             "text/event-stream"
@@ -1324,7 +1451,13 @@ mod tests {
         let second = body.next().await.expect("second frame").expect("ok");
         assert!(String::from_utf8_lossy(&second).starts_with("event: content_block_start"));
         // 非 long 场景仍是一次性 body（不滴流）。
-        let resp = scenario_response(WireProtocol::Anthropic, Scenario::Text, Some(&b), "hi", true);
+        let resp = scenario_response(
+            WireProtocol::Anthropic,
+            Scenario::Text,
+            Some(&b),
+            "hi",
+            true,
+        );
         let all = text_of(resp).await;
         assert!(all.contains("message_stop"));
     }
@@ -1332,7 +1465,13 @@ mod tests {
     #[tokio::test]
     async fn long_non_stream_response_is_single_json_body() {
         let b = body(r#"{"model":"test/long"}"#);
-        let resp = scenario_response(WireProtocol::Anthropic, Scenario::Long, Some(&b), "hi", false);
+        let resp = scenario_response(
+            WireProtocol::Anthropic,
+            Scenario::Long,
+            Some(&b),
+            "hi",
+            false,
+        );
         assert_eq!(
             resp.headers().get("content-type").unwrap(),
             "application/json"

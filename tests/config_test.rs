@@ -105,9 +105,11 @@ fn tilde_expansion_in_default_paths() {
         .or_else(|| std::env::var("HOME").ok())
         .unwrap_or_default();
     assert!(
-        cfg.media
-            .download_dir
-            .starts_with(&std::env::var("HOME").unwrap_or_default()),
+        !base.is_empty(),
+        "test needs SEBAS_HOME or HOME to assert the default prefix"
+    );
+    assert!(
+        cfg.media.download_dir.starts_with(&base),
         "{}",
         cfg.media.download_dir
     );

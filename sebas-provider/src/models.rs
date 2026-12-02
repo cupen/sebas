@@ -264,9 +264,10 @@ impl<'de> Deserialize<'de> for ModelEntry {
                             let word = t.as_str().ok_or_else(|| {
                                 D::Error::custom("模型条目 tags 元素必须是字符串")
                             })?;
-                            out.push(ModelCapability::from_str(word).map_err(|e| {
-                                D::Error::custom(e.to_string())
-                            })?);
+                            out.push(
+                                ModelCapability::from_str(word)
+                                    .map_err(|e| D::Error::custom(e.to_string()))?,
+                            );
                         }
                         ModelEntry::normalize_tags(out)
                     }
@@ -382,7 +383,10 @@ mod tests {
             serde_json::from_str(r#"{"id":"m","tags":["video","vision","vision"]}"#).expect("obj");
         // 去重 + 升序（定义序 vision < audio < video 派生自 enum 声明序）。
         assert_eq!(e.id, "m");
-        assert_eq!(e.tags, vec![ModelCapability::Vision, ModelCapability::Video]);
+        assert_eq!(
+            e.tags,
+            vec![ModelCapability::Vision, ModelCapability::Video]
+        );
     }
 
     #[test]

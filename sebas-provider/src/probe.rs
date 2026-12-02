@@ -56,10 +56,16 @@ pub fn resolve_fetch_url(
         s.map(str::trim).filter(|s| !s.is_empty())
     }
     if let Some(base) = nonempty(base_url_openai_chat) {
-        return Some((format!("{}/models", trim_trailing_slash(base)), FetchBaseKind::OpenAi));
+        return Some((
+            format!("{}/models", trim_trailing_slash(base)),
+            FetchBaseKind::OpenAi,
+        ));
     }
     if let Some(base) = nonempty(base_url_openai_responses) {
-        return Some((format!("{}/models", trim_trailing_slash(base)), FetchBaseKind::OpenAi));
+        return Some((
+            format!("{}/models", trim_trailing_slash(base)),
+            FetchBaseKind::OpenAi,
+        ));
     }
     if let Some(base) = nonempty(base_url_anthropic) {
         return Some((
@@ -144,8 +150,12 @@ mod tests {
         assert_eq!(url, "https://chat.example/v1/models");
         assert_eq!(kind, FetchBaseKind::OpenAi);
 
-        let (url, kind) = resolve_fetch_url(None, Some("https://resp.example/v1"), Some("https://anth.example"))
-            .unwrap();
+        let (url, kind) = resolve_fetch_url(
+            None,
+            Some("https://resp.example/v1"),
+            Some("https://anth.example"),
+        )
+        .unwrap();
         assert_eq!(url, "https://resp.example/v1/models");
         assert_eq!(kind, FetchBaseKind::OpenAi);
 
@@ -161,7 +171,8 @@ mod tests {
     /// 尾斜杠 normalize：多根尾斜杠归一，不产生 `//models`。
     #[test]
     fn resolve_fetch_url_trims_trailing_slashes() {
-        let (url, _) = resolve_fetch_url(Some("https://api.example.com/v1///"), None, None).unwrap();
+        let (url, _) =
+            resolve_fetch_url(Some("https://api.example.com/v1///"), None, None).unwrap();
         assert_eq!(url, "https://api.example.com/v1/models");
     }
 
@@ -213,11 +224,18 @@ mod tests {
             }
         });
         let client = fetch_client();
-        let err = fetch_models(&client, &format!("http://{addr}/v1/models"), Some("sk-leaky"))
-            .await
-            .expect_err("401 must be an error");
+        let err = fetch_models(
+            &client,
+            &format!("http://{addr}/v1/models"),
+            Some("sk-leaky"),
+        )
+        .await
+        .expect_err("401 must be an error");
         assert!(err.contains("401"), "error names the status: {err}");
-        assert!(!err.contains("secret-upstream-detail"), "no upstream body: {err}");
+        assert!(
+            !err.contains("secret-upstream-detail"),
+            "no upstream body: {err}"
+        );
         assert!(!err.contains("sk-leaky"), "no key material: {err}");
     }
 

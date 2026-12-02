@@ -2103,6 +2103,8 @@ mod tests {
     /// 4.5：内置 PI 槽位可用性 = 注册表里至少一个可解析 endpoint+key 的
     /// provider；空注册表 → 不可达 + 指向 Settings → Models 的 cause。
     #[tokio::test(flavor = "multi_thread")]
+    // env 锁同时序列化全局 provider 状态与 env，必须跨 await 持有；测试串行本就靠它。
+    #[allow(clippy::await_holding_lock)]
     async fn pi_provider_ready_follows_registry() {
         let _g = env_lock();
         let dir = tempfile::tempdir().unwrap();
@@ -2143,6 +2145,8 @@ mod tests {
 
     /// 4.1：装配期凭据来自注册表真值；桥只写 baseUrl，密钥只进内存。
     #[tokio::test(flavor = "multi_thread")]
+    // env 锁同时序列化全局 provider 状态与 env，必须跨 await 持有；测试串行本就靠它。
+    #[allow(clippy::await_holding_lock)]
     async fn resolve_pi_credentials_returns_memory_keys_and_writes_base_url_only() {
         let _g = env_lock();
         let home = tempfile::tempdir().unwrap();

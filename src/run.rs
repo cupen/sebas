@@ -426,7 +426,7 @@ pub async fn run(
         // （add-local-usage-statistics 3.2）webui 面原生会话与 native 桥同一
         // 双算规避门控：直连装配才本地记。
         native_backend.set_local_usage(native_local_sink.clone());
-        let dual = crate::agent_backend::DualSessionBackend::with_usage_sources(
+        crate::agent_backend::DualSessionBackend::with_usage_sources(
             std::sync::Arc::new(sebas_webui::session_backend::InProcessBackend::new(
                 router.clone(),
             )),
@@ -436,8 +436,7 @@ pub async fn run(
             Some(local_usage_sink.query_handle().clone()),
             // （lean-workbench-phase1 D5）没有独立 router 进程可拨。
             None,
-        );
-        dual
+        )
     };
 
     // The core IS this process: serve the dashboard over the in-process
