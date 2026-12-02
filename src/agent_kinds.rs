@@ -25,6 +25,9 @@ pub async fn run(args: ListArgs) -> Result<()> {
     // 同 id 的 config 条目被取代），config-only 条目随后。
     let store_rows = crate::agent_store::load_store_rows_readonly();
     let mut sources: Vec<sebas_webui::agent_kinds::AgentKindSource> = Vec::new();
+    // （embed-pi-agent-runtime 5.2）pi 是进程内执行体：探测源不给命令，且
+    // 可达性按 provider 注册表判定（与 webui catalog 同口径）。
+    let mut pi_ids: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     // 墓碑行不进目录，但同 id 的 config 条目也一并排除（与 webui catalog
     // 同语义：删除对 config 种子 agent 同样生效）。
     let tombstoned: std::collections::BTreeSet<String> = store_rows
@@ -34,21 +37,37 @@ pub async fn run(args: ListArgs) -> Result<()> {
         .collect();
     for row in store_rows.iter().filter(|r| !r.is_deleted()) {
         let def = row.to_definition();
+        if def.driver == "pi" {
+            pi_ids.insert(row.id.clone());
+        }
         sources.push(sebas_webui::agent_kinds::AgentKindSource {
             slug: row.id.clone(),
-            command: def.command(),
-            driver: def.driver.clone(),
-            display: def.display.clone(),
+            command: if def.driver == "pi" {
+                Vec::new()
+            } else {
+                def.command()
+            },
+            driver: def.driver,
+            display: def.display,
         });
     }
+    let existing: std::collections::BTreeSet<String> =
+        sources.iter().map(|s| s.slug.clone()).collect();
     let config_agent_map = crate::agent_store::config_agent_map(&cfg);
     for (slug, def) in &config_agent_map {
-        if sources.iter().any(|s| &s.slug == slug) || tombstoned.contains(slug) {
+        if existing.contains(slug) || tombstoned.contains(slug) {
             continue;
+        }
+        if def.driver == "pi" {
+            pi_ids.insert(slug.clone());
         }
         sources.push(sebas_webui::agent_kinds::AgentKindSource {
             slug: slug.clone(),
-            command: def.command(),
+            command: if def.driver == "pi" {
+                Vec::new()
+            } else {
+                def.command()
+            },
             driver: def.driver.clone(),
             display: def.display.clone(),
         });
@@ -57,6 +76,23 @@ pub async fn run(args: ListArgs) -> Result<()> {
     let mut kinds: Vec<AgentKindInfo> = Vec::new();
     for src in &sources {
         kinds.push(discover_agent(src).await);
+    }
+    if !pi_ids.is_empty() {
+        // provider 注册表判定（Router 模式需要 `[router]` 段）。CLI 进程没有
+        // 进程级 state engine：只读打开 settings.db 取快照（3c-fix），与 core
+        // 执行体共用 `pi_provider_ready_with` 同一口径；库不可用 = 空注册表。
+        let router_cfg = if sebas_router::config::declares_router_section(&raw) {
+            sebas_router::config::RouterConfig::parse(&raw).ok()
+        } else {
+            None
+        };
+        let persisted = crate::agent_store::load_persisted_state_readonly().unwrap_or_default();
+        let (ok, cause) =
+            crate::spawn_env::pi_provider_ready_with(&persisted, router_cfg.as_ref());
+        for kind in kinds.iter_mut().filter(|k| pi_ids.contains(&k.id)) {
+            kind.reachable = ok;
+            kind.cause.clone_from(&cause);
+        }
     }
 
     if args.json {

@@ -253,9 +253,16 @@ pub async fn run(args: WebUiArgs) -> Result<()> {
         .into_iter()
         .map(|slug| {
             let driver = cfg.acp.driver_tag_of(slug);
+            // （embed-pi-agent-runtime 5.2）pi 是进程内执行体：不给探测源
+            // 命令，catalog 不探测任何二进制。
+            let command = if driver == "pi" {
+                Vec::new()
+            } else {
+                cfg.acp.command_for(slug).unwrap_or_default()
+            };
             sebas_webui::agent_kinds::AgentKindSource {
                 slug: slug.clone(),
-                command: cfg.acp.command_for(slug).unwrap_or_default(),
+                command,
                 driver,
                 display: cfg.acp.display_for(slug),
             }

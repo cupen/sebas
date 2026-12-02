@@ -58,11 +58,20 @@ impl AgentKindSource {
     }
 }
 
+/// pi 驱动的行在探测面上的占位 cause（embed-pi-agent-runtime 5.2）：pi 是
+/// 进程内执行体，不存在可探测的二进制；可用性由 provider 注册表决定，catalog
+/// 装配层用内置槽位状态覆盖本行。
+pub const PI_EMBEDDED_CAUSE: &str =
+    "pi 已内置（进程内执行体）：可用性取决于 provider 配置（Settings → Models）";
+
 /// Probe one agent kind: presence via PATH/executable-bit check (the same
 /// semantics as `config.rs::check_binary_reachable` — `command` is a shell
 /// builtin, not a standalone binary, so we scan PATH directly), version via
 /// `<exe> --version`. Pure-ish (no config knowledge); the binary crate
 /// supplies the argv from `cfg.acp.agents`.
+///
+/// `driver="pi"` 的行走内置执行体口径（5.2）：**不探测任何二进制**，直接
+/// 返回与 binary 无关的占位状态。
 pub async fn discover_agent(source: &AgentKindSource) -> AgentKindInfo {
     let slug = source.slug.as_str();
     let display = source
@@ -70,6 +79,16 @@ pub async fn discover_agent(source: &AgentKindSource) -> AgentKindInfo {
         .clone()
         .unwrap_or_else(|| source.fallback_display());
     let display_raw = source.display.clone();
+    if source.driver == "pi" {
+        return AgentKindInfo {
+            id: slug.to_string(),
+            display,
+            reachable: false,
+            cause: Some(PI_EMBEDDED_CAUSE.to_string()),
+            version: None,
+            display_raw,
+        };
+    }
     let command = source.command.as_slice();
     let Some(exe) = command.first().filter(|e| !e.is_empty()) else {
         return AgentKindInfo {
@@ -121,84 +140,9 @@ pub async fn discover_agent(source: &AgentKindSource) -> AgentKindInfo {
         id: slug.to_string(),
         display,
         reachable: true,
-        // pi 驱动在场时补一层凭据就绪探测（add-pi-driver D5 / spec
-        // `pi-agent`「reachability distinguishes installed-but-unauthenticated」）：
-        // 二进制在场即 reachable=true，但 `pi auth check` 非 ready 时把状态
-        // 作为 cause 呈现（不是「不可达」，是「装了没登录」）。
-        cause: pi_auth_cause(&source.driver, exe).await,
+        cause: None,
         version,
         display_raw,
-    }
-}
-
-/// pi 驱动专属的凭据就绪补充信号：`pi auth check` 打印 `ready` / `not_ready`
-/// / `invalid`（exit 0/1/2）。非 pi 驱动恒 `None`（不引入无关探测）。命令不
-/// 存在或探测失败也返回 `None`——二进制在场已由 version 探测证明，auth 只是
-/// 补充说明，不把探测失败升级为不可达。
-///
-/// （make-pi-ride-sebas-provider 3.3，design D8）**补 `--provider`/`--model`**：
-/// pi 1.1.0 的 `pi auth check` 不带二者必报错（stdout 出现
-/// `Error: Auth checks require --provider <provider> or --model <model>`），
-/// 旧代码把整行当 status 塞进 cause，落成半截「pi auth check: 」文案。补齐后
-/// 正常返回三态之一；不再需要「任何非三态行 → 兜底」分支。cause 净化（去 env
-/// 变量名）保留——操作者可见文案不得含实现标识。
-async fn pi_auth_cause(driver: &str, exe: &str) -> Option<String> {
-    if driver != "pi" {
-        return None;
-    }
-    let out = output_with_etxtbsy_retry(|| {
-        let mut cmd =
-            tokio::process::Command::new(resolved_binary(exe).unwrap_or_else(|| exe.into()));
-        // （D8）pi auth check 需要 provider 或 model 其一：pi 的内置 provider
-        // 名固定为 anthropic，model 取 pi 内置默认档。
-        cmd.args([
-            "auth",
-            "check",
-            "--provider",
-            PI_AUTH_PROBE_PROVIDER,
-            "--model",
-            PI_AUTH_PROBE_MODEL,
-        ]);
-        cmd
-    })
-    .await
-    .ok()?;
-    let status = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    match status.as_str() {
-        "ready" => None,
-        "not_ready" => Some("pi 已安装但未登录（运行 `pi` 完成 provider 登录）".to_string()),
-        "invalid" => Some("pi 凭据无效（`pi auth check` 报 invalid）".to_string()),
-        // 补齐参数后 pi 必返三态之一；此处仅防「二进制在场但应答异常」的
-        // 极端情形——如实呈现且经 env 名净化（不泄漏实现标识）。
-        other => Some(sanitize_pi_auth_cause(other)),
-    }
-}
-
-/// pi auth 探测用的内置 provider 名（pi 内置 anthropic provider）。
-const PI_AUTH_PROBE_PROVIDER: &str = "anthropic";
-/// pi auth 探测用的内置模型档（pi 内置默认 claude 模型）。
-const PI_AUTH_PROBE_MODEL: &str = "claude-opus-4-8";
-
-/// 净化 pi auth 探测的异常应答：去掉 env 变量名等实现标识（spec「unavailable
-/// cause speaks operator language」），空串回落为一句可读说明。
-fn sanitize_pi_auth_cause(raw: &str) -> String {
-    // 逐词剔除含 env 变量名形态的 token（大写+下划线、≥3 字符，含下划线）。
-    let cleaned: Vec<&str> = raw
-        .split_whitespace()
-        .filter(|tok| {
-            let bare = tok.trim_matches(|c: char| !c.is_alphanumeric() && c != '_');
-            !(bare.len() >= 3
-                && bare.contains('_')
-                && bare
-                    .chars()
-                    .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_'))
-        })
-        .collect();
-    let joined = cleaned.join(" ");
-    if joined.trim().is_empty() {
-        "pi 凭据状态异常（`pi auth check` 应答不可读）".to_string()
-    } else {
-        joined
     }
 }
 
@@ -313,22 +257,25 @@ pub async fn discover_all(sources: &[AgentKindSource]) -> Vec<AgentKindInfo> {
     out
 }
 
-/// path 缺省时按 driver 取默认二进制名（add-pi-install-recipe D3）：
-/// claude → `DEFAULT_CLAUDE_PATH`、pi → `DEFAULT_PI_PATH`；其余（acp）→ 空串
-/// （ACP 无通用默认，维持现状）。常量复用 sebas-models，避免再写一份字面量。
+/// path 缺省时按 driver 取默认二进制名：claude → `DEFAULT_CLAUDE_PATH`；其余
+/// （acp / pi）→ 空串。常量复用 sebas-models，避免再写一份字面量。
+///
+/// （embed-pi-agent-runtime 5.2）pi 没有可探测的默认二进制——内置执行体在
+/// 进程内运行，path/args 已不参与启动。
 fn default_path_for_driver(driver: &str) -> String {
     match driver {
         "claude" => sebas_models::agent::DEFAULT_CLAUDE_PATH.to_string(),
-        "pi" => sebas_models::agent::DEFAULT_PI_PATH.to_string(),
         _ => String::new(),
     }
 }
 
 /// agents 域快照条目（`AgentRow::to_item` 投影）→ 探测源（
 /// add-agent-settings-and-session-titles 3.2）：path 缺省按 driver 取默认
-/// 二进制名——claude → `"claude"`、pi → `"pi"`（add-pi-install-recipe D3），
-/// acp → 空串（无通用默认，catalog 报 `empty command`）。`driver` 是配置层
-/// 标签，只进探测源、不上 catalog wire。
+/// 二进制名——claude → `"claude"`，acp → 空串（无通用默认，catalog 报
+/// `empty command`）。`driver` 是配置层标签，只进探测源、不上 catalog wire。
+///
+/// （5.2）pi 行返回**无命令**：内置执行体不探测二进制，可用性由 provider
+/// 注册表决定（装配层覆盖）。
 pub fn source_from_store_item(item: &serde_json::Value) -> Option<AgentKindSource> {
     let id = item.get("id")?.as_str()?.to_string();
     let driver = item
@@ -336,6 +283,18 @@ pub fn source_from_store_item(item: &serde_json::Value) -> Option<AgentKindSourc
         .and_then(serde_json::Value::as_str)
         .unwrap_or("acp")
         .to_string();
+    let display = item
+        .get("display")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_string);
+    if driver == "pi" {
+        return Some(AgentKindSource {
+            slug: id,
+            command: Vec::new(),
+            driver,
+            display,
+        });
+    }
     let path = item
         .get("path")
         .and_then(serde_json::Value::as_str)
@@ -354,10 +313,7 @@ pub fn source_from_store_item(item: &serde_json::Value) -> Option<AgentKindSourc
         slug: id,
         command,
         driver,
-        display: item
-            .get("display")
-            .and_then(serde_json::Value::as_str)
-            .map(str::to_string),
+        display,
     })
 }
 
@@ -375,6 +331,12 @@ pub trait AgentKindProvider: Send + Sync {
             .into_iter()
             .map(|kind| kind.id)
             .collect()
+    }
+    /// （embed-pi-agent-runtime 5.2）`driver="pi"` 的 agent id 集合：这些行是
+    /// 进程内执行体，catalog 的可达性由内置槽位（provider 注册表）状态覆盖，
+    /// 不做二进制探测。默认空集——测试 provider 无 pi 行。
+    async fn pi_agent_ids(&self) -> Vec<String> {
+        Vec::new()
     }
     /// The kind a new session gets when the operator does not request one:
     /// config `[acp] default` at the assembly point, with the same historical
@@ -420,6 +382,14 @@ impl AgentKindProvider for ConfigAgentKindProvider {
     async fn agent_kind_ids(&self) -> Vec<String> {
         self.sources
             .iter()
+            .map(|source| source.slug.clone())
+            .collect()
+    }
+
+    async fn pi_agent_ids(&self) -> Vec<String> {
+        self.sources
+            .iter()
+            .filter(|source| source.driver == "pi")
             .map(|source| source.slug.clone())
             .collect()
     }
@@ -488,98 +458,37 @@ mod tests {
         assert!(info.cause.is_none());
     }
 
-    /// pi 驱动的凭据补充信号（add-pi-driver 3.3）：二进制在场的 pi 会把
-    /// `pi auth check` 的非 ready 状态作为 cause 呈现（reachable 仍 true）；
-    /// 非 pi 驱动不触发该探测。
-    ///
-    /// （make-pi-ride-sebas-provider 3.3）补 `--provider`/`--model` 后三态
-    /// 齐全——桩据此断言参数确实带上（缺参数时 pi 必报错）。
+    /// （embed-pi-agent-runtime 5.2）pi 驱动是进程内执行体：即便 command 指向
+    /// 一个可执行文件也不得探测它（不 spawn `--version`），结果恒为占位状态。
     #[tokio::test]
-    async fn pi_driver_surfaces_auth_check_status() {
+    async fn pi_driver_is_not_binary_probed() {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("probed.marker");
         let script = dir.path().join("fake-pi");
-        // 桩记录 argv（写进同级文件），据此断言 --provider/--model 在场。
-        let argv_log = dir.path().join("argv.log");
         std::fs::write(
             &script,
-            format!(
-                "#!/bin/sh\necho \"$@\" >> {log}\nif [ \"$1\" = \"--version\" ]; then echo 1.1.0; exit 0; fi\nif [ \"$1\" = \"auth\" ]; then echo not_ready; exit 1; fi\n",
-                log = argv_log.display()
-            ),
+            format!("#!/bin/sh\ntouch {}\nexit 0\n", marker.display()),
         )
         .unwrap();
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
         let mut src = source("pi", &[script.to_str().unwrap()]);
         src.driver = "pi".to_string();
         let info = discover_agent(&src).await;
-        assert!(info.reachable, "二进制在场即可达: {info:?}");
+        assert!(!info.reachable, "pi 行不做二进制可达性判定: {info:?}");
+        assert_eq!(info.cause.as_deref(), Some(PI_EMBEDDED_CAUSE));
+        assert!(info.version.is_none());
         assert!(
-            info.cause.as_deref().is_some_and(|c| c.contains("未登录")),
-            "not_ready 应作为 cause 呈现: {info:?}"
+            !marker.exists(),
+            "pi 行不得 spawn 任何二进制做探测: {}",
+            marker.display()
         );
-        // 参数断言：auth check 调用必须带 --provider anthropic --model <id>。
-        let argv = std::fs::read_to_string(&argv_log).unwrap_or_default();
-        assert!(
-            argv.contains("--provider") && argv.contains("anthropic"),
-            "auth check 必须带 --provider: {argv}"
-        );
-        assert!(
-            argv.contains("--model"),
-            "auth check 必须带 --model: {argv}"
-        );
-
-        // 非 pi 驱动不吃该探测（即便二进制同名脚本）。
-        let mut other = source("other", &[script.to_str().unwrap()]);
-        other.driver = "claude".to_string();
-        assert!(discover_agent(&other).await.cause.is_none());
-    }
-
-    /// （make-pi-ride-sebas-provider 3.3）三态齐全：ready → None；invalid →
-    /// 可读 cause；异常应答 → 经 env 名净化、不泄漏实现标识。
-    #[tokio::test]
-    async fn pi_auth_cause_covers_three_states_and_sanitizes() {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = tempfile::tempdir().unwrap();
-        let make = |name: &str, body: &str| {
-            let p = dir.path().join(name);
-            std::fs::write(&p, body).unwrap();
-            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
-            p.to_str().unwrap().to_string()
-        };
-
-        // ready → 无 cause。
-        let ready = make(
-            "ready-pi",
-            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 1.1.0; exit 0; fi\necho ready\n",
-        );
-        assert!(pi_auth_cause("pi", &ready).await.is_none(), "ready → None");
-
-        // invalid → 可读 cause。
-        let invalid = make(
-            "invalid-pi",
-            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 1.1.0; exit 0; fi\necho invalid\n",
-        );
-        let cause = pi_auth_cause("pi", &invalid)
-            .await
-            .expect("invalid → cause");
-        assert!(cause.contains("无效"), "invalid cause: {cause}");
-
-        // 异常应答带 env 变量名 → 净化剔除，不泄漏实现标识。
-        let weird = make(
-            "weird-pi",
-            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 1.1.0; exit 0; fi\necho 'SEBAS_AGENT_PROVIDER_API_KEY missing'\n",
-        );
-        let cause = pi_auth_cause("pi", &weird).await.expect("weird → cause");
-        assert!(
-            !cause.contains("SEBAS_AGENT_PROVIDER_API_KEY"),
-            "env 变量名必须被净化: {cause}"
-        );
-        assert!(cause.contains("missing"), "可读部分保留: {cause}");
     }
 
     /// store 快照条目 → 探测源：claude 缺 path 回退内置 `claude`；acp 组装
-    /// 完整 argv；空 argv 如实保留（探测报 empty command）。
+    /// 完整 argv；pi 行无命令（内置执行体不探测二进制）；空 argv 如实保留
+    /// （探测报 empty command）。
     #[test]
     fn store_item_maps_to_probe_source() {
         let claude = serde_json::json!({"id": "seeded", "driver": "claude"});
@@ -614,22 +523,18 @@ mod tests {
         );
     }
 
-    /// add-pi-install-recipe 2.3：path 缺省按 driver 取默认二进制名——pi 无
-    /// path 时 command 为 `["pi"]`（此前落空串 → 误报 empty command）；acp 维持
-    /// 空串；claude 行为不变。
+    /// （5.2）pi 行返回无命令：path/args 仍解析但不再参与启动，也不回退默认
+    /// 二进制名；claude / acp 行为不变。
     #[test]
-    fn store_item_path_fallback_follows_the_driver() {
-        let pi = serde_json::json!({"id": "pi", "driver": "pi"});
-        let src = source_from_store_item(&pi).unwrap();
-        assert_eq!(src.command, vec!["pi".to_string()], "pi 缺 path 走内置 pi");
+    fn pi_store_item_has_no_command() {
+        for item in [
+            serde_json::json!({"id": "pi", "driver": "pi"}),
+            serde_json::json!({"id": "pi", "driver": "pi", "path": "/opt/pi", "args": ["--x"]}),
+        ] {
+            let src = source_from_store_item(&item).unwrap();
+            assert!(src.command.is_empty(), "pi 行无命令: {src:?}");
         assert_eq!(src.driver, "pi");
-
-        // pi 带 args 时回退头 + args 组装（探测 argv 完整）。
-        let pi_args = serde_json::json!({"id": "pi2", "driver": "pi", "args": ["--flag"]});
-        assert_eq!(
-            source_from_store_item(&pi_args).unwrap().command,
-            vec!["pi".to_string(), "--flag".to_string()]
-        );
+        }
 
         // acp 维持空串回退（无通用默认）。
         let acp = serde_json::json!({"id": "x", "driver": "acp"});
@@ -640,13 +545,6 @@ mod tests {
         assert_eq!(
             source_from_store_item(&claude).unwrap().command,
             vec!["claude".to_string()]
-        );
-
-        // 显式 path 优先于回退。
-        let explicit = serde_json::json!({"id": "p3", "driver": "pi", "path": "/opt/pi"});
-        assert_eq!(
-            source_from_store_item(&explicit).unwrap().command,
-            vec!["/opt/pi".to_string()]
         );
     }
 

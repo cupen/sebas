@@ -156,10 +156,14 @@ owner_id = "ou_x"
     // unify-sebas-home 4.1：media download_dir 缺省 = `<SEBAS_HOME>/cache/
     // downloads`——`SEBAS_HOME` 经同源 expand_tilde 解析，HOME 钉住时落点
     // 仍以其为前缀（该断言保留作为「缺省已展开为绝对路径」的回归）。
+    // SEBAS_HOME 是正名（优先于 HOME）：外层 env 设了它时前缀跟着变。
+    let base = std::env::var("SEBAS_HOME")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .or_else(|| std::env::var("HOME").ok())
+        .unwrap_or_default();
     assert!(
-        cfg.media
-            .download_dir
-            .starts_with(&std::env::var("HOME").unwrap_or_default()),
+        cfg.media.download_dir.starts_with(&base),
         "default download_dir must expand ~: {}",
         cfg.media.download_dir
     );

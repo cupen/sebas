@@ -59,6 +59,7 @@
 | 能力 | 旅程 | 用例位置 | 状态 |
 |---|---|---|---|
 | 会话生命周期 | 建会话 → 发消息 → 收终态 → 关闭 | `testsuite_e2e_test` + `react-*.spec.ts` | ✅ |
+| 内置 PI 槽位（进程内 embedded） | 建会话 → 工具环 → 终文本 / 模型面 / 模型切换 / 桥与内存凭据边界 | `testsuite_e2e_test`（`builtin_pi_agent`、`mode_and_model`、`streaming_and_transcript`）+ `testsuite_acceptance_test::builtin_pi_slot_completes_a_turn_journey` + `pi_driver_integration_test` / `pi_bridge_e2e_test` | ✅ |
 | agent 工具环与审批 | tool_use / perm / 并行审批卡 | `testsuite_e2e_test` + `react-*.spec.ts` | ✅ |
 | 项目注册与 workspace 边界 | 注册 / 列出 / 越界拒绝 / 深链 | `testsuite_e2e_test` + `server.rs` 单测 + GUI | ✅ |
 | 任务中心看板 | 建任务 → 认领 → 开会话 → 自动进评审 → 关闭 | `testsuite_acceptance_test::task_board_lifecycle_and_claim_race_journey` + `react-task-center.spec.ts` | ✅ |

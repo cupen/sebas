@@ -824,6 +824,24 @@ pub async fn agent_kinds(State(state): State<WebUiState>) -> Response {
         .execution_bodies()
         .await
         .and_then(|bodies| bodies.into_iter().find(|b| b.name == "native"));
+    // （embed-pi-agent-runtime 5.2）`driver="pi"` 的行是进程内执行体：可达性
+    // 与内置槽位同源（provider 注册表），不探测二进制。config 侧由 provider
+    // 标记，store 侧看行上的 driver。
+    let mut pi_ids: std::collections::BTreeSet<String> =
+        state.agent_kinds.pi_agent_ids().await.into_iter().collect();
+    for row in &store_rows {
+        if row.get("driver").and_then(serde_json::Value::as_str) == Some("pi")
+            && let Some(id) = row.get("id").and_then(serde_json::Value::as_str)
+        {
+            pi_ids.insert(id.to_string());
+        }
+    }
+    if let Some(native) = &native {
+        for agent in agents.iter_mut().filter(|a| pi_ids.contains(&a.id)) {
+            agent.reachable = native.ok;
+            agent.cause.clone_from(&native.cause);
+        }
+    }
     agents.push(crate::agent_kinds::AgentKindInfo {
         id: "native".into(),
         // （make-pi-the-builtin-agent D6）内置槽位 display 改 `PI`：槽位执行体
@@ -3301,14 +3319,16 @@ pub async fn answer_permission(
 mod env_endpoint_tests {
     //! split-env-vars-settings-section 1.1 路由级测试：/api/env 的三分类展示
     //! 语义（design D2）、服务端遮蔽（敏感值不过 wire）、清单外变量不出现、
-    //! 经既有鉴权。环境变量是进程全局状态：改环境的用例经 `ENV_LOCK` 串行，
-    //! `EnvGuard` drop 时还原进入前的值，不污染同进程其他测试。
+    //! 经既有鉴权。环境变量是进程全局状态：改环境的用例经 crate 级
+    //! `crate::test_env::lock()` 串行（与 archive / server / user_store 同一
+    //! 把锁），`EnvVar` drop 时还原进入前的值，不污染同进程其他测试。
 
     use super::*;
     use crate::auth::AuthHandle;
     use crate::models::RouterInfo;
     use crate::server::build_router_with_auth;
     use crate::session_backend::FakeBackend;
+    use crate::test_env::EnvVar;
     use axum::body::Body;
     use axum::extract::ConnectInfo;
     use axum::http::Request;
@@ -3317,37 +3337,6 @@ mod env_endpoint_tests {
     use std::net::{IpAddr, SocketAddr};
     use std::sync::Arc;
     use tower::ServiceExt;
-
-    /// 串行化所有写环境的用例（tokio Mutex：守卫必须跨 await 存活——请求
-    /// 处理期间环境变量得保持在位；毒锁无需处理，async Mutex 无毒化概念）。
-    static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
-    /// 进程级环境变量的测试守卫：构造时写入目标值（None = 确保不在），drop
-    /// 时还原进入前的值（宿主环境恰好带同名变量也不被测试破坏/依赖）。
-    struct EnvGuard {
-        name: &'static str,
-        prev: Option<String>,
-    }
-
-    impl EnvGuard {
-        fn set(name: &'static str, value: Option<&str>) -> Self {
-            let prev = std::env::var(name).ok();
-            match value {
-                Some(v) => unsafe { std::env::set_var(name, v) },
-                None => unsafe { std::env::remove_var(name) },
-            }
-            EnvGuard { name, prev }
-        }
-    }
-
-    impl Drop for EnvGuard {
-        fn drop(&mut self) {
-            match &self.prev {
-                Some(v) => unsafe { std::env::set_var(self.name, v) },
-                None => unsafe { std::env::remove_var(self.name) },
-            }
-        }
-    }
 
     fn app() -> axum::Router {
         build_router_with_auth(
@@ -3400,10 +3389,11 @@ mod env_endpoint_tests {
         assert_eq!(keys, ["name", "what", "kind", "value", "set"], "{entry}");
     }
 
+    #[allow(clippy::await_holding_lock)] // 进程 env 临界区有意横跨 await
     #[tokio::test]
     async fn plain_set_item_exposes_actual_value() {
-        let _lock = ENV_LOCK.lock().await;
-        let _var = EnvGuard::set("SEBAS_ROUTER_CONFIG", Some("/tmp/sebas-test-router.toml"));
+        let _lock = crate::test_env::lock();
+        let _var = EnvVar::set("SEBAS_ROUTER_CONFIG", Some("/tmp/sebas-test-router.toml"));
         let app = app();
         let (status, body) = get_env(&app).await;
         assert_eq!(status, StatusCode::OK);
@@ -3416,11 +3406,12 @@ mod env_endpoint_tests {
         assert_eq!(entry["what"], "Router config file path");
     }
 
+    #[allow(clippy::await_holding_lock)] // 进程 env 临界区有意横跨 await
     #[tokio::test]
     async fn plain_unset_item_notes_default_and_empty_reads_unset() {
-        let _lock = ENV_LOCK.lock().await;
-        let _db = EnvGuard::set("SEBAS_STATE_DIR", None);
-        let _log = EnvGuard::set("SEBAS_LOG_LEVEL", Some(""));
+        let _lock = crate::test_env::lock();
+        let _db = EnvVar::set("SEBAS_STATE_DIR", None);
+        let _log = EnvVar::set("SEBAS_LOG_LEVEL", Some(""));
         let app = app();
         let (status, body) = get_env(&app).await;
         assert_eq!(status, StatusCode::OK);
@@ -3442,12 +3433,13 @@ mod env_endpoint_tests {
         assert!(log["what"].as_str().unwrap().contains("info"));
     }
 
+    #[allow(clippy::await_holding_lock)] // 进程 env 临界区有意横跨 await
     #[tokio::test]
     async fn set_unset_items_never_leak_values() {
-        let _lock = ENV_LOCK.lock().await;
-        let _password = EnvGuard::set("SEBAS_WEBUI_PASSWORD", Some("pw-super-secret-1234"));
-        let _feishu = EnvGuard::set("SEBAS_FEISHU_APP_SECRET", Some("fl-secret-6789"));
-        let _control = EnvGuard::set("SEBAS_CONTROL_SECRET", Some("ctrl-secret-abcd"));
+        let _lock = crate::test_env::lock();
+        let _password = EnvVar::set("SEBAS_WEBUI_PASSWORD", Some("pw-super-secret-1234"));
+        let _feishu = EnvVar::set("SEBAS_FEISHU_APP_SECRET", Some("fl-secret-6789"));
+        let _control = EnvVar::set("SEBAS_CONTROL_SECRET", Some("ctrl-secret-abcd"));
         let app = app();
         let (status, body) = get_env(&app).await;
         assert_eq!(status, StatusCode::OK);
@@ -3471,10 +3463,11 @@ mod env_endpoint_tests {
         }
     }
 
+    #[allow(clippy::await_holding_lock)] // 进程 env 临界区有意横跨 await
     #[tokio::test]
     async fn set_unset_unset_reports_set_false_without_value() {
-        let _lock = ENV_LOCK.lock().await;
-        let _password = EnvGuard::set("SEBAS_WEBUI_PASSWORD", None);
+        let _lock = crate::test_env::lock();
+        let _password = EnvVar::set("SEBAS_WEBUI_PASSWORD", None);
         let app = app();
         let (_, body) = get_env(&app).await;
         let entry = item(&body, "SEBAS_WEBUI_PASSWORD");
@@ -3484,12 +3477,13 @@ mod env_endpoint_tests {
         assert_eq!(entry["set"], false);
     }
 
+    #[allow(clippy::await_holding_lock)] // 进程 env 临界区有意横跨 await
     #[tokio::test]
     async fn catalog_is_fixed_and_excludes_internal_vars() {
-        let _lock = ENV_LOCK.lock().await;
+        let _lock = crate::test_env::lock();
         // 内部管道变量即使存在于进程环境也整体不出现。
-        let _ipc = EnvGuard::set("SEBAS_IPC", Some("1"));
-        let _socket = EnvGuard::set("SEBAS_CORE_SOCKET", Some("/tmp/sebas-core.sock"));
+        let _ipc = EnvVar::set("SEBAS_IPC", Some("1"));
+        let _socket = EnvVar::set("SEBAS_CORE_SOCKET", Some("/tmp/sebas-core.sock"));
         let app = app();
         let (_, body) = get_env(&app).await;
         let names: Vec<&str> = body["items"]

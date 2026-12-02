@@ -1411,26 +1411,15 @@ fn remote_node_of(node: Option<&str>) -> Option<&str> {
         .filter(|n| !n.is_empty() && *n != sebas_webui::projects::LOCAL_NODE_ID)
 }
 
-/// （make-pi-the-builtin-agent 1.2）内置槽位探测源解析器：每次调用重新解析
-/// pi 定义（config ∪ store 行 ∪ 缺省）——安装/删除即时反映，见
-/// [`DualSessionBackend`] 的 `native_probe` 字段文档。
-pub type NativeProbeResolve = std::sync::Arc<
-    dyn Fn() -> std::pin::Pin<
-            Box<dyn std::future::Future<Output = sebas_webui::agent_kinds::AgentKindSource> + Send>,
-        > + Send
-        + Sync,
->;
-
 pub struct DualSessionBackend {
     pub acp: Arc<dyn SessionBackend>,
     pub native: Arc<NativeAgentBackend>,
-    /// （make-pi-the-builtin-agent 1.2）内置槽位（`native`/PI）的可达性探测源
-    /// 解析器：**每次调用重新解析** pi 定义（`[acp.agents.pi]` / store 行 /
-    /// 缺省 `pi`）——安装配方建出的 store 行（path 指私有 bin）随即生效，
-    /// 满足 spec「resolve from the agents-store row」与「availability recovers
-    /// without reload」。冻结源会在装配期钉死 PATH 探测，装完 pi 仍置灰。
-    /// `None` = 未注入（裸测试装配）→ 内置槽位如实不可达（cause 指向安装面）。
-    native_probe: Option<NativeProbeResolve>,
+    /// （embed-pi-agent-runtime 4.5）内置槽位（`native`/PI）的可用性判定不再
+    /// 探测 pi 二进制/`pi auth check`：改为按 provider 注册表判定（至少一个
+    /// provider 能解析出 endpoint + key）。router 模式需要 `[router]` 段，
+    /// 装配点经 [`DualSessionBackend::with_router_config`] 传入；`None` = 未
+    /// 声明 router（Direct/Off 模式不需要）。
+    router_cfg: Option<sebas_router::config::RouterConfig>,
     events: broadcast::Sender<SessionEvent>,
     /// 实时回合内容的合流出口（fix-webui-streaming-liveness 2.1，D2）：
     /// acp 桥与 native pump 两路 turn 流在此合成一条，webui WS 只订阅本后端。
@@ -1472,12 +1461,15 @@ impl DualSessionBackend {
         Self::with_usage_sources(acp, native, None, None)
     }
 
-    /// （make-pi-the-builtin-agent 1.2）带内置槽位探测源解析器的构造：装配点
-    /// 传入「每次调用重新解析 pi 定义」的闭包（config ∪ store 行 ∪ 缺省）。
-    pub fn with_native_probe(mut self: Arc<Self>, resolve: NativeProbeResolve) -> Arc<Self> {
-        // `Arc<Self>` 无法就地改字段；改经 `Arc::get_mut`（构造即装配、无别名）。
-        let inner = Arc::get_mut(&mut self).expect("probe injected before clone");
-        inner.native_probe = Some(resolve);
+    /// （embed-pi-agent-runtime 4.5）带 router 配置的构造：内置槽位在 Router
+    /// 模式下经 `[router] listen` 生成 pi 桥，需要这份配置。构造即装配、无
+    /// 别名，故可经 `Arc::get_mut` 就地补字段。
+    pub fn with_router_config(
+        mut self: Arc<Self>,
+        router_cfg: Option<sebas_router::config::RouterConfig>,
+    ) -> Arc<Self> {
+        let inner = Arc::get_mut(&mut self).expect("router cfg injected before clone");
+        inner.router_cfg = router_cfg;
         self
     }
 
@@ -1591,7 +1583,7 @@ impl DualSessionBackend {
         Arc::new(Self {
             acp,
             native,
-            native_probe: None,
+            router_cfg: None,
             events,
             turn_events,
             notices,
@@ -1634,39 +1626,18 @@ impl DualSessionBackend {
         }
     }
 
-    /// （1.2）内置 `native`（PI）槽位的执行体状态：按 pi 二进制在场判定可达。
-    /// 探测源未注入（裸测试装配）→ 如实不可达（cause 指向安装面）。pi 在场但
-    /// 未登录 → ok=true + `pi auth check` 状态作 advisory cause（不阻塞可选）。
+    /// （embed-pi-agent-runtime 4.5）内置 `native`（PI）槽位的执行体状态：按
+    /// provider 注册表判定——至少一个 provider 能解析出 endpoint + key 即可达。
+    /// 不探测 pi 二进制、不跑 `pi auth check`；不可达时 cause 只指向配置面
+    /// （Settings → Models）。
     async fn native_body(&self) -> sebas_webui::session_backend::ExecutionBodyStatus {
-        let Some(resolve) = &self.native_probe else {
-            return sebas_webui::session_backend::ExecutionBodyStatus {
-                name: "native".into(),
-                ok: false,
-                cause: Some(pi_install_hint()),
-            };
-        };
-        // 每次调用重新解析（config ∪ store 行 ∪ 缺省）：安装配方建出的行
-        // （path 指私有 bin）对下一次 catalog 查询即生效。
-        let src = resolve().await;
-        let probe = sebas_webui::agent_kinds::discover_agent(&src).await;
+        let (ok, cause) = crate::spawn_env::pi_provider_ready(self.router_cfg.as_ref()).await;
         sebas_webui::session_backend::ExecutionBodyStatus {
             name: "native".into(),
-            ok: probe.reachable,
-            cause: if probe.reachable {
-                // 在场但未登录：auth 状态作 advisory cause（ok 仍 true）。
-                probe.cause
-            } else {
-                // 未安装：如实报不可达，指引安装面（不泄漏实现标识）。
-                Some(pi_install_hint())
-            },
+            ok,
+            cause,
         }
     }
-}
-
-/// （1.2）内置槽位未安装时的操作者指引（与前端 `agentUnavailableLabel` 同口径）：
-/// 点名安装面（Settings → Agent 一键安装 pi），不含 env 变量标识。
-fn pi_install_hint() -> String {
-    "pi 未安装——到「设置 → Agent」一键安装 pi".to_string()
 }
 
 #[async_trait::async_trait]
@@ -2001,10 +1972,11 @@ impl SessionBackend for DualSessionBackend {
             }
         };
         let acp = to_body("acp", self.acp.reachability().await);
-        // （make-pi-the-builtin-agent 1.2，design D2）内置槽位可达性改按 pi 口径：
-        // pi 二进制在场（复用 `discover_agent` 探测）即可选；`pi auth check`
-        // 非 ready 作为 advisory cause（不阻塞可选），未安装时 cause 指向安装面。
-        // 不再读 `NativeAgentBackend::reachability`（内核凭据维度已从内置槽位消失）。
+        // （embed-pi-agent-runtime 4.5）内置槽位是进程内 embedded pi：可达性
+        // 只看 provider 注册表（至少一个 provider 能解析 endpoint + key），
+        // 不探测二进制、不跑 `pi auth check`；不可达 cause 指向 Settings →
+        // Models。不再读 `NativeAgentBackend::reachability`（内核凭据维度已从
+        // 内置槽位消失）。
         let native = self.native_body().await;
         Some(vec![acp, native])
     }
@@ -2433,60 +2405,69 @@ mod tests {
         );
     }
 
-    /// （make-pi-the-builtin-agent 1.2）内置槽位可达性按 pi 二进制在场判定：
-    /// PATH 垫 fake pi 时 native 条目 ok=true；不在场时 ok=false 且 cause 指向
-    /// 安装面（不含 env 变量标识）。
+    /// （embed-pi-agent-runtime 4.5）内置槽位可达性按 provider 注册表判定：
+    /// 空注册表 → ok=false 且 cause 指向 Settings → Models（不提安装 / 二进制
+    /// / env 变量名）；有可解析 endpoint+key 的 provider → ok=true 且无 cause。
     #[tokio::test]
-    async fn native_body_follows_pi_binary_presence() {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = tempfile::tempdir().unwrap();
-        let script = dir.path().join("fake-pi");
-        std::fs::write(&script, "#!/bin/sh\necho 1.2.3\n").unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-
+    async fn native_body_follows_provider_presence() {
         let acp: Arc<dyn SessionBackend> = Arc::new(
             sebas_webui::session_backend::InProcessBackend::new(make_router().await),
         );
-        // 在场：探测源指向 fake pi。
-        fn frozen_probe(command: Vec<String>) -> crate::agent_backend::NativeProbeResolve {
-            std::sync::Arc::new(move || {
-                let src = sebas_webui::agent_kinds::AgentKindSource {
-                    slug: "pi".into(),
-                    command: command.clone(),
-                    driver: "pi".into(),
-                    display: None,
-                };
-                Box::pin(std::future::ready(src))
-                    as std::pin::Pin<
-                        Box<
-                            dyn std::future::Future<
-                                    Output = sebas_webui::agent_kinds::AgentKindSource,
-                                > + Send,
-                        >,
-                    >
-            })
-        }
-        let present =
-            DualSessionBackend::new(acp.clone(), NativeAgentBackend::with_manager(manager()))
-                .with_native_probe(frozen_probe(vec![script.to_string_lossy().into()]));
-        let bodies = present.execution_bodies().await.unwrap();
-        let native = bodies.iter().find(|b| b.name == "native").unwrap();
-        assert!(native.ok, "pi 在场 → native 可达: {native:?}");
+        let native = NativeAgentBackend::with_manager(manager());
 
-        // 不在场：探测源指向不存在的二进制。
-        let absent = DualSessionBackend::new(acp, NativeAgentBackend::with_manager(manager()))
-            .with_native_probe(frozen_probe(vec![
-                "sebas-definitely-not-a-pi-binary-xyz".into(),
-            ]));
-        let bodies = absent.execution_bodies().await.unwrap();
-        let native = bodies.iter().find(|b| b.name == "native").unwrap();
-        assert!(!native.ok, "pi 不在场 → native 不可达: {native:?}");
-        let cause = native.cause.as_deref().unwrap_or_default();
-        assert!(cause.contains("pi 未安装"), "cause 指向安装面: {cause}");
-        assert!(
-            !cause.contains("SEBAS_AGENT_PROVIDER_API_KEY"),
-            "cause 不含 env 标识: {cause}"
-        );
+        // 空注册表 → 不可达 + 配置面 cause。
+        {
+            let _engine = sebas_dispatch::test_engine::install_fresh();
+            let dual = DualSessionBackend::new(acp.clone(), native.clone());
+            let bodies = dual.execution_bodies().await.unwrap();
+            let native_body = bodies.iter().find(|b| b.name == "native").unwrap();
+            assert!(!native_body.ok, "空注册表 → native 不可达: {native_body:?}");
+            let cause = native_body.cause.as_deref().unwrap_or_default();
+            assert_eq!(cause, crate::spawn_env::PI_NO_PROVIDER_CAUSE);
+            assert!(!cause.contains("安装"), "cause 不提安装面: {cause}");
+            assert!(!cause.contains("pi 未安装"), "cause 不提二进制: {cause}");
+            assert!(
+                !cause.contains("SEBAS_AGENT_PROVIDER_API_KEY"),
+                "cause 不含 env 标识: {cause}"
+            );
+        }
+
+        // 有可解析 provider → 可达、无 cause。
+        {
+            let mut providers = std::collections::BTreeMap::new();
+            providers.insert(
+                "deepseek".to_string(),
+                serde_json::json!({
+                    "base_url_anthropic": "https://api.deepseek.com/anthropic",
+                    "api_key": "sk-ds-ready",
+                })
+                .as_object()
+                .cloned()
+                .expect("provider item is a JSON object"),
+            );
+            let state = sebas_dispatch::state_store::PersistedState {
+                providers,
+                mode: sebas_dispatch::provider_state::ProviderMode::Direct {
+                    provider: "deepseek".into(),
+                },
+                default_selection: Some(sebas_domain::provider::DefaultSelection::new(
+                    "deepseek",
+                )),
+                ..Default::default()
+            };
+            let (_engine, _guard) = sebas_dispatch::test_engine::install_fresh_with(state);
+            let dual = DualSessionBackend::new(acp, native);
+            let bodies = dual.execution_bodies().await.unwrap();
+            let native_body = bodies.iter().find(|b| b.name == "native").unwrap();
+            assert!(
+                native_body.ok,
+                "有可解析 provider → native 可达: {native_body:?}"
+            );
+            assert!(
+                native_body.cause.is_none(),
+                "可达时无 cause: {native_body:?}"
+            );
+        }
     }
 
     // wire-webui-sebas-agent-e2e 2.2 / make-pi-the-builtin-agent 1.1：
@@ -2655,13 +2636,16 @@ mod tests {
         }
     }
 
-    // （make-pi-the-builtin-agent 1.1）内置槽位改指 pi 后，**不再有**内核凭据
-    // 维度的拒绝：agent=native 转发 ACP 侧 pi，spawn 成败由 pi 二进制/驱动
-    // 决定（运行时诚实失败）。这里钉住「缺内核凭据不再拦 native」——旧拒绝
-    // 形态（BackendUnavailable with SEBAS_AGENT_PROVIDER_API_KEY）已随槽位
-    // 重指向消失。
-    #[tokio::test]
+    // （embed-pi-agent-runtime 4.5）内置槽位**不再有**内核凭据维度的拒绝：
+    // agent=native 转发 ACP 侧 pi（进程内 embedded），spawn 成败由 provider
+    // 配置决定（运行时诚实失败）。这里钉住「缺内核凭据不再拦 native」——旧
+    // 拒绝形态（BackendUnavailable with SEBAS_AGENT_PROVIDER_API_KEY）已随
+    // 槽位重指向消失；`execution_bodies` 的 native 条目改按 provider 注册表
+    // 判定（空注册表 → 不可达 + 配置面 cause）。
+    #[tokio::test(flavor = "multi_thread")]
     async fn native_slot_no_longer_gated_by_kernel_credentials() {
+        // 空 provider 注册表：native 条目必须如实不可达、cause 指向配置面。
+        let _engine = sebas_dispatch::test_engine::install_fresh();
         let acp: Arc<dyn SessionBackend> = Arc::new(
             sebas_webui::session_backend::InProcessBackend::new(make_router().await),
         );
@@ -2685,11 +2669,17 @@ mod tests {
         assert_eq!(key.channel_str(), "web", "native 新会话走 web key");
         assert!(!DualSessionBackend::is_native(&key));
 
-        // execution_bodies 的 native 条目也不再读内核凭据（探测源未注入 →
-        // 如实不可达，cause 指向安装面，绝不含旧 env 标识）。
+        // execution_bodies 的 native 条目也不再读内核凭据：按 provider 注册表
+        // 判定，空注册表 → 不可达且 cause 指向 Settings → Models。
         let bodies = dual.execution_bodies().await.unwrap();
         let native_body = bodies.iter().find(|b| b.name == "native").unwrap();
+        assert!(!native_body.ok, "空注册表 → native 不可达: {native_body:?}");
         let cause = native_body.cause.as_deref().unwrap_or_default();
+        assert_eq!(
+            cause,
+            crate::spawn_env::PI_NO_PROVIDER_CAUSE,
+            "cause 指向配置面"
+        );
         assert!(
             !cause.contains("SEBAS_AGENT_PROVIDER_API_KEY"),
             "native 条目的 cause 不再提内核 env: {cause}"

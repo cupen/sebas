@@ -403,7 +403,9 @@ where
     let raw = toml::Value::deserialize(deserializer)?;
     let json = serde_json::to_value(&raw).map_err(D::Error::custom)?;
     match json {
-        serde_json::Value::Object(_) => serde_json::from_value::<sebas_models::agent::ModelSlotMapping>(json)
+        serde_json::Value::Object(_) => serde_json::from_value::<
+            sebas_models::agent::ModelSlotMapping,
+        >(json)
             .map(Some)
             .map_err(|e| {
                 D::Error::custom(format!(
@@ -428,7 +430,8 @@ fn default_pi_path() -> String {
     "pi".into()
 }
 /// pi 会话目录缺省（pi 自身文档的默认落点；与
-/// `sebas_acp::DEFAULT_PI_SESSIONS_DIR` 同值——两处都是「pi 缺省」的如实镜像）。
+/// `sebas_pi_embedded::DEFAULT_PI_SESSIONS_DIR` / `sebas_models` 常量同值——
+/// 都是「pi 缺省」的如实镜像）。
 fn default_pi_sessions_dir() -> String {
     "~/.pi/agent/sessions".into()
 }
@@ -517,11 +520,10 @@ impl AcpConfig {
     ///    alphabetically-first configured agent (deterministic — never leaves a
     ///    multi-agent config without a default, which would otherwise fail
     ///    startup by probing an unconfigured binary);
-    /// 3. no agents configured → probe the fallback chain's binaries
-    ///    (`pi` → `claude`); the first that resolves becomes the default, and
-    ///    when neither resolves the hardcoded [`DEFAULT_FALLBACK_KIND`] is kept
-    ///    so validation reports it honestly as unreachable rather than silently
-    ///    picking another agent.
+    /// 3. no agents configured → the built-in kind is the process-internal pi
+    ///    slot (embed-pi-agent-runtime): never probe a binary, always resolve to
+    ///    [`DEFAULT_FALLBACK_KIND`]. Availability is reported separately by the
+    ///    provider registry, not by startup validation.
     ///
     /// Idempotent; called once in `parse`.
     fn apply_implicit_default(&mut self) {
@@ -557,19 +559,16 @@ impl AcpConfig {
     }
 }
 
-/// 零 agent 配置时的回退探测链顺序（add-pi-driver D6）：pi 优先，claude 兜底。
+/// 多 agent 未设 default 时的优先链（pi 优先，claude 兜底）。
 pub const DEFAULT_FALLBACK_KINDS: [&str; 2] = ["pi", "claude"];
-/// 探测链全不可解析时的兜底 kind（历史缺省 `claude` 已被 pi 取代；此值只
-/// 决定「谁被如实报为不可达」，不静默改选）。
+/// 零 agent 配置的兜底 kind：内置 PI 槽位是进程内 embedded，恒存在。
 pub const DEFAULT_FALLBACK_KIND: &str = "pi";
 
-/// 依 `DEFAULT_FALLBACK_KINDS` 顺序探测二进制（PATH 解析 + 可执行位）。
+/// 零 agent 配置的回退 kind。**不再探测二进制**（embed-pi-agent-runtime：
+/// 内置 pi 是进程内执行体，可用性只看 provider 配置），恒为
+/// [`DEFAULT_FALLBACK_KIND`]。
 fn probe_fallback_kind() -> &'static str {
-    DEFAULT_FALLBACK_KINDS
-        .iter()
-        .copied()
-        .find(|kind| binary_resolvable(kind))
-        .unwrap_or(DEFAULT_FALLBACK_KIND)
+    DEFAULT_FALLBACK_KIND
 }
 
 /// persist-session-map 3.3（design D5）：`[dispatch]` 段显式拒绝未知键——
@@ -1147,7 +1146,41 @@ impl Config {
         cfg.acp.apply_implicit_default();
         cfg.apply_env_overrides();
         cfg.validate()?;
+        cfg.warn_ignored_pi_launch_keys();
         Ok(cfg.with_expanded_paths())
+    }
+
+    /// （embed-pi-agent-runtime 4.4）`driver = "pi"` 的 agent 已改为进程内
+    /// embedded：`path` / `args` 保留解析但**不再参与启动**。启动期点名被
+    /// 忽略的键（含 agent id），只告警、不拒绝启动（spec
+    /// 「pi agent configuration ignores launch keys」）。
+    ///
+    /// `sessions_dir` / `work_dir` / `display` / 超时键仍按原义生效。
+    ///
+    /// `pub(crate)`：core 的配置在 `main` 里先于 `init_tracing` 解析（告警会
+    /// 被静默丢弃），`run::run` 须在 subscriber 装好后再调一次（3c-fix）。
+    pub(crate) fn warn_ignored_pi_launch_keys(&self) {
+        for (name, agent) in &self.acp.agents {
+            let AgentConfig::Pi(pi) = agent else {
+                continue;
+            };
+            let mut ignored: Vec<&str> = Vec::new();
+            if pi.path != default_pi_path() {
+                ignored.push("path");
+            }
+            if !pi.args.is_empty() {
+                ignored.push("args");
+            }
+            if ignored.is_empty() {
+                continue;
+            }
+            tracing::warn!(
+                agent = %name,
+                ignored = ?ignored,
+                "[acp.agents.{name}] driver = \"pi\" 已改为进程内 embedded：{} 已忽略（不参与启动）",
+                ignored.join(" / ")
+            );
+        }
     }
 
     /// env vars override TOML for the sensitive/ops fields (openspec/specs/cli-service/spec.md).
@@ -1275,7 +1308,13 @@ impl Config {
         {
             check_dir_writable(parent, "log.file 父目录")?;
         }
+        // （embed-pi-agent-runtime 4.x）pi 是进程内 embedded 执行体：不依赖
+        // 任何外部二进制，`path`/`args` 不参与启动——显式跳过二进制探测，
+        // 「主机没有 pi 也能起 core」是 spec 的硬要求。
+        let default_kind = self.acp.default_kind();
+        if default_kind != "pi" && self.acp.driver_tag_of(default_kind) != "pi" {
         check_binary_reachable(&self.acp.default_kind_binary())?;
+        }
         Ok(())
     }
 
@@ -1373,9 +1412,8 @@ fn check_binary_reachable(path: &str) -> Result<()> {
         if resolved.parent().is_some_and(|d| d.as_os_str().is_empty()) {
             std::env::var_os("PATH")
                 .map(|paths| {
-                    std::env::split_paths(&paths).any(|dir| {
-                        file_ok(&dir.join(resolved.file_name().unwrap_or_default()))
-                    })
+                    std::env::split_paths(&paths)
+                        .any(|dir| file_ok(&dir.join(resolved.file_name().unwrap_or_default())))
                 })
                 .unwrap_or(false)
         } else {
@@ -1400,13 +1438,6 @@ fn check_binary_reachable(path: &str) -> Result<()> {
     Ok(())
 }
 
-/// [`check_binary_reachable`] 的布尔投影：回退探测链只需要「可解析与否」，
-/// 不需要错误文案。与校验同一判定（绝对/相对带分隔符路径直接查、裸名字走
-/// PATH）。
-fn binary_resolvable(path: &str) -> bool {
-    check_binary_reachable(path).is_ok()
-}
-
 /// Appended to every default tracing filter: the third-party openlark WS
 /// client logs its full connect URL (incl. access_key/ticket) at info.
 pub(crate) const LOG_FILTER_QUIET: &str = ",openlark_client=warn";
@@ -1421,6 +1452,81 @@ pub use sebas_domain::prim::expand_tilde;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ── embed-pi-agent-runtime 4.4：pi 的 launch 键解析但不再参与启动 ──────
+
+    /// 捕获进程内 tracing 输出的最小 writer（`with_default` 作用域，不碰全局）。
+    #[derive(Clone, Default)]
+    struct CapturedLog(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for CapturedLog {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for CapturedLog {
+        type Writer = CapturedLog;
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    fn parse_capturing_warnings(raw: &str) -> (Config, String) {
+        let log = CapturedLog::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(log.clone())
+            .with_max_level(tracing::Level::WARN)
+            .with_ansi(false)
+            .finish();
+        let cfg = tracing::subscriber::with_default(subscriber, || {
+            Config::parse(raw).expect("pi launch keys still parse")
+        });
+        let out = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+        (cfg, out)
+    }
+
+    #[test]
+    fn pi_launch_keys_parse_but_warn_as_ignored() {
+        let (cfg, log) = parse_capturing_warnings(
+            r#"[acp.agents.pi]
+driver = "pi"
+path = "/opt/pi/bin/pi"
+args = ["--provider", "anthropic"]
+sessions_dir = "/srv/pi-sessions"
+"#,
+        );
+        let AgentConfig::Pi(pi) = cfg.acp.agents.get("pi").expect("pi agent parsed") else {
+            panic!("driver=pi must parse to AgentConfig::Pi");
+        };
+        // 字段保留解析（path / args 仍在，launch 阶段被忽略）。
+        assert_eq!(pi.path, "/opt/pi/bin/pi");
+        assert_eq!(pi.args, vec!["--provider".to_string(), "anthropic".into()]);
+        assert_eq!(pi.sessions_dir, "/srv/pi-sessions");
+
+        // 启动告警点名 agent 与两个被忽略的键。
+        assert!(log.contains("已忽略"), "warn must fire: {log}");
+        assert!(log.contains("path") && log.contains("args"), "{log}");
+        assert!(log.contains("pi"), "{log}");
+    }
+
+    #[test]
+    fn default_pi_launch_keys_stay_quiet() {
+        let (cfg, log) = parse_capturing_warnings(
+            r#"[acp.agents.pi]
+driver = "pi"
+"#,
+        );
+        assert!(matches!(cfg.acp.agents.get("pi"), Some(AgentConfig::Pi(_))));
+        assert!(
+            !log.contains("已忽略"),
+            "defaults must not warn about ignored keys: {log}"
+        );
+    }
 
     // ── fix-webui-qa-defects 6.1（design D4）：claude args argv 保真 ────────
 
@@ -1454,7 +1560,10 @@ args = [\"--scenario\", \"thinking\"]
         let AgentConfig::Claude(c) = cfg.acp.agents.get("claude").expect("agent present") else {
             panic!("claude agent");
         };
-        assert_eq!(c.args, vec!["--scenario".to_string(), "thinking".to_string()]);
+        assert_eq!(
+            c.args,
+            vec!["--scenario".to_string(), "thinking".to_string()]
+        );
     }
 
     #[test]
@@ -1545,7 +1654,9 @@ args = [\"verbose\"]
         // downloads`（不再 `~/.cache/sebas/downloads`）；`[media]
         // download_dir` 键照旧优先；空白取值视同未配置。serde 缺省在 parse
         // 期读 env——动 env 的用例持锁串行并保存/恢复。
-        let lock = crate::home_env_test_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let lock = crate::home_env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let saved_home = std::env::var("SEBAS_HOME").ok();
         let saved_alias = std::env::var("SEBAS_STATE_DIR").ok();
         let pin = tempfile::tempdir().unwrap();
@@ -1563,8 +1674,7 @@ args = [\"verbose\"]
         // 显式键覆盖生效。
         let elsewhere = tempfile::tempdir().unwrap();
         let override_dir = norm(elsewhere.path().join("dl").display().to_string());
-        let cfg =
-            Config::parse(&format!("[media]\ndownload_dir = \"{override_dir}\"\n"))
+        let cfg = Config::parse(&format!("[media]\ndownload_dir = \"{override_dir}\"\n"))
                 .expect("[media] download_dir 应可解析");
         assert_eq!(norm(cfg.media.download_dir), override_dir, "显式覆盖生效");
         // （注：`[media] download_dir` 没有空白归一语义——显式空白值按字面
@@ -2029,9 +2139,17 @@ bootstrap_token_ttl_secs = 120
             .unwrap_or_else(|e| e.into_inner());
         let pin = tempfile::tempdir().unwrap();
         let saved = std::env::var_os("SEBAS_STATE_DIR");
-        unsafe { std::env::set_var("SEBAS_STATE_DIR", pin.path()) };
+        // SEBAS_HOME 是正名（优先级高于兼容别名 SEBAS_STATE_DIR）：外层 env
+        // 若已设它，钉 SEBAS_STATE_DIR 会被无视——先摘下，末尾还原。
+        let saved_home = std::env::var_os("SEBAS_HOME");
+        unsafe {
+            std::env::remove_var("SEBAS_HOME");
+            std::env::set_var("SEBAS_STATE_DIR", pin.path());
+        }
         let cfg = Config::parse("[node_link]\nenabled = true\n").expect("config parses");
-        let derived = cfg.node_link.registry_path(std::path::Path::new("/etc/sebas/config.toml"));
+        let derived = cfg
+            .node_link
+            .registry_path(std::path::Path::new("/etc/sebas/config.toml"));
         match &saved {
             Some(v) => unsafe { std::env::set_var("SEBAS_STATE_DIR", v) },
             None => unsafe { std::env::remove_var("SEBAS_STATE_DIR") },
@@ -2045,12 +2163,18 @@ bootstrap_token_ttl_secs = 120
         // 未设任何变量时派生落在默认状态目录 ~/.sebas（迁移后的新位置）。
         let saved = std::env::var_os("SEBAS_STATE_DIR");
         unsafe { std::env::remove_var("SEBAS_STATE_DIR") };
-        let derived = cfg.node_link.registry_path(std::path::Path::new("/etc/sebas/config.toml"));
+        let derived = cfg
+            .node_link
+            .registry_path(std::path::Path::new("/etc/sebas/config.toml"));
+        let expected = sebas_domain::state_paths::StatePath::NodeRegistry.resolve();
         match &saved {
             Some(v) => unsafe { std::env::set_var("SEBAS_STATE_DIR", v) },
             None => unsafe { std::env::remove_var("SEBAS_STATE_DIR") },
         }
-        let expected = sebas_domain::state_paths::StatePath::NodeRegistry.resolve();
+        match &saved_home {
+            Some(v) => unsafe { std::env::set_var("SEBAS_HOME", v) },
+            None => unsafe { std::env::remove_var("SEBAS_HOME") },
+        }
         assert_eq!(derived, expected, "目录派生与映射表一致");
         drop(lock);
     }
@@ -2101,11 +2225,14 @@ startup_timeout_secs = 45
     /// pi 段缺省值：path 回退 `pi`、sessions_dir 回退 pi 的默认落点。
     #[test]
     fn pi_agent_defaults_are_pi_named() {
-        let cfg = Config::parse("[acp.agents.pi]\ndriver = \"pi\"\n")
-            .expect("bare pi agent parses");
+        let cfg =
+            Config::parse("[acp.agents.pi]\ndriver = \"pi\"\n").expect("bare pi agent parses");
         let agent = cfg.acp.agents.get("pi").unwrap();
         assert_eq!(agent.command(), vec!["pi".to_string()]);
-        assert_eq!(agent.pi_sessions_dir().as_deref(), Some("~/.pi/agent/sessions"));
+        assert_eq!(
+            agent.pi_sessions_dir().as_deref(),
+            Some("~/.pi/agent/sessions")
+        );
     }
 
     /// 未知 driver 标签仍在解析期被拒（封闭集新增 pi 后，其余仍报错）。
@@ -2156,7 +2283,10 @@ startup_timeout_secs = 45
     fn zero_agent_config_resolves_a_fallback_default() {
         let mut acp = AcpConfig::default();
         acp.apply_implicit_default();
-        assert!(acp.default.is_some(), "zero-agent fallback must set a default");
+        assert!(
+            acp.default.is_some(),
+            "zero-agent fallback must set a default"
+        );
         assert!(!acp.default_kind().is_empty());
     }
 

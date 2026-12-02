@@ -12,16 +12,16 @@
 //!    不采用（过度设计，见 design D1 的否决理由）。
 //!
 //! **落点与所有权**（D2）：桥文件写在 sebas **自己**的目录
-//! `<SEBAS_HOME>/pi-agent/models.json`（[`StatePath::PiAgentDir`]），spawn pi
-//! 时把 `PI_CODING_AGENT_DIR` 指向它。操作员的 `~/.pi/agent` 不被读写——
-//! 「一个文件一个写入者」在桥文件这条路径上由「sebas 写自己目录」承担。
+//! `<SEBAS_HOME>/pi-agent/models.json`（[`StatePath::PiAgentDir`]）。embedded
+//! 驱动经 `SessionOptions::workspace_trust_guard` 把 pi 全局目录钉在同一处，
+//! 不读进程 env、不碰操作员的 `~/.pi/agent`——「一个文件一个写入者」由
+//! 「sebas 写自己目录」承担。
 //!
-//! **密钥传输**（D4）：`models.json` 的 `apiKey` 写 `${SEBAS_PI_KEY_n}` 占位，
-//! 真值只在 spawn 期经 env 注入（`SEBAS_PI_KEY_0=<key>`），pi 的解析阶段读
-//! env、真值**不落盘**。绝不把密钥塞进 argv（`/proc/*/cmdline` 可见）或
-//! `ANTHROPIC_*`（claude 家族 env 名，错配且对 pi 端点重定向无效）。
+//! **密钥不落盘**（embed-pi-agent-runtime D4）：桥只写 provider 级 `baseUrl`，
+//! `apiKey` 字段完全省略；密钥真值经 `AuthStorage` 在会话创建时**内存注入**
+//! `EmbeddedPiDriver`，不写文件、不进 env、不进 argv。
 //!
-//! **格式**（D3，实测确认）：只写 provider 级 `baseUrl` 与 `apiKey`，**不**列
+//! **格式**（D3，实测确认）：只写 provider 级 `baseUrl`，**不**列
 //! `models`——pi 文档明说「只注册 baseUrl/headers 保留内置模型」，实测
 //! 17 个内置 claude 模型 / 44 个内置 openai 模型全部保留，端点改为新值。
 //! 反例：没有 `models.json` 时 pi 的目录是**空**的（实测 0 个模型），所以
@@ -29,7 +29,7 @@
 //!
 //! [`StatePath::PiAgentDir`]: sebas_domain::state_paths::StatePath::PiAgentDir
 
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 
 /// 桥文件在 pi agent 目录里的固定名（pi 的约定）。
@@ -45,28 +45,21 @@ pub fn pi_agent_dir() -> PathBuf {
     sebas_domain::state_paths::StatePath::PiAgentDir.resolve()
 }
 
-/// sebas 注入 pi 子进程的密钥 env 名前缀（`SEBAS_PI_KEY_0` / `_1` / …）。
-pub const PI_KEY_ENV_PREFIX: &str = "SEBAS_PI_KEY_";
-
 /// pi 的 provider 目录名（与 `models.json` 的 `providers.<name>` 键一致）。
 const PI_PROVIDER_ANTHROPIC: &str = "anthropic";
 const PI_PROVIDER_OPENAI: &str = "openai";
 
-/// 一条已解析的 provider 桥条目：pi 侧 provider 名 + 端点 + 密钥占位。
+/// 一条已解析的 provider 桥条目：pi 侧 provider 名 + 端点 + 密钥真值。
 ///
-/// 密钥字段存的是 `apiKey` 的**字面量**（`${SEBAS_PI_KEY_n}` 占位），真值
-/// 不在这里——见模块文档 D4。
+/// 密钥真值只用于构造注入驱动的内存凭据（`ProviderCredential`），**不**进
+/// `models.json`、不落盘。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BridgeEntry {
     /// pi 侧 provider 名（`"anthropic"` / `"openai"`）。
     pub provider: String,
     /// provider 级 baseUrl（来自 sebas provider 的 `base_url_*`）。
     pub base_url: String,
-    /// `apiKey` 占位（`${SEBAS_PI_KEY_n}`）。
-    pub api_key_placeholder: String,
-    /// 该占位对应的 env 名（`SEBAS_PI_KEY_n`）——spawn 期注入真值用。
-    pub key_env: String,
-    /// 密钥真值（仅 spawn 期在内存里存在，**不**进 `models.json`）。
+    /// 密钥真值（仅装配期在内存里存在，**不**进 `models.json`）。
     pub key_value: String,
     /// 该条目来自的 sebas provider 名（诊断/测试用）。
     pub source_provider: String,
@@ -74,9 +67,8 @@ pub struct BridgeEntry {
 
 /// 一个已解析的 provider（协议 + 端点 + 密钥），供桥映射消费。
 ///
-/// 这是 [`crate::spawn_env::compute_pi_provider_env`] 的替代形态：不再翻成
-/// `ANTHROPIC_*` env 对，而是交给 [`render_models_json`] 映射成 pi 的
-/// `models.json` 块。
+/// 不再翻成 `ANTHROPIC_*` env 对，而是交给 [`render_models_json`] 映射成 pi
+/// 的 `models.json` 块（密钥只进内存，随 embedded 驱动实例注入）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedProvider {
     /// sebas provider 名（诊断用）。
@@ -85,7 +77,7 @@ pub struct ResolvedProvider {
     pub family: ProviderFamily,
     /// 端点（`base_url_anthropic` 或 `base_url_openai_chat`）。
     pub base_url: String,
-    /// 密钥真值（spawn 期注入 env；不落盘）。
+    /// 密钥真值（只在装配期内存中存在；不落盘、不进 env/argv）。
     pub api_key: String,
 }
 
@@ -153,26 +145,21 @@ pub fn bridge_entries(
 
     let entries = chosen
         .into_iter()
-        .enumerate()
-        .map(|(n, p)| {
-            let key_env = format!("{PI_KEY_ENV_PREFIX}{n}");
-            BridgeEntry {
+        .map(|p| BridgeEntry {
                 provider: p.family.pi_provider_name().to_string(),
                 base_url: p.base_url,
-                api_key_placeholder: format!("${{{key_env}}}"),
-                key_env,
                 key_value: p.api_key,
                 source_provider: p.name,
-            }
         })
         .collect();
     (entries, skipped)
 }
 
-/// 渲染 `models.json` 的 JSON 值（D3 形状）。
+/// 渲染 `models.json` 的 JSON 值（D3 形状）：只含 provider 级 `baseUrl`。
 ///
-/// 空条目 → 空对象 `{}`（provider 注册表为空时 sebas 不写桥文件；本函数对空
-/// 输入返回空对象，由 [`write_bridge`] 的调用方决定是否落盘）。
+/// `apiKey` 字段刻意省略——密钥经 `AuthStorage` 内存注入，桥文件不承载任何
+/// 凭据。空条目 → 空对象 `{}`（provider 注册表为空时 sebas 不写桥文件；本
+/// 函数对空输入返回空对象，由 [`write_bridge`] 的调用方决定是否落盘）。
 pub fn render_models_json(entries: &[BridgeEntry]) -> Value {
     if entries.is_empty() {
         return json!({});
@@ -183,7 +170,6 @@ pub fn render_models_json(entries: &[BridgeEntry]) -> Value {
             e.provider.clone(),
             json!({
                 "baseUrl": e.base_url,
-                "apiKey": e.api_key_placeholder,
             }),
         );
     }
@@ -223,22 +209,6 @@ pub fn write_bridge(
     Ok(Some(path))
 }
 
-/// spawn 期要注入 pi 子进程的 env 对：`PI_CODING_AGENT_DIR` +
-/// `SEBAS_PI_KEY_n=<key>`（D2/D4）。
-///
-/// `pi_agent_dir` 是桥文件所在目录；`entries` 提供密钥真值与 env 名。
-/// 密钥真值只在此处进入进程 env，**不落盘**。
-pub fn spawn_env(pi_agent_dir: &Path, entries: &[BridgeEntry]) -> Vec<(String, String)> {
-    let mut env: Vec<(String, String)> = vec![(
-        "PI_CODING_AGENT_DIR".to_string(),
-        pi_agent_dir.display().to_string(),
-    )];
-    for e in entries {
-        env.push((e.key_env.clone(), e.key_value.clone()));
-    }
-    env
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -261,7 +231,7 @@ mod tests {
         }
     }
 
-    /// 单 anthropic provider：一条桥条目，占位与 env 名自 0 起。
+    /// 单 anthropic provider：一条桥条目，桥只写 baseUrl。
     #[test]
     fn render_anthropic_minimal() {
         let providers = vec![anthro("pistub", "https://gw.example/v1", "sk-secret")];
@@ -270,8 +240,6 @@ mod tests {
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].provider, "anthropic");
         assert_eq!(entries[0].base_url, "https://gw.example/v1");
-        assert_eq!(entries[0].api_key_placeholder, "${SEBAS_PI_KEY_0}");
-        assert_eq!(entries[0].key_env, "SEBAS_PI_KEY_0");
         assert_eq!(entries[0].key_value, "sk-secret");
 
         let value = render_models_json(&entries);
@@ -280,8 +248,7 @@ mod tests {
             json!({
                 "providers": {
                     "anthropic": {
-                        "baseUrl": "https://gw.example/v1",
-                        "apiKey": "${SEBAS_PI_KEY_0}"
+                        "baseUrl": "https://gw.example/v1"
                     }
                 }
             })
@@ -333,7 +300,7 @@ mod tests {
         assert_eq!(entries[0].source_provider, "first");
     }
 
-    /// 跨族（anthropic + openai）各留一条，序号按 provider 名确定。
+    /// 跨族（anthropic + openai）各留一条，按 provider 名排序。
     #[test]
     fn cross_family_keeps_one_per_family() {
         let providers = vec![
@@ -345,41 +312,22 @@ mod tests {
         assert_eq!(entries.len(), 2);
         // 排序后 anthropic 在前。
         assert_eq!(entries[0].provider, "anthropic");
-        assert_eq!(entries[0].key_env, "SEBAS_PI_KEY_0");
+        assert_eq!(entries[0].key_value, "sk-anth");
         assert_eq!(entries[1].provider, "openai");
-        assert_eq!(entries[1].key_env, "SEBAS_PI_KEY_1");
+        assert_eq!(entries[1].key_value, "sk-oai");
 
         let value = render_models_json(&entries);
         assert_eq!(
             value["providers"]["anthropic"]["baseUrl"],
             "https://anth.example"
         );
-        assert_eq!(value["providers"]["openai"]["baseUrl"], "https://oai.example");
-    }
-
-    /// spawn env：含 PI_CODING_AGENT_DIR 与逐条密钥 env。
-    #[test]
-    fn spawn_env_carries_dir_and_keys() {
-        let providers = vec![
-            anthro("anth", "https://anth.example", "sk-anth"),
-            openai("oai", "https://oai.example", "sk-oai"),
-        ];
-        let (entries, _) = bridge_entries(&providers, None);
-        let env = spawn_env(Path::new("/tmp/pi-agent"), &entries);
-        assert!(env
-            .iter()
-            .any(|(k, v)| k == "PI_CODING_AGENT_DIR" && v == "/tmp/pi-agent"));
-        assert!(env
-            .iter()
-            .any(|(k, v)| k == "SEBAS_PI_KEY_0" && v == "sk-anth"));
-        assert!(env
-            .iter()
-            .any(|(k, v)| k == "SEBAS_PI_KEY_1" && v == "sk-oai"));
-        // 不喷 claude 家族 env。
+        assert_eq!(
+            value["providers"]["openai"]["baseUrl"],
+            "https://oai.example"
+        );
         assert!(
-            !env.iter().any(|(k, _)| k.starts_with("ANTHROPIC_")
-                || k.starts_with("OPENAI_")),
-            "桥路径绝不喷 claude 家族 env: {env:?}"
+            value["providers"]["anthropic"].get("apiKey").is_none(),
+            "桥不写密钥字段: {value}"
         );
     }
 

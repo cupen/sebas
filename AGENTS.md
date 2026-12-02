@@ -276,36 +276,36 @@ addr=127.0.0.1:<port>`，router 侧用自定义 provider（`[provider.fake]` 哑
 工具环（带 tools 无 tool_result → tool_use；有 tool_result → 终文本），fake 秒回
 也让限流用例确定性复现。
 
-**pi agent 沙箱配方（add-pi-driver）**：pi 是第三个一等 driver
-（`driver = "pi"`，走 `pi --mode rpc` 的 stdio JSONL 协议，不是 ACP）。沙箱里
-零真实凭据跑 pi 会话有两条路：
+**pi agent 沙箱配方（add-pi-driver；embed-pi-agent-runtime 修订）**：pi 是第三个
+一等 driver（`driver = "pi"`），**在 core 进程内运行**（embedded，无
+`pi --mode rpc` 子进程，无需 Node/npm/pi 安装）。每个会话一条命名线程
+（`pi-session-<routing_id>`）+ 自有 asupersync runtime，panic 由 `catch_unwind`
+收口在该会话，不拖垮 core。
 
-- **协议语义级（默认，零外部依赖）**：`tests/pi_driver_integration_test.rs`
-  用 fake pi 桩（POSIX sh 脚本讲握手 + 剧本回合）经 `SessionManager` 跑完
-  建会话/回合/恢复/切模型/取消/看门狗探针七条旅程——不需要 Node 或 pi 在场。
-- **真实二进制端到端（skip-if-absent）**：装 pi（`npm i -g
-  @earendil-works/pi-coding-agent`，Node ≥22.19）后，把 pi 的自定义 provider
-  指向 `sebas fake-provider`：sebas **自己**在 `<SEBAS_HOME>/pi-agent/` 生成
-  `models.json` 桥（见下），把 base URL 指到 fake-provider 的 `addr`。
-  **pi 的自有状态落 `~/.pi`**——沙箱必须把 `HOME` 或 `PI_CODING_AGENT_SESSION_DIR`
-  钉进 `<SB>`，否则扫到操作员真实 pi 会话；`[acp.agents.pi] sessions_dir` 经
-  `--session-dir` 钉在 `<SB>` 内（sebas 侧半边）。
-- **凭据边界（make-pi-ride-sebas-provider 修订）**：sebas 在**自己的**目录
-  `<SEBAS_HOME>/pi-agent/` 生成 `models.json` 桥喂 pi（provider 级 `baseUrl`
-  覆盖 + 保留 pi 内置模型），spawn 时把 `PI_CODING_AGENT_DIR` 指向它。**绝不
-  触碰操作员 `~/.pi/agent`**——「一个文件一个写入者」在桥文件这条路径上由
-  「sebas 写自己目录」承担。密钥经 `${SEBAS_PI_KEY_n}` 占位在 `models.json` 里
-  插值，真值只在 spawn 期 env（`SEBAS_PI_KEY_0=<key>`），**不落盘**；sebas
-  **不喷** `ANTHROPIC_*` / `OPENAI_*`（pi 的内置模型把 `baseUrl` 写死、env
-  重定向无效，且那是 claude 家族 env 名）。`pi-agent/` 随 `SEBAS_HOME` 派生
-  （[state_paths] 的 `PiAgentDir` 落点）——沙箱钉 `SEBAS_HOME` 即钉住它，目录
-  缺失时 core 启动/下次 spawn 重建。reachability 用二进制在场探测 + `pi auth
-  check --provider anthropic --model <id>`（ready/not_ready/invalid）区分「装了
-  没登录」。
+- **协议语义级（默认，零外部依赖）**：`sebas-pi-embedded/tests/embedded_driver_test.rs`
+  用 `EmbeddedPiDriver` + `sebas fake-provider` 跑建会话/回合/取消/切模型/恢复/
+  看门狗探针/无权限等旅程；`tests/pi_driver_integration_test.rs` 经
+  `SessionManager` 生产 seam 覆盖同样语义。不需要任何外部二进制。
+- **进程级旅程**：`testsuite_e2e_test.rs` / `testsuite_acceptance_test.rs` 的 pi
+  旅程不再装配 fake pi 桩——起 `sebas fake-provider`，经 BFF
+  `POST /api/providers`（`protocol = "anthropic"`、哑 key、`base_url_anthropic`
+  指 fake 的 `addr`）登记 provider，再建 `agent = "native"` 会话；回合由 fake
+  内置规则驱动（带 tools 无 tool_result → tool_use；有 → 终文本）。
+- **凭据边界（embed-pi-agent-runtime D4）**：sebas 在**自己的**目录
+  `<SEBAS_HOME>/pi-agent/` 写 `models.json` 桥，只含 provider 级 `baseUrl`
+  （激活 pi 内置模型目录，**不写 `apiKey`**）。密钥真值经会话创建期的内存
+  `AuthStorage` 注入驱动，**不落盘、不进进程 env、不进 argv**，`auth.json`
+  永不创建。`PI_CODING_AGENT_DIR` / `${SEBAS_PI_KEY_n}` 均已退役：pi 全局目录
+  由 `WorkspaceTrustGuard::global_dir` 钉在 `PiAgentDir`，**绝不触碰操作员
+  `~/.pi`**（沙箱仍应钉 `SEBAS_HOME` 与 `HOME`）。`pi-agent/` 随 `SEBAS_HOME`
+  派生，目录缺失时 core 启动/下次 spawn 重建。
+- **可达性**：只看 provider 注册表（`settings.db` providers ∪ `[router]` 段）——
+  至少一个 provider 能解析出 endpoint + key 即可达；空注册表 → 不可达，cause
+  指向 Settings → Models（不提安装、二进制或 env 变量名）。
 - **detached 可达性**：`sebas run` 的独立 webui 经 core 会话通道的
   `StateSnapshot { domain: "agents" }` 载荷读 `execution_bodies`（逐体可达性），
   native 行据此如实呈现——不再落 trait 默认 `None` 而恒置灰。
-- **v1 无权限**：pi 无内置权限系统，工具以子进程权限直跑；`SetMode` 返回非终态
+- **v1 无权限**：pi 无内置权限系统，工具在会话线程内直跑；`SetMode` 返回非终态
   「不支持」（不产生审批卡）——看门狗周期探针因此被容忍，GUI 验收勿记为缺陷。
 
 1. `mkdir -p` every dir the config references — `work_dir` must **exist on

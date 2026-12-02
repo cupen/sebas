@@ -130,17 +130,16 @@ async fn handle_web_spawn(
     let agent = match crate::agent_store::resolve_spawn_config(cfg, &kind).await {
         Some(a) => a,
         None => {
-            let reason = format!(
-                "unknown agent '{kind}'：config 注册表与 agents 库均无此 id"
-            );
+            let reason = format!("unknown agent '{kind}'：config 注册表与 agents 库均无此 id");
             warn!(%kind, "web_spawn: unknown agent rejected");
             router.fail_spawn(&key, &reason).await;
             return Ok(());
         }
     };
     // store 行（或 re-registration）把驱动实例 upsert 进注册表——claude 驱动
-    // 携带各自的模型别名表，acp 走通用驱动。
-    crate::agent_store::ensure_registered(mgr, &kind, &agent);
+    // 携带各自的模型别名表，acp 走通用驱动，pi 走进程内 embedded（凭据在此
+    // 从 provider 注册表重解析）。
+    crate::agent_store::ensure_registered(mgr, &kind, &agent, router_cfg).await;
     // （add-agent-mode-selection）控制面 mode → 子进程 argv：只有 claude
     // 驱动认识 `--permission-mode`；其它执行体接受请求但不生效（非致命，
     // 同 model 的既有语义）。argv 是模式的单一出处（driver 解析它初始化
@@ -184,12 +183,7 @@ async fn handle_web_spawn(
     // （add-agent-mode-selection）spawn 成功且模式真的进了 argv → effective
     // = 请求的控制面词汇；其它执行体不声称任何 mode 生效（effective 保持
     // None，与 desired 的差异如实可见）。
-    if kind == "claude"
-        && mode
-            .as_deref()
-            .and_then(mode_to_permission_flag)
-            .is_some()
-    {
+    if kind == "claude" && mode.as_deref().and_then(mode_to_permission_flag).is_some() {
         router
             .apply_mode_changed(session_id.as_str(), mode.as_deref())
             .await;
@@ -267,21 +261,20 @@ async fn handle_spawn_resume_without_feishu(
     let agent = match crate::agent_store::resolve_spawn_config(cfg, &kind).await {
         Some(a) => a,
         None => {
-            let reason = format!(
-                "unknown agent '{kind}'：config 注册表与 agents 库均无此 id"
-            );
+            let reason = format!("unknown agent '{kind}'：config 注册表与 agents 库均无此 id");
             warn!(%kind, "resume: unknown agent rejected");
             router.fail_spawn(&key, &reason).await;
             return Ok(());
         }
     };
-    crate::agent_store::ensure_registered(mgr, &kind, &agent);
+    crate::agent_store::ensure_registered(mgr, &kind, &agent, router_cfg).await;
     let command = agent.command();
     // （add-agent-mode-selection）resume 读取映射里的 desired mode：子进程
     // 是新建的，`--permission-mode` 必须随 argv 重新下发，否则恢复出来的
     // 会话回退到 CLI 默认（映射字段随 state.json 持久化）。
     let resume_mode = router.map.get(&key).await.map(|m| m.desired_mode);
-    let command = resume_command_with_mode(&kind, command, resume_mode.as_ref().map(|m| m.as_str()));
+    let command =
+        resume_command_with_mode(&kind, command, resume_mode.as_ref().map(|m| m.as_str()));
     let mapping = crate::session_boot::agent_model_mapping(&agent);
     let (session_id, pending, rx, resumed) = match acp_resume_and_activate(
         mgr,
@@ -327,7 +320,10 @@ async fn handle_spawn_resume_without_feishu(
             .is_some()
     {
         router
-            .apply_mode_changed(session_id.as_str(), resume_mode.as_ref().map(|m| m.as_str()))
+            .apply_mode_changed(
+                session_id.as_str(),
+                resume_mode.as_ref().map(|m| m.as_str()),
+            )
             .await;
     }
     router.seed_card(session_id.clone(), prompt.clone()).await;
@@ -373,10 +369,11 @@ mod tests {
         use std::sync::Arc;
 
         let _engine = sebas_dispatch::test_engine::install_fresh();
-        let cfg: crate::config::Config =
-            toml::from_str(r#"[acp.agents.claude]
+        let cfg: crate::config::Config = toml::from_str(
+            r#"[acp.agents.claude]
                 driver = "claude"
-                path = "claude""#)
+                path = "claude""#,
+        )
             .expect("config parses");
         let map = SessionMap::new();
         let (router, _out_rx) = DispatchHandle::new(map);
@@ -434,7 +431,10 @@ mod tests {
             }
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
-        assert!(reason_seen, "拒绝原因必须点名 unknown id（spawn-failed 可见）");
+        assert!(
+            reason_seen,
+            "拒绝原因必须点名 unknown id（spawn-failed 可见）"
+        );
     }
 
     /// store-only agent 可 spawn：agents 库里注册的 claude 驱动条目（fake-claude

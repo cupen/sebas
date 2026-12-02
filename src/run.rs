@@ -16,12 +16,12 @@ pub use crate::session_boot::{
 };
 pub use crate::ws_loop::{DispatchEventHandler, ingest_feishu_frame};
 
-use crate::config::{AgentConfig, Config};
+use crate::config::Config;
 use crate::dispatch::dispatch_out_without_feishu;
 use crate::error::Result;
 use crate::ws_loop::spawn_test_session;
+use sebas_acp::AgentDriver;
 use sebas_acp::claude::manager::{AgentEntry, SessionManager};
-use sebas_acp::{AcpDriver, AgentDriver, ClaudeDriver, PiDriver};
 use sebas_channels::AdapterRegistry;
 use sebas_dispatch::engine::DispatchHandle;
 use sebas_router::config::RouterConfig;
@@ -31,32 +31,25 @@ use std::time::Duration;
 use tracing::{error, info, warn};
 
 /// Assemble the kind → driver registry the `SessionManager` routes sessions
-/// through. Driver selection is closed (Claude → dedicated, Acp → generic);
-/// adding a new native-ACP agent only changes config, not this function.
-fn build_agent_registry(cfg: &Config) -> HashMap<String, AgentEntry> {
-    cfg.acp
-        .agents
-        .iter()
-        .map(|(slug, agent_cfg)| {
-            let driver: Arc<dyn AgentDriver> = match agent_cfg {
-                // （workbench-composer-input-polish 2.1）claude 驱动实例携带
-                // 各自的模型别名表：`[acp.agents.<slug>] models` 覆盖值，缺省
-                // /空表回退内置（resolved_models 单点归一）。
-                AgentConfig::Claude(c) => Arc::new(ClaudeDriver::with_models(c.resolved_models())),
-                AgentConfig::Acp { .. } => Arc::new(AcpDriver),
-                // pi 驱动实例携带自己的 sessions 目录（`--session-dir` 钉住），
-                // 与 claude 的 `with_models` 同为「实例级配置注入」先例。
-                AgentConfig::Pi(c) => Arc::new(PiDriver::with_sessions_dir(Some(
-                    c.sessions_dir.clone(),
-                ))),
-            };
+/// through. Driver selection is closed (Claude → dedicated, Acp → generic,
+/// Pi → in-process embedded); adding a new native-ACP agent only changes
+/// config, not this function.
+async fn build_agent_registry(
+    cfg: &Config,
+    router_cfg: Option<&RouterConfig>,
+) -> HashMap<String, AgentEntry> {
+    let mut registry = HashMap::new();
+    for (slug, agent_cfg) in &cfg.acp.agents {
+        // pi 的进程内驱动在构造时解析 provider 凭据（内存注入）。
+        let driver: Arc<dyn AgentDriver> =
+            crate::agent_store::build_driver(agent_cfg, router_cfg).await;
             let entry = AgentEntry {
                 driver,
                 startup_timeout: cfg.acp.startup_timeout_for(slug),
             };
-            (slug.clone(), entry)
-        })
-        .collect()
+        registry.insert(slug.clone(), entry);
+    }
+    registry
 }
 
 /// 启动时 env posture 告警（unify-sebas-home 1.2 / close-acceptance-blind-spots）：
@@ -125,6 +118,9 @@ pub async fn run(
     // deterministic instead of panicking when both providers are compiled.
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     init_tracing(&cfg);
+    // （embed-pi-agent-runtime 4.4 / 3c-fix）`main` 在 init_tracing 之前解析
+    // 配置，解析期的「已忽略」告警会被静默丢弃——subscriber 装好后补报一次。
+    cfg.warn_ignored_pi_launch_keys();
 
     // openspec/specs/cli-service/spec.md startup checks: directories writable + ACP binary reachable.
     // Friendly Config error, no panic; runs before any network/spawn work.
@@ -210,14 +206,14 @@ pub async fn run(
         // 同一 writer 句柄；失败不阻断启动。
         crate::agent_store::seed_agents_from_config(settings_writer.handle(), &cfg).await;
 
-        let engine = match crate::sebas_state::writer::StateWriter::start_projects(
-            projects_path.clone(),
-        ) {
+        let engine =
+            match crate::sebas_state::writer::StateWriter::start_projects(projects_path.clone()) {
             Ok(projects_writer) => {
                 Box::new(crate::sebas_state::engine::DbStateEngine::with_projects(
                     settings_writer.handle().clone(),
                     projects_writer.handle().clone(),
-                )) as Box<dyn sebas_dispatch::state_store::StateStoreEngine + Send + Sync>
+                    ))
+                        as Box<dyn sebas_dispatch::state_store::StateStoreEngine + Send + Sync>
             }
             Err(e) => {
                 tracing::error!(
@@ -225,10 +221,13 @@ pub async fn run(
                     error = %e,
                     "projects.db 打不开：项目域降级（操作将如实拒绝），设置域照常"
                 );
-                Box::new(crate::sebas_state::engine::DbStateEngine::with_unavailable_projects(
+                    Box::new(
+                        crate::sebas_state::engine::DbStateEngine::with_unavailable_projects(
                     settings_writer.handle().clone(),
                     format!("{} ({})", projects_path.display(), e),
-                )) as Box<dyn sebas_dispatch::state_store::StateStoreEngine + Send + Sync>
+                        ),
+                    )
+                        as Box<dyn sebas_dispatch::state_store::StateStoreEngine + Send + Sync>
             }
         };
         sebas_dispatch::state_store::init_engine(engine);
@@ -309,7 +308,7 @@ pub async fn run(
 
     let mgr = Arc::new(SessionManager::new(
         cfg.acp.default_kind().to_string(),
-        build_agent_registry(&cfg),
+        build_agent_registry(&cfg, router_cfg.as_ref()).await,
     ));
     let provider_forms = crate::provider::build_form(&raw_config);
     // WebUI 设置页的快照配置是 feishu 渲染配置（`[card]`），与 router 镜像
@@ -535,15 +534,10 @@ pub async fn run(
             // （add-usage-statistics 2.2）config `[router] listen`。
             usage_router_listen.clone(),
         );
-        // （make-pi-the-builtin-agent 1.2）内置槽位（native/PI）可达性按 pi 二进制
-        // 在场判定：探测源**每次调用**从 pi 定义解析（`[acp.agents.pi]` / store
-        // 行 / 缺省 `pi`）——安装配方建出的 store 行即时生效，无需重启。
-        let probe_cfg = std::sync::Arc::new(cfg.clone());
-        let probe_resolve: crate::agent_backend::NativeProbeResolve = std::sync::Arc::new(move || {
-            let cfg = probe_cfg.clone();
-            Box::pin(async move { crate::agent_store::builtin_pi_probe_source(&cfg).await })
-        });
-        dual.with_native_probe(probe_resolve)
+        // （embed-pi-agent-runtime 4.5）内置槽位（native/PI）可达性按 provider
+        // 注册表判定（`settings.db` providers ∪ `[router]` 段）：空注册表 →
+        // cause 指向 Settings → Models；不探测 pi 二进制、不跑 `pi auth check`。
+        dual.with_router_config(router_cfg.clone())
     };
     if webui {
         // The core IS this process: serve the dashboard over the in-process
@@ -562,9 +556,16 @@ pub async fn run(
             .into_iter()
             .map(|slug| {
                 let driver = cfg.acp.driver_tag_of(slug);
+                // （embed-pi-agent-runtime 5.2）pi 是进程内执行体：不给探测源
+                // 命令，catalog 不探测任何二进制（可用性由 provider 注册表）。
+                let command = if driver == "pi" {
+                    Vec::new()
+                } else {
+                    cfg.acp.command_for(slug).unwrap_or_default()
+                };
                 sebas_webui::agent_kinds::AgentKindSource {
                     slug: slug.clone(),
-                    command: cfg.acp.command_for(slug).unwrap_or_default(),
+                    command,
                     driver,
                     display: cfg.acp.display_for(slug),
                 }

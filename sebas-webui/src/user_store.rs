@@ -672,8 +672,7 @@ mod tests {
         assert!(constant_time_eq(b"", b""));
     }
 
-    // env 是进程全局的：default_auth_db 的覆盖用例共用一把锁串行。
-    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    // env 是进程全局的：与 archive / server / api 共用 crate 级唯一锁。
 
     #[test]
     fn open_creates_db_idempotently_and_sets_user_version() {
@@ -711,11 +710,11 @@ mod tests {
     /// 未设置时回落默认路径；空串视同未设置。
     #[test]
     fn env_var_overrides_default_auth_db_path() {
-        let _env = ENV_LOCK.lock().unwrap();
+        let _env = crate::test_env::lock();
         let dir = tempfile::tempdir().unwrap();
         let override_path = dir.path().join("custom").join("auth.db");
 
-        // SAFETY: ENV_LOCK 保证进程内 env 访问串行。
+        // SAFETY: crate::test_env::lock() 保证进程内 env 访问串行。
         unsafe { std::env::set_var("SEBAS_WEBUI_AUTH_DB", &override_path) };
         assert_eq!(default_auth_db(), override_path);
         // open_default 经 env 落到覆盖路径（父目录自动创建）。

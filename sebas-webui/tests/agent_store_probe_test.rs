@@ -84,13 +84,17 @@ async fn app_after_gui_create(agent_payload: serde_json::Value) -> axum::Router 
     )
 }
 
-fn store_row(v: &Value) -> &Value {
+fn agents_row<'a>(v: &'a Value, id: &str) -> &'a Value {
     v["agents"]
         .as_array()
         .expect("agents array")
         .iter()
-        .find(|a| a["id"] == "claude-error")
-        .expect("store row survives mutation → snapshot → union")
+        .find(|a| a["id"] == id)
+        .unwrap_or_else(|| panic!("catalog row '{id}' missing: {v}"))
+}
+
+fn store_row(v: &Value) -> &Value {
+    agents_row(v, "claude-error")
 }
 
 /// spec 场景「GUI-created agent with an absolute Windows path is reachable」：
@@ -148,4 +152,74 @@ async fn gui_created_agent_with_missing_path_stays_honestly_unreachable() {
     let row = store_row(&v);
     assert_eq!(row["reachable"], false, "honest probe: {row}");
     assert_eq!(row["cause"], "command not found", "honest cause: {row}");
+}
+
+/// （embed-pi-agent-runtime 4.5/5.2 集成）`driver = "pi"` 的 store 行在
+/// catalog 中的可达性与内置 `native` 执行体**同源**：不探测行上的
+/// `path`/`args`，而是取执行体上报（provider 注册表判定）。同一 Router 实例
+/// 上切换两态，验证「配置好 provider 后下一次刷新即可达、无需重装配」。
+#[tokio::test]
+async fn pi_store_row_reachability_mirrors_the_native_execution_body() {
+    use sebas_webui::session_backend::ExecutionBodyStatus;
+
+    let _engine = sebas_dispatch::test_engine::install_fresh();
+    let engine = sebas_dispatch::state_store::engine().expect("fixture engine");
+    sebas_dispatch::state_store::agents_mutation(
+        engine,
+        &serde_json::json!({
+            "op": "put",
+            "id": "pi",
+            // path/args 指向不存在的位置：pi 行的可用性绝不能被二进制探测左右。
+            "agent": {
+                "driver": "pi",
+                "path": "/definitely/absent/pi",
+                "args": ["--provider", "anthropic"],
+            },
+        }),
+    )
+    .await
+    .expect("agents put");
+    let rows = engine.load_agents().await.expect("agents load");
+    let snapshot = sebas_models::agent::AgentRow::snapshot_value(&rows);
+
+    let fake = Arc::new(sebas_webui::session_backend::FakeBackend::new());
+    fake.set_state_domain("agents", Some(snapshot));
+    fake.set_execution_bodies(Some(vec![ExecutionBodyStatus {
+        name: "native".into(),
+        ok: false,
+        cause: Some("未配置 provider — 到 Settings → Models 配置".into()),
+    }]));
+    let app = build_router_with_agent_kind_provider(
+        fake.clone(),
+        RouterInfo::default(),
+        CardConfig::default(),
+        Arc::new(EmptyProvider),
+    );
+
+    // 空 provider 注册表：pi 行如实不可达，cause 与 native 逐字同源。
+    let (_, v) = get_json(&app, "/api/agents").await;
+    let pi = agents_row(&v, "pi");
+    assert_eq!(pi["reachable"], false, "{pi}");
+    assert_eq!(
+        pi["cause"], "未配置 provider — 到 Settings → Models 配置",
+        "pi row must reuse the native execution-body cause: {pi}"
+    );
+    assert!(
+        pi.get("version").is_none(),
+        "no binary probe → no version on a pi row: {pi}"
+    );
+
+    // 配好 provider（执行体转可达）：同实例下一次刷新即达标，无需重装配。
+    fake.set_execution_bodies(Some(vec![ExecutionBodyStatus {
+        name: "native".into(),
+        ok: true,
+        cause: None,
+    }]));
+    let (_, v) = get_json(&app, "/api/agents").await;
+    let pi = agents_row(&v, "pi");
+    assert_eq!(pi["reachable"], true, "{pi}");
+    assert!(
+        pi.get("cause").is_none(),
+        "reachable pi row must omit cause: {pi}"
+    );
 }
