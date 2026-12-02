@@ -95,7 +95,7 @@ impl StateStoreEngine for DbStateEngine {
     }
 
     async fn save_settings(&self, cfg: Value) -> Result<(), String> {
-        let card_cfg: sebas_feishu::cards::CardConfig = serde_json::from_value(cfg)
+        let card_cfg: sebas_dispatch::CardConfig = serde_json::from_value(cfg)
             .map_err(|e| format!("settings value 不是有效 CardConfig: {e}"))?;
         self.settings
             .exec(move |conn| crate::sebas_state::repo::save_settings(conn, &card_cfg))

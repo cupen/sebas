@@ -342,9 +342,7 @@ pub fn update_persisted_state(
 // ---- Settings (CardConfig 域) ----
 
 /// 加载 settings (CardConfig), 从 `settings` 表 `key = 'card_config'`。
-pub fn load_settings(
-    conn: &mut Connection,
-) -> Result<Option<sebas_feishu::cards::CardConfig>, String> {
+pub fn load_settings(conn: &mut Connection) -> Result<Option<sebas_dispatch::CardConfig>, String> {
     let row =
         SettingRow::find(conn, "card_config").map_err(|e| format!("读取 card_config 失败: {e}"))?;
     match row {
@@ -358,7 +356,7 @@ pub fn load_settings(
 /// 保存 settings (CardConfig)。
 pub fn save_settings(
     conn: &mut Connection,
-    cfg: &sebas_feishu::cards::CardConfig,
+    cfg: &sebas_dispatch::CardConfig,
 ) -> Result<(), String> {
     let value = serde_json::to_string(cfg).map_err(|e| format!("序列化 settings 失败: {e}"))?;
     SettingRow {
@@ -625,7 +623,7 @@ mod tests {
     #[test]
     fn load_settings_round_trips() {
         let (_dir, mut conn) = settings_db();
-        let cfg = sebas_feishu::cards::CardConfig::default();
+        let cfg = sebas_dispatch::CardConfig::default();
         save_settings(&mut conn, &cfg).unwrap();
         let loaded = load_settings(&mut conn).unwrap();
         assert!(loaded.is_some());
@@ -774,7 +772,7 @@ mod tests {
         // 两库各开一次并各写一份数据。
         {
             let (mut conn, _) = open_and_sync(&settings_path, SETTINGS_TABLES).unwrap();
-            save_settings(&mut conn, &sebas_feishu::cards::CardConfig::default()).unwrap();
+            save_settings(&mut conn, &sebas_dispatch::CardConfig::default()).unwrap();
         }
         {
             let (mut conn, _) = open_and_sync(&projects_path, PROJECTS_TABLES).unwrap();

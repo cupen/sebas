@@ -4,28 +4,20 @@ use serde::Deserialize;
 #[derive(Debug, Clone, Deserialize)]
 pub struct Config {
     #[serde(default)]
-    pub feishu: FeishuConfig,
-    #[serde(default)]
     pub acp: AcpConfig,
     #[serde(default)]
     pub dispatch: DispatchConfig,
     #[serde(default)]
-    pub card: sebas_feishu::cards::CardConfig,
+    pub card: sebas_dispatch::CardConfig,
     #[serde(default)]
     pub media: MediaConfig,
     #[serde(default)]
     pub log: LogConfig,
-    /// 受管服务的三节配置（simplify-service-config）：`[service.core]` /
-    /// `[service.webui]` / `[service.router]`。旧的 `[watchdog.*]` 同名节
-    /// 警告忽略（见 `warn_deprecated_watchdog_keys`）。
+    /// 受管服务的配置载体：单进程阶段只保留 `[service.webui]` 的保留键。
+    /// 旧拓扑的 `[service.core]` / `[service.router]` / `[watchdog.*]` 由
+    /// [`retired_config_keys`] 点名后忽略。
     #[serde(default)]
     pub service: ServiceConfig,
-    /// watchdog 自身的运维配置：`[watchdog.im]` / `[watchdog.upgrade]` /
-    /// `[watchdog.storage]` 与裸 `max_spawn_failures`（前缀保留 watchdog）。
-    #[serde(default)]
-    pub watchdog: WatchdogConfig,
-    #[serde(default)]
-    pub node_link: NodeLinkConfig,
     /// 工作区根目录（add-workspace-root）：机器级项目 containment 边界。
     /// 缺省段 = 装配点回退进程 cwd 并告警；`SEBAS_WORKSPACE_ROOT` env 优先。
     /// 顶层无 `deny_unknown_fields`，旧二进制忽略新键、新二进制忽略旧键，
@@ -104,7 +96,7 @@ pub struct SkillsConfig {
 pub const DEFAULT_SKILLS_DIR: &str = "~/.agents/skills";
 
 /// 顶层 `[workspace]` 段（add-workspace-root D1）：workspace root 是机器级
-/// 概念——webui 只是执法者之一，节点没有 `[watchdog.webui]` 节，放顶层使
+/// 概念——webui 只是执法者之一，放顶层使
 /// 「这台机器的项目根」只配一次。
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct WorkspaceConfig {
@@ -260,82 +252,6 @@ impl AgentConfig {
             _ => None,
         }
     }
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct FeishuConfig {
-    /// 显式启用开关（feishu 可选，make-feishu-optional-webui-primary）：
-    /// - `Some(true)`：强制接入（凭据不完整会在 validate 报错）。
-    /// - `Some(false)`：强制不接入（即使凭据齐全也不起飞书）。
-    /// - `None`（缺省）：回退历史隐式判定 = `app_id` 与 `app_secret` 双非空。
-    #[serde(default)]
-    pub enabled: Option<bool>,
-    // serde-default（空串）让 TOML 缺字段时解析不报错，把「必填」判定留给
-    // validate() —— 这样 env 覆盖（SEBAS_FEISHU_APP_ID/SECRET）才有机会
-    // 在 validate 前补齐字段（openspec/specs/cli-service/spec.md env > TOML）。
-    #[serde(default)]
-    pub app_id: String,
-    #[serde(default)]
-    pub app_secret: String,
-    #[serde(default)]
-    pub owner_id: String,
-    #[serde(default = "default_chat_types")]
-    pub allowed_chat_types: Vec<String>,
-    /// Optional message sent to each restored chat on daemon startup.
-    /// Empty (default) = nothing sent.
-    #[serde(default)]
-    pub hello_msg: String,
-    /// 机器人名称（用于群聊 @ 检测）。群聊中只有 @ 了机器人的消息才会被处理。
-    /// 空字符串 = 不检查 @（处理所有消息）。
-    #[serde(default)]
-    pub bot_name: String,
-    /// 飞书**新**会话的默认执行体开关（make-feishu-optional-webui-primary）。
-    ///
-    /// **退休（make-pi-the-builtin-agent 1.3，design D5）**：内置 `native` 槽位已
-    /// 改指 pi driver（ACP 侧），飞书新会话不再进进程内内核——本键保留仅为配置
-    /// 兼容（旧 config 不因未知键报错），但不再影响路由。内核仅服务 legacy
-    /// `agent-*` 会话（既有会话的 resume/续聊读路径）。
-    #[serde(default)]
-    pub native_default: bool,
-}
-
-impl FeishuConfig {
-    /// feishu 是否启用：显式 `enabled` 优先；缺省回退历史隐式判定
-    /// （app_id 与 app_secret 双非空 = 接入，sebas-2ty）。
-    pub fn is_enabled(&self) -> bool {
-        self.enabled
-            .unwrap_or(!self.app_id.is_empty() && !self.app_secret.is_empty())
-    }
-
-    /// feishu 是否启用：app_id 与 app_secret 同时非空。
-    /// 两者同时为空 = 不接入飞书（feishu 可选，sebas-2ty）。
-    /// 保持历史命名，内部委托给显式开关优先的 `is_enabled`。
-    pub fn enabled(&self) -> bool {
-        self.is_enabled()
-    }
-}
-
-impl Default for FeishuConfig {
-    fn default() -> Self {
-        Self {
-            enabled: None,
-            app_id: String::new(),
-            app_secret: String::new(),
-            owner_id: String::new(),
-            allowed_chat_types: default_chat_types(),
-            hello_msg: String::new(),
-            bot_name: String::new(),
-            native_default: false,
-        }
-    }
-}
-
-/// 飞书真实 wire 值只有 "p2p"（私聊）和 "group"（群聊）；"private" 是
-/// 字段缺失时的本地缺省幻影值（events.rs），过滤侧另做 private↔p2p
-/// 别名归一化兜底。sebas-5y5：旧默认 ["private","group"] 按字面匹配
-/// 会把所有真实私聊消息静默丢弃。
-fn default_chat_types() -> Vec<String> {
-    vec!["p2p".into(), "group".into()]
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -622,66 +538,6 @@ fn default_checkpoint_interval_secs() -> u64 {
     30
 }
 
-fn default_node_link_listen() -> String {
-    "127.0.0.1:9878".into()
-}
-fn default_node_link_token_ttl_secs() -> u64 {
-    900
-}
-
-/// 执行节点入站链路（add-remote-execution-node）。
-///
-/// 默认**关**：这是一个新的网络入站面，必须显式打开。默认只监听回环——
-/// 把它暴露到别的网络接口是部署决策（TLS 由部署方终止）。
-#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
-pub struct NodeLinkConfig {
-    /// 是否开放节点入站端点。
-    #[serde(default)]
-    pub enabled: bool,
-    /// 监听地址（须为 `IP:PORT`；不接受域名，避免启动期解析歧义）。
-    #[serde(default = "default_node_link_listen")]
-    pub listen: String,
-    /// 节点注册表文件；缺省为状态目录下的 `nodes.json`（single-state-dir
-    /// 4.2，从 config 文件同目录迁来——唯一默认位置变化的落点）。
-    #[serde(default)]
-    pub registry_file: Option<String>,
-    /// 首次启动（无节点且无待用 token）自动签发的配对 token 的有效期（秒）。
-    /// bootstrap token 只用于把第一台节点接进来，之后管理入口接手。
-    #[serde(default = "default_node_link_token_ttl_secs")]
-    pub bootstrap_token_ttl_secs: u64,
-}
-
-impl Default for NodeLinkConfig {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            listen: default_node_link_listen(),
-            registry_file: None,
-            bootstrap_token_ttl_secs: default_node_link_token_ttl_secs(),
-        }
-    }
-}
-
-/// 注册表路径推导（single-state-dir 4.2）：显式配置键优先（优先级不变，
-/// tilde 展开），否则落在**状态目录**下的 `nodes.json`（此前默认是 config
-/// 文件同目录——那是唯一发生迁移的落点，design D7）。
-pub fn node_link_registry_path(
-    registry_file: Option<&str>,
-    _config_path: &std::path::Path,
-) -> std::path::PathBuf {
-    match registry_file {
-        Some(p) if !p.trim().is_empty() => std::path::PathBuf::from(expand_tilde(p)),
-        _ => sebas_domain::state_paths::StatePath::NodeRegistry.resolve(),
-    }
-}
-
-impl NodeLinkConfig {
-    /// 以已知 config 文件路径解析注册表位置。
-    pub fn registry_path(&self, config_path: &std::path::Path) -> std::path::PathBuf {
-        node_link_registry_path(self.registry_file.as_deref(), config_path)
-    }
-}
-
 #[derive(Debug, Clone, Deserialize)]
 pub struct MediaConfig {
     #[serde(default = "default_download_dir")]
@@ -735,114 +591,25 @@ fn default_log_level() -> String {
     "info".into()
 }
 
-/// 受管服务三节的配置载体（simplify-service-config）：core / webui /
-/// router 的配置节更名 `[watchdog.*]` → `[service.*]`；im/upgrade/storage
-/// 保留 `[watchdog.*]` 前缀，仍在 [`WatchdogConfig`]。
+/// 受管服务的配置载体：单进程阶段只有 `[service.webui]` 的保留键。
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct ServiceConfig {
     #[serde(default)]
-    pub core: ServiceCoreConfig,
-    #[serde(default)]
     pub webui: ServiceWebUiConfig,
-    #[serde(default)]
-    pub router: ServiceRouterConfig,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct WatchdogConfig {
-    #[serde(default)]
-    pub upgrade: WatchdogUpgradeConfig,
-    #[serde(default)]
-    pub storage: WatchdogStorageConfig,
-    #[serde(default)]
-    pub im: WatchdogImConfig,
-    /// 受管服务连续 spawn 失败上限（fail-fast-on-startup-errors D1）：同一
-    /// 服务连续 spawn 失败（或 ready 前 early-fatal 退出）达到该值 → 服务进入
-    /// `failed-startup` 终态、watchdog 以 EX_TEMPFAIL (75) 退出，不再无限重试。
-    /// 默认 3；`WatchdogConfig::default()` 与 TOML 缺省共用同一来源。
-    #[serde(default = "default_max_spawn_failures")]
-    pub max_spawn_failures: u32,
-}
-
-impl Default for WatchdogConfig {
-    fn default() -> Self {
-        Self {
-            upgrade: Default::default(),
-            storage: Default::default(),
-            im: Default::default(),
-            max_spawn_failures: default_max_spawn_failures(),
-        }
-    }
-}
-
-fn default_max_spawn_failures() -> u32 {
-    3
-}
-
-/// `sebas run` 模式下 core 子进程（会话核心 + ACP）的路径配置。
-/// core 恒启动（enable-core-by-default）：无 `enabled` 开关，watchdog
-/// 无条件拉起并监督；旧的 `enabled` 键被忽略并告警（见
-/// `warn_deprecated_watchdog_keys`）。
-#[derive(Debug, Clone, Default, Deserialize)]
-pub struct ServiceCoreConfig {
-    /// core session channel 的 Unix socket 路径（openspec/changes/
-    /// add-core-session-channel）。空/缺省 → `<SEBAS_HOME>/run/core.sock`
-    /// （unify-sebas-home D4；XDG_RUNTIME_DIR 不再参与）。
-    #[serde(default)]
-    pub channel_path: Option<String>,
-    /// core session channel 的握手 secret 文件路径（harden-core-channel-deployment
-    /// D1）。空/缺省 → `<config 文件所在目录>/core.secret`。core 自动武装时把
-    /// 本次启动的 secret 原子写入该文件（0600），无 env 注入的通道客户端
-    /// （standalone webui / im / router 订阅）按 env → 文件顺序发现密钥。
-    #[serde(default)]
-    pub secret_file: Option<String>,
-}
-
-/// 解析 core session channel 的 secret 文件路径（D1 纯函数）：
-/// `[service.core] secret_file` 显式键优先（`~` 由 with_expanded_paths 展开）；
-/// 缺省推导为 `<config 文件所在目录>/core.secret`。双进程（core 与客户端）
-/// 读同一份 `-c` config，路径天然一致；沙箱用自己的 config，隔离天然成立。
-pub fn core_secret_file_path(
-    secret_file: Option<&str>,
-    config_path: &std::path::Path,
-) -> std::path::PathBuf {
-    match secret_file {
-        Some(p) if !p.trim().is_empty() => std::path::PathBuf::from(expand_tilde(p)),
-        _ => {
-            let dir = config_path
-                .parent()
-                .filter(|d| !d.as_os_str().is_empty())
-                .unwrap_or_else(|| std::path::Path::new("."));
-            dir.join("core.secret")
-        }
-    }
-}
-
-impl ServiceCoreConfig {
-    /// 以已知 config 文件路径解析 secret 文件位置（`core_secret_file_path`
-    /// 的方法形态，调用方不必拆字段）。
-    pub fn secret_file_path(&self, config_path: &std::path::Path) -> std::path::PathBuf {
-        core_secret_file_path(self.secret_file.as_deref(), config_path)
-    }
 }
 
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 pub struct ServiceWebUiConfig {
-    /// Let watchdog own the WebUI lifecycle. 默认开：watchdog 唯一默认启动
-    /// 的服务，其余（core/router）由 WebUI 服务页按需启停。
+    /// 保留键（历史兼容）：单进程阶段 webui 恒随进程启动，本键不再控制
+    /// 生命周期；保留解析以免旧配置报错。
     #[serde(default = "default_webui_enabled")]
     pub enabled: bool,
     /// Bind address. Phase 2.3 tightens non-loopback security.
     #[serde(default = "default_webui_host")]
     pub host: String,
-    /// Bind port for watchdog-owned WebUI.
+    /// Bind port for the workbench Web UI.
     #[serde(default = "default_webui_port")]
     pub port: u16,
-    /// 登录鉴权总开关（add-webui-auth-switch）。默认 true：凭据存在即强制
-    /// 登录。测试/联调环境可设 false 全路由免登录；关闭时非 loopback bind
-    /// 一律拒绝（见 webui_cmd 的安全门）。
-    #[serde(default = "default_webui_auth")]
-    pub auth: bool,
     /// 归档保留期（天）。默认 30；过期归档在 webui 启动时及每次列表请求时
     /// 删除（add-project-session-actions）。配置项归属 `[service.webui]`
     /// （webui 配置的现唯一归属地，无独立 `[webui]` 顶层节）。
@@ -866,7 +633,6 @@ impl Default for ServiceWebUiConfig {
             enabled: default_webui_enabled(),
             host: default_webui_host(),
             port: default_webui_port(),
-            auth: default_webui_auth(),
             archive_retention_days: default_archive_retention_days(),
             task_center_enabled: default_task_center_enabled(),
         }
@@ -929,71 +695,12 @@ fn default_webui_enabled() -> bool {
     true
 }
 
-fn default_webui_auth() -> bool {
-    true
-}
-
 fn default_webui_host() -> String {
     "127.0.0.1".into()
 }
 
 fn default_webui_port() -> u16 {
     9797
-}
-
-/// watchdog 模式下 router 子进程的开关（默认关：未 opt-in 不 spawn）。
-/// router 只以独立进程存在（unify-router-process-shape）：手工
-/// `sebas router` 或本开关开启后的 watchdog 受管子进程，同一入口；
-/// 内嵌形态（`core --router`）已删除（sebas-08c）。
-#[derive(Debug, Clone, Default, Deserialize)]
-pub struct ServiceRouterConfig {
-    #[serde(default)]
-    pub enabled: bool,
-}
-
-/// `[watchdog.im]`：独立 IM 服务（`sebas im`）的托管开关。缺省跟随飞书
-/// 启用判定（`[feishu] enabled` 或隐式回退）；显式给出时以显式值为准
-/// （extract-im-service，spec feishu-option / watchdog）。
-#[derive(Debug, Clone, Default, Deserialize)]
-pub struct WatchdogImConfig {
-    #[serde(default)]
-    pub enabled: Option<bool>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct WatchdogUpgradeConfig {
-    /// GitHub 仓库（owner/repo）
-    #[serde(default = "default_github_repo")]
-    pub github_repo: String,
-    /// release 更新（下载 + 校验 + 安装）的 updater 子进程超时（秒）。
-    #[serde(default = "default_updater_timeout")]
-    pub updater_timeout_secs: u64,
-    /// dev 更新（cargo build --release）的 updater 子进程超时（秒）。
-    /// 编译整个 workspace 可耗时数分钟，故默认远大于 release 路径。
-    #[serde(default = "default_dev_build_timeout")]
-    pub dev_build_timeout_secs: u64,
-}
-
-impl Default for WatchdogUpgradeConfig {
-    fn default() -> Self {
-        Self {
-            github_repo: default_github_repo(),
-            updater_timeout_secs: default_updater_timeout(),
-            dev_build_timeout_secs: default_dev_build_timeout(),
-        }
-    }
-}
-
-impl WatchdogUpgradeConfig {
-    /// updater 子进程超时：dev 走编译路径，给足编译时间；release 只下载安装。
-    pub fn updater_timeout(&self, dev: bool) -> std::time::Duration {
-        let secs = if dev {
-            self.dev_build_timeout_secs
-        } else {
-            self.updater_timeout_secs
-        };
-        std::time::Duration::from_secs(secs.max(1))
-    }
 }
 
 /// 二期移出的能力在配置里留下的段/键（lean-workbench-phase1 D11 /
@@ -1061,7 +768,7 @@ fn warn_retired_config_keys(raw: &str) {
     if hits.is_empty() {
         return;
     }
-    // 同 warn_unknown_webui_keys：parse 可能早于 tracing 初始化，stderr 兜底，
+    // parse 可能早于 tracing 初始化，stderr 兜底，
     // 确保「配置写了但没人读」当场可见。
     let msg = format!(
         "config 含已移出二期的配置段/键（本阶段忽略；删除后不再告警）：{}",
@@ -1071,89 +778,12 @@ fn warn_retired_config_keys(raw: &str) {
     eprintln!("warning: {msg}");
 }
 
-/// [service.webui] 未知键点名（webui auth e2e 复盘）：该节承载 auth 开关，
-/// serde 刻意不拒绝未知键（旧二进制读新配置的前向兼容），代价是键名打错
-/// 或写错节都静默落回默认——`auth` 误配的症状（首启设置页翻登录页）与
-/// 「开关开着」完全同貌，无从排查。启动期把被忽略的键点名，误配当场可见。
-fn warn_unknown_webui_keys(raw: &str) {
-    let unknown = unknown_webui_keys(raw);
-    if !unknown.is_empty() {
-        // 同 warn_deprecated_watchdog_keys：tracing 可能尚未初始化，stderr 兜底。
-        let msg = format!(
-            "config [service.webui] has unknown field(s) ({}) ignored: typo or removed key - a miswritten `auth` key silently means auth stays on",
-            unknown.join(", ")
-        );
-        tracing::warn!("{msg}");
-        eprintln!("warning: {msg}");
-    }
-}
-
-/// 纯收集（测试锚点）：raw 中 `[service.webui]` 表内不在已知字段集的键。
-fn unknown_webui_keys(raw: &str) -> Vec<String> {
-    const KNOWN: [&str; 6] = [
-        "enabled",
-        "host",
-        "port",
-        "auth",
-        "archive_retention_days",
-        "task_center_enabled",
-    ];
-    let Ok(v) = toml::from_str::<toml::Value>(raw) else {
-        return Vec::new(); // 解析失败由主 parse 报错，这里不抢戏
-    };
-    v.get("service")
-        .and_then(|s| s.get("webui"))
-        .and_then(|w| w.as_table())
-        .map(|table| {
-            table
-                .keys()
-                .filter(|k| !KNOWN.contains(&k.as_str()))
-                .cloned()
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
-fn default_github_repo() -> String {
-    "cupen/sebas".into()
-}
-fn default_updater_timeout() -> u64 {
-    600
-}
-fn default_dev_build_timeout() -> u64 {
-    1800
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct WatchdogStorageConfig {
-    /// 数据存放目录（二进制、版本备份）
-    #[serde(default)]
-    pub data_dir: String,
-    /// 保留的旧版本数量
-    #[serde(default = "default_keep_versions")]
-    pub keep_versions: u32,
-}
-
-impl Default for WatchdogStorageConfig {
-    fn default() -> Self {
-        Self {
-            data_dir: String::new(),
-            keep_versions: default_keep_versions(),
-        }
-    }
-}
-
-fn default_keep_versions() -> u32 {
-    1
-}
-
 impl Config {
     /// Parse TOML, apply env overrides, validate required fields, expand
     /// `~` paths. Priority per openspec/specs/cli-service/spec.md: CLI flags > env vars > TOML >
     /// defaults (CLI flags are applied by the caller before/after this).
     pub fn parse(s: &str) -> Result<Self> {
         warn_retired_config_keys(s);
-        warn_unknown_webui_keys(s);
         let mut cfg: Config =
             toml::from_str(s).map_err(|e| SebasError::Config(format!("toml parse: {e}")))?;
         cfg.acp.apply_implicit_default();
@@ -1201,68 +831,14 @@ impl Config {
     /// credential. Runs BEFORE `validate` so env can satisfy required
     /// fields on a host without a config file.
     fn apply_env_overrides(&mut self) {
-        if let Ok(v) = std::env::var("SEBAS_FEISHU_APP_ID")
-            && !v.is_empty()
-        {
-            self.feishu.app_id = v;
-        }
-        if let Ok(v) = std::env::var("SEBAS_FEISHU_APP_SECRET")
-            && !v.is_empty()
-        {
-            self.feishu.app_secret = v;
-        }
         if let Ok(v) = std::env::var("SEBAS_LOG_LEVEL")
             && !v.is_empty()
         {
             self.log.level = v;
         }
-        if let Ok(v) = std::env::var("SEBAS_NODE_LINK_LISTEN")
-            && !v.is_empty()
-        {
-            self.node_link.listen = v;
-        }
     }
 
     fn validate(&self) -> Result<()> {
-        // 节点链路：开着就必须是一个可 bind 的 IP:PORT —— 启动期就报错，
-        // 而不是等到 ready 之后由 arm 失败（那时已经在服务中了）。
-        if self.node_link.enabled
-            && self
-                .node_link
-                .listen
-                .parse::<std::net::SocketAddr>()
-                .is_err()
-        {
-            return Err(crate::error::SebasError::Config(format!(
-                "[node_link] listen {:?} 不是 IP:PORT（不接受域名）",
-                self.node_link.listen
-            )));
-        }
-        // feishu 是可选项（sebas-2ty）：app_id/app_secret 同时为空 = 不接入
-        // 飞书（`sebas core` 以无飞书模式运行；watchdog 下 core 服务默认不
-        // 启动）。只配其一属于半配置，明确报错而不是静默半启用。
-        if self.feishu.app_id.is_empty() != self.feishu.app_secret.is_empty() {
-            return Err(SebasError::Config(
-                "feishu.app_id 与 feishu.app_secret 必须同时配置；同时留空 = 不启用飞书".into(),
-            ));
-        }
-        // 显式开关（make-feishu-optional-webui-primary）：enabled = true 但凭据
-        // 不完整 = 半配置意图，拒绝启动；enabled = false 而凭据齐全 = 以显式
-        // 值为准（不接入），交给 run.rs 记日志提示，这里不算错误。
-        if self.feishu.enabled == Some(true)
-            && (self.feishu.app_id.is_empty() || self.feishu.app_secret.is_empty())
-        {
-            return Err(SebasError::Config(
-                "feishu.enabled = true 但 app_id/app_secret 未完整配置；\
-                 请同时填写凭据，或设 enabled = false（显式停用）"
-                    .into(),
-            ));
-        }
-        // owner_id 决策（sebas-nya）：维持**可选**，偏离 openspec/specs/cli-service/spec.md 的必填。
-        // 依据：openspec/specs/cli-service/spec.md 同时写明「只有 3 个必填字段」只是设计原则，而实际
-        // 部署（config/config.toml）以 owner_id = "" 运行单用户机器人；
-        // 空值语义 = 跳过 owner 过滤。风险（任何飞书用户都可驱动 bot）在
-        // run::run 启动时以 warn 提示，并在 config.toml.example 文档化。
         self.validate_agent_args()?;
         Ok(())
     }
@@ -1332,9 +908,6 @@ impl Config {
     }
 
     fn with_expanded_paths(mut self) -> Self {
-        if let Some(ref f) = self.service.core.secret_file {
-            self.service.core.secret_file = Some(expand_tilde(f));
-        }
         for agent in self.acp.agents.values_mut() {
             if let AgentConfig::Claude(c) = agent {
                 c.sessions_dir = expand_tilde(&c.sessions_dir);
@@ -1706,20 +1279,15 @@ args = [\"verbose\"]
     }
 
     #[test]
-    fn webui_enabled_by_default_and_router_disabled() {
-        // watchdog 默认服务面（enable-core-by-default）：core 恒启动（无
-        // enabled 开关），webui 默认开，router 默认关。
-        let cfg = Config::parse("").expect("空配置应可解析（feishu 可选）");
+    fn webui_retained_keys_parse_with_defaults() {
+        // 单进程阶段只保留 `[service.webui]` 的键：默认开、回环、9797。
+        let cfg = Config::parse("").expect("空配置应可解析（退休段全部可容忍）");
         assert!(cfg.service.webui.enabled, "webui 应默认启用");
-        assert!(!cfg.service.router.enabled, "router 应默认停用");
-        assert!(!cfg.feishu.enabled(), "无凭证时 feishu 应视为未启用");
+        assert_eq!(cfg.service.webui.host, "127.0.0.1");
+        assert_eq!(cfg.service.webui.port, 9797);
         assert!(
             cfg.workspace.root.is_none(),
             "workspace root 缺省 = None（装配点回退 cwd 并告警）"
-        );
-        assert!(
-            cfg.service.core.secret_file.is_none(),
-            "secret_file 缺省 = None（由 core_secret_file_path 推导）"
         );
     }
 
@@ -1851,83 +1419,6 @@ retention_days = 30
     }
 
     #[test]
-    fn secret_file_path_explicit_key_wins() {
-        // harden-core-channel-deployment 1.1：`[service.core] secret_file`
-        // 显式键优先于缺省推导。TOML 值用正斜杠——Windows 反斜杠路径在
-        // basic string 里是 `\U` 转义起点，会解析失败。
-        let dir = tempfile::tempdir().unwrap();
-        let config_path = dir.path().join("config.toml");
-        let explicit = dir.path().join("keys/channel.key");
-        // TOML basic string 不能裸写反斜杠（`\U` 是 unicode 转义），Windows
-        // 路径归一为正斜杠——std::path 在 Windows 上同样接受。
-        let explicit_toml = explicit.display().to_string().replace('\\', "/");
-        let cfg = Config::parse(&format!(
-            "[service.core]\nsecret_file = \"{}\"\n",
-            explicit_toml
-        ))
-        .expect("secret_file 键应可解析");
-        assert_eq!(
-            cfg.service.core.secret_file_path(&config_path),
-            explicit,
-            "显式键必须原样（已展开）生效"
-        );
-    }
-
-    #[test]
-    fn secret_file_path_defaults_to_config_dir() {
-        // 缺省推导 = `<config 文件所在目录>/core.secret`——沙箱用自己目录下的
-        // config，secret 文件随之隔离，绝不落进真实 ~/.sebas（D1）。
-        let dir = tempfile::tempdir().unwrap();
-        let config_path = dir.path().join("nested").join("config.toml");
-        std::fs::create_dir_all(config_path.parent().unwrap()).unwrap();
-        let cfg = Config::parse("").expect("空配置应可解析");
-        assert_eq!(
-            cfg.service.core.secret_file_path(&config_path),
-            dir.path().join("nested").join("core.secret"),
-            "缺省 secret 文件必须与 config 文件同目录"
-        );
-        // 空/空白字符串视同未配置（与 channel_path 的空值语义一致）。
-        let cfg_blank = Config::parse("[service.core]\nsecret_file = \"\"\n").unwrap();
-        assert_eq!(
-            cfg_blank.service.core.secret_file_path(&config_path),
-            dir.path().join("nested").join("core.secret"),
-            "空字符串 secret_file 回退缺省推导"
-        );
-
-        // unify-sebas-home 2.2：home 缺省形态——config 用 `-c` 缺省
-        // （<SEBAS_HOME>/config.toml）时，secret 随「与 config 同目录」规则
-        // 一起落 home 根（<SEBAS_HOME>/core.secret）。
-        let lock = crate::home_env_test_lock()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let saved_home = std::env::var("SEBAS_HOME").ok();
-        let saved_alias = std::env::var("SEBAS_STATE_DIR").ok();
-        let home = tempfile::tempdir().unwrap();
-        unsafe {
-            std::env::set_var("SEBAS_HOME", home.path());
-            std::env::remove_var("SEBAS_STATE_DIR");
-        }
-        let home_config = sebas_domain::state_paths::default_config_path();
-        let cfg_home = Config::parse("").expect("空配置应可解析");
-        assert_eq!(
-            cfg_home.service.core.secret_file_path(&home_config),
-            home.path().join("core.secret"),
-            "config 缺省（home 根）时 secret 同落 home 根"
-        );
-        unsafe {
-            match saved_home {
-                Some(v) => std::env::set_var("SEBAS_HOME", v),
-                None => std::env::remove_var("SEBAS_HOME"),
-            }
-            match saved_alias {
-                Some(v) => std::env::set_var("SEBAS_STATE_DIR", v),
-                None => std::env::remove_var("SEBAS_STATE_DIR"),
-            }
-        }
-        drop(lock);
-    }
-
-    #[test]
     fn workspace_root_section_parses() {
         // add-workspace-root 1.1：顶层 `[workspace] root` 解析 + `~` 展开
         // （with_expanded_paths 经由 Config::parse 的既有展开管线生效）。
@@ -2005,93 +1496,6 @@ allowed_roots = ["~/work", "/srv/projects"]
     }
 
     #[test]
-    fn feishu_optional_but_not_half_configured() {
-        // 同时留空 = 不启用飞书，合法。
-        let both_empty = Config::parse("").expect("同时留空应可解析");
-        assert!(!both_empty.feishu.enabled());
-
-        // 只配其一 = 半配置，明确报错。
-        let only_id = Config::parse(
-            r#"
-[feishu]
-app_id = "cli_a1b2"
-"#,
-        );
-        assert!(only_id.is_err(), "只配 app_id 必须报错");
-        let only_secret = Config::parse(
-            r#"
-[feishu]
-app_secret = "s"
-"#,
-        );
-        assert!(only_secret.is_err(), "只配 app_secret 必须报错");
-
-        // 同时配置 = 启用。
-        let both = Config::parse(
-            r#"
-[feishu]
-app_id = "cli_a1b2"
-app_secret = "s"
-"#,
-        )
-        .expect("完整 feishu 配置应可解析");
-        assert!(both.feishu.enabled());
-    }
-
-    #[test]
-    fn feishu_explicit_enabled_switch_four_states() {
-        // 态 1：enabled = false + 凭据齐全 → 显式关闭优先（不接入）。
-        let off_with_creds = Config::parse(
-            r#"
-[feishu]
-enabled = false
-app_id = "cli_a1b2"
-app_secret = "s"
-"#,
-        )
-        .expect("enabled=false + 凭据应可解析");
-        assert!(
-            !off_with_creds.feishu.is_enabled(),
-            "显式 false 应优先于凭据"
-        );
-
-        // 态 2：enabled = true + 凭据缺失 → 配置错误拒绝启动。
-        let on_no_creds = Config::parse(
-            r#"
-[feishu]
-enabled = true
-"#,
-        );
-        assert!(on_no_creds.is_err(), "enabled=true 但无凭据必须报错");
-        assert!(
-            on_no_creds
-                .err()
-                .unwrap()
-                .to_string()
-                .contains("enabled = true"),
-            "报错应指明开关与凭据不匹配"
-        );
-
-        // 态 3：缺省 + 凭据空 → 不接入（历史行为）。
-        let default_no_creds = Config::parse("").expect("空配置可解析");
-        assert!(!default_no_creds.feishu.is_enabled(), "缺省+空凭据应不接入");
-
-        // 态 4：缺省 + 凭据齐全 → 接入（历史隐式判定回退）。
-        let default_with_creds = Config::parse(
-            r#"
-[feishu]
-app_id = "cli_a1b2"
-app_secret = "s"
-"#,
-        )
-        .expect("缺省+凭据可解析");
-        assert!(
-            default_with_creds.feishu.is_enabled(),
-            "缺省回退隐式判定应接入"
-        );
-    }
-
-    #[test]
     fn watchdog_webui_explicit_disabled_wins() {
         let raw = r#"
 [service.webui]
@@ -2099,43 +1503,6 @@ enabled = false
 "#;
         let cfg = Config::parse(raw).expect("显式关闭应可解析");
         assert!(!cfg.service.webui.enabled, "显式 false 应优先于默认值");
-    }
-
-    #[test]
-    fn watchdog_webui_auth_defaults_true() {
-        let cfg = Config::parse("").expect("空配置应可解析");
-        assert!(
-            cfg.service.webui.auth,
-            "鉴权开关缺省必须为 true（生产安全底线）"
-        );
-    }
-
-    #[test]
-    fn watchdog_webui_auth_explicit_false_wins() {
-        let raw = r#"
-[service.webui]
-auth = false
-"#;
-        let cfg = Config::parse(raw).expect("显式关鉴权应可解析");
-        assert!(!cfg.service.webui.auth, "显式 false 应优先于默认值");
-    }
-
-    #[test]
-    fn unknown_webui_keys_are_named_for_the_operator() {
-        // 键名打错（auht）：parse 仍成功（前向兼容刻意宽容），但键被点名。
-        let raw = "[service.webui]\nauht = false\n";
-        assert!(Config::parse(raw).is_ok());
-        assert_eq!(unknown_webui_keys(raw), vec!["auht".to_string()]);
-        // 已退役的 allowed_roots 同样被点名（静默忽略 → 启动期可见）。
-        let legacy = "[service.webui]\nallowed_roots = [\"/tmp\"]\n";
-        assert_eq!(
-            unknown_webui_keys(legacy),
-            vec!["allowed_roots".to_string()]
-        );
-        // 干净配置零误报：全字段 + 缺节都不在名单上。
-        let clean = "[service.webui]\nenabled = true\nhost = \"127.0.0.1\"\nport = 9797\nauth = false\narchive_retention_days = 30\n";
-        assert!(unknown_webui_keys(clean).is_empty());
-        assert!(unknown_webui_keys("[feishu]\nenabled = false\n").is_empty());
     }
 
     #[test]
@@ -2181,106 +1548,6 @@ port = 9798
         assert_eq!(cfg.service.webui.port, 9798);
     }
 
-    #[test]
-    fn node_link_defaults_are_off_and_loopback() {
-        let cfg = Config::parse("").expect("空配置应解析");
-        assert!(!cfg.node_link.enabled, "新的网络入站面必须显式打开");
-        assert_eq!(cfg.node_link.listen, "127.0.0.1:9878");
-        assert_eq!(cfg.node_link.bootstrap_token_ttl_secs, 900);
-        assert!(cfg.node_link.registry_file.is_none());
-    }
-
-    #[test]
-    fn node_link_section_parses() {
-        let raw = r#"
-[node_link]
-enabled = true
-listen = "0.0.0.0:9999"
-registry_file = "/var/lib/sebas/nodes.json"
-bootstrap_token_ttl_secs = 120
-"#;
-        let cfg = Config::parse(raw).expect("config parses");
-        assert!(cfg.node_link.enabled);
-        assert_eq!(cfg.node_link.listen, "0.0.0.0:9999");
-        assert_eq!(cfg.node_link.bootstrap_token_ttl_secs, 120);
-        assert_eq!(
-            cfg.node_link
-                .registry_path(std::path::Path::new("/etc/sebas/config.toml")),
-            std::path::PathBuf::from("/var/lib/sebas/nodes.json")
-        );
-    }
-
-    /// single-state-dir 4.2：无配置键时 nodes.json 从**状态目录**派生
-    /// （「配置键 > 目录派生 > 默认」中的后两级——目录派生就是 sebas home
-    /// 解析，未设变量时落在默认 ~/.sebas）。这是唯一发生迁移的落点
-    /// （此前默认是 config 文件同目录）。unify-sebas-home 后 SEBAS_STATE_DIR
-    /// 是兼容别名（仍生效），SEBAS_HOME 是正名——env 用例共用
-    /// [`crate::home_env_test_lock`]。
-    #[test]
-    fn node_link_registry_defaults_inside_the_state_dir() {
-        let lock = crate::home_env_test_lock()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let pin = tempfile::tempdir().unwrap();
-        let saved = std::env::var_os("SEBAS_STATE_DIR");
-        // SEBAS_HOME 是正名（优先级高于兼容别名 SEBAS_STATE_DIR）：外层 env
-        // 若已设它，钉 SEBAS_STATE_DIR 会被无视——先摘下，末尾还原。
-        let saved_home = std::env::var_os("SEBAS_HOME");
-        unsafe {
-            std::env::remove_var("SEBAS_HOME");
-            std::env::set_var("SEBAS_STATE_DIR", pin.path());
-        }
-        let cfg = Config::parse("[node_link]\nenabled = true\n").expect("config parses");
-        let derived = cfg
-            .node_link
-            .registry_path(std::path::Path::new("/etc/sebas/config.toml"));
-        match &saved {
-            Some(v) => unsafe { std::env::set_var("SEBAS_STATE_DIR", v) },
-            None => unsafe { std::env::remove_var("SEBAS_STATE_DIR") },
-        }
-        assert_eq!(
-            derived,
-            pin.path().join("nodes.json"),
-            "缺省落在状态目录（映射表派生）"
-        );
-
-        // 未设任何变量时派生落在默认状态目录 ~/.sebas（迁移后的新位置）。
-        let saved = std::env::var_os("SEBAS_STATE_DIR");
-        unsafe { std::env::remove_var("SEBAS_STATE_DIR") };
-        let derived = cfg
-            .node_link
-            .registry_path(std::path::Path::new("/etc/sebas/config.toml"));
-        let expected = sebas_domain::state_paths::StatePath::NodeRegistry.resolve();
-        match &saved {
-            Some(v) => unsafe { std::env::set_var("SEBAS_STATE_DIR", v) },
-            None => unsafe { std::env::remove_var("SEBAS_STATE_DIR") },
-        }
-        match &saved_home {
-            Some(v) => unsafe { std::env::set_var("SEBAS_HOME", v) },
-            None => unsafe { std::env::remove_var("SEBAS_HOME") },
-        }
-        assert_eq!(derived, expected, "目录派生与映射表一致");
-        drop(lock);
-    }
-
-    #[test]
-    fn node_link_bad_listen_is_rejected_before_startup() {
-        let err = Config::parse("[node_link]\nenabled = true\nlisten = \"localhost:9878\"\n")
-            .expect_err("域名监听地址应在解析期被拒");
-        let msg = format!("{err:?}");
-        assert!(msg.contains("IP:PORT"), "{msg}");
-    }
-
-    #[test]
-    fn node_link_disabled_tolerates_any_listen() {
-        // 没开就不校验：避免让一个没启用的段把进程拦在启动门外。
-        assert!(Config::parse("[node_link]\nlisten = \"weird\"\n").is_ok());
-    }
-
-    // ── add-pi-driver：pi 配置形态与默认解析链 ──
-
-    /// pi agent 段解析：镜像 claude 形态的字段（path/args/sessions_dir/
-    /// work_dir/两超时），driver 标签为 `pi`，且显式 default 生效。
     #[test]
     fn pi_agent_parses_with_claude_shaped_fields() {
         let cfg = Config::parse(

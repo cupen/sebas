@@ -17,11 +17,8 @@
 //! 官方 `/models` 接口（详情面板的「🔍 探测 model 列表」按钮），静态
 //! preset 表里的型号很快就会过时；探测不可用时手填兜底。
 
+use sebas_channels::{FormField, FormSpec, SelectOption};
 use sebas_dispatch::crud::{CrudForm, FileStore, Item};
-use sebas_feishu::cards::{
-    CardElement, CardText, CollapsiblePanel, CollapsiblePanelHeader, StandardIcon,
-};
-use sebas_feishu::forms::{FormField, FormSpec, SelectOption};
 use sebas_provider::config::parse_provider_seeds;
 use serde_json::{Map, Value, json};
 
@@ -37,9 +34,8 @@ pub const ID_FIELD: &str = "name";
 
 /// 预设模式表单：name + preset + api_key + default_model + protocol。
 ///
-/// preset 决定的只读详情（三槽位 URL / 默认 env 名）放在表单独立的
-/// `CardElement::CollapsiblePanel`（由调用方在卡片 body 上叠加
-/// `render_preset_details()`），表单只剩真正要用户填的字段。
+/// preset 决定的只读详情（三槽位 URL / 默认 env 名）不再渲染进表单：
+/// 表单只剩真正要用户填的字段。
 ///
 /// 提交时 `apply_preset_defaults` 只保留用户字段并剥掉 url/models——
 /// preset 数据跟随代码，存储侧不再持有副本（resolve/spawn 时从代码表
@@ -117,55 +113,6 @@ pub fn spec_preset() -> FormSpec {
             },
         ],
     )
-}
-
-/// 把当前 preset 决定的只读细节渲染成一个折叠面板，给承载 preset 表单的
-/// 卡片叠加在表单容器下方（**不放在 FormSpec 里** —— 折叠面板是
-/// `CardElement`，不是 `FormField`，spec 里塞不进去）。preset 切换会触发
-/// 表单 recompute，调用方重渲卡片时再调一次本函数即可刷新面板内容。
-///
-/// 找不到对应 preset（例如用户选了不存在的 custom preset）时返回空 vec，
-/// 调用方应「不叠加面板」而不是报错。
-pub fn render_preset_details(preset_name: &str) -> Vec<CardElement> {
-    let Some(p) = sebas_provider::config::presets()
-        .iter()
-        .find(|p| p.name == preset_name)
-    else {
-        return Vec::new();
-    };
-
-    let url_anthropic = p.base_url_anthropic.unwrap_or("—");
-    let url_openai_chat = p.base_url_openai_chat.unwrap_or("—");
-    let url_openai_responses = p.base_url_openai_responses.unwrap_or("—");
-
-    let lines = [
-        format!("**Base URL(Anthropic)**\n`{url_anthropic}`"),
-        format!("**Base URL(OpenAI Chat)**\n`{url_openai_chat}`"),
-        format!("**Base URL(OpenAI Responses)**\n`{url_openai_responses}`"),
-        format!("**默认 env**\n`{}`", p.api_key_env),
-    ];
-    let elements: Vec<CardElement> = lines
-        .into_iter()
-        .map(|content| CardElement::Markdown { content })
-        .collect();
-
-    vec![CardElement::CollapsiblePanel(CollapsiblePanel {
-        expanded: false,
-        header: CollapsiblePanelHeader {
-            title: CardText {
-                tag: "plain_text".into(),
-                content: "📋 预设详情（跟随代码）".into(),
-            },
-            icon: StandardIcon {
-                tag: "standard_icon".into(),
-                token: "down-small-ccm_outlined".into(),
-                size: "16px 16px".into(),
-            },
-            icon_position: "right".into(),
-            icon_expanded_angle: -180,
-        },
-        elements,
-    })]
 }
 
 /// 自定义模式表单：所有字段都让用户填（与 router `ProviderConfig` 字段对齐）。
@@ -388,7 +335,6 @@ fn apply_preset_defaults(item: &mut Item) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sebas_dispatch::CrudStore;
 
     fn item_with(fields: &[(&str, &str)]) -> Item {
         let mut m = Map::new();
@@ -398,18 +344,9 @@ mod tests {
         m
     }
 
-    /// 写一个最小 config.toml（含 `[provider.deepseek]` 种子），让
-    /// `build_form` 走真实 `parse_provider_seeds` 路径。
-    fn minimal_config_with_seed() -> String {
-        r#"
-[provider.deepseek]
-"#
-        .to_string()
-    }
-
+    /// preset 数据跟随代码：normalizer 剥掉 url/models，用户字段保留。
     #[test]
     fn preset_item_keeps_only_user_fields() {
-        // preset 数据跟随代码：normalizer 剥掉 url/models，用户字段保留。
         let mut item = item_with(&[("name", "deepseek"), ("preset", "deepseek")]);
         apply_preset_defaults(&mut item);
         assert!(item.get("base_url_anthropic").is_none());
@@ -562,8 +499,7 @@ mod tests {
     }
 
     /// preset 表单 schema 只暴露 name / preset / api_key / default_model /
-    /// protocol 五个字段 —— base_url 与 models 跟随代码，已迁出到独立的
-    /// 折叠面板（见 `render_preset_details`）。
+    /// protocol 五个字段 —— base_url 与 models 跟随代码，不进表单。
     #[test]
     fn preset_spec_has_only_user_owned_fields() {
         let spec = spec_preset();
@@ -649,213 +585,5 @@ mod tests {
             }
             _ => panic!("custom spec 的 protocol 应是 Select"),
         }
-    }
-
-    /// anthropic preset 只有一个 anthropic 端点，折叠面板里应展示该 URL、
-    /// 「跟随代码」标注与「—」占位。
-    #[test]
-    fn render_preset_details_for_anthropic() {
-        let elements = render_preset_details("anthropic");
-        assert_eq!(elements.len(), 1, "应返回一个 CollapsiblePanel");
-        let CardElement::CollapsiblePanel(panel) = &elements[0] else {
-            panic!("expected CollapsiblePanel, got {:?}", elements[0]);
-        };
-        // 面板标题带「跟随代码」标注。
-        assert_eq!(panel.header.title.content, "📋 预设详情（跟随代码）");
-        // 内容四行：三个 URL + 一个 env 名。Anthropic 没有 OpenAI 端点。
-        let rendered = panel
-            .elements
-            .iter()
-            .map(|e| match e {
-                CardElement::Markdown { content } => content.clone(),
-                other => panic!("unexpected child element: {other:?}"),
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
-        assert!(
-            rendered.contains("https://api.anthropic.com"),
-            "anthropic URL 应出现在面板内容：{rendered}"
-        );
-        assert!(
-            rendered.contains("ANTHROPIC_API_KEY"),
-            "默认 env 名应出现在面板内容：{rendered}"
-        );
-        // OpenAI 端点缺失时显示「—」占位（避免误以为有端点）。
-        assert!(
-            rendered.contains('—'),
-            "openai 端点缺失应显示占位：{rendered}"
-        );
-    }
-
-    /// 找不到 preset 时返回空 vec —— 调用方不叠加任何元素（不报错）。
-    #[test]
-    fn render_preset_details_for_unknown_preset_returns_empty() {
-        let elements = render_preset_details("does-not-exist");
-        assert!(
-            elements.is_empty(),
-            "未知 preset 应返回空 vec，实际拿到 {} 个元素",
-            elements.len()
-        );
-    }
-
-    /// deepseek preset 有 anthropic 与 chat 两个端点（无 responses 端点），
-    /// 面板里 anthropic/chat URL 应出现、responses 位显示「—」。
-    #[test]
-    fn render_preset_details_for_deepseek_shows_both_urls() {
-        let elements = render_preset_details("deepseek");
-        assert_eq!(elements.len(), 1);
-        let CardElement::CollapsiblePanel(panel) = &elements[0] else {
-            panic!("expected CollapsiblePanel");
-        };
-        let rendered = panel
-            .elements
-            .iter()
-            .map(|e| match e {
-                CardElement::Markdown { content } => content.clone(),
-                _ => panic!("unexpected child element"),
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
-        assert!(
-            rendered.contains("https://api.deepseek.com/anthropic"),
-            "anthropic URL 应出现在面板：{rendered}"
-        );
-        assert!(
-            rendered.contains("https://api.deepseek.com"),
-            "openai chat URL 应出现在面板：{rendered}"
-        );
-        assert!(
-            rendered.contains("DEEPSEEK_API_KEY"),
-            "默认 env 应出现在面板：{rendered}"
-        );
-        // deepseek 无公开 responses 端点 → 占位。
-        assert!(
-            rendered.contains("**Base URL(OpenAI Responses)**\n`—`"),
-            "responses 端点缺失应显示占位：{rendered}"
-        );
-    }
-
-    /// openai preset 双 OpenAI 槽位（chat + responses）同端点。
-    #[test]
-    fn render_preset_details_for_openai_shows_both_slots() {
-        let elements = render_preset_details("openai");
-        assert_eq!(elements.len(), 1);
-        let CardElement::CollapsiblePanel(panel) = &elements[0] else {
-            panic!("expected CollapsiblePanel");
-        };
-        let rendered = panel
-            .elements
-            .iter()
-            .map(|e| match e {
-                CardElement::Markdown { content } => content.clone(),
-                _ => panic!("unexpected child element"),
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
-        assert_eq!(
-            rendered.matches("https://api.openai.com/v1").count(),
-            2,
-            "chat 与 responses 槽位都指向同一端点：{rendered}"
-        );
-    }
-
-    // ---- provider 数据的唯一权威是状态库（retire-legacy-state-json 3.1）----
-
-    /// 全新装机（库里没有任何 provider）→ `build_form` 正常返回 `Some`，
-    /// 种子来自 config.toml 的 `[provider.*]`。锁定「引导路径不受退休影响」。
-    #[tokio::test(flavor = "multi_thread")]
-    async fn build_form_with_empty_store_uses_config_seed() {
-        let _engine = sebas_dispatch::test_engine::install_fresh();
-        let forms = build_form(&minimal_config_with_seed()).expect("empty store is OK");
-        let items = forms.preset.store.list().await;
-        assert_eq!(items.len(), 1, "config.toml 的 deepseek 应作为种子出现");
-        assert_eq!(
-            items[0].get("name").and_then(Value::as_str),
-            Some("deepseek")
-        );
-    }
-
-    /// 库里已有 provider → 它与 config.toml 种子合并（库是权威，种子是引导）。
-    /// 覆盖旧「合法 overlay 文件」用例的语义，只是来源换成状态库。
-    #[tokio::test(flavor = "multi_thread")]
-    async fn build_form_merges_store_values_over_the_config_seed() {
-        let _engine = sebas_dispatch::test_engine::install_fresh();
-        // 先经表单写一条：库里就有 openai。
-        {
-            let forms = build_form(&minimal_config_with_seed()).expect("seed bootstrap");
-            let mut new_item = Map::new();
-            new_item.insert("name".into(), Value::String("openai".into()));
-            forms.preset.store.insert(new_item).await.unwrap();
-        }
-        // 重建表单：config.toml seed (deepseek) + 库 (openai) = 2 条。
-        let forms = build_form(&minimal_config_with_seed()).expect("store plus seed");
-        let items = forms.preset.store.list().await;
-        assert_eq!(items.len(), 2, "库里 1 条 + 种子 1 条：{items:?}");
-    }
-
-    /// 盘上残留的 `providers.json`（哪怕内容完全合法、哪怕它「看起来像
-    /// providers」）**不参与** provider 数据：build_form 既不读它、也不搬它，
-    /// 逐字节未变。
-    #[tokio::test(flavor = "multi_thread")]
-    async fn legacy_providers_json_is_neither_read_nor_moved() {
-        let _engine = sebas_dispatch::test_engine::install_fresh();
-        let dir = tempfile::tempdir().unwrap();
-        let overlay = dir.path().join("providers.json");
-        let body = r#"{ "providers": { "openai": { "name": "openai" } }, "deleted": [] }"#;
-        std::fs::write(&overlay, body).unwrap();
-
-        let forms = build_form(&minimal_config_with_seed()).expect("store-only load");
-        let items = forms.preset.store.list().await;
-        assert_eq!(
-            items.len(),
-            1,
-            "遗留文件里的 openai 不得出现在视图里：{items:?}"
-        );
-        assert_eq!(
-            std::fs::read_to_string(&overlay).unwrap(),
-            body,
-            "遗留 providers.json 必须逐字节未变（不读、不改、不搬、不备份）"
-        );
-        // 也没有 `.broken-` 备份残留（自我修复机制已随文件一起退休）。
-        let backups: Vec<_> = std::fs::read_dir(dir.path())
-            .unwrap()
-            .flatten()
-            .filter(|e| e.file_name().to_string_lossy().contains(".broken-"))
-            .collect();
-        assert!(backups.is_empty(), "不应再产生备份文件");
-    }
-
-    /// 状态库不可用 → provider 域按空表呈现（种子仍在），且**绝不**去读任何
-    /// 遗留文件。写操作以 Err 拒绝而不是静默成功。
-    #[tokio::test(flavor = "multi_thread")]
-    async fn unavailable_store_presents_empty_seed_and_rejects_writes() {
-        let _engine = sebas_dispatch::test_engine::install_none();
-        let dir = tempfile::tempdir().unwrap();
-        let overlay = dir.path().join("providers.json");
-        std::fs::write(
-            &overlay,
-            r#"{ "providers": { "ghost": { "name": "ghost" } }, "deleted": [] }"#,
-        )
-        .unwrap();
-
-        let forms = build_form(&minimal_config_with_seed()).expect("still constructible");
-        let items = forms.preset.store.list().await;
-        assert_eq!(items.len(), 1, "只剩 config.toml 种子：{items:?}");
-        assert_eq!(
-            items[0].get("name").and_then(Value::as_str),
-            Some("deepseek")
-        );
-
-        let mut new_item = Map::new();
-        new_item.insert("name".into(), Value::String("nope".into()));
-        assert!(
-            forms.preset.store.insert(new_item).await.is_err(),
-            "库不可用时写必须以 Err 拒绝"
-        );
-        assert!(
-            overlay.exists(),
-            "库不可用不得让实现转头去写/动遗留文件：{}",
-            overlay.display()
-        );
     }
 }

@@ -157,7 +157,7 @@ impl Cmd {
 
 /// 已移出二期的子命令参数（隐藏拒绝桩）：不解释任何参数，`trailing_var_arg`
 /// + `allow_hyphen_values` 保证 `sebas run --foo` 也落到指引行，而不是 clap
-/// 的 unknown-argument 报错（D2 备选方案否决的理由）。
+///   的 unknown-argument 报错（D2 备选方案否决的理由）。
 #[derive(Args, Debug, Clone, Default)]
 pub struct RemovedArgs {
     #[arg(trailing_var_arg = true, allow_hyphen_values = true, hide = true)]
@@ -320,9 +320,11 @@ mod tests {
     /// effect」——`[service.webui] host/port` 仍是保留键）。
     #[test]
     fn bind_address_precedence_flag_over_config_over_default() {
-        let mut webui = sebas::config::ServiceWebUiConfig::default();
-        webui.host = "10.0.0.5".into();
-        webui.port = 8123;
+        let webui = sebas::config::ServiceWebUiConfig {
+            host: "10.0.0.5".into(),
+            port: 8123,
+            ..Default::default()
+        };
 
         assert_eq!(
             resolve_bind_address(None, None, &webui),

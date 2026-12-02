@@ -13,7 +13,7 @@ use http_body_util::BodyExt;
 use sebas_dispatch::engine::DispatchHandle;
 use sebas_dispatch::state::SessionMap;
 use sebas_dispatch::{RemoteSessionView, SessionInfo};
-use sebas_feishu::cards::CardConfig;
+use sebas_dispatch::CardConfig;
 use sebas_webui::models::RouterInfo;
 use sebas_webui::session_backend::{NodeInfo, PathCheck};
 use sebas_webui::{SessionBackend, build_router, session_backend::FakeBackend};

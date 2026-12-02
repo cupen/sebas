@@ -26,9 +26,10 @@ async fn main() -> anyhow::Result<()> {
         // ── 保留子命令 ───────────────────────────────────────────────────
         Some(Cmd::FakeProvider(args)) => {
             if let Err(e) = sebas::fake_provider_cmd::run(args.into()).await {
-                // 生命周期子命令：ready 之前返回 Err（坏 scenario / bind 失败）
-                // 即启动失败 → 75 + 摘要。
-                startup_failure_exit(&e);
+                // 启动失败语义（lean-workbench-phase1 D8）：stderr 一行原因 +
+                // 普通非零退出——没有 EX_TEMPFAIL (75)、没有 latch 文件。
+                eprintln!("error: {e:?}");
+                std::process::exit(1);
             }
             Ok(())
         }
@@ -113,16 +114,7 @@ async fn run_workbench(
     let (bind_host, bind_port) =
         cli::resolve_bind_address(host.as_deref(), port, &cfg.service.webui);
 
-    if let Err(e) = sebas::run::run(
-        cfg,
-        raw,
-        true, // webui 恒开（单进程，无 webui 的 core 没有客户端）
-        bind_port,
-        bind_host,
-        config_path,
-    )
-    .await
-    {
+    if let Err(e) = sebas::run::run(cfg, raw, bind_port, bind_host).await {
         // 单进程：start-up failure 是普通非零退出。
         eprintln!("error: {e:?}");
         std::process::exit(1);
@@ -137,15 +129,6 @@ fn removed_subcommand(name: &str) -> ! {
         "error: `sebas {name}` is unavailable in this phase; run `sebas` with no arguments to start the workbench"
     );
     std::process::exit(1);
-}
-
-/// 生命周期子命令（fake-provider）的启动失败出口
-/// （fail-fast-on-startup-errors 任务 1.1/1.2）：保留既有错误诊断输出，
-/// 再把 `startup-failure: <原因>` 打成 stderr 最后一行、按需写入
-/// `SEBAS_STARTUP_ERROR_FILE`，最后以 EX_TEMPFAIL (75) 退出。
-fn startup_failure_exit<E: std::fmt::Debug + std::fmt::Display>(err: &E) -> ! {
-    eprintln!("error: {err:?}");
-    sebas::startup_failure::exit_startup_failure(&err.to_string());
 }
 
 impl From<cli::FakeProviderArgs> for sebas::fake_provider_cmd::FakeProviderArgs {

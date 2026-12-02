@@ -15,7 +15,7 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::serve;
-use sebas_feishu::cards::CardConfig;
+use sebas_dispatch::CardConfig;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -496,7 +496,7 @@ mod health_dup_tests {
     use super::*;
     use crate::models::RouterInfo;
     use crate::session_backend::FakeBackend;
-    use sebas_feishu::cards::CardConfig;
+    use sebas_dispatch::CardConfig;
 
     #[test]
     fn full_router_builds_without_route_conflict() {
@@ -518,7 +518,7 @@ mod agent_defaults_removed_tests {
     use crate::session_backend::FakeBackend;
     use axum::body::Body;
     use axum::extract::ConnectInfo;
-    use sebas_feishu::cards::CardConfig;
+    use sebas_dispatch::CardConfig;
     use std::net::{IpAddr, SocketAddr};
     use tower::ServiceExt;
 
@@ -583,7 +583,7 @@ mod summary_bodies_tests {
     use crate::session_backend::{ExecutionBodyStatus, FakeBackend};
     use axum::extract::ConnectInfo;
     use http_body_util::BodyExt;
-    use sebas_feishu::cards::CardConfig;
+    use sebas_dispatch::CardConfig;
     use tower::ServiceExt;
 
     fn test_addr() -> std::net::SocketAddr {
@@ -667,7 +667,7 @@ mod request_source_guard_tests {
     use crate::models::RouterInfo;
     use crate::session_backend::FakeBackend;
     use axum::body::Body;
-    use sebas_feishu::cards::CardConfig;
+    use sebas_dispatch::CardConfig;
     use tower::ServiceExt;
 
     fn app() -> Router {
@@ -852,7 +852,7 @@ mod workspace_root_tests {
     use axum::body::Body;
     use axum::extract::ConnectInfo;
     use http_body_util::BodyExt;
-    use sebas_feishu::cards::CardConfig;
+    use sebas_dispatch::CardConfig;
     use serde_json::Value;
     use std::net::{IpAddr, SocketAddr};
     use tower::ServiceExt;
@@ -1611,7 +1611,7 @@ mod system_dir_denylist_tests {
     use axum::body::Body;
     use axum::extract::ConnectInfo;
     use http_body_util::BodyExt;
-    use sebas_feishu::cards::CardConfig;
+    use sebas_dispatch::CardConfig;
     use serde_json::Value;
     use std::net::{IpAddr, SocketAddr};
     use tower::ServiceExt;
@@ -1793,7 +1793,7 @@ mod restore_route_tests {
     use axum::extract::ConnectInfo;
     use http_body_util::BodyExt;
     use sebas_dispatch::TurnEntry;
-    use sebas_feishu::cards::CardConfig;
+    use sebas_dispatch::CardConfig;
     use serde_json::Value;
     use std::net::{IpAddr, SocketAddr};
     use tower::ServiceExt;

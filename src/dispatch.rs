@@ -334,8 +334,6 @@ async fn handle_spawn_resume_without_feishu(
 }
 #[cfg(test)]
 mod tests {
-    use sebas_dispatch::commands::RouterAction;
-
     // ---- add-agent-settings-and-session-titles 3.1：spawn 动态解析 ----
 
     /// fake-claude 桩的绝对路径（cargo build 产出；与既有停滞握手测试同源）。
@@ -624,72 +622,5 @@ mod tests {
         let base = vec!["opencode".to_string()];
         let argv = super::resume_command_with_mode("opencode", base.clone(), Some("auto"));
         assert_eq!(argv, base, "non-claude kind must not get the flag");
-    }
-
-    /// `/router on|off` 归一化为 ServiceSet(router, persist=false)；
-    /// `/router status` 归一化为 ServiceStatusFor(router)；
-    /// `/router restart` 归一化为 ServiceRestart(router)。这是 WebUI/Feishu
-    /// 共享的归一化契约（openspec/specs/watchdog/spec.md；跨 adapter 一致性
-    /// 背景见 docs/design-history.md ADR-6）。
-    fn router_control_request(
-        action: RouterAction,
-    ) -> crate::watchdog::control_rpc::RpcControlRequest {
-        use crate::watchdog::control_rpc::RpcControlRequest;
-        match action {
-            RouterAction::On => RpcControlRequest::ServiceSet {
-                service: "router".into(),
-                desired: "on".into(),
-                persist: false,
-                force: false,
-            },
-            RouterAction::Off => RpcControlRequest::ServiceSet {
-                service: "router".into(),
-                desired: "off".into(),
-                persist: false,
-                force: false,
-            },
-            RouterAction::Status => RpcControlRequest::ServiceStatusFor {
-                service: "router".into(),
-            },
-            RouterAction::Restart => RpcControlRequest::ServiceRestart {
-                service: "router".into(),
-            },
-        }
-    }
-
-    #[test]
-    fn router_actions_normalize_to_control_requests() {
-        use crate::watchdog::control_rpc::RpcControlRequest;
-
-        assert_eq!(
-            router_control_request(RouterAction::On),
-            RpcControlRequest::ServiceSet {
-                service: "router".into(),
-                desired: "on".into(),
-                persist: false,
-                force: false,
-            }
-        );
-        assert_eq!(
-            router_control_request(RouterAction::Off),
-            RpcControlRequest::ServiceSet {
-                service: "router".into(),
-                desired: "off".into(),
-                persist: false,
-                force: false,
-            }
-        );
-        assert_eq!(
-            router_control_request(RouterAction::Status),
-            RpcControlRequest::ServiceStatusFor {
-                service: "router".into(),
-            }
-        );
-        assert_eq!(
-            router_control_request(RouterAction::Restart),
-            RpcControlRequest::ServiceRestart {
-                service: "router".into(),
-            }
-        );
     }
 }

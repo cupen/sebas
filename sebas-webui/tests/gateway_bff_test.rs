@@ -14,7 +14,7 @@ use http_body_util::BodyExt;
 use sebas_dispatch::engine::DispatchHandle;
 use sebas_dispatch::state::SessionMap;
 use sebas_dispatch::state_store::PersistedState;
-use sebas_feishu::cards::CardConfig;
+use sebas_dispatch::CardConfig;
 use sebas_webui::build_router;
 use sebas_webui::models::RouterInfo;
 use std::sync::{Arc, Mutex, Once, OnceLock};

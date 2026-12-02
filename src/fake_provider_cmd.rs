@@ -1,10 +1,10 @@
 //! `sebas fake-provider --listen <addr> [--scenario <file>] [--journal <file>]`
 //! — 本地 Anthropic 线协议假上游（fake-provider-upstream 2.1）。
 //!
-//! 与 `sebas router` 同模式：主 crate 只做薄壳，实现全在
+//! 与已退休的 `sebas router` 同模式：主 crate 只做薄壳，实现全在
 //! [`sebas_provider::fake_provider`]。scenario 加载失败/端口 bind 失败即启动
-//! 失败（EX_TEMPFAIL 75 + `startup-failure:` 末行，见
-//! fail-fast-on-startup-errors）。
+//! 失败——单进程阶段按 lean-workbench-phase1 D8 走 stderr 一行原因 + 普通
+//! 非零退出（没有 EX_TEMPFAIL 75、没有 `startup-failure:` 摘要行）。
 //!
 //! 安全约束：journal 会明文记录收到的 header——本服务只应用于 dummy key 的
 //! 测试上游，绝不可把真实 provider 指向它。

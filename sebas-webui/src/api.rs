@@ -2794,7 +2794,7 @@ mod env_endpoint_tests {
     use axum::body::Body;
     use axum::http::Request;
     use http_body_util::BodyExt;
-    use sebas_feishu::cards::CardConfig;
+    use sebas_dispatch::CardConfig;
     use std::sync::Arc;
     use tower::ServiceExt;
 
@@ -3236,7 +3236,7 @@ mod approvals_label_route_tests {
     use axum::http::Request;
     use http_body_util::BodyExt;
     use sebas_dispatch::PendingApproval;
-    use sebas_feishu::cards::CardConfig;
+    use sebas_dispatch::CardConfig;
     use std::net::{IpAddr, SocketAddr};
     use std::sync::Arc;
     use tower::ServiceExt;
@@ -3560,7 +3560,7 @@ mod about_build_info_tests {
     use axum::body::Body;
     use axum::http::Request;
     use http_body_util::BodyExt;
-    use sebas_feishu::cards::CardConfig;
+    use sebas_dispatch::CardConfig;
     use std::time::Instant;
     use tower::ServiceExt;
 

@@ -9,7 +9,7 @@ use http_body_util::BodyExt;
 use sebas_channels::ChannelKey;
 use sebas_dispatch::engine::DispatchHandle;
 use sebas_dispatch::state::{Mapping, SessionMap};
-use sebas_feishu::cards::CardConfig;
+use sebas_dispatch::CardConfig;
 use sebas_webui::models::RouterInfo;
 use serde_json::Value;
 use std::sync::Arc;
@@ -491,7 +491,7 @@ mod usage_timeseries_route {
     use axum::body::Body;
     use axum::http::{Request, StatusCode};
     use http_body_util::BodyExt;
-    use sebas_feishu::cards::CardConfig;
+    use sebas_dispatch::CardConfig;
     use sebas_webui::build_router;
     use sebas_webui::models::RouterInfo;
     use sebas_webui::session_backend::{FakeBackend, UsageQueryError};

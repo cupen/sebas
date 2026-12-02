@@ -7,7 +7,7 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use http_body_util::BodyExt;
 use sebas::skills::FsSkillsService;
-use sebas_feishu::cards::CardConfig;
+use sebas_dispatch::CardConfig;
 use sebas_webui::agent_kinds::ConfigAgentKindProvider;
 use sebas_webui::models::RouterInfo;
 use sebas_webui::session_backend::FakeBackend;

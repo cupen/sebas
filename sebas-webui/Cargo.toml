@@ -5,7 +5,6 @@ edition = "2024"
 
 [dependencies]
 sebas-dispatch = { path = "../sebas-dispatch" }
-sebas-feishu = { path = "../sebas-feishu" }
 sebas-channels = { path = "../sebas-channels" }
 sebas-acp = { path = "../sebas-acp" }
 # make-core-own-provider-data 3.1：provider 管理面改由 core 状态库承载后，

@@ -14,6 +14,7 @@
 //!   对 `sebas-models` 的 ActiveRecord 行做 save/find/all/delete 全往返——
 //!   单元测试用的是中性夹具表，这里补真域形状（projects 行走 projects 库
 //!   写者，single-state-dir 分层）；
+//!
 //! lean-workbench-phase1 移除了登录面（auth.db / user_store），R1 的第二库
 //! 竞争级证明随之退役；单写 actor 的契约仍由本文件的其它用例覆盖。
 //!

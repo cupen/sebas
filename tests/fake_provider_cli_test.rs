@@ -61,7 +61,7 @@ async fn fake_provider_help_is_wired() {
 }
 
 #[tokio::test]
-async fn fake_provider_bad_scenario_exits_75_with_summary() {
+async fn fake_provider_bad_scenario_exits_plain_nonzero() {
     let dir = TestDir::new("fake_provider_cli", "bad-scenario");
     let scenario = dir.path().join("bad.json");
     std::fs::write(&scenario, "{ not json").expect("write bad scenario");
@@ -77,17 +77,22 @@ async fn fake_provider_bad_scenario_exits_75_with_summary() {
         .output()
         .await
         .expect("spawn fake-provider");
+    // lean-workbench-phase1 D8：启动失败 = stderr 一行原因 + 普通非零退出，
+    // 没有 EX_TEMPFAIL (75)、没有 `startup-failure:` 摘要行。
     assert_eq!(
         out.status.code(),
-        Some(75),
-        "scenario load failure = EX_TEMPFAIL; stderr: {}",
+        Some(1),
+        "scenario load failure is a plain exit; stderr: {}",
         String::from_utf8_lossy(&out.stderr)
     );
     let stderr = String::from_utf8_lossy(&out.stderr);
-    let last = stderr.lines().rfind(|l| !l.trim().is_empty());
     assert!(
-        last.is_some_and(|l| l.starts_with("startup-failure: ")),
-        "stderr last line must carry the summary: {stderr:?}"
+        stderr.contains("scenario file"),
+        "stderr must name the failing scenario: {stderr:?}"
+    );
+    assert!(
+        !stderr.contains("startup-failure:"),
+        "no legacy startup-failure summary may remain: {stderr:?}"
     );
 }
 

@@ -16,7 +16,7 @@
 use futures_util::{SinkExt, StreamExt};
 use sebas_dispatch::engine::DispatchHandle;
 use sebas_dispatch::state::SessionMap;
-use sebas_feishu::cards::CardConfig;
+use sebas_dispatch::CardConfig;
 use sebas_webui::models::RouterInfo;
 use serde_json::{Value, json};
 use std::sync::Arc;

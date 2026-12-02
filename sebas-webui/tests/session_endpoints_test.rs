@@ -9,7 +9,7 @@ use sebas_acp::claude::AcpEvent;
 use sebas_channels::ChannelKey;
 use sebas_dispatch::engine::DispatchHandle;
 use sebas_dispatch::state::{Mapping, SessionMap};
-use sebas_feishu::cards::CardConfig;
+use sebas_dispatch::CardConfig;
 use sebas_webui::SessionBackend;
 use sebas_webui::build_router;
 use sebas_webui::models::RouterInfo;

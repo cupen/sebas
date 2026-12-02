@@ -749,7 +749,7 @@ exit 0
         crate::server::build_router(
             std::sync::Arc::new(crate::session_backend::FakeBackend::new()),
             crate::models::RouterInfo::default(),
-            sebas_feishu::cards::CardConfig::default(),
+            sebas_dispatch::CardConfig::default(),
         )
     }
 

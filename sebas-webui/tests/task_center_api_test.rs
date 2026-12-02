@@ -211,7 +211,7 @@ async fn spawn_app_with(
     let app = sebas_webui::build_router_with(
         backend,
         sebas_webui::models::RouterInfo::default(),
-        sebas_feishu::cards::CardConfig::default(),
+        sebas_dispatch::CardConfig::default(),
         sebas_webui::WebUiOptions {
             agent_kinds: kinds,
             workspace_root: root.path().to_path_buf(),

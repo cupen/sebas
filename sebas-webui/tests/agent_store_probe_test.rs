@@ -15,7 +15,7 @@
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use http_body_util::BodyExt;
-use sebas_feishu::cards::CardConfig;
+use sebas_dispatch::CardConfig;
 use sebas_webui::agent_kinds::{AgentKindInfo, AgentKindProvider};
 use sebas_webui::{WebUiOptions, build_router_with};
 use sebas_webui::models::RouterInfo;

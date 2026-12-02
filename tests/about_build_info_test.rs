@@ -9,7 +9,7 @@
 //! - `src/run.rs` 构造 `sebas_webui::BuildInfo`；
 //! - `version` 一律取 `env!("CARGO_PKG_VERSION")`（与 `sebas --version` 同源
 //!   ——clap derive 的 `--version` 也读这同一个变量）；
-//! - build_time / git 字段一律经 `crate::upgrade::*` 助手（option_env! 兜底
+//! - build_time / git 字段一律经 `crate::build_info::*` 助手（option_env! 兜底
 //!   unknown），不得在装配点自拼来源。
 
 use std::fs;
@@ -30,9 +30,9 @@ fn assert_assembly_wires_build_info(rel: &str) {
     );
     for helper in ["build_time", "git_branch", "git_hash"] {
         assert!(
-            src.contains(&format!("crate::upgrade::{helper}()")),
-            "{rel} 的 BuildInfo.{helper} 未走 crate::upgrade::{helper}()——构建信息只能\
-             经 upgrade.rs 助手（option_env! 兜底 unknown），不得在装配点自拼来源"
+            src.contains(&format!("crate::build_info::{helper}()")),
+            "{rel} 的 BuildInfo.{helper} 未走 crate::build_info::{helper}()——构建信息只能\
+             经 build_info.rs 助手（option_env! 兜底 unknown），不得在装配点自拼来源"
         );
     }
 }

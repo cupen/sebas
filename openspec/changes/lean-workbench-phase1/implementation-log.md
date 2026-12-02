@@ -123,3 +123,25 @@
 
 - `openspec validate --all --strict` → `44 passed, 0 failed (44 items)`（exit 0）。
 - 活动 change：`lean-workbench-phase1`（本 change）与两个阻塞项 `add-claude-model-slots`、`make-pi-ride-sebas-provider`（见 1.2.2）。
+
+## 2.1 二期 crate 与通道看门狗删除（leg 2，任务 4.3–4.6）
+
+- 工作区：`/data/workbench/repos-ai/sebas-lean`（worktree，分支 `feat/lean`）。
+- 删除 workspace 成员与目录：`sebas-router`、`sebas-feishu`、`sebas-im`、`sebas-node`、`sebas-node-link`、`sebas-ipc`、`sebas-startup`。
+- 删除根命令模块：`src/watchdog/`（含全部子模块）、`src/watchdog.rs`、`src/core_channel/`、`src/ipc.rs`、`src/startup_failure.rs`、`src/node_link/`、`src/node_link_cmd.rs`、`src/im_cmd.rs`、`src/feishu_cmd.rs`、`src/record.rs`、`src/replay.rs`、`src/router_admin.rs`、`src/router_cmd.rs`、`src/service.rs`、`src/update.rs`、`src/upgrade.rs`、`src/ws_loop.rs`、`src/webui_cmd.rs`（其中 `init_tracing_for_im` 唯一使用者已删除）。`src/upgrade.rs` 的 About 构建信息下沉为新 `src/build_info.rs`（`BUILD_TIME`/`GIT_BRANCH`/`GIT_HASH`）。
+- `Cargo.toml`：members 收缩为保留的 11 个 crate；移除 `sebas-im`、`sebas-ipc`、`sebas-feishu`、`sebas-router`、`sebas-startup`、`sebas-node-link`、`openlark`、`cc-agent-sdk`、`getrandom` 与 dev-dep `sebas-node`；保留 `[patch.crates-io] cc-agent-sdk`。
+- `src/run.rs` 收敛为单进程装配：读配置 → tracing → 状态库（settings.db + projects.db）→ provider/card 配置 → `SessionManager` + `DispatchHandle` + `DispatchNativeBridge` → 本地用量账本（`usage_local.db`）→ 出站泵（无 IM 呈现）→ `sebas_webui::run` → SIGINT/SIGTERM → `mgr.kill_all()`。没有通道服务、readiness 管道、supervisor、service-state 文件、节点注册表、secret 文件与 latch。启动失败 = stderr 一行 + 非零退出（无 75、无 `startup-failure:` 摘要）。
+- 配置：`[router]`、`[watchdog.*]`、`[feishu]`、`[node_link]`、`[service.core] channel_path/secret_file`、`[service.webui] auth` 从 typed 结构删除；`Config.card` 改用 `sebas_dispatch::CardConfig`。`retired_config_keys()` 的一次性警告保留，旧配置照常解析。新增 `tests/config_env_test.rs` 子进程探针证明：退休段可解析、警告恰好一条、保留键照常生效；`SEBAS_LOG_LEVEL` 覆盖 TOML、空值不覆盖。
+- `tests/legacy_home_untouched_test.rs`（任务 4.6）：预置合法 SQLite `usage.db`/`auth.db`、`services.json`、`nodes.json`、`core.secret`、真实 `run/core.sock`；启动 `sebas` → `/health` → `POST /api/projects` → SIGTERM；断言所有预置文件逐字节不变、旧 socket inode/类型不变、`run/` 无新增、三个二期状态文件未被重建。非 unix 整文件跳过。
+- 删除的测试/示例（引用已删 crate 或旧子命令）：`tests/ipc_protocol_contract_test.rs`、`ipc_protocol_home_test.rs`、`node_link_e2e_test.rs`、`record_test.rs`、`replay_test.rs`、`state_channel_contract_test.rs`、`state_subscription_test.rs`、`testsuite_e2e_test.rs`、`upgrade_dev_test.rs`、`examples/form_smoke.rs`；`domain_layer_integration_test.rs` 删除 core-channel 帧级用例，`persistence_runtime_test.rs` 删除 user_store/共享配方用例，`domain_leaf_discipline_test.rs` 角色集收缩为保留 crate。
+- 验证（全部通过）：
+  - `cargo check --workspace --all-targets` → exit 0，零 warning。
+  - `cargo clippy --workspace --all-targets -- -D warnings` → exit 0（顺带修掉 `src/cli.rs` 两处 doc/初始化 lint）。
+  - `cargo test --workspace --no-fail-fast` → exit 0，119 个 target 全绿；`legacy_home_untouched` 1 passed。观察到的两次时序 flake（均单独重跑通过，与本 change 无关）：`full_e2e_test::slow_stream_exposes_full_fsm_via_debounced_pump`、`sebas-webui` lib 的 `archive::tests::cleanup_expired_removes_old_entries`（后者失败后其 ENV_LOCK 污染同文件用例，属级联）。
+  - `git grep -n "sebas_router\|sebas_feishu\|sebas_im\|sebas_node\|sebas_ipc\|sebas_startup" -- Cargo.toml src sebas-*/src tests`：仅剩文档注释（`sebas-acp` 2 处、`sebas-channels` 1 处、`sebas-dispatch` 1 处、`sebas-domain` 2 处、`src/session_boot.rs` 1 处）与 `tests/support/mod.rs` 的 `sebas_node_bin`/`spawn_node` 遗留 harness（按 leg 分工不改 `tests/support`，交 5.1）。
+  - `cargo tree -p sebas-webui | grep -E "sebas-(router|ipc|startup|node|feishu|im)"` → 空。
+  - 沙箱冒烟：单 `sebas` 进程、`/health` 200、SIGTERM exit 0、`run/` 目录不存在；home 内只新增 `settings.db`/`projects.db`/`usage_local.db`（及 WAL），未生成 `services.json`/`nodes.json`/`core.secret`/`usage.db`。
+- 偏差与交 leg 3：
+  - 任务 4.4 的 dispatch 侧「channel card modules」未删除：`sebas-dispatch` 的 `cards.rs`/`cards_ui.rs`/`card_events.rs`/`card_state.rs` 仍被 `engine/inbound.rs`、出站 `Out` 变体引用，D7 要求事件模型不重构、仅保持不可达；已删除的是根侧 `ws_loop.rs`/`record.rs`/`replay.rs` 与 `SEBAS_TEST_SPAWN_SESSION` 钩子（随 `ws_loop` 消失）。`sebas-webui` golden wire 夹具未改动。
+  - `tests/support/mod.rs` 仍保留 router/core/webui 双进程与 node harness（`spawn_core`/`spawn_router`/`spawn_node`/`enable_node_link`），`tests/testsuite_acceptance_test.rs` 的 `remote_node_*` 旅程为 `#[ignore]`；5.1/5.2/5.3 需按单进程重写并在 git 历史中取回本 leg 删除的 phase-1 断言。
+  - `UsageQueryOutcome::RouterError` 公开变体保留但不再构造；历史 `source=all/router` 词表塌缩为本地账本（无 router 不可达态）。
