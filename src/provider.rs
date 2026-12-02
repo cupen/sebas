@@ -22,7 +22,7 @@ use sebas_feishu::cards::{
     CardElement, CardText, CollapsiblePanel, CollapsiblePanelHeader, StandardIcon,
 };
 use sebas_feishu::forms::{FormField, FormSpec, SelectOption};
-use sebas_router::config::parse_provider_seeds;
+use sebas_provider::config::parse_provider_seeds;
 use serde_json::{Map, Value, json};
 
 use std::sync::Arc;
@@ -61,7 +61,7 @@ pub fn spec_preset() -> FormSpec {
                 name: "preset".into(),
                 label: "预设".into(),
                 required: true,
-                options: sebas_router::config::presets()
+                options: sebas_provider::config::presets()
                     .iter()
                     .map(|p| SelectOption {
                         value: p.name.to_string(),
@@ -127,7 +127,7 @@ pub fn spec_preset() -> FormSpec {
 /// 找不到对应 preset（例如用户选了不存在的 custom preset）时返回空 vec，
 /// 调用方应「不叠加面板」而不是报错。
 pub fn render_preset_details(preset_name: &str) -> Vec<CardElement> {
-    let Some(p) = sebas_router::config::presets()
+    let Some(p) = sebas_provider::config::presets()
         .iter()
         .find(|p| p.name == preset_name)
     else {
@@ -279,7 +279,7 @@ pub fn spec() -> FormSpec {
 /// 后续 `ClaudeCodeDriver::resolve_args()`（bead sebas-63f.8）会从 overlay 读到
 /// 这个值传给 agent。这里不写入 `default_model`，让表单编辑时初始为空；
 /// overlay 里已有 `default_model` 的项会在 `item_to_initial` 里被预填。
-pub fn item_from_provider(name: &str, p: &sebas_router::config::ProviderConfig) -> Item {
+pub fn item_from_provider(name: &str, p: &sebas_provider::config::ProviderConfig) -> Item {
     let mut m = Map::new();
     m.insert("name".into(), Value::String(name.into()));
     if let Some(preset) = &p.preset {

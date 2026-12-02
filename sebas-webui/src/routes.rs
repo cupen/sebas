@@ -182,7 +182,7 @@ fn admin_provider_row(
         .and_then(serde_json::Value::as_str)
         .map(str::to_string);
     let preset = preset_name.as_deref().and_then(|pn| {
-        sebas_router::config::presets()
+        sebas_provider::config::presets()
             .iter()
             .find(|p| p.name == pn)
     });
@@ -209,7 +209,7 @@ fn admin_provider_row(
             preset.map(|p| {
                 p.models
                     .iter()
-                    .map(sebas_router::config::PresetModel::to_entry)
+                    .map(sebas_provider::config::PresetModel::to_entry)
                     .collect::<Vec<_>>()
             })
         })
@@ -475,8 +475,8 @@ fn stored_providers(snapshot: &serde_json::Value) -> &serde_json::Map<String, se
 /// 保留（id + 能力标记）；遗留裸字符串 → 仅隐含 text 的条目；逗号分隔
 /// 字符串 → 逐段成条目。元素非法（未知能力标记等）→ None（整段按「条目
 /// 未自带目录」处理，回落 preset 代码表——display 投影不因脏数据 500）。
-fn models_value_to_entries(v: &serde_json::Value) -> Option<Vec<sebas_router::models::ModelEntry>> {
-    use sebas_router::models::ModelEntry;
+fn models_value_to_entries(v: &serde_json::Value) -> Option<Vec<sebas_provider::models::ModelEntry>> {
+    use sebas_provider::models::ModelEntry;
     match v {
         serde_json::Value::Array(arr) => {
             let mut out = Vec::with_capacity(arr.len());

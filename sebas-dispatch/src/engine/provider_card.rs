@@ -330,7 +330,7 @@ async fn handle_create(
 
 /// 「🔍 探测 model 列表」按钮（bead sebas-63f.7；add-fetch-models 2.1 起探测
 /// 由 core 承载）：条目从 store 读出后走 core 的 providers 域抓取实现
-/// （`state_store::provider_fetch_target` + `sebas_router::probe::fetch_models`
+/// （`state_store::provider_fetch_target` + `sebas_provider::probe::fetch_models`
 /// ——与 detached 形态的 channel op / webui seam 完全同一套解析与 HTTP），
 /// 把成功 / 失败结果渲成一张新卡。
 ///
@@ -811,7 +811,7 @@ pub(crate) fn effective_field(item: &Item, field: &str) -> Option<String> {
         return Some(v.to_string());
     }
     let preset_name = item.get("preset").and_then(Value::as_str)?;
-    let p = sebas_router::config::presets()
+    let p = sebas_provider::config::presets()
         .iter()
         .find(|p| p.name == preset_name)?;
     match field {
@@ -836,11 +836,11 @@ pub(crate) fn effective_field(item: &Item, field: &str) -> Option<String> {
 /// provider 实现）：输入是**尚未入库**的表单值拼出的 item，故不能按名走
 /// store op；与 core 抓取 op 共用同一套解析（[`crate::state_store::
 /// provider_fetch_target`]：槽位优先级 + 密钥解析）与 HTTP 实现
-/// （`sebas_router::probe::fetch_models`：5s 超时、`data[].id`、错误净化）。
+/// （`sebas_provider::probe::fetch_models`：5s 超时、`data[].id`、错误净化）。
 /// 成功返回 model id 列表，失败给单行净化原因。
 pub async fn fetch_models_for_item(item: &Item) -> Result<Vec<String>, String> {
     let (url, key) = crate::state_store::provider_fetch_target(item)?;
-    sebas_router::probe::fetch_models(&sebas_router::probe::fetch_client(), &url, key.as_deref())
+    sebas_provider::probe::fetch_models(&sebas_provider::probe::fetch_client(), &url, key.as_deref())
         .await
 }
 
@@ -1563,7 +1563,7 @@ mod tests {
     }
 
     /// 抓取 URL 槽位优先级（add-fetch-models 1.1 起 URL 选择/HTTP/解析收敛到
-    /// `sebas_router::probe` + `state_store::provider_fetch_target`，此处只测
+    /// `sebas_provider::probe` + `state_store::provider_fetch_target`，此处只测
     /// 解析入口）：优先 base_url_openai_chat，回退 responses、anthropic。
     #[test]
     fn provider_fetch_target_prefers_openai_then_anthropic() {

@@ -749,7 +749,7 @@ async fn snapshot_domain(
 /// 该表是只读数据，任何客户端经 `StateSnapshot { domain: "presets" }` 读取。
 /// models 是条目列表（id + 能力标记；redesign-provider-models-settings 1.2）。
 fn preset_table_value() -> serde_json::Value {
-    let out: Vec<serde_json::Value> = sebas_router::config::presets()
+    let out: Vec<serde_json::Value> = sebas_provider::config::presets()
         .iter()
         .map(|p| {
             serde_json::json!({
@@ -758,7 +758,7 @@ fn preset_table_value() -> serde_json::Value {
                 "base_url_openai_chat": p.base_url_openai_chat,
                 "base_url_openai_responses": p.base_url_openai_responses,
                 "api_key_env": p.api_key_env,
-                "models": p.models.iter().map(sebas_router::config::PresetModel::to_entry).collect::<Vec<_>>(),
+                "models": p.models.iter().map(sebas_provider::config::PresetModel::to_entry).collect::<Vec<_>>(),
             })
         })
         .collect();
@@ -1426,7 +1426,7 @@ async fn dispatch(
             // 如实标注缺席源，本地数据照常返回——降级不拖垮，design D4）。
             // 编排单点在 `usage_local::usage_timeseries_outcome`（与内嵌 webui
             // 后端同源）；聚合查询是只读 SELECT，绝不影响本通道其余请求。
-            if !sebas_router::usage_query::Granularity::from_wire(&granularity)
+            if !sebas_domain::usage::Granularity::from_wire(&granularity)
                 .is_some_and(|g| g.as_str() == granularity)
             {
                 // 非法粒度不出 core：合成 router 同形的 400 透传。
@@ -1446,7 +1446,7 @@ async fn dispatch(
                     }),
                 };
             }
-            let params = match sebas_router::usage_query::parse_params(
+            let params = match sebas_domain::usage::parse_params(
                 Some(&granularity),
                 Some(&days.to_string()),
                 Some(&tz_offset.to_string()),
@@ -1991,7 +1991,7 @@ mod tests {
     }
 
     // make-core-own-provider-data 1.3 验收：core 读到的 preset 表与
-    // `sebas_router::config::presets()` 逐项一致（只读代码表直出，无存储副本）。
+    // `sebas_provider::config::presets()` 逐项一致（只读代码表直出，无存储副本）。
     #[tokio::test]
     async fn presets_domain_serves_the_code_table() {
         // 本用例断言「引擎不在场」的降级分支：持 SERIAL 锁（install_none）
@@ -2005,7 +2005,7 @@ mod tests {
             .get("presets")
             .and_then(serde_json::Value::as_array)
             .expect("presets domain returns a presets array");
-        let code = sebas_router::config::presets();
+        let code = sebas_provider::config::presets();
         assert_eq!(
             served.len(),
             code.len(),

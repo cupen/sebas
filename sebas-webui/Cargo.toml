@@ -9,9 +9,9 @@ sebas-feishu = { path = "../sebas-feishu" }
 sebas-channels = { path = "../sebas-channels" }
 sebas-acp = { path = "../sebas-acp" }
 # make-core-own-provider-data 3.1：provider 管理面改由 core 状态库承载后，
-# preset 代码表的只读读取直接复用 `sebas_router::config::presets()`（preset
+# preset 代码表的只读读取直接复用 `sebas_provider::config::presets()`（preset
 # 数据跟随代码，BFF 与 core 读同一张表）。
-sebas-router = { path = "../sebas-router" }
+sebas-provider = { path = "../sebas-provider" }
 # 中立共享域层（add-domain-layer）：跨角色域概念的唯一定义处。
 sebas-domain = { path = "../sebas-domain" }
 # migrate-project-registry 2.1：规范项目记录（ProjectRow=ProjectEntry）在

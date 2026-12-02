@@ -2735,6 +2735,7 @@ dependencies = [
  "sebas-models",
  "sebas-node",
  "sebas-node-link",
+ "sebas-provider",
  "sebas-router",
  "sebas-schema-derive",
  "sebas-startup",
@@ -2828,7 +2829,7 @@ dependencies = [
  "sebas-channels",
  "sebas-domain",
  "sebas-models",
- "sebas-router",
+ "sebas-provider",
  "serde",
  "serde_json",
  "tempfile",
@@ -2944,6 +2945,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "sebas-provider"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "futures-util",
+ "reqwest 0.13.5",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.20",
+ "tokio",
+ "toml",
+ "tracing",
+]
+
+[[package]]
 name = "sebas-router"
 version = "0.1.0"
 dependencies = [
@@ -2957,6 +2974,7 @@ dependencies = [
  "sebas-db",
  "sebas-domain",
  "sebas-ipc",
+ "sebas-provider",
  "sebas-schema-derive",
  "serde",
  "serde_json",
@@ -3002,7 +3020,7 @@ dependencies = [
  "sebas-domain",
  "sebas-feishu",
  "sebas-models",
- "sebas-router",
+ "sebas-provider",
  "serde",
  "serde_json",
  "tempfile",

@@ -12,7 +12,7 @@ thiserror = "2"
 anyhow = "1"
 sebas-channels = { path = "../sebas-channels" }
 # provider 卡片展示/探测需读内置 preset 表（preset 数据跟随代码）。
-sebas-router = { path = "../sebas-router" }
+sebas-provider = { path = "../sebas-provider" }
 sebas-acp = { path = "../sebas-acp" }
 # 中立共享域层（add-domain-layer）：跨角色域概念的唯一定义处。
 sebas-domain = { path = "../sebas-domain" }

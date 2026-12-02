@@ -2,7 +2,7 @@
 //! — 本地 Anthropic 线协议假上游（fake-provider-upstream 2.1）。
 //!
 //! 与 `sebas router` 同模式：主 crate 只做薄壳，实现全在
-//! [`sebas_router::fake_provider`]。scenario 加载失败/端口 bind 失败即启动
+//! [`sebas_provider::fake_provider`]。scenario 加载失败/端口 bind 失败即启动
 //! 失败（EX_TEMPFAIL 75 + `startup-failure:` 末行，见
 //! fail-fast-on-startup-errors）。
 //!
@@ -11,7 +11,7 @@
 
 use std::path::PathBuf;
 
-use sebas_router::fake_provider::{self, FakeProviderConfig};
+use sebas_provider::fake_provider::{self, FakeProviderConfig};
 
 use crate::error::{Result, SebasError};
 

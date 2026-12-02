@@ -214,7 +214,7 @@ fn read_overlay_item(name: &str) -> Option<Map<String, Value>> {
 fn direct_resolution_from_overlay(name: &str, item: &Map<String, Value>) -> ProviderResolution {
     // preset 物化源：条目带 `preset` 字段时从代码表取连接数据。
     let preset = item.get("preset").and_then(Value::as_str).and_then(|pn| {
-        sebas_router::config::presets()
+        sebas_provider::config::presets()
             .iter()
             .find(|p| p.name == pn)
     });

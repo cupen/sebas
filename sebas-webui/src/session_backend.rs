@@ -475,7 +475,7 @@ fn rejection_from_dispatch(e: sebas_dispatch::error::DispatchError) -> SessionRe
 /// api_key_env + models）。preset 数据跟随代码，只读、无存储副本。models 是
 /// 条目列表（id + 能力标记；redesign-provider-models-settings 1.2）。
 fn preset_table_value() -> serde_json::Value {
-    let out: Vec<serde_json::Value> = sebas_router::config::presets()
+    let out: Vec<serde_json::Value> = sebas_provider::config::presets()
         .iter()
         .map(|p| {
             serde_json::json!({
@@ -484,7 +484,7 @@ fn preset_table_value() -> serde_json::Value {
                 "base_url_openai_chat": p.base_url_openai_chat,
                 "base_url_openai_responses": p.base_url_openai_responses,
                 "api_key_env": p.api_key_env,
-                "models": p.models.iter().map(sebas_router::config::PresetModel::to_entry).collect::<Vec<_>>(),
+                "models": p.models.iter().map(sebas_provider::config::PresetModel::to_entry).collect::<Vec<_>>(),
             })
         })
         .collect();

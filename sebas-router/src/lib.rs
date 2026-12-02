@@ -11,33 +11,29 @@
 
 pub mod access_log;
 pub mod admin;
-/// 确定性 agent-loop 规则（test 模型与 fake 上游共用的规则事实源）。
-pub mod agent_loop;
-/// Anthropic `/v1/messages` 响应形状构造（test_provider 与 fake_provider 共用）。
-pub mod anthropic_wire;
 pub mod auth;
 pub mod config;
 pub mod core_channel;
 pub mod debug;
 pub mod error;
-/// `sebas fake-provider`：本地 Anthropic 线协议假上游（fake-provider-upstream）。
-pub mod fake_provider;
 pub mod hot_reload;
 pub mod key_resolver;
 pub mod metrics;
-pub mod models;
-pub mod probe;
 pub mod proto;
 pub mod proxy;
 pub mod rate_limit;
 pub mod routing;
 pub mod server;
 pub mod sse;
-pub mod test_provider;
 pub mod usage;
 /// usage 时序聚合查询（add-usage-statistics）：纯查询面——参数解析、
 /// 桶切分纯函数与参数化 SQL（零新表、零后台任务）。
 pub mod usage_query;
+
+// lean-workbench-phase1 D4：工作台/测试所需的 provider 与模型定义已迁往
+// `sebas-provider`。此处原位再导出模块路径，router 内部与既有测试零改动；
+// 该 crate 删除后这些路径随之消失。
+pub use sebas_provider::{agent_loop, anthropic_wire, fake_provider, models, probe, test_provider};
 
 #[cfg(test)]
 pub(crate) mod test_util {

@@ -76,6 +76,31 @@ pub const TURN_STATUS_FAILED: u16 = 500;
 pub const PROTOCOL_ACP: &str = "acp";
 pub const PROTOCOL_NATIVE: &str = "native";
 
+/// 用量库保留期配置（三个闸；`0` 分别表示关闭）。
+///
+/// lean-workbench-phase1 D4：纯结构体、无 I/O，router 用量库与 core 的本地
+/// 用量库共用同一默认值——定义下沉本层，`sebas_router::usage::RetentionPolicy`
+/// 原位再导出。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RetentionPolicy {
+    /// 时间闸：早于 `now - days` 的记录被清理；`0` = 关闭时间闸。
+    pub retention_days: u64,
+    /// 行数闸：行数超过该上限时清理最旧记录；`0` = 关闭行数闸。
+    pub max_rows: u64,
+    /// 后台清理间隔；`0` = 不跑后台清理。
+    pub prune_interval_secs: u64,
+}
+
+impl Default for RetentionPolicy {
+    fn default() -> Self {
+        Self {
+            retention_days: 30,
+            max_rows: 200_000,
+            prune_interval_secs: 3600,
+        }
+    }
+}
+
 impl TurnTokenUsage {
     /// 是否携带**任何** token 计数（`usage_reported` 门控的同源判定：
     /// 从未上报的回合不冒充已上报）。

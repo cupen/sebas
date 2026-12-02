@@ -530,7 +530,7 @@ mod tests {
         let db = dir.path().join("usage_local.db");
         let sink = crate::usage_local::LocalUsageSink::spawn(
             &db,
-            sebas_router::usage::RetentionPolicy {
+            sebas_domain::usage::RetentionPolicy {
                 prune_interval_secs: 0,
                 ..Default::default()
             },
@@ -552,7 +552,7 @@ mod tests {
         let db = dir.path().join("usage_local.db");
         let sink = crate::usage_local::LocalUsageSink::spawn(
             &db,
-            sebas_router::usage::RetentionPolicy {
+            sebas_domain::usage::RetentionPolicy {
                 prune_interval_secs: 0,
                 ..Default::default()
             },
@@ -630,7 +630,7 @@ mod tests {
         // sink 全程保活（库与表在场），只是不交给桥。
         let sink = crate::usage_local::LocalUsageSink::spawn(
             &db,
-            sebas_router::usage::RetentionPolicy {
+            sebas_domain::usage::RetentionPolicy {
                 prune_interval_secs: 0,
                 ..Default::default()
             },

@@ -6,7 +6,7 @@ rust-version = "1.97"
 
 [workspace]
 resolver = "2"
-members = ["sebas-im", "sebas-dispatch", "sebas-feishu", "sebas-acp", "sebas-router", "sebas-webui", "sebas-ipc", "sebas-startup", "sebas-node", "sebas-node-link", "xtask", "sebas-agent", "sebas-channels", "sebas-schema-derive", "sebas-domain", "sebas-db", "sebas-models", "sebas-pi-embedded"]
+members = ["sebas-im", "sebas-dispatch", "sebas-feishu", "sebas-acp", "sebas-router", "sebas-provider", "sebas-webui", "sebas-ipc", "sebas-startup", "sebas-node", "sebas-node-link", "xtask", "sebas-agent", "sebas-channels", "sebas-schema-derive", "sebas-domain", "sebas-db", "sebas-models", "sebas-pi-embedded"]
 # vendor 目录里的 path 依赖默认会被自动收编为 workspace 成员，进而以它自己的
 # default features（含 ftui → nightly-only E0554）参与 `cargo check --workspace`。
 # 显式排除：只经 `sebas-pi-embedded`（default-features=false）消费。
@@ -51,6 +51,8 @@ sebas-acp = { path = "sebas-acp" }
 # `EmbeddedPiDriver` 与内存凭据类型（pi 子进程驱动已退役）。
 sebas-pi-embedded = { path = "sebas-pi-embedded" }
 sebas-router = { path = "sebas-router" }
+# 模型目录 / provider 定义 / fake 上游（lean-workbench-phase1 D4）。
+sebas-provider = { path = "sebas-provider" }
 sebas-webui = { path = "sebas-webui" }
 sebas-agent = { path = "sebas-agent" }
 sebas-channels = { path = "sebas-channels" }

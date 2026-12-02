@@ -528,7 +528,7 @@ pub async fn run(
         let backend = webui_backend.clone();
         // lean-workbench-phase1 D5：root 不再持有 router 运行配置；webui 的静态
         // provider 目录只从 TOML 种子投影（`/api/providers` 是库权威读面）。
-        let provider_seeds = match sebas_router::config::parse_provider_seeds(&raw_config) {
+        let provider_seeds = match sebas_provider::config::parse_provider_seeds(&raw_config) {
             Ok(p) => p,
             Err(e) => {
                 tracing::warn!(error = %e, "provider 种子解析失败；webui 静态信息按空目录呈现");
@@ -836,7 +836,7 @@ fn init_tracing(cfg: &Config) {
 /// `auth_token` / `debug` 随 `router` 模式退役），这里只投影 TOML 声明的
 /// provider 目录；webui 的静态事实不再声称一个可拨的 router 地址。
 pub(crate) fn build_router_info(
-    seeds: &std::collections::HashMap<String, sebas_router::config::ProviderConfig>,
+    seeds: &std::collections::HashMap<String, sebas_provider::config::ProviderConfig>,
 ) -> sebas_webui::models::RouterInfo {
     let providers: Vec<_> = seeds
         .iter()
@@ -977,7 +977,7 @@ pub(crate) async fn arm_core_channel(
 #[cfg(test)]
 mod router_info_tests {
     use super::build_router_info;
-    use sebas_router::config::ProviderConfig;
+    use sebas_provider::config::ProviderConfig;
     use std::collections::HashMap;
 
     fn provider_seeds() -> HashMap<String, ProviderConfig> {

@@ -13,35 +13,9 @@
 
 use crate::proto::WireProtocol;
 
-/// 提取出的 usage 计数。全字段 `Option`：未观测到的字段保持 `None`，由
-/// `SseUsageParser::feed` 增量 merge（`Some` 覆盖 `None`）。cache_* 仅 Anthropic
-/// 协议会填；OpenAI 协议恒为 `None`。
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub struct UsageInfo {
-    pub input_tokens: Option<u64>,
-    pub output_tokens: Option<u64>,
-    pub cache_read_tokens: Option<u64>,
-    pub cache_creation_tokens: Option<u64>,
-}
-
-impl UsageInfo {
-    /// 合并：`other` 中 `Some` 的字段覆盖 `self`。用于增量解析时累加最新观测
-    /// （如 Anthropic：message_start 给 input+cache_*，message_delta 后给 output）。
-    pub fn merge(&mut self, other: UsageInfo) {
-        if other.input_tokens.is_some() {
-            self.input_tokens = other.input_tokens;
-        }
-        if other.output_tokens.is_some() {
-            self.output_tokens = other.output_tokens;
-        }
-        if other.cache_read_tokens.is_some() {
-            self.cache_read_tokens = other.cache_read_tokens;
-        }
-        if other.cache_creation_tokens.is_some() {
-            self.cache_creation_tokens = other.cache_creation_tokens;
-        }
-    }
-}
+/// 提取出的 usage 计数（lean-workbench-phase1 D4：唯一定义已下沉
+/// `sebas-provider`，此处原位再导出保住 `crate::sse::UsageInfo` 路径）。
+pub use sebas_provider::sse::UsageInfo;
 
 /// 增量 SSE usage 解析器。
 ///

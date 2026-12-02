@@ -1699,7 +1699,7 @@ impl SessionBackend for DualSessionBackend {
         tz_offset: i32,
     ) -> Result<serde_json::Value, sebas_webui::session_backend::UsageQueryError> {
         use sebas_webui::session_backend::UsageQueryError;
-        let params = sebas_router::usage_query::parse_params(
+        let params = sebas_domain::usage::parse_params(
             Some(granularity),
             Some(&days.to_string()),
             Some(&tz_offset.to_string()),

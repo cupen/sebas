@@ -146,10 +146,10 @@ const CHANNEL_CAPACITY: usize = 256;
 const BATCH_MAX: usize = 64;
 
 /// 保留期配置（三个闸；`0` 分别表示关闭）。形状与默认值与 router 侧同款
-/// （复用 router 的 [`sebas_router::usage::RetentionPolicy`]：30 天 / 20 万行
+/// （复用 router 的 [`sebas_domain::usage::RetentionPolicy`]：30 天 / 20 万行
 /// / 每小时）——**配置入口独立**（`[usage_local]` 键族），两个账本互不引用
 /// 对方的键。
-pub use sebas_router::usage::RetentionPolicy as LocalRetentionPolicy;
+pub use sebas_domain::usage::RetentionPolicy as LocalRetentionPolicy;
 
 /// 本地用量库写入器句柄。`Clone` 因 `mpsc::Sender` 可克隆（装配点需 Clone）。
 /// drop 不等 sink 关闭——后台 task 在 `recv → None` 时自然退出。

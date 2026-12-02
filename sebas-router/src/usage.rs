@@ -156,25 +156,11 @@ const CHANNEL_CAPACITY: usize = 256;
 const BATCH_MAX: usize = 64;
 
 /// 保留期配置（三个闸；`0` 分别表示关闭）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct RetentionPolicy {
-    /// 时间闸：早于 `now - days` 的记录被清理；`0` = 关闭时间闸。
-    pub retention_days: u64,
-    /// 行数闸：行数超过该上限时清理最旧记录；`0` = 关闭行数闸。
-    pub max_rows: u64,
-    /// 后台清理间隔；`0` = 不跑后台清理。
-    pub prune_interval_secs: u64,
-}
+///
+/// lean-workbench-phase1 D4：唯一定义已下沉中立域层
+///（`sebas_domain::usage::RetentionPolicy`），此处原位再导出保住既有公开路径。
+pub use sebas_domain::usage::RetentionPolicy;
 
-impl Default for RetentionPolicy {
-    fn default() -> Self {
-        Self {
-            retention_days: 30,
-            max_rows: 200_000,
-            prune_interval_secs: 3600,
-        }
-    }
-}
 
 /// 用量库写入器句柄。`Clone` 因 `mpsc::Sender` 可克隆（AppState 需 Clone）。
 /// drop 不等 sink 关闭——后台 task 在 `recv → None` 时自然退出。
