@@ -16,14 +16,11 @@ import {
   api,
   errorText,
   MODEL_SLOTS,
-  ROLES,
   type About,
-  type AdminService,
   type AgentKindInfo,
   type AgentLaunchPayload,
   type ConfigSeededProvider,
   type EnvVarEntry,
-  type ModelAliasEntry,
   type ModelSlot,
   type ModelSlotMapping,
   type ProviderAdmin,
@@ -34,14 +31,11 @@ import {
   type SkillDetail,
   type SkillEntry,
   type SkillsSyncResponse,
-  type UserRecord,
 } from '../../api/client.js'
 import {
-  canControlServices,
   canManageAgents,
   canManageProviders,
   canManageSkills,
-  canManageUsers,
 } from '../../views/role-visibility.js'
 import { renderMarkdown } from '../../components/markdown.js'
 import { stripFrontmatter } from '../../views/skill-frontmatter.js'
@@ -56,10 +50,7 @@ import styles from './settings.module.css'
 export type SettingsSectionId =
   | 'general'
   | 'appearance'
-  | 'services'
-  | 'users'
   | 'models'
-  | 'aliases'
   | 'agents'
   | 'skills'
   | 'env'
@@ -74,10 +65,7 @@ interface SectionDef {
 export const SETTINGS_SECTIONS: readonly SectionDef[] = [
   { id: 'general', label: '通用', visible: () => true },
   { id: 'appearance', label: '外观', visible: () => true },
-  { id: 'services', label: '服务', visible: () => true },
-  { id: 'users', label: '用户', visible: (role) => canManageUsers(role) },
   { id: 'models', label: '模型', visible: () => true },
-  { id: 'aliases', label: '别名', visible: () => true },
   { id: 'agents', label: 'Agent', visible: () => true },
   { id: 'skills', label: '技能', visible: () => true },
   { id: 'env', label: '环境变量', visible: () => true },
@@ -92,10 +80,7 @@ export function visibleSections(role: Role | null): SectionDef[] {
 const REMEMBERED_TO_SECTION: Record<string, SettingsSectionId> = {
   generic: 'general',
   appearance: 'appearance',
-  services: 'services',
-  users: 'users',
   models: 'models',
-  aliases: 'aliases',
   agents: 'agents',
   skills: 'skills',
   'env-vars': 'env',
@@ -185,10 +170,7 @@ export function SettingsPage({ role, username }: SettingsPageProps) {
       <div className={styles.content}>
         {visited.has('general') ? <Panel hidden={active !== 'general'}><GeneralPanel /></Panel> : null}
         {visited.has('appearance') ? <Panel hidden={active !== 'appearance'}><AppearancePanel /></Panel> : null}
-        {visited.has('services') ? <Panel hidden={active !== 'services'}><ServicesPanel role={role} /></Panel> : null}
-        {visited.has('users') ? <Panel hidden={active !== 'users'}><UsersPanel username={username} /></Panel> : null}
         {visited.has('models') ? <Panel hidden={active !== 'models'}><ModelsPanel role={role} /></Panel> : null}
-        {visited.has('aliases') ? <Panel hidden={active !== 'aliases'}><AliasesPanel role={role} /></Panel> : null}
         {visited.has('agents') ? <Panel hidden={active !== 'agents'}><AgentsPanel role={role} /></Panel> : null}
         {visited.has('skills') ? <Panel hidden={active !== 'skills'}><SkillsPanel role={role} /></Panel> : null}
         {visited.has('env') ? <Panel hidden={active !== 'env'}><EnvPanel /></Panel> : null}
@@ -305,422 +287,6 @@ function AppearancePanel() {
       <Typography.Paragraph type="secondary" className={styles.hint}>
         当前解析为{resolved === 'light' ? '浅色' : '深色'}。
       </Typography.Paragraph>
-    </>
-  )
-}
-
-// ─── Services ───────────────────────────────────────────────────────────────
-
-/** The watchdog only supervises these four rows; leaked watchdog/updater
- * synthetic entries are ignored at render time as a second fence. */
-const MANAGED_SERVICE_ROWS = new Set(['core', 'webui', 'router', 'im'])
-
-type ServiceVerb = 'enable' | 'disable' | 'restart'
-
-/** Status-driven action matrix (status-driven-service-rows): a row exposes
- * only the transitions that make sense for its actual state, and transitional
- * or unknown states stay non-interactive. */
-function serviceActions(status: string): ServiceVerb[] {
-  switch (status) {
-    case 'running':
-      return ['disable']
-    case 'stopped':
-    case 'disabled':
-      return ['enable']
-    case 'degraded':
-    case 'failed-startup':
-      return ['disable', 'restart']
-    default:
-      return []
-  }
-}
-
-export function ServicesPanel({
-  role,
-  load = api.adminServicesSafe,
-  control = {
-    enable: api.enableService,
-    disable: api.disableService,
-    restart: api.restartService,
-  },
-}: {
-  role: Role | null
-  load?: () => Promise<{ adapter_ok: boolean; services: AdminService[] }>
-  control?: {
-    enable: (name: string) => Promise<unknown>
-    disable: (name: string, force?: boolean) => Promise<unknown>
-    restart: (name: string) => Promise<unknown>
-  }
-}) {
-  const [data, setData] = useState<{ adapter_ok: boolean; services: AdminService[] } | null>(null)
-  const [error, setError] = useState<string | null>(null)
-  const [action, setAction] = useState<{ ok: boolean; text: string } | null>(null)
-  const [busy, setBusy] = useState<string | null>(null)
-  const [forceStop, setForceStop] = useState<{ name: string; count: number | null } | null>(null)
-  const writable = canControlServices(role)
-
-  async function reload(): Promise<void> {
-    try {
-      setData(await load())
-      setError(null)
-    } catch (failure) {
-      setError(errorText(failure))
-    }
-  }
-  useEffect(() => {
-    // `/api/admin/services` is root/admin-only. Loading it for a viewer (or any
-    // other role without control) only yields a 403 and hides the read-only
-    // explanation behind the error state, so skip the request entirely.
-    if (!writable) {
-      setData(null)
-      setError(null)
-      setAction(null)
-      setBusy(null)
-      return
-    }
-    void reload()
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [load, writable])
-
-  async function run(name: string, verb: ServiceVerb, force = false): Promise<void> {
-    setBusy(name)
-    setAction(null)
-    try {
-      await (verb === 'enable'
-        ? control.enable(name)
-        : verb === 'disable'
-          ? control.disable(name, force)
-          : control.restart(name))
-      setForceStop(null)
-      setAction({ ok: true, text: `${name}：${verb} 已受理` })
-      await reload()
-    } catch (failure) {
-      const code = (failure as { code?: unknown }).code
-      const rawCount = (failure as { count?: unknown }).count
-      const count = typeof rawCount === 'number' ? rawCount : null
-      if (verb === 'disable' && code === 'active_routed_sessions' && !force) {
-        setForceStop({ name, count })
-      } else {
-        setAction({ ok: false, text: `${name}：${errorText(failure)}` })
-      }
-    } finally {
-      setBusy(null)
-    }
-  }
-
-  return (
-    <>
-      <SectionHead title="服务" hint="受管子进程；无控制面时如实降级。" />
-      {error !== null ? <LoadError message={error} /> : null}
-      {action !== null ? (
-        <Alert type={action.ok ? 'success' : 'error'} showIcon title={action.text} />
-      ) : null}
-      {!writable ? (
-        <Alert
-          type="info"
-          showIcon
-          title="服务列表与启停仅 root/admin 可查看；服务端 403 仍是防线。"
-        />
-      ) : null}
-      {writable && data === null && error === null ? <Spin /> : null}
-      {writable && data !== null && !data.adapter_ok ? (
-        <Alert
-          type="info"
-          showIcon
-          title="无 watchdog 控制面：受管服务列表不可用。请以 `sebas run` 启动后再打开。"
-        />
-      ) : null}
-      {writable ? data?.services
-        .filter((service) => MANAGED_SERVICE_ROWS.has(service.name))
-        .map((service) => {
-          const readOnly = service.name === 'core'
-          const verbs = readOnly ? [] : serviceActions(service.status)
-          return (
-            <div key={service.name} className={styles.row}>
-              <div>
-                <strong>{service.name}</strong>
-                <span className={styles.meta}>
-                  desired={service.desired} · actual={service.status}
-                  {service.uptime_secs === null ? '' : ` · ${service.uptime_secs}s`}
-                </span>
-              </div>
-              {readOnly ? (
-                <Tag>只读</Tag>
-              ) : verbs.length > 0 ? (
-                <Space>
-                  {verbs.map((verb) => (
-                    <Button
-                      key={verb}
-                      size="small"
-                      danger={verb === 'disable'}
-                      loading={busy === service.name}
-                      onClick={() => void run(service.name, verb)}
-                    >
-                      {verb === 'enable' ? '启用' : verb === 'disable' ? '停用' : '重启'}
-                    </Button>
-                  ))}
-                </Space>
-              ) : null}
-            </div>
-          )
-        }) : null}
-      <Modal
-        open={forceStop !== null}
-        title="强制停止服务"
-        okText="强制停止"
-        cancelText="取消"
-        confirmLoading={forceStop !== null && busy === forceStop.name}
-        onCancel={() => setForceStop(null)}
-        onOk={() => {
-          if (forceStop !== null) void run(forceStop.name, 'disable', true)
-        }}
-      >
-        {forceStop !== null ? (
-          <p>
-            {forceStop.name} 仍有 {String(forceStop.count ?? '若干')} 个 routed
-            会话；强制停止会中断这些会话。
-          </p>
-        ) : null}
-      </Modal>
-    </>
-  )
-}
-
-// ─── Users ──────────────────────────────────────────────────────────────────
-
-/** Minimum password length enforced client-side before any POST (server 400 too). */
-export const MIN_PASSWORD_LENGTH = 8
-export const WEAK_PASSWORD_TEXT = '密码至少需要 8 个字符'
-/** Self-lock guard copy: a row acting on itself is disabled AND explains why. */
-export const SELF_LOCK_TITLE = '不能对自己行执行该操作（自锁防护）'
-
-export function UsersPanel({
-  username,
-  load = api.usersList,
-  mutate = {
-    create: api.usersCreate,
-    role: api.usersSetRole,
-    enabled: api.usersSetEnabled,
-    password: api.usersSetPassword,
-    remove: api.usersDelete,
-  },
-}: {
-  username: string | null
-  load?: () => Promise<{ users: UserRecord[] }>
-  mutate?: {
-    create: (username: string, password: string, role: Role) => Promise<unknown>
-    role: (id: number, role: Role) => Promise<unknown>
-    enabled: (id: number, enabled: boolean) => Promise<unknown>
-    password: (id: number, password: string) => Promise<unknown>
-    remove: (id: number) => Promise<unknown>
-  }
-}) {
-  const [users, setUsers] = useState<UserRecord[] | null>(null)
-  const [error, setError] = useState<string | null>(null)
-  const [action, setAction] = useState<{ ok: boolean; text: string } | null>(null)
-  const [createOpen, setCreateOpen] = useState(false)
-  const [form, setForm] = useState({ username: '', password: '', role: 'member' as Role })
-  const [createError, setCreateError] = useState<string | null>(null)
-  const [reset, setReset] = useState<UserRecord | null>(null)
-  const [password, setPassword] = useState('')
-  const [remove, setRemove] = useState<UserRecord | null>(null)
-  const [busy, setBusy] = useState(false)
-
-  async function reload(): Promise<void> {
-    try {
-      const response = await load()
-      setUsers(response.users)
-      setError(null)
-    } catch (failure) {
-      setError(errorText(failure))
-    }
-  }
-  useEffect(() => {
-    void reload()
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [load])
-
-  async function act(text: string, run: () => Promise<unknown>): Promise<void> {
-    setBusy(true)
-    setAction(null)
-    try {
-      await run()
-      setAction({ ok: true, text })
-      await reload()
-    } catch (failure) {
-      setAction({ ok: false, text: errorText(failure) })
-    } finally {
-      setBusy(false)
-    }
-  }
-
-  function openCreate(): void {
-    setCreateError(null)
-    setCreateOpen(true)
-  }
-
-  /**
-   * Client-side gate: a too-short password never reaches the API. The server
-   * still validates (defense in depth), but firing a request the operator can
-   * only fix from a 400 wastes a round trip — and the dialog stays open.
-   */
-  function submitCreate(): void {
-    const name = form.username.trim()
-    if (form.password.length < MIN_PASSWORD_LENGTH) {
-      // One message, in place: the dialog stays open and no request leaves.
-      // The settings-level action slot carries it too (the dialog is portaled
-      // away from the region, so the operator sees it wherever they look).
-      setCreateError(WEAK_PASSWORD_TEXT)
-      setAction({ ok: false, text: WEAK_PASSWORD_TEXT })
-      return
-    }
-    setCreateError(null)
-    void act('用户已创建', async () => {
-      await mutate.create(name, form.password, form.role)
-      setCreateOpen(false)
-      setForm({ username: '', password: '', role: 'member' })
-    })
-  }
-
-  return (
-    <>
-      <SectionHead title="用户" hint="仅 root 可见；服务端 403 仍是最终防线。" />
-      <Space>
-        <Button onClick={openCreate}>新建用户</Button>
-      </Space>
-      {error !== null ? <LoadError message={error} /> : null}
-      {action !== null ? (
-        <Alert type={action.ok ? 'success' : 'error'} showIcon title={action.text} />
-      ) : null}
-      {users === null && error === null ? <Spin /> : null}
-      {users?.length === 0 ? <Empty description="还没有用户" /> : null}
-      {users?.map((user) => {
-        const self = username !== null && user.username === username
-        return (
-          <div key={user.id} className={styles.row}>
-            <div>
-              <strong>{user.username}</strong>{' '}
-              <Tag>{user.role}</Tag>
-              <span className={styles.meta}>
-                {user.enabled ? '已启用' : '已禁用'} · 创建于{' '}
-                {new Date(user.created_at_unix * 1000).toLocaleDateString('zh-CN')}
-              </span>
-            </div>
-            <Space wrap>
-              <Select
-                size="small"
-                aria-label={`${user.username} 的角色`}
-                value={user.role}
-                disabled={busy || self}
-                title={self ? SELF_LOCK_TITLE : undefined}
-                options={ROLES.map((role) => ({ value: role, label: role }))}
-                onChange={(role) => void act(`${user.username} 角色更新`, () => mutate.role(user.id, role))}
-              />
-              <Button
-                size="small"
-                disabled={busy || self}
-                title={self ? SELF_LOCK_TITLE : undefined}
-                onClick={() =>
-                  void act(user.enabled ? '已停用用户' : '已启用用户', () =>
-                    mutate.enabled(user.id, !user.enabled),
-                  )
-                }
-              >
-                {user.enabled ? '停用' : '启用'}
-              </Button>
-              <Button size="small" disabled={busy} onClick={() => setReset(user)}>
-                重置密码
-              </Button>
-              <Button
-                size="small"
-                danger
-                disabled={busy || self}
-                title={self ? SELF_LOCK_TITLE : undefined}
-                onClick={() => setRemove(user)}
-              >
-                删除
-              </Button>
-            </Space>
-          </div>
-        )
-      })}
-
-      <Modal
-        open={createOpen}
-        title="新建用户"
-        okText="创建"
-        cancelText="取消"
-        confirmLoading={busy}
-        onCancel={() => setCreateOpen(false)}
-        onOk={submitCreate}
-      >
-        <Space orientation="vertical" className={styles.form}>
-          <Input
-            aria-label="新用户名"
-            placeholder="用户名"
-            value={form.username}
-            onChange={(event) => setForm({ ...form, username: event.target.value })}
-          />
-          <Input.Password
-            aria-label="新用户密码"
-            placeholder="密码（至少 8 个字符）"
-            value={form.password}
-            onChange={(event) => {
-              setForm({ ...form, password: event.target.value })
-              setCreateError(null)
-            }}
-          />
-          {createError !== null ? <Alert type="error" showIcon title={createError} /> : null}
-          <Select
-            aria-label="新用户角色"
-            value={form.role}
-            options={ROLES.map((role) => ({ value: role, label: role }))}
-            onChange={(role) => setForm({ ...form, role })}
-          />
-        </Space>
-      </Modal>
-
-      <Modal
-        open={remove !== null}
-        title="删除用户"
-        okText="删除"
-        okButtonProps={{ danger: true }}
-        cancelText="取消"
-        confirmLoading={busy}
-        onCancel={() => setRemove(null)}
-        onOk={() =>
-          void act('已删除用户', async () => {
-            if (remove !== null) await mutate.remove(remove.id)
-            setRemove(null)
-          })
-        }
-      >
-        <Typography.Paragraph>
-          删除用户「{remove?.username ?? ''}」后其凭据立即失效，且不可恢复。确定删除？
-        </Typography.Paragraph>
-      </Modal>
-
-      <Modal
-        open={reset !== null}
-        title={`重置密码：${reset?.username ?? ''}`}
-        okText="保存"
-        cancelText="取消"
-        confirmLoading={busy}
-        onCancel={() => setReset(null)}
-        onOk={() =>
-          void act('密码已重置', async () => {
-            if (reset !== null) await mutate.password(reset.id, password)
-            setReset(null)
-            setPassword('')
-          })
-        }
-      >
-        <Input.Password
-          aria-label="新密码"
-          value={password}
-          onChange={(event) => setPassword(event.target.value)}
-        />
-      </Modal>
     </>
   )
 }
@@ -1091,197 +657,6 @@ export function ModelsPanel({
             ) : null}
           </Space>
         ) : null}
-      </Modal>
-    </>
-  )
-}
-
-// ─── Aliases ────────────────────────────────────────────────────────────────
-
-export function AliasesPanel({
-  role,
-  load = api.providers,
-  create = api.aliasCreate,
-  update = api.aliasUpdate,
-  remove = api.aliasDelete,
-}: {
-  role: Role | null
-  load?: () => Promise<{
-    providers: ProviderAdmin[]
-    config_providers?: ConfigSeededProvider[]
-    model_aliases?: Record<string, ModelAliasEntry>
-  }>
-  create?: (alias: string, provider: string, upstream?: string) => Promise<unknown>
-  update?: (alias: string, provider: string, upstream?: string) => Promise<unknown>
-  remove?: (alias: string) => Promise<unknown>
-}) {
-  const [providers, setProviders] = useState<ProviderAdmin[]>([])
-  const [configProviders, setConfigProviders] = useState<ConfigSeededProvider[]>([])
-  const [aliases, setAliases] = useState<Record<string, ModelAliasEntry>>({})
-  const [error, setError] = useState<string | null>(null)
-  const [action, setAction] = useState<{ ok: boolean; text: string } | null>(null)
-  const [form, setForm] = useState({ alias: '', provider: '', upstream: '' })
-  const [mode, setMode] = useState<'create' | 'edit'>('create')
-  const [editing, setEditing] = useState<string | null>(null)
-  const [pendingDelete, setPendingDelete] = useState<string | null>(null)
-  const [busy, setBusy] = useState(false)
-  const writable = canManageProviders(role)
-
-  async function reload(): Promise<void> {
-    try {
-      const response = await load()
-      setProviders(response.providers)
-      setConfigProviders(response.config_providers ?? [])
-      setAliases(response.model_aliases ?? {})
-      setError(null)
-    } catch (failure) {
-      setError(errorText(failure))
-    }
-  }
-  useEffect(() => {
-    void reload()
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [load])
-
-  function startCreate(): void {
-    setMode('create')
-    setEditing(null)
-    setForm({ alias: '', provider: '', upstream: '' })
-  }
-
-  function startEdit(alias: string, entry: ModelAliasEntry): void {
-    setMode('edit')
-    setEditing(alias)
-    setForm({
-      alias,
-      provider: entry.provider,
-      upstream: entry.upstream_model ?? '',
-    })
-  }
-
-  async function save(): Promise<void> {
-    if (busy) return
-    if (form.alias.trim() === '' || form.provider === '') {
-      setAction({ ok: false, text: '别名与 provider 必填' })
-      return
-    }
-    setBusy(true)
-    try {
-      if (mode === 'edit' && editing !== null) {
-        await update(editing, form.provider, form.upstream.trim() || undefined)
-        setAction({ ok: true, text: `别名 ${editing} 已更新` })
-      } else {
-        await create(form.alias.trim(), form.provider, form.upstream.trim() || undefined)
-        setAction({ ok: true, text: '别名已创建' })
-      }
-      startCreate()
-      await reload()
-    } catch (failure) {
-      setAction({ ok: false, text: errorText(failure) })
-    } finally {
-      setBusy(false)
-    }
-  }
-
-  async function removeAlias(alias: string): Promise<void> {
-    setBusy(true)
-    try {
-      await remove(alias)
-      setAction({ ok: true, text: '别名已删除' })
-      setPendingDelete(null)
-      if (editing === alias) startCreate()
-      await reload()
-    } catch (failure) {
-      setAction({ ok: false, text: errorText(failure) })
-    } finally {
-      setBusy(false)
-    }
-  }
-
-  return (
-    <>
-      <SectionHead title="别名" hint="别名短名可直接作为模型值使用。" />
-      {error !== null ? <LoadError message={error} /> : null}
-      {action !== null ? (
-        <Alert type={action.ok ? 'success' : 'error'} showIcon title={action.text} />
-      ) : null}
-      {writable ? (
-        <Space wrap className={styles.form}>
-          <Input
-            aria-label="别名"
-            placeholder="别名"
-            disabled={mode === 'edit'}
-            value={form.alias}
-            onChange={(e) => setForm({ ...form, alias: e.target.value })}
-          />
-          <Select
-            aria-label="别名 provider"
-            value={form.provider || undefined}
-            placeholder="provider"
-            options={[
-              ...providers.map((provider) => ({ value: provider.name, label: provider.name })),
-              // config.toml 种子行同样可作为别名目标；标注来源，避免与
-              // store 行混为一谈（qa-round14 D-4-2）。
-              ...configProviders
-                .filter((provider) => !providers.some((row) => row.name === provider.name))
-                .map((provider) => ({
-                  value: provider.name,
-                  label: `${provider.name}（config 种子）`,
-                })),
-            ]}
-            onChange={(provider) => setForm({ ...form, provider })}
-          />
-          <Input aria-label="上游模型" placeholder="上游模型（可选）" value={form.upstream} onChange={(e) => setForm({ ...form, upstream: e.target.value })} />
-          <Button loading={busy} onClick={() => void save()}>
-            {mode === 'edit' ? '保存' : '新建别名'}
-          </Button>
-          {mode === 'edit' ? (
-            <Button onClick={startCreate}>取消编辑</Button>
-          ) : null}
-        </Space>
-      ) : null}
-      {Object.keys(aliases).length === 0 ? <Empty description="还没有别名" /> : null}
-      {Object.entries(aliases).map(([alias, entry]) => (
-        <div key={alias} className={styles.row}>
-          <div>
-            <strong>{alias}</strong>
-            <span className={styles.meta}>
-              {entry.provider}
-              {entry.upstream_model ? ` → ${entry.upstream_model}` : ''}
-            </span>
-          </div>
-          {writable ? (
-            <Space size={4}>
-              <Button
-                size="small"
-                aria-label={`编辑别名 ${alias}`}
-                onClick={() => startEdit(alias, entry)}
-              >
-                编辑
-              </Button>
-              <Button size="small" danger loading={busy} onClick={() => setPendingDelete(alias)}>
-                删除
-              </Button>
-            </Space>
-          ) : null}
-        </div>
-      ))}
-
-      <Modal
-        open={pendingDelete !== null}
-        title="删除别名"
-        okText="删除"
-        okButtonProps={{ danger: true }}
-        cancelText="取消"
-        confirmLoading={busy}
-        onCancel={() => setPendingDelete(null)}
-        onOk={() => {
-          if (pendingDelete !== null) void removeAlias(pendingDelete)
-        }}
-      >
-        <p>
-          删除别名「{pendingDelete}」？使用该短名的会话将回退到原模型值。
-        </p>
       </Modal>
     </>
   )

@@ -2,9 +2,6 @@
  * Typed client for the backend JSON API (`/api/*`), mirroring the
  * `webui-api` capability contract. One place owns the shapes; views never
  * hand-roll fetch calls.
- *
- * A 401 from any admin endpoint signals "login required"; callers branch
- * on `ApiError.status`.
  */
 
 import { notify } from '../notify.js'
@@ -55,26 +52,6 @@ export interface RemoteSessionView {
   effective_mode?: string | null
   /** 仍在等主控决定的悬空审批数；`> 0` = 在等人，不是在跑。 */
   parked_approvals: number
-}
-
-/**
- * （add-remote-execution-node 8.2）一个执行节点的可用性视图。真源是 core 的
- * 节点注册表（`GET /api/nodes` 透传），`local: true` 表示主控本机——它永远
- * 在线（否则你读不到这个响应）。
- */
-export interface NodeInfo {
-  id: string
-  status: string
-  last_seen_unix?: number | null
-  created_unix?: number
-  local?: boolean
-}
-
-/** `GET /api/nodes` 的响应：`remote_available=false` = 注册表不可得（不是「没有节点」）。 */
-export interface NodesResponse {
-  nodes: NodeInfo[]
-  remote_available: boolean
-  cause?: string | null
 }
 
 /**
@@ -667,39 +644,6 @@ export interface AgentInstallResult {
   agent_created: boolean
 }
 
-export interface AdminStatus {
-  adapter_ok: boolean
-  status: {
-    version: string
-    uptime_secs: number
-    operations: Array<{ operation_id: string; request_type: string; status: string; message: string }>
-    active_operation: unknown
-  }
-  uptime_secs: number
-  uptime_display: string
-}
-
-export interface AdminEvent {
-  seq: number
-  operation_id: string
-  kind: string
-  message: string
-}
-
-export interface AdminService {
-  name: string
-  status: string
-  desired: string
-  uptime_secs: number | null
-}
-
-/** Admin mutation result（/api/admin/services/{name}/enable|disable|restart）。 */
-export interface AdminMutationResult {
-  operation_id: string
-  status: string
-  message: string
-}
-
 /**
  * `GET /api/env` 单条目的分类（split-env-vars-settings-section D2）：
  * `plain` = 非敏感（可显实际值）；`set_unset` = 敏感（只显已设置/未设置，
@@ -820,38 +764,6 @@ export type PermissionDecision =
  */
 export type Role = 'root' | 'admin' | 'member' | 'viewer'
 
-/** 角色词表的规范顺序（新建/改角色下拉的数据源；跟随代码，不落配置）。 */
-export const ROLES: readonly Role[] = ['root', 'admin', 'member', 'viewer']
-
-/** GET /api/auth/me 的响应：服务端是否启用登录鉴权 + 当前会话状态。 */
-export interface AuthInfo {
-  enabled: boolean
-  authenticated: boolean
-  username: string | null
-  /**
-   * 零用户首启标记（add-webui-multiuser-rbac D5）：enabled 且未认证且
-   * `needs_setup` 为真 → 前端渲染首启设置页而非登录页。字段缺失（旧服务端
-   * 过渡期）按 false 处理。
-   */
-  needs_setup?: boolean
-  /** 认证后随行的角色（会话绑定用户的当次实时解析读数）；未认证/未启用时缺省。 */
-  role?: Role
-}
-
-/**
- * /api/users 列表条目（add-webui-multiuser-rbac D6）：无任何哈希字段——
- * 盐/哈希绝不 travels the wire，这里也不为它们留位。
- */
-export interface UserRecord {
-  id: number
-  username: string
-  role: Role
-  enabled: boolean
-  created_at_unix: number
-  /** 服务端可能随行的更新时间；缺失不参与任何呈现判定。 */
-  updated_at_unix?: number
-}
-
 // ---- Skills 管理面（add-agent-skills 5.2）--------------------------------
 
 /**
@@ -892,16 +804,16 @@ export interface SkillsSyncResponse {
   no_placement: string[]
 }
 
-/** Error carrying the HTTP status so callers can branch (e.g. 401 login). */
+/** Error carrying the HTTP status so callers can branch on typed rejections. */
 export class ApiError extends Error {
   readonly status: number
   /**
-   * 机器可读拒绝码（unify-router-process-shape 2.2/2.3：如
-   * `active_routed_sessions`）；错误体未携带时为 null。调用方据此区分
-   * 「业务拒绝（可交互兜底，如强制出口弹窗）」与「普通失败（内联呈现）」。
+   * 机器可读拒绝码（unify-router-process-shape 2.2/2.3 的错误信封）；错误体
+   * 未携带时为 null。调用方据此区分「业务拒绝（可交互兜底）」与「普通失败
+   * （内联呈现）」。
    */
   readonly code: string | null
-  /** 与 `code` 同行的数值载荷（如活跃 routed 会话计数）；缺失/非数值为 null。 */
+  /** 与 `code` 同行的数值载荷；缺失/非数值为 null。 */
   readonly count: number | null
   constructor(
     status: number,
@@ -939,41 +851,15 @@ export class NetworkError extends Error {
 }
 
 /**
- * Global handler fired whenever an API call gets a 401 while webui 登录鉴权
- * is enabled — the shell registers it to flip to the login view (e.g. when a
- * session expires mid-use). Login/logout calls bypass it.
- */
-let onUnauthorized: (() => void) | null = null
-export function setUnauthorizedHandler(handler: (() => void) | null): void {
-  onUnauthorized = handler
-}
-
-/** 登录/探活端点自身的 401 不应触发全局登录页跳转（否则登录失败即循环跳转）。 */
-function isAuthExempt(path: string): boolean {
-  return (
-    path === '/api/auth/login' ||
-    path === '/api/auth/me' ||
-    path === '/api/auth/setup' ||
-    path === '/api/auth/logout'
-  )
-}
-
-/**
  * 统一通知拦截的豁免名单（add-webui-tiered-notices D4/4.1，注释互链
  * `openspec/changes/add-webui-tiered-notices`）——**唯一清单**。名单内的
- * 调用点都已有内联错误呈现（表单就地报错 / 列表自带重试态）或走 401 登录
- * 跳转，拦截器跳过以免同一失败双弹；新增 API 调用点若失败已就地呈现，
- * 必须把它的 path 模式加进来（并注明调用点），否则会自动弹 warn。
+ * 调用点都已有内联错误呈现（表单就地报错 / 列表自带重试态），拦截器跳过
+ * 以免同一失败双弹；新增 API 调用点若失败已就地呈现，必须把它的 path 模式
+ * 加进来（并注明调用点），否则会自动弹 warn。
  */
 const NOTIFY_EXEMPT_PATHS: RegExp[] = [
-  // 401 跳登录路径（isAuthExempt 同名单）：登录/首启/登出/探活自身失败就地
-  // 呈现，且 401 本就整体不入通知层（见 reportForNotice）。
-  /^\/api\/auth\//,
-  // settings 表单与各分区（settings-modal.ts：失败一律内联呈现）。
-  /^\/api\/settings$/,
   /^\/api\/env$/,
   /^\/api\/agents$/, // 新建会话对话框 / composer 目录（「目录不可用」内联态）
-  /^\/api\/users(\/|$)/,
   /^\/api\/skills(\/|$)/,
   /^\/api\/providers(\/|$)/, // 含 /probe 抓模型（settings 表单内联）
   /^\/api\/provider-presets$/,
@@ -988,8 +874,6 @@ const NOTIFY_EXEMPT_PATHS: RegExp[] = [
   // fire-and-forget（失败不致命，占位保留）——全段豁免。
   /^\/api\/projects(\/|$)/, // rail 加载/增删/排序（内联 addError 等）
   /^\/api\/archive(\/|$)/,
-  /^\/api\/nodes$/, // rail/composer 节点面（remote_available=false 内联退化）
-  /^\/api\/admin(\/|$)/, // services 分区（*Safe 包装 + 内联退化呈现）
   /^\/api\/fs\//, // folder-picker（内联错误态）
   // usage 视图（add-usage-statistics）：不可达空态 / 无数据空态都就地呈现，
   // 不再全局弹 warn。
@@ -999,11 +883,11 @@ const NOTIFY_EXEMPT_PATHS: RegExp[] = [
 /**
  * 影响面判级（spec「判级由前端按影响面裁定，HTTP 状态只是信号」）：拦截器
  * 只对**未豁免**的失败弹 warn——操作调用（非 GET）给「操作失败」文案，读
- * 给「加载失败」文案；401 不入通知层（既有登录跳转接管）。当前视图面全部
- * 已豁免（各自内联），本规则先立、有源再接（proposal Non-goals 同款姿态）。
+ * 给「加载失败」文案。当前视图面全部已豁免（各自内联），本规则先立、有源
+ * 再接（proposal Non-goals 同款姿态）。
  */
 function reportForNotice(method: string, path: string, message: string, status: number | null): void {
-  if (status === 401) return // 401 → 登录跳转，SHALL NOT 进入通知层
+  if (status === 401) return // 401 由调用方呈现，SHALL NOT 进入通知层
   if (NOTIFY_EXEMPT_PATHS.some((re) => re.test(path))) return
   const action = method === 'GET' ? '加载失败' : '操作失败'
   notify({
@@ -1033,7 +917,6 @@ async function doFetch(path: string, init?: RequestInit): Promise<Response> {
 
 async function unwrap<T>(resp: Response, path?: string, method = 'GET'): Promise<T> {
   if (resp.ok) return (await resp.json()) as T
-  if (resp.status === 401 && onUnauthorized && path && !isAuthExempt(path)) onUnauthorized()
   let message = `HTTP ${resp.status}`
   let code: string | null = null
   let count: number | null = null
@@ -1188,8 +1071,7 @@ export const api = {
       }),
     ),
   // （fix-webui-qa-round8 8.2）`settings()`（GET /api/settings）已删除：全仓
-  // 无调用方（卡片配置面在 redesign-provider-models-settings 中随分区拆除，
-  // router 状态归 Services 分区的 admin 端点）。
+  // 无调用方（卡片配置面已随分区拆除）。
   about: () => get<About>('/api/about'),
   /**
    * 环境变量只读清单（split-env-vars-settings-section 1.1/2.1）：webui
@@ -1219,12 +1101,6 @@ export const api = {
    */
   agentInstall: (recipe: string) => post<AgentInstallResult>('/api/agents/install', { recipe }),
   /**
-   * （add-remote-execution-node 8.2）执行节点可用性。本机节点恒在列且在线；
-   * 远端节点来自 core 注册表，`remote_available=false` 表示注册表不可得
-   * （与「没有远端节点」是两回事——前端不许混为一谈）。
-   */
-  nodes: () => get<NodesResponse>('/api/nodes'),
-  /**
    * （add-usage-statistics 3.1 / add-local-usage-statistics 4.1）usage 时序
    * 聚合：`source` 选数据口径——`all`（缺省，本地 + router 尽力合并）、
    * `router`（既有反代语义）、`local`（core 本地账本）。`source=router` 且
@@ -1246,31 +1122,6 @@ export const api = {
         source: params.source,
       }),
     ),
-
-  // Auth（webui 多用户登录鉴权，add-webui-multiuser-rbac D5/D6）：me 探明
-  // enabled/authenticated/needs_setup/role；login 只收 {username,password}
-  // 双字段（服务端缺字段一律 400）；setup 为零用户
-  // 首启专属（成功即建立会话，语义同登录）。
-  authMe: () => get<AuthInfo>('/api/auth/me'),
-  authLogin: (username: string, password: string) =>
-    post<{ status: string; username: string }>('/api/auth/login', { username, password }),
-  authSetup: (username: string, password: string) =>
-    post<{ status: string; username: string }>('/api/auth/setup', { username, password }),
-  authLogout: () => post<{ status: string }>('/api/auth/logout'),
-
-  // Users 管理（add-webui-multiuser-rbac D6，仅 root；越权 403、用户名占用
-  // 与最后启用 root 保护 409、弱密码 400——文案取响应 error 字段就地展示）。
-  // password/role/enabled 变更与删除按需踢目标用户会话（服务端职责）。
-  usersList: () => get<{ users: UserRecord[] }>('/api/users'),
-  usersCreate: (username: string, password: string, role: Role) =>
-    post<{ status: string; username: string }>('/api/users', { username, password, role }),
-  usersSetPassword: (id: number, password: string) =>
-    post<{ status: string }>(`/api/users/${id}/password`, { password }),
-  usersSetRole: (id: number, role: Role) =>
-    post<{ status: string }>(`/api/users/${id}/role`, { role }),
-  usersSetEnabled: (id: number, enabled: boolean) =>
-    post<{ status: string }>(`/api/users/${id}/enabled`, { enabled }),
-  usersDelete: (id: number) => del<{ status: string }>(`/api/users/${id}`),
 
   // Skills 管理面（add-agent-skills 5.2）：仓 = webui 所在机器上的
   // agentskills 目录。webui 是「查看与移除的窗口，不是编辑器」——没有
@@ -1463,9 +1314,7 @@ export const api = {
     ),
 
   // Provider 管理（BFF → core 状态库；preset 表跟随代码）。
-  // （fix-webui-qa-round8 6.1）`model_aliases` 随本读面下发（别名分区的
-  // 数据源；写入走 aliasCreate/aliasUpdate/aliasDelete，wire 见
-  // `/api/model-aliases`）。
+  // `model_aliases` 随本读面下发（composer 模型选择面的别名并入项）。
   providers: () =>
     get<{
       providers: ProviderAdmin[]
@@ -1498,82 +1347,6 @@ export const api = {
     post<{ provider: string; models: string[] }>(
       `/api/providers/${encodeURIComponent(name)}/probe`,
     ),
-
-  // ── 模型别名管理（fix-webui-qa-round8 6.1，router-model-aliases）──────
-  // 写面 = 既有 /api/model-aliases CRUD（服务端做校验：alias 禁 / 与 *，
-  // provider 必须已注册；重复创建 409 / 更新未知 404）。
-  aliasCreate: (alias: string, provider: string, upstreamModel?: string) =>
-    post<{ created: string }>('/api/model-aliases', {
-      alias,
-      provider,
-      ...(upstreamModel ? { upstream_model: upstreamModel } : {}),
-    }),
-  aliasUpdate: (alias: string, provider: string, upstreamModel?: string) =>
-    put<{ updated: string }>(`/api/model-aliases/${encodeURIComponent(alias)}`, {
-      alias,
-      provider,
-      ...(upstreamModel ? { upstream_model: upstreamModel } : {}),
-    }),
-  aliasDelete: (alias: string) =>
-    del<{ deleted: string }>(`/api/model-aliases/${encodeURIComponent(alias)}`),
-
-  // Admin reads
-  adminStatus: () => get<AdminStatus>('/api/admin/status'),
-  adminEvents: () => get<{ adapter_ok: boolean; events: AdminEvent[] }>('/api/admin/events'),
-  adminServices: () =>
-    get<{ adapter_ok: boolean; services: AdminService[] }>('/api/admin/services'),
-  adminEventsSafe: async (): Promise<{ adapter_ok: boolean; events: AdminEvent[] }> => {
-    try {
-      return await api.adminEvents()
-    } catch (e) {
-      // 401/403 照常上抛（登录页接管 / 明示拒绝）；503、网络级失败等一切
-      // 其余形态按「无 watchdog 控制面」诚实退化（fix-settings-menu-and-
-      // services-semantics 1.1）。
-      if (e instanceof ApiError && (e.status === 401 || e.status === 403)) throw e
-      return { adapter_ok: false, events: [] }
-    }
-  },
-  adminServicesSafe: async (): Promise<{ adapter_ok: boolean; services: AdminService[] }> => {
-    try {
-      return await api.adminServices()
-    } catch (e) {
-      // 同上：非鉴权失败一律呈现为 adapter_ok: false + 空表（spec「无
-      // watchdog adapter 退化」），不让 Services 分区死在错误上。
-      if (e instanceof ApiError && (e.status === 401 || e.status === 403)) throw e
-      return { adapter_ok: false, services: [] }
-    }
-  },
-
-  // Admin mutations + auth
-  adminUpdate: () => post<{ operation_id: string; message: string }>('/api/admin/update'),
-  adminUpdateDryRun: () =>
-    post<{ operation_id: string; message: string }>('/api/admin/update/dry-run'),
-  adminUpdateDev: () =>
-    post<{ operation_id: string; message: string }>('/api/admin/update/dev'),
-  adminRollback: () =>
-    post<{ operation_id: string; message: string }>('/api/admin/rollback'),
-  /** Per-service enable/disable（ServiceSet RPC，选择持久化）。
-   * 503 = 无 watchdog 控制面；401/403 = 鉴权/CSRF 拒绝，调用方区分呈现。
-   * disable 的 force 透传（unify-router-process-shape D3/D4）：停止被拒
-   * （400/409 + `active_routed_sessions` + 计数，经 ApiError.code/.count
-   * 携带）后，操作员确认强制出口即以 `{force: true}` 重发同一请求；
-   * 首次尝试不带 force 字段（body 与既有字节形态一致）。 */
-  enableService: (name: string) =>
-    post<AdminMutationResult>(`/api/admin/services/${encodeURIComponent(name)}/enable`),
-  disableService: (name: string, force = false) =>
-    post<AdminMutationResult>(
-      `/api/admin/services/${encodeURIComponent(name)}/disable`,
-      force ? { force: true } : undefined,
-    ),
-  /**
-   * Per-service restart（watchdog 监督循环的 ServiceRestart；wire 形状为
-   * mutation_json 的 {status:"accepted", operation_id, message}）。
-   * status-driven-service-rows D3：core 行纯只读、不渲染 ⟳，特判 core 的
-   * 直连重启调用已删（core 重启只经 CLI / 升级流程；后端 admin 路由保留
-   * 但前端无调用方）。
-   */
-  restartService: (name: string) =>
-    post<AdminMutationResult>(`/api/admin/services/${encodeURIComponent(name)}/restart`),
 
   // Project registry (Workbench left rail).
   projects,
@@ -1748,7 +1521,6 @@ export interface FsBrowseResponse {
 
 async function unwrapText(resp: Response, path?: string, method = 'GET'): Promise<string> {
   if (resp.ok) return resp.text()
-  if (resp.status === 401 && onUnauthorized && path && !isAuthExempt(path)) onUnauthorized()
   let message = `HTTP ${resp.status}`
   try {
     const body = (await resp.json()) as { error?: string }

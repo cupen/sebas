@@ -146,6 +146,19 @@
   - `tests/support/mod.rs` 仍保留 router/core/webui 双进程与 node harness（`spawn_core`/`spawn_router`/`spawn_node`/`enable_node_link`），`tests/testsuite_acceptance_test.rs` 的 `remote_node_*` 旅程为 `#[ignore]`；5.1/5.2/5.3 需按单进程重写并在 git 历史中取回本 leg 删除的 phase-1 断言。
   - `UsageQueryOutcome::RouterError` 公开变体保留但不再构造；历史 `source=all/router` 词表塌缩为本地账本（无 router 不可达态）。
 
+## 3.4 前端设置面精简（leg 1）
+
+- 工作区：`/data/workbench/repos-ai/sebas-lean`（worktree，分支 `feat/lean`）。
+- `src/react/pages/SettingsPage.tsx`：删除 `services`（服务）、`users`（用户）、`aliases`（别名）三个分区及其面板组件、状态、事件处理、弹窗与角色谓词（`ServicesPanel`/`UsersPanel`/`AliasesPanel`，含强制停止服务弹窗、用户新建/重置密码/删除弹窗）；服务重启/停用/启用与用户重置密码等动作随面板一并消失。保留 `general` / `appearance` / `models` / `agents` / `skills` / `env` / `about`。
+- `src/api/client.ts`：删除退休路由的调用函数与载体类型——`/api/auth/*`（`authMe`/`authLogin`/`authSetup`/`authLogout`、`AuthInfo`、登录跳转用的 `setUnauthorizedHandler`/`isAuthExempt`）、`/api/users*`（`usersList`/`usersCreate`/`usersSetPassword`/`usersSetRole`/`usersSetEnabled`/`usersDelete`、`UserRecord`）、`/api/admin/*`（`adminStatus`/`adminEvents`/`adminServices`/`adminEventsSafe`/`adminServicesSafe`/`adminUpdate`/`adminUpdateDryRun`/`adminUpdateDev`/`adminRollback`/`enableService`/`disableService`/`restartService`、`AdminStatus`/`AdminEvent`/`AdminService`/`AdminMutationResult`）、`/api/nodes`（`nodes`、`NodeInfo`/`NodesResponse`）、`/api/model-aliases*`（`aliasCreate`/`aliasUpdate`/`aliasDelete`）；通知豁免名单同步移除对应 path。`/api/providers` 读面的 `model_aliases` 段与 `ModelAliasEntry` **保留**——composer 模型选择面（`src/api/model-catalog.ts`）仍在消费，不属退休路由类型。
+- `src/views/role-visibility.ts`：删除仅供已删分区使用的 `canManageUsers` / `canControlServices` 及测试行；`canManageAgents` / `canManageProviders` / `canManageSkills` / `canCreateSessions` 不动。Shell / WorkbenchHome / tasks 的 role 传参链路未改（out of scope）。
+- 测试：`SettingsPage.test.tsx` 删除 ServicesPanel/UsersPanel 两组用例并更新分区清单断言；`client.test.ts` 删除 5 条 `disableService`(/api/admin) 用例；`role-visibility.test.ts` 收缩为保留谓词的逐格钉死。
+- **与任务 3.4 文案的偏差**：任务列出的保留分区为 `Generic → Appearance → Models → Agents → Env Vars · About`，实现额外保留 **Skills**——`skills` 属一期能力（`/api/skills*` 仍在路由面），不是二期删除对象，故按同口径保留并纳入验收。
+- 验证（在 `sebas-webui/frontend`）：
+  - `pnpm test` → 49 个文件 / 418 个用例全绿。
+  - `pnpm build` → vite build 成功（dist 产出，仅有既有的 chunk >500 kB 提示）。
+  - `pnpm run typecheck:react` → 仅 3 条既有无关错误（`src/react/app/touch-targets.test.ts` 缺 `node:fs`/`node:path`/`node:url` 类型声明），已用 `git stash` 在 HEAD 复现同样的 3 条，与本任务无关。
+
 ## 5.7 二期跟进清单（交操作员裁决）
 
 本期删除的子系统在 `bd` 里仍有未关闭事项；它们不阻塞一期，但需要随二期恢复时一并处理。以下为 `bd list --status open` 中触及 router / watchdog / node / auth / feishu 的条目（2026-12-02 快照）：

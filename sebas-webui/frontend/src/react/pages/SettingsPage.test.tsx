@@ -6,11 +6,7 @@ import {
   AgentsPanel,
   EnvPanel,
   ModelsPanel,
-  SELF_LOCK_TITLE,
-  ServicesPanel,
   SettingsPage,
-  UsersPanel,
-  WEAK_PASSWORD_TEXT,
   visibleSections,
 } from './SettingsPage.js'
 
@@ -30,11 +26,12 @@ const about: About = {
 }
 
 describe('settings section visibility', () => {
-  it('shows Users only to root and keeps read sections for everyone', () => {
-    expect(visibleSections('root').map((section) => section.id)).toContain('users')
-    expect(visibleSections('admin').map((section) => section.id)).not.toContain('users')
-    expect(visibleSections('viewer').map((section) => section.id)).toContain('env')
-    expect(visibleSections(null).map((section) => section.id)).not.toContain('users')
+  it('offers only the surviving phase-1 sections', () => {
+    const ids = visibleSections('root').map((section) => section.id)
+    expect(ids).toEqual(['general', 'appearance', 'models', 'agents', 'skills', 'env', 'about'])
+    expect(ids).not.toContain('services')
+    expect(ids).not.toContain('users')
+    expect(ids).not.toContain('aliases')
   })
 })
 
@@ -44,56 +41,6 @@ describe('AboutPanel', () => {
     expect(await screen.findByText('0.1.0')).toBeTruthy()
     expect(screen.getByText('feat/react-webui-redesign · abc1234')).toBeTruthy()
     expect(screen.getByText(/rustc 1.90.0/)).toBeTruthy()
-  })
-})
-
-describe('ServicesPanel', () => {
-  it('degrades honestly without a watchdog adapter and hides write actions', async () => {
-    render(
-      <ServicesPanel
-        role="admin"
-        load={async () => ({
-          adapter_ok: false,
-          services: [],
-        })}
-      />,
-    )
-    expect(await screen.findByText(/无 watchdog 控制面/)).toBeTruthy()
-    expect(screen.queryByRole('button', { name: '停用' })).toBeNull()
-  })
-
-  it('skips the admin services request for roles without control', async () => {
-    const load = vi.fn(async () => ({
-      adapter_ok: true,
-      services: [
-        { name: 'router', status: 'running' as const, desired: 'running', uptime_secs: 5 },
-      ],
-    }))
-    render(<ServicesPanel role="viewer" load={load} />)
-    expect(await screen.findByText(/仅 root\/admin 可查看/)).toBeTruthy()
-    expect(load).not.toHaveBeenCalled()
-    expect(screen.queryByText(/加载失败/)).toBeNull()
-  })
-
-  it('invokes enable/disable through the injected control API', async () => {
-    const enable = vi.fn(async () => ({}))
-    const control = {
-      enable,
-      disable: vi.fn(async () => ({})),
-      restart: vi.fn(async () => ({})),
-    }
-    render(
-      <ServicesPanel
-        role="admin"
-        load={async () => ({
-          adapter_ok: true,
-          services: [{ name: 'router', status: 'stopped', desired: 'running', uptime_secs: null }],
-        })}
-        control={control}
-      />,
-    )
-    fireEvent.click(await screen.findByRole('button', { name: /启\s*用/ }))
-    await waitFor(() => expect(enable).toHaveBeenCalledWith('router'))
   })
 })
 
@@ -290,104 +237,6 @@ describe('AgentsPanel', () => {
   })
 })
 
-describe('UsersPanel', () => {
-  it('guards self role/delete controls while keeping password reset', async () => {
-    render(
-      <UsersPanel
-        username="root"
-        load={async () => ({
-          users: [
-            { id: 1, username: 'root', role: 'root', enabled: true, created_at_unix: 0 },
-            { id: 2, username: 'ops', role: 'admin', enabled: true, created_at_unix: 0 },
-          ],
-        })}
-      />,
-    )
-    await screen.findByText('ops')
-    const remove = screen.queryAllByRole('button', { name: /删\s*除/ })[0]!
-    expect(remove.hasAttribute('disabled')).toBe(true)
-    // A disabled control must name its reason (self-lock guard).
-    expect(remove.getAttribute('title')).toBe(SELF_LOCK_TITLE)
-    const stop = screen.getAllByRole('button', { name: /停\s*用/ })[0]!
-    expect(stop.hasAttribute('disabled')).toBe(true)
-    expect(stop.getAttribute('title')).toBe(SELF_LOCK_TITLE)
-    // The self row's role selector is locked for the same reason. AntD puts a
-    // `title` passed to Select on the control wrapper (the advertised combobox
-    // is the inner input), so the reason is asserted on that wrapper.
-    const selfRole = screen.getByRole('combobox', { name: 'root 的角色' })
-    expect(selfRole.hasAttribute('disabled')).toBe(true)
-    expect(selfRole.closest('.ant-select')?.getAttribute('title')).toBe(SELF_LOCK_TITLE)
-    // Other rows stay actionable, and password reset is never self-locked.
-    const otherRole = screen.getByRole('combobox', { name: 'ops 的角色' })
-    expect(otherRole.hasAttribute('disabled')).toBe(false)
-    expect(screen.getAllByRole('button', { name: '重置密码' })).toHaveLength(2)
-  })
-
-  it('blocks a weak password client-side without calling the API', async () => {
-    const create = vi.fn(async () => ({}))
-    render(
-      <UsersPanel
-        username="root"
-        load={async () => ({
-          users: [{ id: 1, username: 'root', role: 'root', enabled: true, created_at_unix: 0 }],
-        })}
-        mutate={{
-          create,
-          role: async () => ({}),
-          enabled: async () => ({}),
-          password: async () => ({}),
-          remove: async () => ({}),
-        }}
-      />,
-    )
-    fireEvent.click(await screen.findByRole('button', { name: '新建用户' }))
-    fireEvent.change(screen.getByLabelText('新用户名'), { target: { value: 'shortlived' } })
-    fireEvent.change(screen.getByLabelText('新用户密码'), { target: { value: 'short' } })
-    fireEvent.click(screen.getByRole('button', { name: /创\s*建/ }))
-    expect(create).not.toHaveBeenCalled()
-    // The message appears both in the (still open) dialog and in the panel's
-    // action slot, so assert on the dialog's own alert.
-    const dialog = screen.getByRole('dialog')
-    expect(within(dialog).getByText(WEAK_PASSWORD_TEXT)).toBeTruthy()
-    // The dialog stays open so the operator can fix the value.
-    expect(dialog).toBeTruthy()
-  })
-
-  it('deletes through a named confirmation dialog instead of one click', async () => {
-    const remove = vi.fn(async () => ({}))
-    render(
-      <UsersPanel
-        username="root"
-        load={async () => ({
-          users: [
-            { id: 1, username: 'root', role: 'root', enabled: true, created_at_unix: 0 },
-            { id: 2, username: 'tester', role: 'member', enabled: true, created_at_unix: 0 },
-          ],
-        })}
-        mutate={{
-          create: async () => ({}),
-          role: async () => ({}),
-          enabled: async () => ({}),
-          password: async () => ({}),
-          remove,
-        }}
-      />,
-    )
-    await screen.findByText('tester')
-    fireEvent.click(screen.getAllByRole('button', { name: /删\s*除/ })[1]!)
-    // AntD's test-env `useId` stub returns one constant id for every mounted
-    // Modal, so name-by-`aria-labelledby` collides across the panel's dialogs.
-    // The real app has unique ids; here we assert the single open dialog and
-    // its copy directly.
-    const dialog = await screen.findByRole('dialog')
-    expect(dialog.textContent).toContain('删除用户')
-    expect(dialog.textContent).toContain('tester')
-    expect(remove).not.toHaveBeenCalled()
-    fireEvent.click(within(dialog).getByRole('button', { name: /删\s*除/ }))
-    await waitFor(() => expect(remove).toHaveBeenCalledWith(2))
-  })
-})
-
 describe('SettingsPage window body', () => {
   it('renders the section rail and puts focus on the active section', async () => {
     render(<SettingsPage role={null} username={null} />)
@@ -396,9 +245,7 @@ describe('SettingsPage window body', () => {
     expect(within(nav).getAllByRole('button').map((button) => button.textContent)).toEqual([
       '通用',
       '外观',
-      '服务',
       '模型',
-      '别名',
       'Agent',
       '技能',
       '环境变量',
