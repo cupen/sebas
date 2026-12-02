@@ -3,8 +3,8 @@
     Usage:
         invoke build-image              # build image
         invoke build-image --push       # build + push to ghcr.io
-        invoke testsuite-webui-sandbox         # throwaway webui backend for GUI testing
-        invoke testsuite-webui-sandbox --auth  # same, with admin/admin login
+        invoke testsuite-webui-sandbox         # throwaway single-process workbench for GUI testing
+        invoke testsuite-webui-sandbox --native  # same, with the native scenario-model posture
         invoke testsuite-webui                 # Playwright browser suite (sandboxed)
         invoke smoke-real               # operator-run real-credential smoke (NOT for CI/agents)
         invoke --help                   # list all tasks
@@ -85,8 +85,12 @@ def _cleanup_stale_sandboxes():
         pids_file = os.path.join(d, "pids.json")
         # A failed suite keeps this dir for postmortem — its recorded pids are
         # dead precisely BECAUSE teardown killed them, so the liveness check
-        # below would sweep it away within the same invocation. Exempt it.
-        if os.path.exists(os.path.join(d, ".tests-failed")):
+        # below would sweep it away within the same invocation. A manually
+        # kept scene (`--keep` / TESTSUITE_KEEP=1) carries the same intent.
+        # Exempt both.
+        if os.path.exists(os.path.join(d, ".tests-failed")) or os.path.exists(
+            os.path.join(d, ".tests-keep")
+        ):
             continue
         alive = False
         try:
@@ -254,14 +258,9 @@ def _emit_report(c, suite, channel, **kwargs):
 #: configs suffix their config stem (collect-json.ts owns the naming).
 _WEBUI_SHARDS = (
     "webui-results.json",
-    "webui-results-auth.json",
-    "webui-results-auth-setup.json",
-    "webui-results-deployment.json",
-    "webui-results-detached.json",
     "webui-results-dead-core.json",
+    "webui-results-native.json",
     "webui-results-react.json",
-    "webui-results-react-auth.json",
-    "webui-results-react-setup.json",
 )
 
 
@@ -380,13 +379,13 @@ def _tmux_start(*args):
 @task(
     help={
         "port": "Vite port (default: 5274; does not use the operator's 5273)",
-        "backend-port": "WebUI API port (default: 9877; does not use the operator's 9797)",
+        "backend-port": "Workbench port (default: 9877; does not use the operator's 9797)",
         "sandbox": "isolated development home (default: target/sebas-dev)",
         "session": "tmux session name (default: sebas-dev)",
     }
 )
 def start(c, port=5274, backend_port=9877, sandbox=None, session="sebas-dev"):
-    """Start a debug backend and Vite in tmux; Ctrl-D in pane 3 stops everything."""
+    """Start the single-process workbench and Vite in tmux; Ctrl-D in the last pane stops everything."""
     if os.name == "nt":
         raise SystemExit("invoke start requires tmux on a POSIX system")
     missing = [name for name in ("tmux", "cargo", "pnpm") if not shutil.which(name)]
@@ -421,10 +420,7 @@ def start(c, port=5274, backend_port=9877, sandbox=None, session="sebas-dev"):
     cfg = _cfg_path(sandbox)
     if not os.path.exists(config):
         with open(config, "w", encoding="utf-8") as f:
-            f.write(f"""[feishu]
-enabled = false
-
-[acp.agents.claude]
+            f.write(f"""[acp.agents.claude]
 driver = "claude"
 path = "{_cfg_path(os.path.abspath(_sandbox_bin("fake-claude")))}"
 sessions_dir = "{cfg}/claude-sessions"
@@ -439,25 +435,19 @@ root = "{cfg}"
 [skills]
 dir = "{cfg}/agents-skills"
 
-[service.core]
-channel_path = "{cfg}/core-channel.sock"
-
 [service.webui]
-enabled = true
 host = "127.0.0.1"
 port = {backend_port}
-auth = false
-
-[router]
-listen = "127.0.0.1:{_router_port_for(backend_port)}"
-usage_db = "{cfg}/usage.db"
 """)
 
     backend_env = f"env SEBAS_HOME={shlex.quote(sandbox)} HOME={shlex.quote(sandbox)}"
     for name in ("CARGO_HOME", "RUSTUP_HOME"):
         if os.environ.get(name):
             backend_env += f" {name}={shlex.quote(os.environ[name])}"
-    backend_cmd = f"cd {shlex.quote(root)} && {backend_env} cargo run --bin sebas -- run -c {shlex.quote(config)} --debug"
+    backend_cmd = (
+        f"cd {shlex.quote(root)} && {backend_env} cargo run --bin sebas -- "
+        f"-c {shlex.quote(config)} --host 127.0.0.1 --port {backend_port}"
+    )
     frontend_cmd = (
         f"cd {shlex.quote(os.path.join(root, 'sebas-webui', 'frontend'))} && "
         f"env SEBAS_WEBUI_BACKEND=http://127.0.0.1:{backend_port} "
@@ -600,7 +590,7 @@ def _testsuite_webui_preflight(c):
         raise SystemExit(1)
 
 
-@task(help={"case": "Run a single webui journey (spec file stem: first-paint, auth, ...)"})
+@task(help={"case": "Run a single webui journey (spec file stem, or dead-core / native / react)"})
 def testsuite_webui(c, case=None):
     """Build + run the browser-level webui suite (testsuite-webui, Playwright, sandboxed)."""
     _cleanup_stale_sandboxes()
@@ -646,52 +636,30 @@ def testsuite_webui(c, case=None):
         # writes its own shard via tests/reporters/collect-json.ts; the report
         # generator merges them into one tree. Stale shards from a previous run
         # are cleared first so the report only ever shows THIS run's cases —
-        # especially in the 5-config chain, where a mid-chain failure leaves
+        # especially in the four-config chain, where a mid-chain failure leaves
         # earlier shards on disk.
         _webui_clear_shards()
         os.makedirs(_REPORT_DIR, exist_ok=True)
         started = time.time()
         if case:
-            # --case auth runs the auth-on form; --case auth-setup the
-            # zero-user first-run setup form (auth on, no provisioned user);
-            # --case deployment or --case approval-detached the detached
-            # dual-process topology (core + standalone webui, no shared-secret
-            # env); anything else filters the main suite.
-            if case == "auth":
-                cmd = f"pnpm --dir {suite_dir} exec playwright test --config playwright.auth.config.ts"
-            elif case == "auth-setup":
-                cmd = f"pnpm --dir {suite_dir} exec playwright test --config playwright.auth-setup.config.ts"
-            elif case == "dead-core":
+            # --case dead-core / native / react select the dedicated assembly;
+            # anything else filters the main suite by spec stem.
+            if case == "dead-core":
                 cmd = f"pnpm --dir {suite_dir} exec playwright test --config playwright.dead-core.config.ts"
             elif case == "native":
                 cmd = f"pnpm --dir {suite_dir} exec playwright test --config playwright.native.config.ts"
             elif case == "react":
                 # React 生产入口 `/` 上的工作台与响应式旅程。
                 cmd = f"pnpm --dir {suite_dir} exec playwright test --config playwright.react.config.ts"
-            elif case == "react-auth":
-                # auth-on 装配下同一 React 入口的鉴权/RBAC 旅程。
-                cmd = f"pnpm --dir {suite_dir} exec playwright test --config playwright.react-auth.config.ts"
-            elif case == "react-setup":
-                # auth 开、零用户装配下同一 React 入口的首启建户旅程。
-                cmd = f"pnpm --dir {suite_dir} exec playwright test --config playwright.react-setup.config.ts"
-            elif case in ("deployment", "approval-detached", "core-link-badge"):
-                cmd = (
-                    f"pnpm --dir {suite_dir} exec playwright test --config playwright.detached.config.ts"
-                    f" {case}"
-                )
             else:
                 cmd = f"pnpm --dir {suite_dir} exec playwright test {case}"
         else:
+            # 默认链：主套件 → 死亡形态 → native 场景模型 → React。
             cmd = (
                 f"pnpm --dir {suite_dir} exec playwright test"
-                f" && pnpm --dir {suite_dir} exec playwright test --config playwright.auth.config.ts"
-                f" && pnpm --dir {suite_dir} exec playwright test --config playwright.auth-setup.config.ts"
-                f" && pnpm --dir {suite_dir} exec playwright test --config playwright.detached.config.ts"
                 f" && pnpm --dir {suite_dir} exec playwright test --config playwright.dead-core.config.ts"
                 f" && pnpm --dir {suite_dir} exec playwright test --config playwright.native.config.ts"
                 f" && pnpm --dir {suite_dir} exec playwright test --config playwright.react.config.ts"
-                f" && pnpm --dir {suite_dir} exec playwright test --config playwright.react-auth.config.ts"
-                f" && pnpm --dir {suite_dir} exec playwright test --config playwright.react-setup.config.ts"
             )
         # Pin the shard location explicitly (absolute) so the reporter never has
         # to guess the repo root from its own file path — that guess was one
@@ -718,23 +686,19 @@ def testsuite_webui(c, case=None):
 # ---------------------------------------------------------------------------
 # webui sandbox harness: one implementation serves humans and Playwright.
 #
-# Replaces scripts/webui_e2e_server.sh + scripts/test_webui_sandbox.sh (both
-# removed): the same throwaway-dir + sandboxed-env + core --webui + 独立
-# `sebas router --config … --debug` 两进程装配 backs `invoke
-# testsuite-webui-sandbox` (human, foreground, friendly output) and `invoke
-# testsuite-webui-server` (blocking server process for
-# Playwright's webServer.command). Contract with
+# Product shape (lean-workbench-phase1): ONE `sebas -c config --host … --port …`
+# process carries the web UI, the session engine and the agent children. There
+# is no router, no watchdog, no auth and no second process to supervise. The
+# same assembly backs `invoke testsuite-webui-sandbox` (human, foreground) and
+# `invoke testsuite-webui-server` (blocking server process for Playwright's
+# webServer.command). Contract with
 # tests/testsuite-webui/tests/reporters/keep-on-fail.ts (authoritative keep/clean
 # owner): the TESTSUITE_SCENE_FILE pointer + the `.tests-failed` marker.
 # ---------------------------------------------------------------------------
 
 _TESTSUITE_PORT = 9899
-_TESTSUITE_AUTH_PORT = 9898
 _TESTSUITE_HUMAN_PORT = 9879
-# auth-setup 姿态（auth 开、零用户、不预建户）：first-run root 引导旅程专用。
-_TESTSUITE_AUTH_SETUP_PORT = 9896
-# extend-test-model-scenarios 3.10：场景模型（native）姿态的专属端口——
-# 与默认沙箱（无 native 凭据）隔离，first-paint 的 native 禁用断言不受影响。
+# native（场景模型）姿态的专属端口：与默认沙箱（无 provider）隔离。
 _TESTSUITE_NATIVE_PORT = 9894
 # 九个场景 + bare `test`：composer 模型菜单里可切的目标（顺序即菜单序）。
 _NATIVE_SCENARIO_MODELS = (
@@ -748,6 +712,8 @@ _NATIVE_SCENARIO_MODELS = (
     "test/empty",
     "test/error",
 )
+# fake-provider 的 ready 行（sebas-provider 的契约，缺省 127.0.0.1:0）。
+_FAKE_PROVIDER_MARKER = "fake-provider listening addr="
 
 
 def _sandbox_bin(name):
@@ -774,61 +740,60 @@ def _cfg_path(path):
     return path.replace("\\", "/")
 
 
-def _sandbox_env(work, secret=True):
+def _sandbox_env(work):
     """Full env isolation: **one home variable** pins every sebas-owned
     location (unify-sebas-home) — the layered databases, registries, config
-    default, `run/` sockets, `cache/downloads`, `node/` and `upgrade/` all
-    derive from SEBAS_HOME, so per-file vars are no longer mandatory pins
-    (they stay honored as explicit overrides). SEBAS_STATE_DIR is now only a
-    legacy alias (still honored, startup warns) and is deliberately NOT pinned
-    here. `HOME` stays pinned
-    for everything still resolved via home (skills sync targets). `secret=False`
-    (detached dual-process mode) omits SEBAS_CORE_SECRET entirely — the core
-    then auto-arms from a generated key file and clients discover it (D2/D3,
-    harden-core-channel-deployment 5.4)."""
+    default, media cache, usage ledger and pi bridge all derive from
+    SEBAS_HOME. `HOME` stays pinned for everything still resolved via home
+    (skills sync targets / pi global dir). `SEBAS_WORKSPACE_ROOT` wins over
+    `[workspace] root` and keeps a stray host variable from moving the sandbox
+    boundary. Inherited native-kernel env is dropped so the default sandbox
+    honestly has no provider; the native assembly re-adds its own."""
     env = dict(os.environ)
     env.update(
         {
             # unify-sebas-home：钉一个 sebas home = 钉住全部自有落点
-            # （config 缺省、socket、缓存、node/upgrade 状态、四库三 json）。
-            # 漏钉某个逐文件变量的「越界」风险随派生规则一起消失。
+            # （config 缺省、三库、缓存、usage_local.db、pi-agent 目录）。
             "SEBAS_HOME": work,
             # add-agent-skills：skills sync 的 backend 落点（claude →
-            # ~/.claude/skills）经 `skills::resolve_home()` 的 env-first
-            # （HOME > USERPROFILE > Known Folder）解析——不钉 HOME，webui 的
-            # POST /api/skills/sync 会写操作员的真实 ~/.claude/skills。
+            # ~/.claude/skills）经 `resolve_home()` 的 env-first 解析——不钉
+            # HOME，webui 的 POST /api/skills/sync 会写操作员的真实目录。
             "HOME": work,
+            # add-workspace-root：env 优先于 config，钉死沙箱边界。
+            "SEBAS_WORKSPACE_ROOT": work,
         }
     )
-    if secret:
-        env["SEBAS_CORE_SECRET"] = "fake"
-    else:
-        env.pop("SEBAS_CORE_SECRET", None)
+    # 单进程没有通道密钥；native 内核的 env 只由 native 装配显式注入。
+    for name in (
+        "SEBAS_CORE_SECRET",
+        "SEBAS_AGENT_ROUTER_URL",
+        "SEBAS_AGENT_ROUTER_AUTH",
+        "SEBAS_AGENT_MODEL",
+        "SEBAS_AGENT_MODELS",
+        "SEBAS_AGENT_PROVIDER_BASE_URL",
+        "SEBAS_AGENT_PROVIDER_API_KEY",
+    ):
+        env.pop(name, None)
     return env
 
 
-def _write_sandbox_config(work, fake_bin, auth_on, webui_enabled=False, port=None, fake_acp_bin=None, router_port=None):
-    """config.toml following the AGENTS.md debug recipe.
+def _write_sandbox_config(work, fake_bin, port, fake_acp_bin=None):
+    """config.toml：单进程工作台形态（lean-workbench-phase1）。
 
-    `[service.webui] enabled` decides the topology: false (default) = the
-    bare core owns the webui via `--webui-port`; true = the standalone
-    `sebas webui` serves it from host/port in this section (the detached
-    dual-process form, harden-core-channel-deployment 5.4).
+    只写仍被消费的键：`[acp.agents.*]`（种子源）、`[media]`、`[workspace]`、
+    `[skills]`、`[service.webui] host/port`（--host/--port 旗标优先）。
+    `[feishu]` / `[service.core]` / `[router]` / `auth` 已退休——写进去只会
+    换来一条启动告警。native 装配的 provider 不走 config 种子（种子只进
+    `config_providers`，PI 可达性读 settings.db），由 [`_register_native_provider`]
+    在启动后经 BFF 写入状态库。
 
     `[acp.agents.fakeacp]` wires the generic-ACP fake (sebas-acp's
     fake-acp-agent) as an extra agent kind so model-selection journeys
-    (cover-core-channel-test-gaps B2.2) can drive configOptions reflection:
-    it advertises `bad-model`/`ok-model` (initial = first) and rejects `set_config_option` for
-    `bad-model` (typed rejection; the claude driver/fake remain model-less —
-    that terminal-teardown contract is pinned by the existing models.spec 3.2)."""
+    can drive configOptions reflection: it advertises `bad-model`/`ok-model`
+    (initial = first) and rejects `set_config_option` for `bad-model`."""
     cfg = _cfg_path(work)
     fake = _cfg_path(os.path.abspath(fake_bin))
     fake_acp = _cfg_path(os.path.abspath(fake_acp_bin)) if fake_acp_bin else None
-    auth_toml = "true" if auth_on else "false"
-    if webui_enabled:
-        webui_toml = f'enabled = true\nhost = "127.0.0.1"\nport = {port}'
-    else:
-        webui_toml = "enabled = false"
     fakeacp_toml = ""
     if fake_acp:
         fakeacp_toml = f"""
@@ -836,10 +801,7 @@ def _write_sandbox_config(work, fake_bin, auth_on, webui_enabled=False, port=Non
 driver = "acp"
 command = ["{fake_acp}", "--journal", "{cfg}/fakeacp-journal.jsonl", "--model-options", "bad-model,ok-model", "--reject-model", "bad-model"]
 """
-    text = f"""[feishu]
-enabled = false
-
-[acp.agents.claude]
+    text = f"""[acp.agents.claude]
 driver = "claude"
 path = "{fake}"
 # workbench-turn-queue：慢档让 turn 在内容帧之后停留 800ms（driver 的
@@ -852,10 +814,7 @@ sessions_dir = "{cfg}/claude-sessions"
 work_dir = "{cfg}/work"
 
 # close-acceptance-blind-spots 8.1 后续：第二个 claude 驱动 agent，以
-# `--scenario empty` 跑零输出回合——空回合 notice（spec「Turn completing
-# without visible output appends a notice」）的浏览器级真链路载体。进程级
-# e2e 由验收套件的 zero_output_turn_notice_journey 覆盖；这里的空回合桩让
-# 浏览器旅程断言 transcript 的 notice 中性条目与明暗两态渲染。
+# `--scenario empty` 跑零输出回合——空回合 notice 的浏览器级真链路载体。
 [acp.agents.claude-empty]
 driver = "claude"
 path = "{fake}"
@@ -863,12 +822,9 @@ args = ["--scenario", "empty", "--slow-ms", "800"]
 sessions_dir = "{cfg}/claude-empty-sessions"
 work_dir = "{cfg}/work"
 
-# add-conversation-streaming-journey：第三个 claude 驱动 agent（id =
-# `claude-stream`）。`--delta-gap-ms 500` 让桩按 500ms 间隔逐段发正文 delta
-# （相邻帧间静默 < driver 的 1.5s 挂起探测预算）——浏览器旅程「对话流实时
-# 上屏」（conversation-streaming.spec.ts）以流式触发词 `drip` 提交，得到 3 段
-# 正文（drip0/1/2）的确定性「回合进行中」窗口：placeholder 建会话 →
-# composer 提交 → 会话仍 running 时 DOM 已见增量正文。
+# add-conversation-streaming-journey：第三个 claude 驱动 agent。`--delta-gap-ms
+# 500` 让桩按 500ms 间隔逐段发正文 delta（相邻帧间静默 < driver 的 1.5s
+# 挂起探测预算）——浏览器旅程「对话流实时上屏」的确定性窗口。
 [acp.agents.claude-stream]
 driver = "claude"
 path = "{fake}"
@@ -876,13 +832,10 @@ args = ["--delta-gap-ms", "500"]
 sessions_dir = "{cfg}/claude-stream-sessions"
 work_dir = "{cfg}/work"
 
-# add-acp-stream-approval-journeys 3.1/3.3：第四个 claude 驱动 agent（id =
-# `claude-thinking`）。`--scenario thinking` 让桩在一个回合里**交替**发 thinking
-# 与正文段（hmm / thought out loud / hmm again / and the answer）——浏览器旅程
-# 「thinking 过程折叠真链路呈现」（thinking-process-fold.spec.ts）的数据源。
-# `--slow-ms 800` 与既有 claude 档同款：回合窗口确定，且帧间/收尾静默仍在驱动
-# 1.5s 挂起探测预算内。`parallel` 用例不另设装配——走既有 claude 档 + 触发词
-# （D2：与 perm/drip 同机制，零装配改动）。
+# add-acp-stream-approval-journeys 3.1/3.3：第四个 claude 驱动 agent。
+# `--scenario thinking` 让桩在一个回合里交替发 thinking 与正文段——
+# 「thinking 过程折叠真链路呈现」的数据源。`parallel` 用例走既有 claude 档
+# + 触发词，零装配改动。
 [acp.agents.claude-thinking]
 driver = "claude"
 path = "{fake}"
@@ -893,45 +846,19 @@ work_dir = "{cfg}/work"
 [media]
 download_dir = "{cfg}/downloads"
 
-# add-workspace-root：沙箱钉根——注册/列表/会话面/browse-dirs 的唯一边界收敛
-# 在场景目录内。不配会回退进程 cwd（= 仓库根）并打启动告警，浏览器旅程的
-# 目录选择器起点与项目注册会跟着碎。
+# add-workspace-root：沙箱钉根——注册/列表/会话面/browse-dirs 的唯一边界
+# 收敛在场景目录内。不配会回退进程 cwd 并打启动告警。
 [workspace]
 root = "{cfg}"
 
-# add-agent-skills：skill 仓钉进沙箱。缺省值 ~/.agents/skills 经 expand_tilde
-# （dirs::home_dir()，Windows 上走 Known Folder API、不吃 HOME 覆写）展开到
-# 操作员真实仓——不显式钉沙箱路径，GET /api/skills 就会扫真实仓（只读也是越界）。
+# add-agent-skills：skill 仓钉进沙箱。缺省值 ~/.agents/skills 会展开到
+# 操作员真实仓——不显式钉沙箱路径，GET /api/skills 就会扫真实仓。
 [skills]
 dir = "{cfg}/agents-skills"
 
-[service.core]
-channel_path = "{cfg}/core-channel.sock"
-
 [service.webui]
-{webui_toml}
-auth = {auth_toml}
-
-# router validate requires >=1 provider with a base_url; the debug `test`
-# provider is injected by --debug, this dummy never dials anything.
-[provider.anthropic]
-api_key = "sk-sandbox-dummy"
-
-# router 只以独立进程运行（unify-router-process-shape）：listen 默认
-# 8787 是固定值，会撞操作员实例的托管 router——沙箱钉一个专用端口。
-# 端口**随本装配的 webui 端口派生**（`_router_port_for`）：九链串行时若所有
-# 装配共用同一个固定端口，前一链尚在收尾的 router 会让后一链 bind 失败
-# （`Address already in use`），而后一链的 native 内核仍会连上那个残留 router
-# ——表现为首个 createSession 撞 `BackendUnavailable` → 409（sebas-ps9r）。
-[router]
-listen = "127.0.0.1:{router_port}"
-# `provider_overlay` 已退休（retire-legacy-state-json 3.5）——router 不再读任何
-# provider overlay 文件，写这个键只会触发一条废弃告警（config.rs 的原始 TOML
-# 扫描）。provider 变更经 core state channel 下发，故此处不再写该键。
-# persist-router-usage：用量落 router 自有的 SQLite 库（默认状态目录下的
-# usage.db，SEBAS_ROUTER_USAGE_DB 可覆盖）。旧的 `usage_file`（NDJSON）键已
-# 删除——残留会以未知键报错。查库：sqlite3 "{cfg}/usage.db" "SELECT * FROM usage_records ORDER BY id DESC LIMIT 10"
-usage_db = "{cfg}/usage.db"
+host = "127.0.0.1"
+port = {port}
 """
     with open(os.path.join(work, "config.toml"), "w") as f:
         f.write(text)
@@ -945,36 +872,86 @@ def _health_ok(url):
         return False
 
 
-# 沙箱 debug router 端口基址与偏移：`invoke testsuite-webui` 的九链是**串行**
-# 的（main → auth → auth-setup → detached → dead-core → native → react →
-# react-auth → react-setup），但它们各自
-# 的 webui 端口互不相同（9895-9899 / 9894 / 9893 / 9892 / 9891）。router 端口此前是固定 8791，
-# 于是前一链的 router 还没退干净时，后一链的 router 会 bind 失败；更糟的是
-# 残留 router 仍在 8791 上答 `/healthz`，就绪探针被骗过，而 native 内核连的是
-# 那个「别人家的」router → `BackendUnavailable` → 409。让端口随 webui 端口派生
-# 即彻底消除这条跨链耦合。
-_ROUTER_PORT_BASE = 10000
+def _register_native_provider(port, base_url):
+    """把 fake 上游登记进状态库（BFF POST /api/providers）。
+
+    config 的 `[provider.*]` 只是表单种子（面上是 `config_providers`），而
+    embedded pi 的可达性/凭据解析只枚举状态库 provider 行——这正是 e2e /
+    验收套件在启动后走 BFF 登记的原因。name 与 `defaults.json` 的
+    `default_selection` 对齐（`piup`）。返回 True = 201 落库。"""
+    body = json.dumps(
+        {
+            "name": "piup",
+            "protocol": "anthropic",
+            "base_url_anthropic": base_url,
+            "api_key": "sk-fake-provider-dummy",
+        }
+    ).encode()
+    req = urllib.request.Request(
+        f"http://127.0.0.1:{port}/api/providers",
+        data=body,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=5) as r:
+            return r.status == 201
+    except Exception as e:
+        print(f"error: POST /api/providers failed: {e}", flush=True)
+        return False
 
 
-def _router_port_for(port):
-    """本装配专属的 debug router 端口（与任何 webui 端口都不重叠）。"""
-    return _ROUTER_PORT_BASE + (int(port) % 1000)
+def _wait_fake_provider_base_url(log_path, proc, timeout=15.0):
+    """解析 `fake-provider listening addr=…` → `http://<addr>`；先死/超时 → None。"""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        try:
+            with open(log_path, encoding="utf-8", errors="replace") as f:
+                for line in f:
+                    idx = line.find(_FAKE_PROVIDER_MARKER)
+                    if idx >= 0:
+                        addr = line[idx + len(_FAKE_PROVIDER_MARKER):].split()
+                        if addr:
+                            return f"http://{addr[0]}"
+        except OSError:
+            pass
+        if proc.poll() is not None:
+            return None
+        time.sleep(0.1)
+    return None
 
 
-def _run_webui_sandbox(port, auth_on, keep, reuse, human, detached=False, provision=True, native=False):
-    """Assemble a throwaway backend and block until signalled; then clean up.
-    Mirrors the retired bash harness semantics (ports, env names, pointer and
-    marker contracts) so Playwright configs and the reporter keep working.
+def _tail_lines(path, n=30):
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            return "".join(f.readlines()[-n:])
+    except OSError:
+        return ""
 
-    `provision=False`（auth-setup 姿态，auth.spec 之外的第三形态）保持 auth
-    开关打开但零用户——首启设置页形态，专供 first-run root 引导旅程。
 
-    `detached=True` is the dual-process topology (harden-core-channel-deployment
-    5.4): the core runs WITHOUT `--webui` and a standalone `sebas webui` serves
-    the dashboard — no SEBAS_CORE_SECRET anywhere (auto-arm + secret-file
-    discovery). The two pids are published at `<scene>/pids.json` so the
-    Playwright fixture (tests/helpers/detached.ts) can stop/start the core
-    mid-journey; teardown kills whatever pids the file lists last."""
+def _terminate_process(proc):
+    """SIGTERM → 宽限 10s → SIGKILL（单进程装配的收尾）。"""
+    if proc is None or proc.poll() is not None:
+        return
+    proc.terminate()
+    try:
+        proc.wait(timeout=10)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            pass
+
+
+def _run_webui_sandbox(port, keep, reuse, human, native=False):
+    """Assemble a throwaway single-process workbench and block until signalled.
+
+    Contract kept for the Playwright side: the scene dir is published through
+    TESTSUITE_SCENE_FILE; `<scene>/pids.json` carries `core` (the one workbench
+    pid the freeze/kill journeys drive) and, in the native assembly,
+    `fake_provider`. Teardown SIGTERMs both and then applies keep-or-clean
+    (the reporter owns the authoritative `.tests-failed` marker)."""
     sebas_bin = os.path.abspath(_sandbox_bin("sebas"))
     fake_bin = _sandbox_bin("fake-claude")
     fake_acp_bin = _sandbox_bin("fake-acp-agent")
@@ -988,10 +965,10 @@ def _run_webui_sandbox(port, auth_on, keep, reuse, human, detached=False, provis
             raise SystemExit(1)
 
     scene_file = os.environ.get(
-        "TESTSUITE_SCENE_FILE", os.path.join(tempfile.gettempdir(), f"sebas-testsuite-webui-scene-{port}")
+        "TESTSUITE_SCENE_FILE",
+        os.path.join(tempfile.gettempdir(), f"sebas-testsuite-webui-scene-{port}"),
     )
     health_url = f"http://127.0.0.1:{port}/health"
-    router_port = _router_port_for(port)
     stop = threading.Event()
 
     def _on_signal(signum, frame):
@@ -1020,248 +997,151 @@ def _run_webui_sandbox(port, auth_on, keep, reuse, human, detached=False, provis
         os.makedirs(os.path.join(work, sub), exist_ok=True)
     with open(scene_file, "w") as f:
         f.write(work)
-    _write_sandbox_config(work, fake_bin, auth_on, webui_enabled=detached, port=port, fake_acp_bin=fake_acp_bin, router_port=router_port)
 
-    if auth_on and provision:
-        # 统一测试账号 admin/admin：sebas auth add 写沙箱内 auth.db（首个
-        # 用户默认 root），建户先于进程拉起、失败即退（fail-fast，不等 health）。
-        # auth-setup 姿态（provision=False）跳过——零用户正是被测前提。
-        result = subprocess.run(
-            [sebas_bin, "auth", "add", "admin", "--password-stdin"],
-            input=b"admin",
-            env={**os.environ, "SEBAS_WEBUI_AUTH_DB": os.path.join(work, "auth.db")},
-        )
-        if result.returncode != 0:
-            print("error: provisioning admin/admin failed", flush=True)
-            raise SystemExit(1)
-
-    log_path = os.path.join(work, "core.log")
-    router_log_path = os.path.join(work, "router.log")
-    log = open(log_path, "w")
-    webui_log = None
-    router_log = None
-    core_proc = None
-    router_proc = None
-    if detached:
-        # detached 双进程（core + 独立 webui，无 SEBAS_CORE_SECRET）本就无
-        # router：core 旗标里已没有 --router，需要网关时另行手工拉起。
-        webui_log_path = os.path.join(work, "webui.log")
-        webui_log = open(webui_log_path, "w")
-        env = _sandbox_env(work, secret=False)
-        core_proc = subprocess.Popen(
-            [sebas_bin, "core", "-c", os.path.join(work, "config.toml")],
-            env=env,
-            cwd=work,
-            stdout=log,
-            stderr=subprocess.STDOUT,
-        )
-        proc = subprocess.Popen(
-            [sebas_bin, "webui", "-c", os.path.join(work, "config.toml")],
-            env=env,
-            cwd=work,
-            stdout=webui_log,
-            stderr=subprocess.STDOUT,
-        )
-        with open(os.path.join(work, "pids.json"), "w") as f:
-            json.dump({"core": core_proc.pid, "webui": proc.pid}, f)
-    else:
-        # 两进程形态（unify-router-process-shape D5）：core（--webui，无
-        # router 旗标）+ 独立 `sebas router --config … --debug` 子进程；
-        # 清理侧对两个进程都 SIGTERM。
-        cfg = os.path.join(work, "config.toml")
-        env = _sandbox_env(work)
+    env = _sandbox_env(work)
+    log = None
+    fake_log = None
+    fake_proc = None
+    proc = None
+    try:
+        base_url = None
         if native:
-            # extend-test-model-scenarios 3.10：把 native 内核指向沙箱内**已在跑**
-            # 的 debug router（端口随本装配的 webui 端口派生，见 `_router_port_for`），
-            # 默认模型 = test/text。只有 TESTSUITE_NATIVE=1 的姿态注入这组 env——
-            # 默认沙箱保持「未配置模型凭据」，first-paint 的 native 禁用断言与既有
-            # 旅程零影响。
-            env.update(
-                {
-                    "SEBAS_AGENT_ROUTER_URL": f"http://127.0.0.1:{router_port}",
-                    "SEBAS_AGENT_ROUTER_AUTH": "sk-gw-local-dev",
-                    "SEBAS_AGENT_MODEL": "test/text",
-                    "SEBAS_AGENT_MODELS": ",".join(_NATIVE_SCENARIO_MODELS),
-                }
+            # 场景模型的上游：本地假 upstream（真听 Anthropic /v1/messages）。
+            fake_log_path = os.path.join(work, "fake-provider.log")
+            fake_log = open(fake_log_path, "w")
+            fake_proc = subprocess.Popen(
+                [
+                    sebas_bin, "fake-provider", "--listen", "127.0.0.1:0",
+                    "--journal", os.path.join(work, "fake-provider-journal.jsonl"),
+                ],
+                env=env,
+                cwd=work,
+                stdout=fake_log,
+                stderr=subprocess.STDOUT,
             )
-        router_log = open(router_log_path, "w")
-        router_proc = subprocess.Popen(
-            [sebas_bin, "router", "-c", cfg, "--debug"],
-            env=env,
-            cwd=work,
-            stdout=router_log,
-            stderr=subprocess.STDOUT,
-        )
+            base_url = _wait_fake_provider_base_url(fake_log_path, fake_proc)
+            if not base_url:
+                print("error: fake-provider 未就绪；日志尾部：", flush=True)
+                print(_tail_lines(fake_log_path), flush=True)
+                raise SystemExit(1)
+            # 场景目录的模型清单与默认模型（composer 模型菜单的数据源）。
+            env["SEBAS_AGENT_MODELS"] = ",".join(_NATIVE_SCENARIO_MODELS)
+            env["SEBAS_AGENT_MODEL"] = "test/text"
+            # embedded pi 只枚举 default_selection 指向的 provider——首启经
+            # legacy defaults.json 把 `piup` 定为默认（启动后由 BFF 落库）。
+            with open(os.path.join(work, "defaults.json"), "w") as f:
+                json.dump({"provider": "piup"}, f)
+
+        _write_sandbox_config(work, fake_bin, port, fake_acp_bin=fake_acp_bin)
+
+        log_path = os.path.join(work, "core.log")
+        log = open(log_path, "w")
         proc = subprocess.Popen(
             [
-                sebas_bin, "core", "-c", cfg,
-                "--webui", "--webui-port", str(port),
+                sebas_bin, "-c", os.path.join(work, "config.toml"),
+                "--host", "127.0.0.1", "--port", str(port),
             ],
             env=env,
+            cwd=work,
             stdout=log,
             stderr=subprocess.STDOUT,
         )
-        # 单进程形态也发布 pids.json（core 冻结/死亡旅程经
-        # tests/helpers/coreproc.ts 驱动 harness 拉起的 core 进程；detached
-        # 的同名文件早有此约定）。清理侧 child 句柄仍然直达，读它的是
-        # _cleanup_stale_sandboxes 的活性判定与浏览器用例。
+        pids = {"core": proc.pid}
+        if fake_proc is not None:
+            pids["fake_provider"] = fake_proc.pid
         with open(os.path.join(work, "pids.json"), "w") as f:
-            json.dump({"core": proc.pid, "router": router_proc.pid}, f)
+            json.dump(pids, f)
 
-    def _log_tail(n=30):
-        tail = ""
-        extra_logs = (
-            [os.path.join(work, "webui.log")] if detached else [router_log_path]
+        # Readiness poll; a dead child during startup is an immediate error.
+        for _ in range(120):
+            if proc.poll() is not None:
+                print("error: workbench exited during startup; log:", flush=True)
+                print(_tail_lines(log_path), flush=True)
+                raise SystemExit(1)
+            if fake_proc is not None and fake_proc.poll() is not None:
+                print("error: fake-provider exited during startup; log:", flush=True)
+                print(_tail_lines(os.path.join(work, "fake-provider.log")), flush=True)
+                raise SystemExit(1)
+            if _health_ok(health_url):
+                break
+            time.sleep(0.5)
+        else:
+            print("error: sandbox not healthy after 60s; log:", flush=True)
+            print(_tail_lines(log_path), flush=True)
+            raise SystemExit(1)
+
+        if native:
+            if not _register_native_provider(port, base_url):
+                print("error: native provider registration failed; log:", flush=True)
+                print(_tail_lines(log_path), flush=True)
+                raise SystemExit(1)
+
+        posture = (
+            "native 场景模型（fake-provider 上游）"
+            if native
+            else "默认（native 未配置 provider，如实不可达）"
         )
-        for p in [log_path, *extra_logs]:
-            if not p:
-                continue
+        print(f"[testsuite] sandbox ready on port {port} (dir: {work}; {posture})", flush=True)
+        if human:
+            print(
+                f"### 工作台沙箱就绪：http://127.0.0.1:{port}/  （单进程，免登录；{posture}）",
+                flush=True,
+            )
+            print(f"### 日志与状态均在 {work}（core.log）；Ctrl-C 退出并清理", flush=True)
+
+        # TESTSUITE_ALLOW_CORE_DEATH=1（dead-core 装配）：用例 SIGKILL 工作台
+        # 是被测前提，harness 不得因子进程死亡抢跑清场——只认停机信号。
+        allow_core_death = os.environ.get("TESTSUITE_ALLOW_CORE_DEATH") == "1"
+        while not stop.is_set():
+            if not allow_core_death and proc.poll() is not None:
+                break
+            stop.wait(0.5)
+    finally:
+        _terminate_process(proc)
+        _terminate_process(fake_proc)
+        if log is not None:
+            log.close()
+        if fake_log is not None:
+            fake_log.close()
+        failed_marker = os.path.exists(os.path.join(work, ".tests-failed"))
+        if failed_marker or keep:
+            if not failed_marker and keep:
+                # 显式 keep：留标记让 _cleanup_stale_sandboxes 不再把它当残留
+                # 清掉（操作员手动删除目录即回收）。
+                try:
+                    open(os.path.join(work, ".tests-keep"), "w").close()
+                except OSError:
+                    pass
+            print(f"[testsuite] sandbox scene kept at: {work} (core.log inside)", flush=True)
+        else:
+            shutil.rmtree(work, ignore_errors=True)
             try:
-                with open(p) as f:
-                    tail += "".join(f.readlines()[-n:])
+                os.remove(scene_file)
             except OSError:
                 pass
-        return tail
-
-    def _any_dead():
-        if proc.poll() is not None:
-            return True
-        aux = core_proc if detached else router_proc
-        return aux.poll() is not None
-
-    # Readiness poll; a dead child during startup is an immediate error.
-    #
-    # native 姿态额外等本装配的 debug router 就绪：native 内核经
-    # `SEBAS_AGENT_ROUTER_URL` 指向它，而 webui 的 `/health` 只证明 **webui**
-    # 起来了、不证明 router 起来了。router 的 `/healthz` 按路径豁免鉴权，正合
-    # 做探针。
-    #
-    # **liveness 先于 readiness**：端口被占时 router 会 bind 失败并立刻退出，
-    # 而占用者（前一链残留的 router）仍会替它答 `/healthz`——若先判 readiness
-    # 就会在 router 已死的情况下「就绪」，native 内核于是连上别人家的 router，
-    # 首个 createSession 撞 `BackendUnavailable` → 409（sebas-ps9r 的实证路径）。
-    router_health_url = f"http://127.0.0.1:{router_port}/healthz"
-
-    def _ready():
-        if not _health_ok(health_url):
-            return False
-        return not native or _health_ok(router_health_url)
-
-    for _ in range(120):
-        if _any_dead():
-            print("error: sebas process exited during startup; log:", flush=True)
-            print(_log_tail(), flush=True)
-            raise SystemExit(1)
-        if _ready():
-            break
-        time.sleep(0.5)
-    else:
-        print("error: sandbox not healthy after 60s; log:", flush=True)
-        print(_log_tail(), flush=True)
-        proc.terminate()
-        raise SystemExit(1)
-    print(f"[testsuite] sandbox ready on port {port} (dir: {work})", flush=True)
-    if human:
-        topology = (
-            "detached 双进程（core + 独立 webui，无 SEBAS_CORE_SECRET）"
-            if detached
-            else "两进程（core --webui + 独立 router --debug）"
-        )
-        if auth_on:
-            print(f"### webui 沙箱就绪：http://127.0.0.1:{port}/  （鉴权开启，admin / admin；{topology}）", flush=True)
-        else:
-            print(f"### webui 沙箱就绪：http://127.0.0.1:{port}/  （鉴权关闭，免登录；{topology}）", flush=True)
-        print(f"### 日志与状态均在 {work}（core.log / router.log）；Ctrl-C 退出并清理", flush=True)
-
-    # TESTSUITE_ALLOW_CORE_DEATH=1（playwright.dead-core.config.ts 的死亡旅程）：
-    # core --webui 进程被用例 SIGKILL 是被测前提，harness 不得因子进程死亡
-    # 抢跑清场——只认停机信号。
-    if os.environ.get("TESTSUITE_ALLOW_CORE_DEATH") == "1":
-        while not stop.is_set():
-            stop.wait(0.5)
-    else:
-        while proc.poll() is None and not stop.is_set():
-            stop.wait(0.5)
-
-    # Teardown: SIGTERM the backend(s) — the router child too（两进程形态）,
-    # including any core the Playwright fixture started (pids.json always
-    # lists the CURRENT core pid) — then keep-or-clean (the reporter owns the
-    # authoritative decision via `.tests-failed`; this is the fallback path).
-    for child in ([proc, core_proc] if detached else [proc, router_proc]):
-        if child is not None and child.poll() is None:
-            child.terminate()
-            try:
-                child.wait(timeout=10)
-            except subprocess.TimeoutExpired:
-                child.kill()
-    if detached:
-        try:
-            with open(os.path.join(work, "pids.json")) as f:
-                recorded = [
-                    pid for pid in json.load(f).values() if isinstance(pid, int)
-                ]
-        except (OSError, ValueError):
-            recorded = []
-        for pid in recorded:
-            try:
-                os.kill(pid, signal.SIGTERM)
-            except (ProcessLookupError, PermissionError):
-                pass
-        # Graceful exit has a deadline; escalate to SIGKILL. Without this a
-        # hung or late-started core outlives this process and its sandbox
-        # dir — reparented to init, referenced by a deleted config (sebas-oo2).
-        deadline = time.time() + 5
-        alive = recorded
-        while time.time() < deadline:
-            alive = []
-            for pid in recorded:
-                if _pid_alive(pid):
-                    alive.append(pid)
-            if not alive:
-                break
-            time.sleep(0.25)
-        for pid in alive:
-            _hard_kill(pid)
-    log.close()
-    if webui_log is not None:
-        webui_log.close()
-    if router_log is not None:
-        router_log.close()
-    failed_marker = os.path.exists(os.path.join(work, ".tests-failed"))
-    if failed_marker or keep:
-        print(f"[testsuite] sandbox scene kept at: {work} (core.log inside)", flush=True)
-    else:
-        shutil.rmtree(work, ignore_errors=True)
-        try:
-            os.remove(scene_file)
-        except OSError:
-            pass
-        print(f"[testsuite] sandbox cleaned: {work}", flush=True)
-        # The dir is gone, so any sebas still referencing it is by definition
-        # an orphan (e.g. a fixture-restarted core that never made it into
-        # pids.json) — the sweep is the last-resort reaper.
-        _sweep_orphan_test_processes()
+            print(f"[testsuite] sandbox cleaned: {work}", flush=True)
+            # The dir is gone, so any sebas still referencing it is by definition
+            # an orphan (agent children, a killed workbench's leftovers) — the
+            # sweep is the last-resort reaper.
+            _sweep_orphan_test_processes()
 
 
 @task(
     help={
-        "port": "webui port (default: 9879, or 9894 with --native)",
-        "auth": "enable auth with test account admin/admin",
+        "port": "workbench port (default: 9879, or 9894 with --native)",
         "keep": "keep the sandbox dir on exit",
-        "native": "inject the native scenario-model posture (SEBAS_AGENT_ROUTER_URL "
-        "→ this sandbox's debug router + test/* models); also honored via "
-        "TESTSUITE_NATIVE=1. Port derivation follows testsuite_webui_server "
-        "(explicit --port wins; default 9894 keeps the native posture isolated)",
+        "native": "inject the native scenario-model posture (local fake-provider + "
+        "test/* models); also honored via TESTSUITE_NATIVE=1",
     }
 )
-def testsuite_webui_sandbox(c, port=None, auth=False, keep=False, native=False):
-    """Run a throwaway webui backend for GUI testing (foreground, Ctrl-C to stop).
+def testsuite_webui_sandbox(c, port=None, keep=False, native=False):
+    """Run a throwaway single-process workbench for GUI testing (foreground, Ctrl-C to stop).
 
-    fix-webui-qa-round8 8.1：`--native`（或 TESTSUITE_NATIVE=1）透传 native
-    场景模型姿态——core 进程带上 SEBAS_AGENT_ROUTER_URL（指向本沙箱装配的
-    debug router）与 test/* 场景模型清单，GUI 会话可直接发消息跑 native 内核。
-    端口沿用 testsuite_webui_server 的派生规则：显式 --port 优先；native 姿态
-    缺省 9894（与默认沙箱隔离，first-paint 的 native 禁用断言不受影响）。"""
+    `--native`（或 TESTSUITE_NATIVE=1）透传 native 场景模型姿态：harness 另起
+    `sebas fake-provider`，启动后经 BFF `POST /api/providers` 把假上游写进状态
+    库（PI 可达性只读状态库），GUI 会话可直接发消息跑 native 内核。端口沿用
+    testsuite_webui_server 的派生规则：显式 --port 优先；native 姿态缺省 9894
+    （与默认沙箱隔离）。"""
     # `--native` 旗标与 TESTSUITE_NATIVE 环境变量等价（旗标 OR env）。
     native = bool(native) or os.environ.get("TESTSUITE_NATIVE", "0") == "1"
     if port:
@@ -1273,7 +1153,6 @@ def testsuite_webui_sandbox(c, port=None, auth=False, keep=False, native=False):
     try:
         _run_webui_sandbox(
             port=derived_port,
-            auth_on=bool(auth),
             keep=bool(keep),
             reuse=bool(os.environ.get("TESTSUITE_REUSE")),
             human=True,
@@ -1283,40 +1162,36 @@ def testsuite_webui_sandbox(c, port=None, auth=False, keep=False, native=False):
         _cleanup_stale_sandboxes()
 
 
-@task
-def testsuite_webui_server(c):
-    """Blocking sandbox server for Playwright's webServer command (ports 9899/9898/9897).
+@task(
+    help={
+        "port": "sandbox port (default: TESTSUITE_PORT, else 9894 with --native/ TESTSUITE_NATIVE, else 9899)",
+        "native": "native scenario-model posture (local fake-provider + test/* models)",
+    }
+)
+def testsuite_webui_server(c, port=None, native=False):
+    """Blocking sandbox server for Playwright's webServer command.
 
-    TESTSUITE_MODE=detached selects the dual-process topology (core without
-    --webui + standalone `sebas webui`, NO SEBAS_CORE_SECRET — auto-arm and
-    secret-file discovery, harden-core-channel-deployment 5.4); the default
-    is the two-process `core --webui` + standalone `sebas router --debug`
-    form (unify-router-process-shape)."""
-    auth_on = os.environ.get("TESTSUITE_AUTH", "0") == "1"
-    # auth-setup：auth 开但零用户（不预建户）——首启设置页旅程的第三形态。
-    setup_mode = os.environ.get("TESTSUITE_AUTH_SETUP", "0") == "1"
-    detached = os.environ.get("TESTSUITE_MODE", "") == "detached"
-    # extend-test-model-scenarios 3.10：native 场景模型姿态（专属端口 9894，
-    # 默认沙箱零影响）。
-    native = os.environ.get("TESTSUITE_NATIVE", "0") == "1"
-    if detached:
-        default_port = 9897
-    elif native:
-        default_port = _TESTSUITE_NATIVE_PORT
-    elif setup_mode:
-        default_port = _TESTSUITE_AUTH_SETUP_PORT
+    One single-process workbench per assembly: main 9899, native 9894, react
+    9893, dead-core 9895 — each Playwright config pins its port through
+    TESTSUITE_PORT. The native posture additionally spawns `sebas
+    fake-provider` and injects the scenario-model list; the default sandbox
+    stays provider-less so the native body is honestly unavailable."""
+    native_on = bool(native) or os.environ.get("TESTSUITE_NATIVE", "0") == "1"
+    if port is not None:
+        resolved_port = int(port)
+    elif os.environ.get("TESTSUITE_PORT"):
+        resolved_port = int(os.environ["TESTSUITE_PORT"])
+    elif native_on:
+        resolved_port = _TESTSUITE_NATIVE_PORT
     else:
-        default_port = _TESTSUITE_AUTH_PORT if auth_on else _TESTSUITE_PORT
+        resolved_port = _TESTSUITE_PORT
     try:
         _run_webui_sandbox(
-            port=int(os.environ.get("TESTSUITE_PORT", default_port)),
-            auth_on=auth_on or setup_mode,
+            port=resolved_port,
             keep=os.environ.get("TESTSUITE_KEEP", "0") == "1",
             reuse=os.environ.get("TESTSUITE_REUSE", "0") == "1",
             human=os.environ.get("TESTSUITE_HUMAN", "0") == "1",
-            detached=detached,
-            provision=not setup_mode,
-            native=native,
+            native=native_on,
         )
     finally:
         _cleanup_stale_sandboxes()
@@ -1337,20 +1212,19 @@ def testsuite_webui_server(c):
 #   A. ANTHROPIC_AUTH_TOKEN (or ANTHROPIC_API_KEY) in the environment —
 #      optionally with ANTHROPIC_BASE_URL for a gateway/custom upstream.
 #      Passed through untouched: the provider mode stays Off, the claude
-#      child inherits them, exactly like a real `sebas run` deployment.
+#      child inherits them, exactly like a real deployment.
 #   B. SEBAS_SMOKE_PROVIDER_JSON — path to a dedicated JSON file (overlay
 #      item shape: {"base_url_anthropic": "...", "api_key": "..."} or
 #      {"api_key_env": "MY_KEY"}). The smoke translates it to
-#      ANTHROPIC_BASE_URL + ANTHROPIC_AUTH_TOKEN in the core's env (same
+#      ANTHROPIC_BASE_URL + ANTHROPIC_AUTH_TOKEN in the workbench's env (same
 #      inheritance path as A; the file itself is never copied anywhere).
 #      Pointing it at the operator's real ~/.sebas/* is refused (spec red
 #      line: never read the running instance's credentials).
 #
 # Topology: minimal single-process form of the AGENTS.md sandbox recipe —
-# one bare core owning the webui API (`--webui --webui-port 9877`), NO
-# standalone router: with the Off/inheritance posture the router is off the
-# turn path entirely, and omitting it keeps real credentials out of any
-# config file on disk.
+# one `sebas -c … --host 127.0.0.1 --port 9877` workbench process, NO second
+# process of any kind. With the Off/inheritance posture credentials stay in
+# the inherited env and never enter a config file on disk.
 # ---------------------------------------------------------------------------
 
 _SMOKE_WEBUI_PORT = 9877
@@ -1425,10 +1299,7 @@ def _smoke_credentials():
 def _smoke_config_text(work):
     """config.toml — AGENTS.md 沙箱菜谱的最简单进程形态（全部路径钉进 work）。"""
     cfg = _cfg_path(work)
-    return f"""[feishu]
-enabled = false
-
-[acp]
+    return f"""[acp]
 default = "claude"
 
 # 真实 claude CLI，PATH 查找（default_claude_path）；凭据经环境继承，
@@ -1448,14 +1319,11 @@ root = "{cfg}"
 [skills]
 dir = "{cfg}/agents-skills"
 
-[service.core]
-channel_path = "{cfg}/core-channel.sock"
-
 [service.webui]
-enabled = false          # bare core owns the webui via --webui-port
-auth = false             # 登录免了；用户库随 SEBAS_HOME 落进沙箱
-# 无 [router] / [provider.*]：provider 模式保持 Off，claude 经继承的
-# ANTHROPIC_* env 直连真实上游——与真实部署的默认路径一致。
+host = "127.0.0.1"
+port = {_SMOKE_WEBUI_PORT}
+# 无 [provider.*]：provider 模式保持 Off，claude 经继承的 ANTHROPIC_* env
+# 直连真实上游——与真实部署的默认路径一致。
 """
 
 
@@ -1505,7 +1373,7 @@ def smoke_real(c, timeout=120, keep=False):
     """
     print(
         "smoke-real：真实环境冒烟（operator 手跑；不进 CI、agent 禁触）\n"
-        "  拓扑 = 单进程 bare core（webui API 9877）+ 真实 claude CLI + 一次性目录"
+        "  拓扑 = 单进程工作台（9877）+ 真实 claude CLI + 一次性目录"
     )
     kind, base, token = _smoke_credentials()
     if kind is None:
@@ -1537,14 +1405,12 @@ def smoke_real(c, timeout=120, keep=False):
     env.update(
         {
             # unify-sebas-home：一个 sebas home 变量钉住全部自有落点
-            # （config 缺省、core.secret、run/ socket、settings.db /
-            # projects.db / auth.db / archive.json 全在 work 内）。
-            # smoke 场景 HOME 继承真实主目录（claude CLI 要自己的凭据），
-            # 所以 sebas home 必须显式钉住。
+            # （config 缺省、settings.db / projects.db / archive.json 全在
+            # work 内）。smoke 场景 HOME 继承真实主目录（claude CLI 要自己的
+            # 凭据），所以 sebas home 必须显式钉住。
             "SEBAS_HOME": work,
         }
     )
-    env.pop("SEBAS_CORE_SECRET", None)  # auto-arm 写 <work>/core.secret
     if kind == "json":
         # 形态 B：把 provider JSON 翻译成继承 env（与形态 A 同一条 spawn 路径）。
         # 只进进程 env，不写任何盘上文件。
@@ -1554,8 +1420,8 @@ def smoke_real(c, timeout=120, keep=False):
     log_path = os.path.join(work, "core.log")
     log = open(log_path, "w")
     core = subprocess.Popen(
-        [sebas_bin, "core", "-c", os.path.join(work, "config.toml"),
-         "--webui", "--webui-port", str(_SMOKE_WEBUI_PORT)],
+        [sebas_bin, "-c", os.path.join(work, "config.toml"),
+         "--host", "127.0.0.1", "--port", str(_SMOKE_WEBUI_PORT)],
         env=env, cwd=work, stdout=log, stderr=subprocess.STDOUT,
     )
     api = f"http://127.0.0.1:{_SMOKE_WEBUI_PORT}"
@@ -1565,15 +1431,15 @@ def smoke_real(c, timeout=120, keep=False):
             if _health_ok(f"{api}/health"):
                 break
             if core.poll() is not None:
-                print("error: core 在启动期退出；日志尾部：")
+                print("error: 工作台在启动期退出；日志尾部：")
                 print(_smoke_log_tail(log_path))
                 raise SystemExit(1)
             time.sleep(0.5)
         else:
-            print("error: core 60s 未就绪；日志尾部：")
+            print("error: 工作台 60s 未就绪；日志尾部：")
             print(_smoke_log_tail(log_path))
             raise SystemExit(1)
-        print(f"[core] 就绪：{api}（一次性目录 {work}）")
+        print(f"[workbench] 就绪：{api}（一次性目录 {work}）")
 
         # env posture 结论（组 2 预留关键词；当前若无匹配如实说明）。
         try:
