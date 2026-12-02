@@ -1,9 +1,9 @@
 /**
  * Journey US.x — /usage 视图（add-usage-statistics 5.1 浏览器级呈现）。
  *
- * 套件沙箱（9899）按设计是裸 core（无 router、无 usage 数据）——视图的三种
- * 数据形态用 `page.route` 安装 router 聚合端点的**真实形状载荷**（与
- * services.spec.ts 同款手法），所有断言都是真实浏览器里的 DOM/SVG 断言：
+ * 套件沙箱（9899）默认没有用量数据——视图的三种数据形态用 `page.route`
+ * 安装聚合端点的**真实形状载荷**（与 models 面旅程同款拦截手法），所有断言
+ * 都是真实浏览器里的 DOM/SVG 断言：
  *   - US1 侧栏「用量」入口进入 /usage，天粒度按模型双折线 + 图例点名 +
  *     窗口汇总数字（spec 场景「day view renders per-model lines」+ 需求
  *     「reachable from the sidebar」）；

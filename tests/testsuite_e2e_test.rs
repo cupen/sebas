@@ -1,94 +1,29 @@
-//! Process-level e2e for the core flows in the detached (watchdog) topology:
-//! a real core child (`sebas core`) plus a standalone `sebas webui` process
-//! connected through the core session channel; journeys that need the gateway
-//! additionally spawn an independent `sebas router --config … --debug` child
-//! （unify-router-process-shape D5：router 只以独立进程运行）.
+//! Process-level e2e for the single-process workbench
+//! (lean-workbench-phase1 D1/D10): one bare `sebas` child serves the HTTP/WS
+//! surface, owns the session engine, and spawns the agent children (fake-claude
+//! stub by default; a real claude-code binary for the gated agent-loop
+//! journeys). `sebas fake-provider` is spawned as an independent upstream when a
+//! journey needs the `test/<scenario>` scenario models.
 //!
 //! Every case runs in a throwaway sandbox (`support::Sandbox`) — config file,
-//! state DB, provider overlay and channel socket all inside it; the webui
-//! binds a probed free port. Nothing touches the operator's real `~/.sebas`.
+//! state DBs, skills dir and every log inside it; the webui binds a probed free
+//! port. Nothing touches the operator's real `~/.sebas`.
 //!
 //! Opt-in only (`#[ignore]`): process spawning is seconds-scale, so these
 //! never run in the default `cargo test` gate. Run them with
 //! `cargo test --test testsuite_e2e_test -- --ignored` or `invoke testsuite-e2e`.
-//! Any panic keeps the sandbox dir (with core.log / webui.log) for
-//! postmortem — the path is printed on drop.
-use std::sync::Arc;
+//! Any panic keeps the sandbox dir (with the workbench log) for postmortem —
+//! the path is printed on drop.
+use std::path::Path;
 
 use std::time::Duration;
 
 mod support;
 
 use support::{
-    Sandbox, WsStream, free_port, http_client, next_ws_frame, post_json, scene_project_id,
-    spawn_title_stub_upstream, wait_for, wait_reachable, wait_router_addr,
-    wait_unreachable_with_cause, webui_healthy, ws_connect,
+    Sandbox, WsStream, forward_slash, free_port, http_client, next_ws_frame, post_json,
+    scene_project_id, spawn_title_stub_upstream, wait_for, wait_reachable, ws_connect,
 };
-
-/// 从 core 日志里等出一次性 bootstrap 配对 token（只打印一次，读过就没了）。
-async fn wait_bootstrap_token(sb: &Sandbox) -> String {
-    let log = sb.core_log.clone();
-    let hint = sb.path.clone();
-    wait_for(
-        "core 打印一次性 bootstrap 配对 token",
-        Duration::from_secs(20),
-        &hint,
-        move || {
-            let log = log.clone();
-            Box::pin(async move {
-                let text = std::fs::read_to_string(&log).ok()?;
-                // 形如：… bootstrap 配对 token（只显示这一次，600 秒内有效）：<64hex>
-                text.split("有效）：").nth(1).and_then(|rest| {
-                    let token: String = rest
-                        .trim_start()
-                        .chars()
-                        .take_while(|c| c.is_ascii_hexdigit())
-                        .collect();
-                    (token.len() == 64).then_some(token)
-                })
-            })
-        },
-    )
-    .await
-}
-
-/// 等某节点在**工作台可见的节点面**上进入给定状态（经 HTTP，不查内部结构）。
-async fn wait_node_status(cli: &reqwest::Client, sb: &Sandbox, node_id: &str, want: &str) {
-    let url = format!("{}/api/nodes", sb.webui_url());
-    let want = want.to_string();
-    let want_in_closure = want.clone();
-    let node_id = node_id.to_string();
-    let hint = sb.path.clone();
-    let got = wait_for(
-        &format!("节点 {node_id} 状态变为 {want}"),
-        Duration::from_secs(30),
-        &hint,
-        move || {
-            let cli = cli.clone();
-            let url = url.clone();
-            let want = want_in_closure.clone();
-            let node_id = node_id.clone();
-            Box::pin(async move {
-                let v = cli
-                    .get(&url)
-                    .send()
-                    .await
-                    .ok()?
-                    .json::<serde_json::Value>()
-                    .await
-                    .ok()?;
-                let nodes = v.get("nodes")?.as_array()?.clone();
-                let found = nodes
-                    .iter()
-                    .find(|n| n.get("id").and_then(|i| i.as_str()) == Some(node_id.as_str()))?;
-                let status = found.get("status").and_then(|s| s.as_str())?;
-                (status == want).then_some(status.to_string())
-            })
-        },
-    )
-    .await;
-    assert_eq!(got, want);
-}
 
 // ===========================================================================
 // Shared helpers and constants (visible to every group below via
@@ -98,17 +33,11 @@ async fn wait_node_status(cli: &reqwest::Client, sb: &Sandbox, node_id: &str, wa
 // ---------------------------------------------------------------------------
 // fake-provider-upstream：本地 Anthropic 线协议假上游（零 token）接线
 // ---------------------------------------------------------------------------
-/// 假上游内置规则的确定性文案（`sebas_router::fake_provider` 常量；测试侧
+/// 假上游内置规则的确定性文案（`sebas_provider::fake_provider` 常量；测试侧
 /// 独立钉死字面量，避免断言随实现漂移而静默放宽）。
 const FAKE_PLAIN_TEXT: &str = "fake-provider: no tools requested";
 
 const FAKE_FINAL_TEXT: &str = "fake-provider: tool loop complete";
-
-/// `[provider.fake]` 的上游哑 key（sandbox 模板）——透传断言的期望值。
-const FAKE_UPSTREAM_KEY: &str = "sk-fake-upstream-dummy";
-
-/// 下游 key：绝不能出现在 fake 的 journal 里。
-const DOWNSTREAM_KEY: &str = "sk-downstream-must-not-leak";
 
 /// 读 NDJSON 行（fake-provider journal），空行跳过。
 fn read_jsonl(path: &std::path::Path) -> Vec<serde_json::Value> {
@@ -118,34 +47,6 @@ fn read_jsonl(path: &std::path::Path) -> Vec<serde_json::Value> {
         .filter(|l| !l.trim().is_empty())
         .filter_map(|l| serde_json::from_str(l).ok())
         .collect()
-}
-
-/// 读 router 的用量库（`usage.db`，persist-router-usage）全表，按 id 升序
-/// （= 完成顺序）。库文件/表尚未出现时返回空表——配合 `wait_for` 轮询。
-///
-/// 非标准查询（排序）走手写 SQL，但行经表 struct 解出
-/// （`UsageRow::from_row`）——禁止无类型载体。
-fn read_usage_records(path: &std::path::Path) -> Vec<sebas_router::usage::UsageRecord> {
-    use sebas_db::record::Record;
-    use sebas_router::usage::{UsageRecord, UsageRow};
-
-    if !path.exists() {
-        return Vec::new();
-    }
-    let Ok(conn) = sebas_db::conn::open_readonly(path) else {
-        return Vec::new();
-    };
-    let sql = format!(
-        "SELECT {} FROM usage_records ORDER BY id",
-        <UsageRow as Record>::COLUMNS.join(", ")
-    );
-    let Ok(mut stmt) = conn.prepare(&sql) else {
-        return Vec::new();
-    };
-    let Ok(rows) = stmt.query_map([], UsageRow::from_row) else {
-        return Vec::new();
-    };
-    rows.filter_map(|r| r.ok()).map(UsageRecord::from).collect()
 }
 
 /// 读 core 的**本地**回合用量账本（`usage_local.db`，add-local-usage-statistics
@@ -195,77 +96,6 @@ fn find_claude_bin() -> Option<String> {
         .find(|p| p.is_file())
         .map(|p| p.to_string_lossy().into_owned())
 }
-
-/// Find the direct child of `ppid` whose cmdline contains `needle`
-/// (linux `/proc` walk; the supervised-recovery journey needs the core
-/// CHILD pid, not the watchdog's). None while no such child is visible.
-///
-/// Windows/macOS have no `/proc`; the provider-hotswap journey keeps its
-/// process-tree assertions linux-gated (D1) so its portable body still runs
-/// there. Socket-file assertions elsewhere stay unix-gated for the same
-/// reason (named pipes leave no filesystem trace).
-#[cfg(target_os = "linux")]
-fn find_child_pid(ppid: u32, needle: &str) -> Option<u32> {
-    for entry in std::fs::read_dir("/proc").ok()?.flatten() {
-        let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
-            continue;
-        };
-        if pid == ppid {
-            continue;
-        }
-        let Ok(cmd) = std::fs::read_to_string(entry.path().join("cmdline")) else {
-            continue;
-        };
-        if !cmd.contains(needle) {
-            continue;
-        }
-        let Ok(status) = std::fs::read_to_string(entry.path().join("status")) else {
-            continue;
-        };
-        let is_child = status.lines().any(|l| {
-            l.strip_prefix("PPid:")
-                .map(|v| v.trim().parse::<u32>() == Ok(ppid))
-                .unwrap_or(false)
-        });
-        if is_child {
-            return Some(pid);
-        }
-    }
-    None
-}
-
-/// The router CHILD pid under the watchdog — linux-only `/proc` walk
-/// (D1: process-tree assertions are linux-gated, the journey body is not).
-#[cfg(target_os = "linux")]
-fn router_child_pid(watchdog_pid: u32) -> Option<u32> {
-    find_child_pid(watchdog_pid, "router")
-}
-
-#[cfg(not(target_os = "linux"))]
-fn router_child_pid(_watchdog_pid: u32) -> Option<u32> {
-    None
-}
-
-/// Anchor check: the matched child really is the router subprocess
-/// (argv[1] == "router"). Reads `/proc/{pid}/cmdline` — linux-only, and the
-/// `pid_now == Some(router_pid)` equality above is vacuously true on
-/// non-linux (`None == None`), so the restart assertion stays portable.
-#[cfg(target_os = "linux")]
-fn assert_router_child_cmdline(pid_now: Option<u32>) {
-    if let Some(pid) = pid_now {
-        let cmd = std::fs::read_to_string(format!("/proc/{pid}/cmdline"))
-            .expect("read router child cmdline");
-        let mut argv = cmd.split('\0');
-        let _exe = argv.next();
-        assert!(
-            argv.next() == Some("router"),
-            "matched child must be the router subprocess, got cmdline {cmd:?}"
-        );
-    }
-}
-
-#[cfg(not(target_os = "linux"))]
-fn assert_router_child_cmdline(_pid_now: Option<u32>) {}
 
 /// Poll the session detail until the current turn settles to Done.
 async fn wait_turn_done(cli: &reqwest::Client, sb: &Sandbox, detail_url: &str) {
@@ -333,268 +163,6 @@ async fn get_json_status(
     Ok((status, json))
 }
 
-// ── feishu-free permission approval loop (the im surface over the core channel) ──
-//
-// 飞书在权限回路里的唯一职责是「权限卡片呈现 + card.action.trigger 回调」；
-// 卡片之前的整条审批回路（agent 泊车 → PermissionNotice 广播 → 订阅流
-// ApprovalRequested 帧 → ApprovalAnswer 回灌 → 泊住的 hook 复活 → 回合完成）
-// 与飞书零耦合，用 fake-claude 的 "perm" 场景（真实 hook_callback 泊车，
-// allow/deny 决定直接改写 tool_result）经核心通道裸帧走全环。这一组用例
-// 就是那条「长链路的前 9 步」：任何一截断裂（驱动泊车、广播、帧下发、
-// 应答路由、oneshot 复活）都会在这里当场爆。卡片回调之后的解析/路由语义
-// 由 sebas-feishu event_parse_test 与 sebas-im frontend 单测覆盖。
-use std::path::Path;
-
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-
-use support::forward_slash;
-
-use sebas::core_channel::protocol::{
-    ChannelHandshake, CoreChannelRequest, CoreChannelResponse, SessionStreamFrame,
-};
-
-use sebas_channels::ChannelKey;
-
-use sebas_webui::session_backend::{PermissionDecision, PermissionNotice};
-
-/// 把沙箱 config 的 `channel_path` 钉成绝对路径：测试进程直连时必须与服务
-/// 端同一字符串——绝对路径对两端都成立。Sandbox 模板如今已直接写绝对路径
-/// （深 checkout 下相对名经 getcwd 解析会溢出 sun_path），本函数保留为幂等
-/// 兜底：仅当模板仍带相对名时改写。
-fn pin_absolute_channel(sb: &Sandbox) {
-    let cfg = std::fs::read_to_string(&sb.config_path).expect("read sandbox config");
-    if cfg.contains(&format!(
-        "channel_path = \"{}\"",
-        forward_slash(&sb.channel_path)
-    )) {
-        return;
-    }
-    let patched = cfg.replace(
-        "channel_path = \"core-channel.sock\"",
-        &format!("channel_path = \"{}\"", forward_slash(&sb.channel_path)),
-    );
-    assert_ne!(
-        cfg, patched,
-        "channel_path line not found in sandbox config"
-    );
-    std::fs::write(&sb.config_path, patched).expect("write sandbox config");
-}
-
-/// 通道可连接性轮询（named pipe 无文件残留，不能靠 path.exists()）。
-async fn wait_channel_accept(sb: &Sandbox) {
-    let hint = sb.path.clone();
-    wait_for(
-        "core channel to accept a handshake",
-        Duration::from_secs(20),
-        &hint,
-        move || {
-            let path = sb.channel_path.clone();
-            let secret = sb.core_secret.clone();
-            Box::pin(async move {
-                let Ok(stream) = sebas_ipc::connect(&path).await else {
-                    return None;
-                };
-                let (r, mut w) = sebas_ipc::split(stream);
-                let hs = serde_json::to_string(&ChannelHandshake::new(secret)).unwrap();
-                if w.write_all(hs.as_bytes()).await.is_err()
-                    || w.write_all(b"\n").await.is_err()
-                    || w.flush().await.is_err()
-                {
-                    return None;
-                }
-                let mut reader = BufReader::new(r);
-                let mut ack = String::new();
-                match tokio::time::timeout(Duration::from_secs(3), reader.read_line(&mut ack)).await
-                {
-                    Ok(Ok(1..)) => Some(()),
-                    _ => None,
-                }
-            })
-        },
-    )
-    .await;
-}
-
-/// 开一条订阅连接：握手 + Subscribe，吃掉 ack 与 Snapshot 帧，返回读端。
-async fn open_subscriber(sb: &Sandbox) -> BufReader<sebas_ipc::ReadHalf> {
-    let stream = sebas_ipc::connect(&sb.channel_path)
-        .await
-        .expect("subscriber connect");
-    let (r, mut w) = sebas_ipc::split(stream);
-    let hs = serde_json::to_string(&ChannelHandshake::new(sb.core_secret.clone())).unwrap();
-    w.write_all(hs.as_bytes()).await.unwrap();
-    w.write_all(b"\n").await.unwrap();
-    w.write_all(
-        serde_json::to_string(&CoreChannelRequest::Subscribe)
-            .unwrap()
-            .as_bytes(),
-    )
-    .await
-    .unwrap();
-    w.write_all(b"\n").await.unwrap();
-    w.flush().await.unwrap();
-    let mut reader = BufReader::new(r);
-    let mut ack = String::new();
-    reader.read_line(&mut ack).await.expect("handshake ack");
-    let mut line = String::new();
-    reader.read_line(&mut line).await.expect("snapshot frame");
-    let frame: SessionStreamFrame = serde_json::from_str(line.trim()).expect("frame json");
-    assert!(
-        matches!(frame, SessionStreamFrame::Snapshot { .. }),
-        "first stream frame must be the snapshot: {line}"
-    );
-    reader
-}
-
-/// 单发请求连接（订阅连接只推流不处理请求）：握手 → 请求 → 读响应。
-async fn raw_channel_request(
-    channel: &Path,
-    secret: &str,
-    req: &CoreChannelRequest,
-) -> CoreChannelResponse {
-    let stream = sebas_ipc::connect(channel).await.expect("request connect");
-    let (r, mut w) = sebas_ipc::split(stream);
-    let hs = serde_json::to_string(&ChannelHandshake::new(secret.to_string())).unwrap();
-    w.write_all(hs.as_bytes()).await.unwrap();
-    w.write_all(b"\n").await.unwrap();
-    w.write_all(serde_json::to_string(req).unwrap().as_bytes())
-        .await
-        .unwrap();
-    w.write_all(b"\n").await.unwrap();
-    w.flush().await.unwrap();
-    let mut reader = BufReader::new(r);
-    let mut ack = String::new();
-    reader.read_line(&mut ack).await.expect("handshake ack");
-    let mut line = String::new();
-    tokio::time::timeout(Duration::from_secs(10), reader.read_line(&mut line))
-        .await
-        .expect("response in time")
-        .expect("response line");
-    serde_json::from_str(line.trim()).expect("response json")
-}
-
-/// 从订阅流读一帧（超时由调用方的 tick 循环套）。
-async fn read_frame(reader: &mut BufReader<sebas_ipc::ReadHalf>) -> SessionStreamFrame {
-    let mut line = String::new();
-    reader.read_line(&mut line).await.expect("stream alive");
-    serde_json::from_str(line.trim()).expect("frame json")
-}
-
-/// 等 Turns 里出现第 `n` 个含 `marker` 的条目（transcript 是唯一事实）。
-async fn wait_turn_marker(sb: &Sandbox, key: &ChannelKey, marker: &str, n: usize) {
-    let hint = sb.path.clone();
-    let path = sb.channel_path.clone();
-    let secret = sb.core_secret.clone();
-    let key = key.clone();
-    let marker = marker.to_string();
-    wait_for(
-        &format!("{n}-th transcript marker `{marker}`"),
-        Duration::from_secs(30),
-        &hint,
-        move || {
-            let path = path.clone();
-            let secret = secret.clone();
-            let key = key.clone();
-            let marker = marker.clone();
-            Box::pin(async move {
-                match raw_channel_request(
-                    &path,
-                    &secret,
-                    &CoreChannelRequest::Turns { key, from: 0 },
-                )
-                .await
-                {
-                    CoreChannelResponse::Turns { entries } => {
-                        let count = entries
-                            .iter()
-                            .filter(|e| e.content.contains(&marker))
-                            .count();
-                        (count >= n).then_some(())
-                    }
-                    other => panic!("Turns must return Turns, got {other:?}"),
-                }
-            })
-        },
-    )
-    .await;
-}
-
-/// 全环共享旅程：EnsureMessage("perm") → 真实泊车 → 订阅流收到
-/// ApprovalRequested → ApprovalAnswer{decision} → transcript 出现 `marker`。
-/// 返回收到的 notice 供用例做字段断言。
-async fn drive_parked_perm_to_decision(
-    sb: &Sandbox,
-    mut reader: BufReader<sebas_ipc::ReadHalf>,
-    decision: PermissionDecision,
-    marker: &str,
-) -> PermissionNotice {
-    let key = ChannelKey::feishu("oc_perm_loop", None);
-    let resp = raw_channel_request(
-        &sb.channel_path,
-        &sb.core_secret,
-        &CoreChannelRequest::EnsureMessage {
-            key: key.clone(),
-            message: "perm".into(),
-            attachments: vec![],
-        },
-    )
-    .await;
-    assert!(
-        matches!(
-            resp,
-            CoreChannelResponse::Ok | CoreChannelResponse::Spawned { .. }
-        ),
-        "ensure must be accepted: {resp:?}"
-    );
-
-    // 真实泊车产生的 ApprovalRequested（非合成事件）：60s 预算内逐帧吃，
-    // 中间的会话生命周期 Event 帧全部越过。
-    let notice = {
-        let wait = async {
-            loop {
-                if let SessionStreamFrame::ApprovalRequested { notice } =
-                    read_frame(&mut reader).await
-                {
-                    break notice;
-                }
-            }
-        };
-        tokio::time::timeout(Duration::from_secs(60), wait)
-            .await
-            .unwrap_or_else(|_| {
-                panic!(
-                    "ApprovalRequested frame did not arrive within 60s; logs at {}",
-                    sb.path.display()
-                )
-            })
-    };
-    assert_eq!(notice.tool_name, "Bash", "parked tool: {notice:?}");
-    assert_eq!(
-        notice.args["command"].as_str(),
-        Some("rm -rf /"),
-        "parked tool args: {notice:?}"
-    );
-
-    // 应答走独立请求连接 → Ok。
-    let resp = raw_channel_request(
-        &sb.channel_path,
-        &sb.core_secret,
-        &CoreChannelRequest::ApprovalAnswer {
-            request_id: notice.request_id.clone(),
-            decision,
-        },
-    )
-    .await;
-    assert!(
-        matches!(resp, CoreChannelResponse::Ok),
-        "answer must be accepted: {resp:?}"
-    );
-
-    // 泊住的 hook 复活：transcript 出现决定对应的 tool_result。
-    wait_turn_marker(sb, &key, marker, 1).await;
-    notice
-}
-
 // ── fix-webui-streaming-liveness 6.1/6.2/6.3：流式活性与瘦 summary ─────────
 /// One `turn.append` notification's **content** entry texts (prompt/tool
 /// entries excluded) — the per-frame streaming unit the assertions count.
@@ -612,53 +180,45 @@ fn append_frame_texts(ev: &serde_json::Value) -> Vec<String> {
 }
 
 // ---------------------------------------------------------------------------
-// embed-pi-agent-runtime 6.3：内置 `native`（PI）槽位已改为 core 进程内
-// embedded driver。旅程不再装配 fake pi 桩，改用 `sebas fake-provider` 作为
-// LLM 上游：起 core+webui → 经 BFF `POST /api/providers` 登记 anthropic
-// provider（端点指 fake 的 addr）→ 建 `agent = "native"` 会话。回合形状由
-// fake 内置规则驱动（带 tools 无 tool_result → tool_use；有 → 终文本）。
+// embed-pi-agent-runtime 6.3：内置 `native`（PI）槽位已在 core 进程内 embedded
+// 运行。旅程不再装配 fake pi 桩，改用 `sebas fake-provider` 作为 LLM 上游：
+// 起单进程工作台 → 经 BFF `POST /api/providers` 登记 anthropic provider（端点
+// 指 fake 的 addr）→ 建 `agent = "native"` 会话。回合形状由 fake 内置规则驱动
+// （带 tools 无 tool_result → tool_use；有 → 终文本）。
 // ---------------------------------------------------------------------------
 
 /// 沙箱注入 provider 的 key（fake-provider journal 里看到的认证真值）。
 const PI_E2E_KEY: &str = "sk-pi-e2e-injected";
 
-/// 组装「内置 native 槽位 → fake-provider 上游」栈（detached：独立 core +
-/// webui）。`scenario` 是可选 `(文件名, 剧本 JSON)`：`None` 走 fake 内置
-/// 规则（带 tools 无 tool_result → tool_use；有 → 终文本）。
+/// 组装「内置 native 槽位 → fake-provider 上游」栈（单进程：core 与 in-process
+/// webui 同属一个 `sebas` child，无独立 webui 进程）。`scenario` 是可选
+/// `(文件名, 剧本 JSON)`：`None` 走 fake 内置规则（带 tools 无 tool_result →
+/// tool_use；有 → 终文本）。
 ///
 /// 返回的 FakeUpstream / Child 由调用方绑定保活（`sb` 自带收尾清理）。
 async fn spawn_pi_fake_provider_stack(
     sub: &str,
     scenario: Option<(&str, serde_json::Value)>,
-) -> (
-    Sandbox,
-    support::FakeUpstream,
-    tokio::process::Child,
-    tokio::process::Child,
-) {
+) -> (Sandbox, support::FakeUpstream, tokio::process::Child) {
     let sb = Sandbox::new("testsuite_e2e", sub);
     let pi_sessions = sb.path.join("pi-sessions");
     std::fs::create_dir_all(&pi_sessions).expect("mkdir pi-sessions");
-    sb.set_agent_pi_sessions_dir(&support::forward_slash(&pi_sessions));
+    sb.set_agent_pi_sessions_dir(&forward_slash(&pi_sessions));
     write_pi_defaults(&sb);
 
     let scenario_path = scenario.map(|(name, body)| write_pi_scenario(&sb, name, body));
     let fake = sb.spawn_fake_provider(scenario_path.as_deref()).await;
-    let core = sb.spawn_core();
-    let webui = sb.spawn_webui(&sb.core_secret);
+    let (core, _dashboard_port) = sb.spawn_core_inprocess_webui(&[]);
     wait_reachable(&http_client(), &sb).await;
     register_pi_provider(&http_client(), &sb, &fake.base_url).await;
-    (sb, fake, core, webui)
+    (sb, fake, core)
 }
 
 /// 首启经 legacy `defaults.json` 把默认 provider 导入状态库——embedded pi
 /// 的桥/凭据解析只枚举 `default_selection` 指向的 provider。
 fn write_pi_defaults(sb: &Sandbox) {
-    std::fs::write(
-        sb.path.join("defaults.json"),
-        r#"{"provider": "piup"}"#,
-    )
-    .expect("write defaults.json");
+    std::fs::write(sb.path.join("defaults.json"), r#"{"provider": "piup"}"#)
+        .expect("write defaults.json");
 }
 
 /// BFF 建 provider（写入 core 状态库）——embedded pi 的端点/密钥解析源。
@@ -683,24 +243,6 @@ fn write_pi_scenario(sb: &Sandbox, name: &str, responses: serde_json::Value) -> 
     let path = sb.path.join(name);
     std::fs::write(&path, responses.to_string()).expect("write fake-provider scenario");
     path
-}
-
-/// 等某个 TCP 端口真正接受连接（子进程就绪探针）。
-///
-/// 不依赖子进程日志行格式，也不吃「构建后首次启动慢」的亏：连不上就重试，
-/// 超时才失败——比固定窗口读日志稳。
-async fn wait_tcp(addr: &str, timeout: Duration) {
-    let deadline = tokio::time::Instant::now() + timeout;
-    loop {
-        if std::net::TcpStream::connect(addr).is_ok() {
-            return;
-        }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "no process accepted connections on {addr} within {timeout:?}"
-        );
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
 }
 
 /// 连 `/ws` 并等核心通道订阅上线（`session.resync` 即信号；4s 未到说明订阅
@@ -814,7 +356,7 @@ fn frame_targets_session(ev: &serde_json::Value, key: &str) -> bool {
     reference.is_some_and(|reference| key.ends_with(&reference))
 }
 
-/// 驱动一个**内置 PI 槽位**回合到收尾（embed-pi-agent-runtime 6.3）：读与
+/// 驱动一个**内置 PI 槽位**回合到收尾（make-pi-the-builtin-agent 5.5）：读与
 /// `key` 相关的 WS 帧，收下 `turn.append` 的转录条目；回合边界不是内核的
 /// 「🗒 turn summary」（pi 路径不产该条目），而是相位帧的**终态**
 /// （`session.updated`/`session.created` 的 `status_slug ∈ {done, failed,
@@ -883,7 +425,8 @@ async fn drive_pi_turn(ws: &mut WsStream, key: &str, timeout: Duration) -> Nativ
     }
 }
 
-/// `POST /api/sessions/{key}/model`（内置 PI 槽位的 `provider/id` 词表）。
+/// `POST /api/sessions/{key}/model`（内置 PI 槽位的 `provider/id` 词表；
+/// 场景桩接受 `scenario/<name>`）。
 async fn pi_set_model(cli: &reqwest::Client, sb: &Sandbox, key: &str, model: &str) {
     let (status, body) = post_json(
         cli,
@@ -1401,7 +944,6 @@ mod session_lifecycle {
         let sb = Sandbox::new("testsuite_e2e", "row-name-crash-respawn");
         let cli = http_client();
         let _core = sb.spawn_core();
-        let _webui = sb.spawn_webui(&sb.core_secret);
         wait_reachable(&cli, &sb).await;
         let project_id = scene_project_id(&cli, &sb).await;
         let (status, body) = post_json(
@@ -1533,303 +1075,6 @@ mod session_lifecycle {
             "the row name must stay anchored to the first prompt across the respawn: {row}"
         );
     }
-    /// 9.3 进程级 e2e：**core 与 node 是两个进程**。
-    ///
-    /// 覆盖：一次性 bootstrap token 配对 → 节点在工作台可见 → 项目路径由**节点**判定
-    /// → 杀节点后如实离线 → 节点带原凭据重启后免刷新恢复（core 没动）→ 杀主控重启后
-    /// 节点自动重连并重新登记（主控视图重建，执行侧不受影响）。
-    #[tokio::test]
-    #[ignore = "process-level e2e; run with -- --ignored or invoke testsuite-e2e"]
-    async fn remote_node_pairs_survives_node_and_core_restarts() {
-        let sb = Sandbox::new("testsuite_e2e", "remote-node");
-        sb.enable_node_link();
-        let node_work = sb.node_work_dir();
-        let cli = http_client();
-        let mut core = sb.spawn_core();
-        let _webui = sb.spawn_webui(&sb.core_secret);
-        wait_reachable(&cli, &sb).await;
-
-        // 1) 配对：token 只打印一次，节点用它换长期凭据。
-        let token = wait_bootstrap_token(&sb).await;
-        let mut node = sb.spawn_node("itest-node", Some(&token));
-        wait_node_status(&cli, &sb, "itest-node", "online").await;
-
-        // 2) 远端项目注册：主控不 stat 这个路径，**节点**说了算。
-        let (status, body) = post_json(
-            &cli,
-            &format!("{}/api/projects", sb.webui_url()),
-            serde_json::json!({
-                "path": node_work.to_string_lossy(),
-                "node_id": "itest-node",
-            }),
-        )
-        .await
-        .expect("register remote project");
-        assert_eq!(status, 201, "远端项目注册应由节点校验通过: {body}");
-
-        // 3) 在**节点上**建会话并跑一轮：项目决定节点（d1），所以带上项目 id。
-        let project_id = body["id"].as_str().expect("project id").to_string();
-        let (status, body) = post_json(
-            &cli,
-            &format!("{}/api/sessions", sb.webui_url()),
-            serde_json::json!({
-                "prompt": "hello",
-                "agent": "echo",
-                "project_id": project_id,
-            }),
-        )
-        .await
-        .expect("create remote session");
-        assert_eq!(status, 201, "远端会话应建立成功: {body}");
-        let key = body["key"].as_str().expect("session key").to_string();
-
-        // 会话真的要落到节点上：投影把节点维度带到了工作台。
-        let row = wait_for(
-            "远端会话出现在工作台上并标注其节点",
-            Duration::from_secs(20),
-            &sb.path.clone(),
-            {
-                let cli = cli.clone();
-                let url = format!("{}/api/sessions", sb.webui_url());
-                let key = key.clone();
-                move || {
-                    let cli = cli.clone();
-                    let url = url.clone();
-                    let key = key.clone();
-                    Box::pin(async move {
-                        let v = cli
-                            .get(&url)
-                            .send()
-                            .await
-                            .ok()?
-                            .json::<serde_json::Value>()
-                            .await
-                            .ok()?;
-                        let rows = v.get("recent_sessions")?.as_array()?.clone();
-                        rows.into_iter().find(|r| {
-                            r.get("encoded_key").and_then(|k| k.as_str()) == Some(key.as_str())
-                        })
-                    })
-                }
-            },
-        )
-        .await;
-        assert_eq!(
-            row["remote"]["node_id"].as_str(),
-            Some("itest-node"),
-            "远端行必须点名它跑在哪台机器上: {row}"
-        );
-
-        // 4) 一轮跑通：echo 执行体的应答经节点日志 → 事件流 → 工作台转写可见。
-        let detail_url = format!("{}/api/sessions/{key}", sb.webui_url());
-        let transcript = wait_for(
-            "远端会话的转写出现 echo 应答",
-            Duration::from_secs(20),
-            &sb.path.clone(),
-            {
-                let cli = cli.clone();
-                let url = detail_url.clone();
-                move || {
-                    let cli = cli.clone();
-                    let url = url.clone();
-                    Box::pin(async move {
-                        let v = cli
-                            .get(&url)
-                            .send()
-                            .await
-                            .ok()?
-                            .json::<serde_json::Value>()
-                            .await
-                            .ok()?;
-                        let text = v
-                            .get("entries")?
-                            .as_array()?
-                            .iter()
-                            .filter_map(|b| b.get("content").and_then(|c| c.as_str()))
-                            .collect::<Vec<_>>()
-                            .join("");
-                        text.contains("echo: hello").then_some(text)
-                    })
-                }
-            },
-        )
-        .await;
-        assert!(transcript.contains("echo: hello"), "{transcript}");
-
-        // 5) kill 主控重启：执行事实在节点上，重建视图后**对账补回**这一段。
-        core.kill().await.expect("kill core");
-        let _ = core.wait().await;
-        let mut core = sb.spawn_core();
-        wait_node_status(&cli, &sb, "itest-node", "online").await;
-        let recovered = wait_for(
-            "主控重启后对账补回远端会话的转写",
-            Duration::from_secs(30),
-            &sb.path.clone(),
-            {
-                let cli = cli.clone();
-                let url = detail_url.clone();
-                move || {
-                    let cli = cli.clone();
-                    let url = url.clone();
-                    Box::pin(async move {
-                        let v = cli
-                            .get(&url)
-                            .send()
-                            .await
-                            .ok()?
-                            .json::<serde_json::Value>()
-                            .await
-                            .ok()?;
-                        let text = v
-                            .get("entries")?
-                            .as_array()?
-                            .iter()
-                            .filter_map(|b| b.get("content").and_then(|c| c.as_str()))
-                            .collect::<Vec<_>>()
-                            .join("");
-                        text.contains("echo: hello").then_some(text)
-                    })
-                }
-            },
-        )
-        .await;
-        assert!(
-            recovered.contains("echo: hello"),
-            "主控重启后必须能从节点回拉出这轮事实（对账补齐）: {recovered}"
-        );
-
-        // 6) 悬空审批：`run:` 触发执行体里的受门控动作 → 节点停住、上报、等人批。
-        let (status, body) = post_json(
-            &cli,
-            &format!("{}/api/sessions/{key}/message", sb.webui_url()),
-            serde_json::json!({ "message": "run: echo gated" }),
-        )
-        .await
-        .expect("send gated prompt");
-        assert_eq!(status, 200, "{body}");
-
-        // 「等待 ≠ 运行中」（spec 8.4）：有悬空审批的会话必须呈现为 waiting。
-        let waiting = wait_for(
-            "悬空审批把远端会话呈现为等待",
-            Duration::from_secs(20),
-            &sb.path.clone(),
-            {
-                let cli = cli.clone();
-                let url = format!("{}/api/sessions", sb.webui_url());
-                let key = key.clone();
-                move || {
-                    let cli = cli.clone();
-                    let url = url.clone();
-                    let key = key.clone();
-                    Box::pin(async move {
-                        let v = cli
-                            .get(&url)
-                            .send()
-                            .await
-                            .ok()?
-                            .json::<serde_json::Value>()
-                            .await
-                            .ok()?;
-                        let rows = v.get("recent_sessions")?.as_array()?.clone();
-                        let row = rows.into_iter().find(|r| {
-                            r.get("encoded_key").and_then(|k| k.as_str()) == Some(key.as_str())
-                        })?;
-                        let parked = row.get("remote")?.get("parked_approvals")?.as_u64()?;
-                        (parked > 0).then_some(row)
-                    })
-                }
-            },
-        )
-        .await;
-        assert_eq!(
-            waiting["status_slug"].as_str(),
-            Some("waiting"),
-            "{waiting}"
-        );
-
-        // 7) 杀节点：如实离线（不是"已终止"，也不是继续假装在线）。
-        node.kill().await.expect("kill node");
-        let _ = node.wait().await;
-        wait_node_status(&cli, &sb, "itest-node", "offline").await;
-
-        // 8) 节点带**原凭据**重启（不给 token）：主控进程没动，应免刷新恢复，
-        //    且节点上那个会话还在（链路断了不等于会话没了）。
-        let mut node = sb.spawn_node("itest-node", None);
-        wait_node_status(&cli, &sb, "itest-node", "online").await;
-        wait_for(
-            "重启后的节点仍持有那个会话",
-            Duration::from_secs(30),
-            &sb.path.clone(),
-            {
-                let cli = cli.clone();
-                let url = detail_url.clone();
-                move || {
-                    let cli = cli.clone();
-                    let url = url.clone();
-                    Box::pin(async move {
-                        let v = cli
-                            .get(&url)
-                            .send()
-                            .await
-                            .ok()?
-                            .json::<serde_json::Value>()
-                            .await
-                            .ok()?;
-                        let text = v
-                            .get("entries")?
-                            .as_array()?
-                            .iter()
-                            .filter_map(|b| b.get("content").and_then(|c| c.as_str()))
-                            .collect::<Vec<_>>()
-                            .join("");
-                        text.contains("echo: hello").then_some(text)
-                    })
-                }
-            },
-        )
-        .await;
-
-        core.kill().await.ok();
-        node.kill().await.ok();
-    }
-
-    /// Startup: core + standalone webui come up, webui reports the core channel
-    /// reachable and /health serves.
-    #[tokio::test]
-    #[ignore = "process-level e2e; run with -- --ignored or invoke testsuite-e2e"]
-    async fn detached_startup_reports_reachability() {
-        let sb = Sandbox::new("testsuite_e2e", "startup");
-        let cli = http_client();
-        let _core = sb.spawn_core();
-        let _webui = sb.spawn_webui(&sb.core_secret);
-
-        wait_reachable(&cli, &sb).await;
-        let health_url = format!("{}/health", sb.webui_url());
-        let hint = sb.path.clone();
-        let healthy = wait_for(
-            "webui /health ok",
-            Duration::from_secs(10),
-            &hint,
-            move || {
-                let cli = cli.clone();
-                let url = health_url.clone();
-                Box::pin(async move {
-                    cli.get(&url)
-                        .send()
-                        .await
-                        .ok()?
-                        .text()
-                        .await
-                        .ok()
-                        .map(|b| b.trim() == "ok")
-                        .filter(|ok| *ok)
-                })
-            },
-        )
-        .await;
-        assert!(healthy, "webui /health must report ok once serving");
-    }
-
     /// Full session round-trip over the webui HTTP surface: create (ACP) →
     /// core channel → fake-claude turn → Done with the stub's reply visible.
     #[tokio::test]
@@ -1838,7 +1083,6 @@ mod session_lifecycle {
         let sb = Sandbox::new("testsuite_e2e", "round-trip");
         let cli = http_client();
         let _core = sb.spawn_core();
-        let _webui = sb.spawn_webui(&sb.core_secret);
         wait_reachable(&cli, &sb).await;
 
         let project_id = scene_project_id(&cli, &sb).await;
@@ -1921,7 +1165,6 @@ mod session_lifecycle {
         sb.append_acp_args(&["--delay-init-ms", "2500"]);
         let cli = http_client();
         let _core = sb.spawn_core();
-        let _webui = sb.spawn_webui(&sb.core_secret);
         wait_reachable(&cli, &sb).await;
 
         // Two first messages back-to-back: both sessions enter the spawn window.
@@ -2025,7 +1268,6 @@ mod session_lifecycle {
         let sb = Sandbox::new("testsuite_e2e", "cancel-reject");
         let cli = http_client();
         let _core = sb.spawn_core();
-        let _webui = sb.spawn_webui(&sb.core_secret);
         wait_reachable(&cli, &sb).await;
 
         // 未知 key → 404 typed rejection。
@@ -2109,7 +1351,6 @@ mod session_lifecycle {
         sb.slow_fake_agent(800);
         let cli = http_client();
         let _core = sb.spawn_core();
-        let _webui = sb.spawn_webui(&sb.core_secret);
         wait_reachable(&cli, &sb).await;
 
         let project_id = scene_project_id(&cli, &sb).await;
@@ -2189,42 +1430,6 @@ mod session_lifecycle {
         assert_eq!(status, 200, "session survives a cancel: {body}");
     }
 
-    /// core 不可达时 cancel 的诚实退化：503，绝不伪造成功。
-    #[tokio::test]
-    #[ignore = "process-level e2e; run with -- --ignored or invoke testsuite-e2e"]
-    async fn cancel_without_core_answers_503() {
-        let sb = Sandbox::new("testsuite_e2e", "cancel-503");
-        let cli = http_client();
-        let mut core = sb.spawn_core();
-        let _webui = sb.spawn_webui(&sb.core_secret);
-        wait_reachable(&cli, &sb).await;
-
-        // 先建一个会话（idle 即可——503 来自通道不可达，先于 idle 判定）。
-        let project_id = scene_project_id(&cli, &sb).await;
-        let (status, body) = post_json(
-        &cli,
-        &format!("{}/api/sessions", sb.webui_url()),
-        serde_json::json!({ "project_id": project_id.clone(), "prompt": "hello", "agent": "claude" }),
-    )
-    .await
-    .expect("create session");
-        assert_eq!(status, 201, "{body}");
-        let key = body["key"].as_str().expect("key").to_string();
-
-        // core 下线。
-        core.kill().await.expect("kill core");
-        wait_unreachable_with_cause(&cli, &sb).await;
-
-        let (status, body) = post_json(
-            &cli,
-            &format!("{}/api/sessions/{key}/cancel", sb.webui_url()),
-            serde_json::json!({}),
-        )
-        .await
-        .expect("cancel without core");
-        assert_eq!(status, 503, "unreachable core must answer 503: {body}");
-    }
-
     /// workbench-live-conversation-flow 3.1/7.1：聚焦即拉起的进程级旅程。
     ///
     /// 0-turn 占位（无 prompt）→ `POST /api/sessions/{key}/activate` 一次 =
@@ -2238,7 +1443,6 @@ mod session_lifecycle {
         let sb = Sandbox::new("testsuite_e2e", "activate-placeholder");
         let cli = http_client();
         let _core = sb.spawn_core();
-        let _webui = sb.spawn_webui(&sb.core_secret);
         wait_reachable(&cli, &sb).await;
 
         // 0-turn 占位：创建请求不带 prompt。
@@ -2317,7 +1521,6 @@ mod session_lifecycle {
         sb.set_turn_stall_timeout(3);
         let cli = http_client();
         let _core = sb.spawn_core();
-        let _webui = sb.spawn_webui(&sb.core_secret);
         wait_reachable(&cli, &sb).await;
 
         // 0-turn 占位（创建请求不带 prompt）→ 聚焦拉起（activate #1 = started）。
@@ -2427,7 +1630,6 @@ mod session_lifecycle {
         seed_spawning_placeholder(&sb, REF, "claude");
         let cli = http_client();
         let _core = sb.spawn_core();
-        let _webui = sb.spawn_webui(&sb.core_secret);
         wait_reachable(&cli, &sb).await;
 
         let list_url = format!("{}/api/sessions", sb.webui_url());
@@ -2480,7 +1682,6 @@ mod session_lifecycle {
         seed_spawning_placeholder(&sb, REF, "ghost-agent");
         let cli = http_client();
         let _core = sb.spawn_core();
-        let _webui = sb.spawn_webui(&sb.core_secret);
         wait_reachable(&cli, &sb).await;
 
         // 失败分支收敛：spawn-failed 终态 + 如实的失败原因（unknown agent kind）。
@@ -2559,36 +1760,6 @@ mod session_lifecycle {
 mod router_and_provider {
     use super::*;
 
-    /// The built-in debug router answers `model = "test"` over /v1/messages.
-    /// （独立 router 子进程：`sebas router --config <沙箱配置> --debug`。）
-    #[tokio::test]
-    #[ignore = "process-level e2e; run with -- --ignored or invoke testsuite-e2e"]
-    async fn router_debug_provider_serves_messages() {
-        let sb = Sandbox::new("testsuite_e2e", "router");
-        let cli = http_client();
-        let _core = sb.spawn_core();
-        let _router = sb.spawn_router_debug();
-
-        let router = wait_router_addr(&sb).await;
-        let (status, body) = post_json(
-            &cli,
-            &format!("{router}/v1/messages"),
-            serde_json::json!({
-                "model": "test",
-                "max_tokens": 16,
-                "messages": [{ "role": "user", "content": "hi" }]
-            }),
-        )
-        .await
-        .expect("router /v1/messages");
-        assert_eq!(status, 200, "debug router: {body}");
-        assert_eq!(
-            body["id"].as_str(),
-            Some("msg_test_debug"),
-            "debug provider fixed reply id: {body}"
-        );
-    }
-
     /// fake-provider-upstream 3.1：`spawn_fake_provider` helper 冒烟——spawn →
     /// 拨号 200 → journal 落一条 → 拆卸后端口释放。
     #[tokio::test]
@@ -2635,231 +1806,6 @@ mod router_and_provider {
         }
     }
 
-    /// fake-provider-upstream 3.3：provider 透传全链路 journey。
-    ///
-    /// 本地 fake 上游 + sandbox `[provider.fake]`（namespace `fake/fake-model`）+
-    /// **非 debug** 独立 router → 非流式（应答 + usage 落账）/ 流式（SSE 逐事件
-    /// 透传）/ journal 离线断言（上游 key 注入、下游 key 与 hop-by-hop 不泄漏）。
-    #[tokio::test]
-    #[ignore = "process-level e2e; run with -- --ignored or invoke testsuite-e2e"]
-    async fn fake_provider_passthrough_journey() {
-        let sb = Sandbox::new("testsuite_e2e", "fake-passthrough");
-        let cli = http_client();
-        let fake = sb.spawn_fake_provider(None).await;
-        sb.enable_fake_provider(&fake.base_url);
-        let _core = sb.spawn_core();
-        let _router = sb.spawn_router(); // 非 debug：走真透传面（无内置 test provider）
-        let router = wait_router_addr(&sb).await;
-        let url = format!("{router}/v1/messages");
-        let payload = serde_json::json!({
-            "model": "fake/fake-model",
-            "max_tokens": 32,
-            "messages": [{ "role": "user", "content": "hello" }]
-        });
-
-        // --- 非流式：fake 的确定性内容 + router usage 落账 ---
-        let resp = cli
-            .post(&url)
-            .header("content-type", "application/json")
-            .header("anthropic-version", "2023-06-01")
-            .header("x-api-key", DOWNSTREAM_KEY)
-            .body(payload.to_string())
-            .send()
-            .await
-            .expect("non-stream passthrough");
-        assert_eq!(resp.status().as_u16(), 200);
-        let body: serde_json::Value = resp.json().await.expect("json body");
-        assert_eq!(body["id"], "msg_fake_builtin", "fake reply: {body}");
-        assert_eq!(body["content"][0]["text"], FAKE_PLAIN_TEXT);
-        assert_eq!(body["stop_reason"], "end_turn");
-        assert!(body["usage"]["input_tokens"].as_u64().unwrap_or(0) > 0);
-
-        // usage 结算：非零 input/output + provider 名 + model rename 记录。
-        // persist-router-usage：断言面由「解析 NDJSON」改为「查用量库」——覆盖点
-        // （provider / model / upstream_model / token 计数）逐条保留。
-        let usage_path = sb.path.join("usage.db");
-        let hint = sb.path.clone();
-        let fake_usage = {
-            let usage_path = usage_path.clone();
-            wait_for(
-                "router usage record for provider fake",
-                Duration::from_secs(15),
-                &hint,
-                move || {
-                    let usage_path = usage_path.clone();
-                    Box::pin(async move {
-                        read_usage_records(&usage_path)
-                            .into_iter()
-                            .find(|r| r.provider == "fake" && r.status == 200)
-                    })
-                },
-            )
-            .await
-        };
-        assert_eq!(fake_usage.model.as_deref(), Some("fake/fake-model"));
-        assert_eq!(fake_usage.upstream_model.as_deref(), Some("fake-model"));
-        assert!(
-            fake_usage.input_tokens.unwrap_or(0) > 0 && fake_usage.output_tokens.unwrap_or(0) > 0,
-            "non-zero usage must settle: {fake_usage:?}"
-        );
-
-        // --- 流式：SSE 完整事件序列透传，文本与非流式一致 ---
-        let mut streaming = payload.clone();
-        streaming["stream"] = serde_json::json!(true);
-        let resp = cli
-            .post(&url)
-            .header("content-type", "application/json")
-            .body(streaming.to_string())
-            .send()
-            .await
-            .expect("stream passthrough");
-        assert_eq!(resp.status().as_u16(), 200);
-        assert_eq!(
-            resp.headers()
-                .get("content-type")
-                .map(|v| v.to_str().unwrap()),
-            Some("text/event-stream")
-        );
-        let sse = resp.text().await.expect("sse body");
-        for event in [
-            "event: message_start",
-            "event: content_block_start",
-            "event: content_block_delta",
-            "event: content_block_stop",
-            "event: message_delta",
-            "event: message_stop",
-        ] {
-            assert!(sse.contains(event), "missing {event} in SSE:\n{sse}");
-        }
-        assert!(
-            sse.contains(FAKE_PLAIN_TEXT),
-            "SSE text must match the non-stream reply:\n{sse}"
-        );
-
-        // 流式也落账（SseUsageParser 从 message_start/message_delta 取 usage）。
-        let usage_path2 = usage_path.clone();
-        let hint2 = sb.path.clone();
-        wait_for(
-            "second usage record (stream settled)",
-            Duration::from_secs(15),
-            &hint2,
-            move || {
-                let usage_path2 = usage_path2.clone();
-                Box::pin(async move {
-                    let fake_records = read_usage_records(&usage_path2)
-                        .into_iter()
-                        .filter(|r| r.provider == "fake")
-                        .count();
-                    (fake_records >= 2).then_some(())
-                })
-            },
-        )
-        .await;
-
-        // --- journal 离线断言：上游 key 注入 / 下游 key 与 hop-by-hop 不泄漏 ---
-        let journal = read_jsonl(&fake.journal);
-        assert_eq!(
-            journal.len(),
-            2,
-            "router forwarded exactly two requests: {journal:?}"
-        );
-        let raw = std::fs::read_to_string(&fake.journal).expect("journal text");
-        assert!(
-            !raw.contains(DOWNSTREAM_KEY),
-            "downstream key must never reach the upstream:\n{raw}"
-        );
-        let non_stream = journal
-            .iter()
-            .find(|l| l["body"]["stream"].as_bool() != Some(true))
-            .expect("non-stream journal line");
-        let headers = non_stream["headers"]
-            .as_object()
-            .expect("journal headers object");
-        assert_eq!(
-            headers.get("x-api-key").and_then(|v| v.as_str()),
-            Some(FAKE_UPSTREAM_KEY),
-            "upstream key must be injected: {headers:?}"
-        );
-        assert!(
-            !headers.contains_key("authorization"),
-            "downstream auth header must be stripped: {headers:?}"
-        );
-        for hop in [
-            "connection",
-            "transfer-encoding",
-            "keep-alive",
-            "te",
-            "trailer",
-            "upgrade",
-        ] {
-            assert!(
-                !headers.contains_key(hop),
-                "{hop} is hop-by-hop and must not be forwarded: {headers:?}"
-            );
-        }
-        assert_eq!(
-            non_stream["body"]["model"], "fake-model",
-            "namespace rest + rename lands upstream: {non_stream}"
-        );
-        assert_eq!(non_stream["body"]["messages"][0]["content"], "hello");
-    }
-
-    /// fake-provider-upstream 3.4：确定性限流/用量——fake 秒回消除真实上游网络
-    /// 延迟抖动，token bucket 的越界 429 精确可复现，且越界请求不外呼。
-    #[tokio::test]
-    #[ignore = "process-level e2e; run with -- --ignored or invoke testsuite-e2e"]
-    async fn fake_provider_deterministic_rate_limit() {
-        let sb = Sandbox::new("testsuite_e2e", "fake-rate-limit");
-        let cli = http_client();
-        let fake = sb.spawn_fake_provider(None).await;
-        sb.enable_fake_provider(&fake.base_url);
-        // capacity=2 + 极慢 refill：测试窗口内不自动补充（消除时序抖动）。
-        sb.set_router_rate_limit(2, 0.0001);
-        let _router = sb.spawn_router();
-        let router = wait_router_addr(&sb).await;
-        let url = format!("{router}/v1/messages");
-        let payload = serde_json::json!({
-            "model": "fake/fake-model",
-            "max_tokens": 16,
-            "messages": [{ "role": "user", "content": "hi" }]
-        })
-        .to_string();
-
-        let mut statuses = Vec::new();
-        let mut over_body = serde_json::Value::Null;
-        for _ in 0..3 {
-            let resp = cli
-                .post(&url)
-                .header("content-type", "application/json")
-                .body(payload.clone())
-                .send()
-                .await
-                .expect("POST /v1/messages");
-            let status = resp.status().as_u16();
-            if status == 429 {
-                over_body = resp.json().await.expect("429 body");
-            } else {
-                let _ = resp.text().await;
-            }
-            statuses.push(status);
-        }
-        assert_eq!(
-            statuses,
-            vec![200, 200, 429],
-            "bucket capacity 2 drained deterministically (fake answers instantly)"
-        );
-        assert_eq!(over_body["type"], "error");
-        assert_eq!(over_body["error"]["type"], "rate_limit_error");
-
-        // 无外呼浪费：只有桶内两个请求到达 fake。
-        let journal = read_jsonl(&fake.journal);
-        assert_eq!(
-            journal.len(),
-            2,
-            "over-capacity request must not reach the upstream: {journal:?}"
-        );
-    }
-
     /// fake-provider-upstream 3.5：agent-loop journey（零 token）。
     ///
     /// 真 claude-code 作 ACP 执行体、模型请求打到本地 fake 上游：消息 →
@@ -2887,7 +1833,6 @@ mod router_and_provider {
             ("ANTHROPIC_BASE_URL", fake.base_url.as_str()),
             ("ANTHROPIC_AUTH_TOKEN", "sk-fake-agent-loop"),
         ]);
-        let _webui = sb.spawn_webui(&sb.core_secret);
         wait_reachable(&cli, &sb).await;
 
         let project_id = scene_project_id(&cli, &sb).await;
@@ -2986,154 +1931,6 @@ mod router_and_provider {
         );
     }
 
-    /// make-core-own-provider-data 3.4 / router-admin-api「Configuration source」
-    /// 「card-edited provider reaches router」+「External change hot reload」
-    /// 「card edit hot-applies」：watchdog 形态下 router 以独立子进程运行
-    /// （watchdog 注入 SEBAS_CORE_SOCKET/SEBAS_CORE_SECRET），订阅 core 通道。
-    /// 经 webui BFF 写入 core 状态库的 provider 在 router 不重启、不写任何
-    /// provider 文件的情况下变为可路由——router 只是 core 数据的只读消费者。
-    /// （此前的全部测试要么用 spawn 前写好的 seed 文件，要么是 core/webui 单侧
-    /// 闭环；router 的通道订阅投影 reload_from_channel 在任何层都无进程级覆盖。）
-    #[cfg(target_os = "linux")] // find_child_pid 走 /proc/<pid>/cmdline，非 linux 无从自证
-    #[tokio::test]
-    #[ignore = "process-level e2e; run with -- --ignored or invoke testsuite-e2e"]
-    async fn core_owned_provider_reaches_router_without_restart() {
-        let sb = Sandbox::new("testsuite_e2e", "provider-hotswap");
-        // 固定默认端口 8787 会让并行用例互踩——沙箱配置已钉一个 probed 空闲端口。
-        let router_port = sb.router_port;
-
-        // 本地假上游（anthropic 协议应答，记录被问到的 model）——绝不连外网。
-        let asked = Arc::new(tokio::sync::Mutex::new(None::<String>));
-        let stub = support::spawn_stub_upstream(asked.clone()).await;
-
-        // watchdog 形态：`run --debug` 强制 router 子服务上线。
-        let xdg_run = sb.path.join("xdg-run");
-        std::fs::create_dir_all(&xdg_run).expect("mkdir xdg-run");
-        let xdg = support::forward_slash(&xdg_run);
-        let cfg = support::forward_slash(&sb.config_path);
-        let cli = http_client();
-        let mut watchdog = sb.spawn(
-            &["run", "-c", &cfg, "--debug"],
-            &sb.core_secret,
-            &[("XDG_RUNTIME_DIR", &xdg)],
-            &sb.core_log,
-        );
-        wait_reachable(&cli, &sb).await;
-        let watchdog_pid = watchdog.id().expect("watchdog pid");
-
-        // router 子进程出现并解析监听地址（子进程 stdout/stderr inherit → 日志）。
-        let hint = sb.path.clone();
-        let log = sb.core_log.clone();
-        let (router_pid, router_url) = wait_for(
-            "router child addr in log",
-            Duration::from_secs(30),
-            &hint,
-            move || {
-                let log = log.clone();
-                Box::pin(async move {
-                    let pid = router_child_pid(watchdog_pid)?;
-                    let text = std::fs::read_to_string(&log).ok()?;
-                    for line in text.lines().rev() {
-                        if line.contains("router listening")
-                            && let Some(idx) = line.find("addr=")
-                            && let Ok(addr) = line[idx + 5..]
-                                .split_whitespace()
-                                .next()?
-                                .parse::<std::net::SocketAddr>()
-                        {
-                            return Some((pid, format!("http://{addr}")));
-                        }
-                    }
-                    None
-                })
-            },
-        )
-        .await;
-        assert_eq!(
-            router_url,
-            format!("http://127.0.0.1:{router_port}"),
-            "router child must honor the pinned [router] listen"
-        );
-
-        // 经 webui BFF 建 provider：写入 core 状态库（core 是唯一写者）。
-        let (status, body) = post_json(
-            &cli,
-            &format!("{}/api/providers", sb.webui_url()),
-            serde_json::json!({
-                "name": "stub",
-                "protocol": "anthropic",
-                "base_url_anthropic": format!("http://127.0.0.1:{stub}"),
-                "api_key": "sk-stub-e2e"
-            }),
-        )
-        .await
-        .expect("create provider via webui BFF");
-        assert_eq!(status, 201, "provider create: {body}");
-
-        // 订阅驱动：不重启任何进程，router 按新 provider 路由（改变通知 →
-        // StateSnapshot 拉取 → 热交换）。轮询直到首次命中。
-        wait_for(
-            "router routes the core-stored provider",
-            Duration::from_secs(60),
-            &hint,
-            move || {
-                let cli = cli.clone();
-                let url = format!("{router_url}/v1/messages");
-                Box::pin(async move {
-                    let Ok((status, body)) = post_json(
-                        &cli,
-                        &url,
-                        serde_json::json!({
-                            "model": "stub/stub-model",
-                            "max_tokens": 16,
-                            "messages": [{ "role": "user", "content": "hi" }]
-                        }),
-                    )
-                    .await
-                    else {
-                        return None;
-                    };
-                    (status == 200 && body["id"] == "msg_stub").then_some(body)
-                })
-            },
-        )
-        .await;
-        assert_eq!(
-            asked.lock().await.as_deref(),
-            Some("stub-model"),
-            "upstream must receive the namespace-rest model id"
-        );
-
-        // router 只是只读消费者：provider 文件从未被写（core 状态库是唯一真源）。
-        assert!(
-            !sb.path.join("providers.json").exists(),
-            "no provider file may be written in the core-owned topology"
-        );
-        // retire-legacy-state-json 5.3：三个 legacy 状态文件在进程级 e2e 里
-        // **一个都不该出现**——core 全程没有写过它们（状态库是唯一权威：文件既不
-        // 写、也不读、也不导入）。`providers.json` 是 router 侧的旧 overlay；
-        // `state.json` / `settings.json` 是 core 侧的旧运行态与卡片配置。
-        for legacy in ["state.json", "settings.json", "providers.json"] {
-            assert!(
-                !sb.path.join(legacy).exists(),
-                "legacy state file {legacy} must never be created (retire-legacy-state-json)"
-            );
-        }
-        // router 子进程全程未重启（同一 pid），且 pid 确是 router 子进程
-        // （cmdline 首参校验——进程树定位按 cmdline 子串匹配，先自证锚点）。
-        let pid_now = router_child_pid(watchdog_pid);
-        assert_eq!(
-            pid_now,
-            Some(router_pid),
-            "router must not restart for a provider change to take effect"
-        );
-        assert_router_child_cmdline(pid_now);
-        assert!(
-            watchdog.try_wait().expect("watchdog try_wait").is_none(),
-            "watchdog must stay up"
-        );
-    }
-
     /// close-acceptance-blind-spots 盲区 2 进程级 e2e（spec 场景「未覆盖的继承
     /// env 触发告警」）：shell 导出 `ANTHROPIC_BASE_URL` / `ANTHROPIC_MODEL` 后，
     /// core 与 standalone webui 的启动日志各出现一条 env posture WARN，逐变量
@@ -3148,13 +1945,11 @@ mod router_and_provider {
             ("ANTHROPIC_MODEL", "corp-unrouted-model"),
         ];
         let _core = sb.spawn_core_extra(inherited);
-        let _webui = sb.spawn_webui_extra(&sb.core_secret, inherited);
         wait_reachable(&cli, &sb).await;
 
-        for (who, log) in [
-            ("core", sb.core_log.clone()),
-            ("webui", sb.webui_log.clone()),
-        ] {
+        {
+            let who = "core";
+            let log = sb.core_log.clone();
             wait_log_contains(
                 &format!("{who} 启动日志出现 env posture 告警并点名两个继承变量"),
                 &log,
@@ -3188,11 +1983,12 @@ mod router_and_provider {
             ("ANTHROPIC_SMALL_FAST_MODEL", ""),
         ];
         let _core = sb.spawn_core_extra(blanks);
-        let _webui = sb.spawn_webui_extra(&sb.core_secret, blanks);
         wait_reachable(&cli, &sb).await;
 
         // posture 检测在启动早期执行；reachable 蕴含两边启动日志早已落盘。
-        for (who, log) in [("core", &sb.core_log), ("webui", &sb.webui_log)] {
+        {
+            let who = "core";
+            let log = &sb.core_log;
             let text = std::fs::read_to_string(log).unwrap_or_default();
             assert!(
                 !text.contains("env posture"),
@@ -3219,26 +2015,20 @@ mod router_and_provider {
         };
         let sb = Sandbox::new("testsuite_e2e", "real-claude-test-model");
         let cli = http_client();
-        // 配置改写（claude 路径/args）必须在**拉起任何子进程之前**完成：
-        // 子进程启动期会读 config.toml，边写边读会让 router 落到默认 8787，
-        // 与沙箱钉住的 probed 端口不一致，后续请求就打不到场景模型。
+        // fake-provider 独立上游（`sebas fake-provider`）：Anthropic 线协议、
+        // 零外呼，按 `test/<scenario>` 应答。
+        let fake = sb.spawn_fake_provider(None).await;
+        // 配置改写（claude 路径/args）必须在**拉起工作台之前**完成：工作台启动
+        // 期读 config.toml 并装配 ACP 驱动。
         sb.set_agent_claude_path(&claude_bin);
-        // CLI 侧模型名就是场景名（debug router 按 `test/<scenario>` 路由）；
+        // CLI 侧模型名就是场景名（fake-provider 按 `test/<scenario>` 路由）；
         // 必须在 set_agent_claude_path 之后追加（后者会重建该段并丢掉 args）。
         sb.append_acp_args(&["--model", "test/tool-use"]);
-        let _router = sb.spawn_router_debug();
-        let base = format!("http://127.0.0.1:{}", sb.router_port);
-        wait_tcp(
-            &format!("127.0.0.1:{}", sb.router_port),
-            Duration::from_secs(30),
-        )
-        .await;
-        // 真实登录态完全不参与：base_url 指 debug router、哑 token。
+        // 真实登录态完全不参与：base_url 指 fake-provider、哑 token。
         let _core = sb.spawn_core_extra(&[
-            ("ANTHROPIC_BASE_URL", base.as_str()),
+            ("ANTHROPIC_BASE_URL", fake.base_url.as_str()),
             ("ANTHROPIC_AUTH_TOKEN", "sk-test-model-scenario"),
         ]);
-        let _webui = sb.spawn_webui(&sb.core_secret);
         wait_reachable(&cli, &sb).await;
 
         let project_id = scene_project_id(&cli, &sb).await;
@@ -3263,7 +2053,7 @@ mod router_and_provider {
 
         // 通过路径断言：真实 CLI 的请求确实打到了场景模型（用量面可证），
         // 且回合以 Done 收尾（不是悬空/失败）。
-        let records = read_usage_records(&sb.path.join("usage.db"));
+        let records = read_local_usage_rows(&sb.path.join("usage_local.db"));
         assert!(
             records
                 .iter()
@@ -3299,7 +2089,7 @@ mod router_and_provider {
     /// 3.1（+3.9 ②③/操作面全路径、3.13 用量断言）：**内核专属**工具环旅程——
     /// 首轮 tool_use（bash）→ 策略门控（destructive → Ask）→ 工作台用户面弹
     /// 审查卡 → 操作者 allow_once → 工具真的执行 → 次轮请求带 tool_result →
-    /// 终文本收尾；同场景重跑断言形状可重复；核对 usage.db 的确定性用量行。
+    /// 终文本收尾；同场景重跑断言形状可重复；核对 usage_local.db 的确定性用量行。
     ///
     /// **（make-pi-the-builtin-agent 5.5）退役为 skip——内核专属覆盖。**
     /// 内置 `native` 槽位已改指 pi driver，pi **无权限系统**（spec `pi-agent`
@@ -3351,119 +2141,64 @@ mod router_and_provider {
 mod channel_and_supervision {
     use super::*;
 
-    /// A webui presenting a wrong SEBAS_CORE_SECRET must never fake a connected
-    /// state: /health still serves, reachability stays false with a cause.
-    #[tokio::test]
-    #[ignore = "process-level e2e; run with -- --ignored or invoke testsuite-e2e"]
-    async fn wrong_core_secret_refuses_connection() {
-        let sb = Sandbox::new("testsuite_e2e", "wrong-secret");
-        let cli = http_client();
-        let _core = sb.spawn_core();
-        let _webui = sb.spawn_webui("definitely-not-the-secret");
-
-        let cause = wait_unreachable_with_cause(&cli, &sb).await;
-        assert!(!cause.is_empty(), "unreachable cause must be reported");
-
-        assert_eq!(
-            webui_healthy(&cli, &sb).await,
-            Some(true),
-            "webui must keep serving while unreachable"
-        );
-    }
-
-    /// Core lifecycle is honestly visible on the webui side: kill the core →
-    /// reachability flips false with a cause; restart it → flips back to true.
+    /// 单进程生命周期如实可见（spec「核心重启期间可达性翻转」）：杀掉工作台
+    /// → HTTP 面连接被拒 → 同一沙箱配置重新拉起 → `/health` 恢复 ok，且既有
+    /// 会话与转录仍可查询。
     #[tokio::test]
     #[ignore = "process-level e2e; run with -- --ignored or invoke testsuite-e2e"]
     async fn reachability_flips_across_core_restart() {
         let sb = Sandbox::new("testsuite_e2e", "restart");
         let cli = http_client();
         let mut core = sb.spawn_core();
-        let _webui = sb.spawn_webui(&sb.core_secret);
         wait_reachable(&cli, &sb).await;
 
-        core.kill().await.expect("kill core");
-        wait_unreachable_with_cause(&cli, &sb).await;
-        assert_eq!(
-            webui_healthy(&cli, &sb).await,
-            Some(true),
-            "webui must keep serving while the core is down"
-        );
+        // 先落一个完整回合，让「既有会话与转录」有内容可查。
+        let project_id = scene_project_id(&cli, &sb).await;
+        let (status, body) = post_json(
+            &cli,
+            &format!("{}/api/sessions", sb.webui_url()),
+            serde_json::json!({ "project_id": project_id, "prompt": "hello", "agent": "claude" }),
+        )
+        .await
+        .expect("create session");
+        assert_eq!(status, 201, "create session: {body}");
+        let key = body["key"].as_str().expect("session key").to_string();
+        let detail_url = format!("{}/api/sessions/{key}", sb.webui_url());
+        wait_turn_done(&cli, &sb, &detail_url).await;
 
+        // 停止窗口：进程退出后 HTTP 面连接被拒（不是 200、不是 503）。
+        core.kill().await.expect("kill workbench");
+        let _ = core.wait().await;
+        wait_for(
+            "workbench HTTP surface to become unreachable",
+            Duration::from_secs(20),
+            &sb.path,
+            {
+                let cli = cli.clone();
+                let url = format!("{}/health", sb.webui_url());
+                move || {
+                    let cli = cli.clone();
+                    let url = url.clone();
+                    Box::pin(async move { cli.get(&url).send().await.is_err().then_some(()) })
+                }
+            },
+        )
+        .await;
+
+        // 恢复：同一沙箱配置重新拉起，/health ok 且既有会话可查。
         let _core2 = sb.spawn_core();
         wait_reachable(&cli, &sb).await;
-    }
-
-    /// Graceful exit (SIGTERM, unix-gated like sigterm_cleanup_test): the core
-    /// removes the channel socket and dumps session state.
-    #[cfg(unix)]
-    #[tokio::test]
-    #[ignore = "process-level e2e; run with -- --ignored or invoke testsuite-e2e"]
-    async fn graceful_exit_removes_channel_socket() {
-        let sb = Sandbox::new("testsuite_e2e", "sigterm");
-        // SEBAS_TEST_SPAWN_SESSION=1 mints one fake-claude session at startup so
-        // the state dump has content — same affordance sigterm_cleanup_test uses.
-        let mut core = sb.spawn_core_extra(&[("SEBAS_TEST_SPAWN_SESSION", "1")]);
-        let pid = core.id().expect("core pid") as libc::pid_t;
-
-        let socket = sb.channel_path.clone();
-        let hint = sb.path.clone();
-        wait_for(
-            "channel socket to appear",
-            Duration::from_secs(15),
-            &hint,
-            move || {
-                let socket = socket.clone();
-                Box::pin(async move { socket.exists().then_some(()) })
-            },
-        )
-        .await;
-        // Give the affordance session time to register before the signal,
-        // mirroring sigterm_cleanup_test's child-registration budget.
-        tokio::time::sleep(Duration::from_millis(1500)).await;
-
-        // Reap the child in a side task; record how it exited.
-        let exit: Arc<tokio::sync::Mutex<Option<String>>> = Arc::default();
-        {
-            let exit = exit.clone();
-            tokio::spawn(async move {
-                let s = core
-                    .wait()
-                    .await
-                    .map(|s| s.to_string())
-                    .unwrap_or_else(|e| format!("wait error: {e}"));
-                *exit.lock().await = Some(s);
-            });
-        }
-
-        unsafe { libc::kill(pid, libc::SIGTERM) };
-
-        let exited = wait_for(
-            "core to exit after SIGTERM",
-            Duration::from_secs(20),
-            &hint,
-            move || {
-                let exit = exit.clone();
-                Box::pin(async move { exit.lock().await.clone() })
-            },
-        )
-        .await;
-        // ExitStatus Display is platform-dependent ("exit status: 0" on unix,
-        // "exit code: 0" on Windows) — accept either.
+        let detail: serde_json::Value = cli
+            .get(&detail_url)
+            .send()
+            .await
+            .expect("detail after restart")
+            .json()
+            .await
+            .expect("detail json");
         assert!(
-            exited.contains("exit status: 0") || exited.contains("exit code: 0"),
-            "graceful exit must succeed, got: {exited}"
-        );
-        assert!(
-            !sb.channel_path.exists(),
-            "channel socket must be removed on graceful exit"
-        );
-        // persist-session-map：会话映射按变更落库（projects.db），关停快照与
-        // 独立映射文件退休——优雅退出后**不得**存在 sessions.json
-        // （state-store「No separate session-map file exists」）。
-        assert!(
-            !sb.path.join("sessions.json").exists(),
-            "no separate session-map file may be written on shutdown"
+            detail["status_slug"].as_str().is_some(),
+            "existing session must stay queryable after the restart: {detail}"
         );
     }
 
@@ -3482,7 +2217,6 @@ mod channel_and_supervision {
         let sb = Sandbox::new("testsuite_e2e", "sigkill-session-map");
         let cli = http_client();
         let mut core = sb.spawn_core();
-        let _webui = sb.spawn_webui(&sb.core_secret);
         wait_reachable(&cli, &sb).await;
 
         // 1) 建会话（desired mode = edit，fake-claude 完成一回合）。
@@ -3617,287 +2351,6 @@ mod channel_and_supervision {
             "restored entries become Dormant (lazy respawn)"
         );
     }
-
-    /// fail-fast-on-startup-errors（tasks 2.3/4.2）：`sebas core` 对 garbage
-    /// 配置在 ready 之前 fatal —— 进程以 EX_TEMPFAIL (75) 退出，stderr 最后一
-    /// 行是 `startup-failure: <原因>` 摘要，且 `SEBAS_STARTUP_ERROR_FILE`（若
-    /// 设置）被覆盖写入同一行。
-    #[tokio::test]
-    #[ignore = "process-level e2e; run with -- --ignored or invoke testsuite-e2e"]
-    async fn startup_failure_core_exits_75_with_summary() {
-        let sb = Sandbox::new("testsuite_e2e", "startup-failure-core");
-        // 覆写为 garbage 配置：TOML 解析必败 → ready 前 fatal。
-        std::fs::write(&sb.config_path, "not [ valid toml").expect("write garbage config");
-        let error_file = sb.path.join("startup-error.log");
-        let ef = support::forward_slash(&error_file);
-        let cfg = support::forward_slash(&sb.config_path);
-
-        let mut child = sb.spawn(
-            &["core", "-c", &cfg],
-            &sb.core_secret,
-            &[("SEBAS_STARTUP_ERROR_FILE", &ef)],
-            &sb.core_log,
-        );
-        let status = child.wait().await.expect("wait sebas core");
-        assert_eq!(
-            status.code(),
-            Some(sebas::startup_failure::EXIT_STARTUP_FAILURE),
-            "startup failure must exit 75 (EX_TEMPFAIL), got {status}"
-        );
-
-        // stderr 最后一行 = 摘要（单行，前缀固定）。
-        let log = std::fs::read_to_string(&sb.core_log).expect("read core log (stderr)");
-        let last = log
-            .lines()
-            .rev()
-            .find(|l| !l.trim().is_empty())
-            .expect("stderr not empty");
-        assert!(
-            last.starts_with("startup-failure: "),
-            "last stderr line must be the startup-failure summary, got: {last:?}"
-        );
-
-        // 错误摘要文件与 stderr 末行携带同一摘要。
-        let file = std::fs::read_to_string(&error_file)
-            .expect("SEBAS_STARTUP_ERROR_FILE must be written (overwrite)");
-        assert_eq!(
-            file.trim(),
-            last.trim(),
-            "error file must carry the same single-line summary as the stderr tail"
-        );
-    }
-
-    /// fail-fast-on-startup-errors（tasks 2.3/4.2）：watchdog 形态（`sebas run`）
-    /// 对 garbage 配置同样在自身启动阶段 fatal → 75 + 摘要（config 解析发生在
-    /// watchdog 进程内、任何子进程 spawn 之前）。
-    #[tokio::test]
-    #[ignore = "process-level e2e; run with -- --ignored or invoke testsuite-e2e"]
-    async fn startup_failure_run_exits_75_with_summary() {
-        let sb = Sandbox::new("testsuite_e2e", "startup-failure-run");
-        std::fs::write(&sb.config_path, "not [ valid toml").expect("write garbage config");
-        let error_file = sb.path.join("startup-error.log");
-        let ef = support::forward_slash(&error_file);
-        let cfg = support::forward_slash(&sb.config_path);
-
-        let mut child = sb.spawn(
-            &["run", "-c", &cfg],
-            &sb.core_secret,
-            &[("SEBAS_STARTUP_ERROR_FILE", &ef)],
-            &sb.core_log,
-        );
-        let status = child.wait().await.expect("wait sebas run");
-        assert_eq!(
-            status.code(),
-            Some(sebas::startup_failure::EXIT_STARTUP_FAILURE),
-            "watchdog startup failure must exit 75, got {status}"
-        );
-
-        let log = std::fs::read_to_string(&sb.core_log).expect("read run log (stderr)");
-        let last = log
-            .lines()
-            .rev()
-            .find(|l| !l.trim().is_empty())
-            .expect("stderr not empty");
-        assert!(
-            last.starts_with("startup-failure: "),
-            "last stderr line must be the startup-failure summary, got: {last:?}"
-        );
-        let file = std::fs::read_to_string(&error_file).expect("startup error file written");
-        assert_eq!(file.trim(), last.trim());
-    }
-
-    /// 5.1 无密钥装配旅程：两个进程都不带 `SEBAS_CORE_SECRET` —— core 自动
-    /// 装配（生成密钥并写入 config 旁的 secret 文件）、webui 从文件发现密钥，
-    /// reachable 之后完成一次完整会话往返（事故回归：发现路径必须承载真实
-    /// 流量，而非仅握手成功）。
-    #[tokio::test]
-    #[ignore = "process-level e2e; run with -- --ignored or invoke testsuite-e2e"]
-    async fn no_secret_assembly_end_to_end() {
-        let sb = Sandbox::new("testsuite_e2e", "no-secret");
-        let cli = http_client();
-        let _core = sb.spawn_core_no_secret();
-        let _webui = sb.spawn_webui_no_secret();
-        wait_reachable(&cli, &sb).await;
-
-        // 装配产物：secret 文件存在、64 位 hex、unix 上 0600。
-        let secret_file = sb.secret_file();
-        let secret =
-            std::fs::read_to_string(&secret_file).expect("core.secret written at arm time");
-        assert_eq!(
-            secret.trim().len(),
-            64,
-            "generated key must be 64 hex chars"
-        );
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = std::fs::metadata(&secret_file)
-                .expect("stat secret file")
-                .permissions()
-                .mode()
-                & 0o777;
-            assert_eq!(mode, 0o600, "secret file must be 0600, got {mode:o}");
-        }
-
-        // 完整会话往返（与带 env 用例同款断言）。
-        let project_id = scene_project_id(&cli, &sb).await;
-        let (status, body) = post_json(
-        &cli,
-        &format!("{}/api/sessions", sb.webui_url()),
-        serde_json::json!({ "project_id": project_id.clone(), "prompt": "hello", "agent": "claude" }),
-    )
-    .await
-    .expect("create session");
-        assert_eq!(status, 201, "create session: {body}");
-        let key = body["key"].as_str().expect("key in create response");
-        let detail_url = format!("{}/api/sessions/{key}", sb.webui_url());
-        let hint = sb.path.clone();
-        let detail = wait_for(
-            "no-secret session turn to reach Done",
-            Duration::from_secs(25),
-            &hint,
-            move || {
-                let cli = cli.clone();
-                let url = detail_url.clone();
-                Box::pin(async move {
-                    let v = cli
-                        .get(&url)
-                        .send()
-                        .await
-                        .ok()?
-                        .json::<serde_json::Value>()
-                        .await
-                        .ok()?;
-                    let done = v["status_slug"].as_str() == Some("done")
-                        || v["status"]
-                            .as_str()
-                            .is_some_and(|s| s.eq_ignore_ascii_case("done"));
-                    done.then_some(v)
-                })
-            },
-        )
-        .await;
-        let transcript = detail["entries"]
-            .as_array()
-            .map(|blocks| {
-                blocks
-                    .iter()
-                    .filter_map(|b| b["content"].as_str())
-                    .collect::<Vec<_>>()
-                    .join("")
-            })
-            .unwrap_or_default();
-        assert!(
-            transcript.contains("hello") && transcript.contains("world"),
-            "turn transcript must carry fake-claude's reply, got: {transcript:?}"
-        );
-    }
-
-    /// 5.2 密钥轮换自愈旅程：core 每次启动自动生成新钥并覆写 secret 文件；
-    /// kill → 同 config 重启（新钥）→ **不重启**的 webui 因每次连接重读文件
-    /// 而恢复 reachable；宕机窗口内 cause 如实上报。
-    #[tokio::test]
-    #[ignore = "process-level e2e; run with -- --ignored or invoke testsuite-e2e"]
-    async fn secret_rotation_self_heal_across_core_restart() {
-        let sb = Sandbox::new("testsuite_e2e", "rotation");
-        let cli = http_client();
-        let mut core = sb.spawn_core_no_secret();
-        let mut webui = sb.spawn_webui_no_secret();
-        wait_reachable(&cli, &sb).await;
-        let key1 = std::fs::read_to_string(sb.secret_file()).expect("secret file after first arm");
-
-        core.kill().await.expect("kill core");
-        let cause = wait_unreachable_with_cause(&cli, &sb).await;
-        assert!(!cause.is_empty(), "downtime cause must be reported");
-
-        // 同 config 重启：自动装配生成一把**新**钥（CSPRNG）。
-        let _core2 = sb.spawn_core_no_secret();
-        let hint = sb.path.clone();
-        let secret_file = sb.secret_file();
-        let key2 = wait_for(
-            "rotated secret file",
-            Duration::from_secs(15),
-            &hint,
-            move || {
-                let path = secret_file.clone();
-                let key1 = key1.clone();
-                Box::pin(async move {
-                    let k2 = std::fs::read_to_string(&path).ok()?;
-                    let changed = !k2.trim().is_empty() && k2.trim() != key1.trim();
-                    changed.then_some(k2)
-                })
-            },
-        )
-        .await;
-        assert_eq!(key2.trim().len(), 64, "rotated key must be 64 hex chars");
-
-        // webui 从未重启：只能靠文件重读自愈。
-        wait_reachable(&cli, &sb).await;
-        assert!(
-            webui.try_wait().expect("webui try_wait").is_none(),
-            "the webui must not have exited during the rotation"
-        );
-    }
-
-    /// 5.3 监督重启恢复旅程：watchdog 形态（`sebas run`）拉起 core + webui
-    /// 子进程；SIGKILL core **子进程** → supervisor 自动重启 → 未重启的
-    /// webui 子进程恢复 reachable（收窄账本缺口 #3 的监督形态证据）。
-    #[cfg(target_os = "linux")]
-    #[tokio::test]
-    #[ignore = "process-level e2e; run with -- --ignored or invoke testsuite-e2e"]
-    async fn watchdog_supervised_core_recovery() {
-        let sb = Sandbox::new("testsuite_e2e", "watchdog-recovery");
-        sb.enable_supervised_core();
-        // 控制 socket（control.sock）缺省落 `<SEBAS_HOME>/run/`（unify-sebas-home；
-        // XDG_RUNTIME_DIR 不再参与）——SEBAS_HOME 已钉进沙箱，绝不触碰宿主机上
-        // 可能存在的真实实例控制面。
-        let xdg_run = sb.path.join("xdg-run");
-        std::fs::create_dir_all(&xdg_run).expect("mkdir xdg-run");
-        let xdg = support::forward_slash(&xdg_run);
-        let cfg = support::forward_slash(&sb.config_path);
-        let cli = http_client();
-        let mut watchdog = sb.spawn(
-            &["run", "-c", &cfg],
-            &sb.core_secret,
-            &[("XDG_RUNTIME_DIR", &xdg)],
-            &sb.core_log,
-        );
-        wait_reachable(&cli, &sb).await;
-
-        let watchdog_pid = watchdog.id().expect("watchdog pid");
-        let hint = sb.path.clone();
-        let core_pid = wait_for(
-            "core child pid to appear",
-            Duration::from_secs(15),
-            &hint,
-            move || Box::pin(async move { find_child_pid(watchdog_pid, "core") }),
-        )
-        .await;
-
-        unsafe { libc::kill(core_pid as libc::pid_t, libc::SIGKILL) };
-        wait_unreachable_with_cause(&cli, &sb).await;
-
-        // supervisor 自动重启：新 core 子进程（pid 变化）出现。
-        let new_pid = wait_for(
-            "supervisor to respawn the core child",
-            Duration::from_secs(45),
-            &hint,
-            move || {
-                Box::pin(
-                    async move { find_child_pid(watchdog_pid, "core").filter(|p| *p != core_pid) },
-                )
-            },
-        )
-        .await;
-        assert_ne!(new_pid, core_pid, "supervisor must spawn a fresh core");
-
-        // webui 子进程未重启即可恢复 reachable。
-        wait_reachable(&cli, &sb).await;
-        assert!(
-            watchdog.try_wait().expect("watchdog try_wait").is_none(),
-            "watchdog must stay up across the managed child crash"
-        );
-    }
 }
 
 mod pending_and_queue {
@@ -3924,7 +2377,6 @@ mod pending_and_queue {
         sb.slow_fake_agent(400);
         let cli = http_client();
         let _core = sb.spawn_core();
-        let _webui = sb.spawn_webui(&sb.core_secret);
         wait_reachable(&cli, &sb).await;
 
         // 创建会话（首 prompt "stream" 触发流式场景）→ 等 WORKING 可见。
@@ -3940,39 +2392,35 @@ mod pending_and_queue {
         let key = body["key"].as_str().expect("key").to_string();
         let detail_url = format!("{}/api/sessions/{key}", sb.webui_url());
         let hint = sb.path.clone();
-        wait_for(
-            "first turn content to stream",
-            Duration::from_secs(40),
-            &hint,
-            {
-                let cli = cli.clone();
-                let url = detail_url.clone();
-                move || {
-                    let cli = cli.clone();
-                    let url = url.clone();
-                    Box::pin(async move {
-                        let v = cli
-                            .get(&url)
-                            .send()
-                            .await
-                            .ok()?
-                            .json::<serde_json::Value>()
-                            .await
-                            .ok()?;
-                        // 只认 agent 内容帧（kind=content）：seed 的 prompt 条目
-                        // 在卡片 SEED 阶段就进 transcript——只等非空会在「开轮前」
-                        // 放行，忙中提交就会开新轮而不是排队（turn-queue 既有
-                        // 探测的边界收窄，fix-pending-queue-liveness 1.1 复用同
-                        // 一文件时顺带钉住）。
-                        let streamed = v["entries"].as_array().is_some_and(|b| {
-                            b.iter().any(|e| e["kind"].as_str() == Some("content"))
-                        });
-                        streamed.then_some(v)
-                    })
-                }
-            },
-        )
-        .await;
+        // 只认 agent 内容帧（kind=content）：seed 的 prompt 条目在卡片 SEED
+        // 阶段就进 transcript——只等非空会在「开轮前」放行，忙中提交就会开
+        // 新轮而不是排队（turn-queue 既有探测的边界收窄，fix-pending-queue-
+        // liveness 1.1 复用同一文件时顺带钉住）。
+        //
+        // 单进程装配里回合边界比 core 通道时代更短（`stream` 场景是 5 帧后
+        // 800ms 收尾）：用 25ms 的紧轮询压缩「内容已见 → 提交」的窗口，
+        // 避免 250ms 通用节拍在并行负载下把忙中窗口整个睡过去。
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(40);
+        loop {
+            let streamed = match cli.get(&detail_url).send().await {
+                Ok(resp) => match resp.json::<serde_json::Value>().await {
+                    Ok(v) => v["entries"]
+                        .as_array()
+                        .is_some_and(|b| b.iter().any(|e| e["kind"].as_str() == Some("content"))),
+                    Err(_) => false,
+                },
+                Err(_) => false,
+            };
+            if streamed {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timeout waiting for first turn content to stream; logs at {}",
+                sb.path.display()
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
 
         // 忙中提交 → 接受且入队：pending 携带该提交；条目序列里最后一条
         // prompt 仍是首提交（排队提交未开轮、绝不提前进 transcript）。
@@ -4276,77 +2724,6 @@ mod pending_and_queue {
         );
     }
 
-    /// （round5 1.1「any deployment shape」的 detached 半边）独立 webui + core
-    /// 两进程形态下同一管理面契约：move/remove 经核心通道到达 core 侧引擎队列，
-    /// 成功与类型化拒绝同样保真。内嵌形态（上一条）钉复合转发；这里钉「任何
-    /// 部署形态」的另一半。
-    #[tokio::test]
-    #[ignore = "process-level e2e; run with -- --ignored or invoke testsuite-e2e"]
-    async fn pending_management_reaches_the_core_queue_in_detached_shape() {
-        let sb = Sandbox::new("testsuite_e2e", "detached-pending");
-        sb.slow_fake_agent(400);
-        let cli = http_client();
-        let _core = sb.spawn_core();
-        let _webui = sb.spawn_webui(&sb.core_secret);
-        wait_reachable(&cli, &sb).await;
-
-        let project_id = scene_project_id(&cli, &sb).await;
-        let (detail_url, id_b, id_c) =
-            queue_two_submissions(&cli, &sb.webui_url(), &project_id, &sb.path).await;
-
-        // 重排 → 200（队列经核心通道在 core 侧翻转）。
-        let (status, body) = post_json(
-            &cli,
-            &format!("{detail_url}/pending/{id_c}/move"),
-            serde_json::json!({ "to_index": 0 }),
-        )
-        .await
-        .expect("move queued-c");
-        assert_eq!(status, 200, "move must reach the core queue: {body}");
-        assert_eq!(body["pending"][0]["text"], "queued-round5-c", "{body}");
-
-        // 移除 → 200。
-        let (status, body) = post_json(
-            &cli,
-            &format!("{detail_url}/pending/{id_b}/remove"),
-            serde_json::json!({}),
-        )
-        .await
-        .expect("remove queued-b");
-        assert_eq!(status, 200, "remove must reach the core queue: {body}");
-        let left = body["pending"].as_array().expect("pending after remove");
-        assert_eq!(left.len(), 1, "{body}");
-        assert_eq!(left[0]["text"], "queued-round5-c", "{body}");
-
-        // 类型化拒绝透传：unknown 404 / out_of_range 400，文案诚实。
-        let (status, body) = post_json(
-            &cli,
-            &format!("{detail_url}/pending/9999/remove"),
-            serde_json::json!({}),
-        )
-        .await
-        .expect("remove unknown id");
-        assert_eq!(status, 404, "{body}");
-        assert!(
-            body["error"]
-                .as_str()
-                .unwrap_or_default()
-                .contains("待执行提交不存在"),
-            "{body}"
-        );
-        let (status, body) = post_json(
-            &cli,
-            &format!("{detail_url}/pending/{id_c}/move"),
-            serde_json::json!({ "to_index": 9 }),
-        )
-        .await
-        .expect("move out of range");
-        assert_eq!(status, 400, "{body}");
-        let message = body["error"].as_str().unwrap_or_default();
-        assert!(message.contains("目标位置越界"), "{body}");
-        assert!(!message.contains("核心不可达"), "{body}");
-    }
-
     /// （round5 3.1，project-session-actions「label writes through any path
     /// update the row live」）被接受的 label 写入必须作为会话更新事件到达已
     /// 连接的客户端（rail 行名免刷新重取的触发器）——detached 形态下写入走
@@ -4358,7 +2735,6 @@ mod pending_and_queue {
         let sb = Sandbox::new("testsuite_e2e", "label-liveness");
         let cli = http_client();
         let _core = sb.spawn_core();
-        let _webui = sb.spawn_webui(&sb.core_secret);
         wait_reachable(&cli, &sb).await;
 
         let project_id = scene_project_id(&cli, &sb).await;
@@ -4737,7 +3113,6 @@ mod mode_and_model {
         let journal = sb.journal_fake_agent();
         let cli = http_client();
         let _core = sb.spawn_core();
-        let _webui = sb.spawn_webui(&sb.core_secret);
         wait_reachable(&cli, &sb).await;
 
         // 对照会话：不带 mode → argv 无 --permission-mode。
@@ -4846,7 +3221,6 @@ mod mode_and_model {
         let journal = sb.journal_fake_agent();
         let cli = http_client();
         let _core = sb.spawn_core();
-        let _webui = sb.spawn_webui(&sb.core_secret);
         wait_reachable(&cli, &sb).await;
 
         let project_id = scene_project_id(&cli, &sb).await;
@@ -5025,7 +3399,6 @@ mod mode_and_model {
         let journal = sb.advertising_journal_fake_agent();
         let cli = http_client();
         let _core = sb.spawn_core();
-        let _webui = sb.spawn_webui(&sb.core_secret);
         wait_reachable(&cli, &sb).await;
 
         // 1) 创建 acp（claude 驱动）会话——仓库现状的真实请求形状。
@@ -5177,7 +3550,6 @@ mod mode_and_model {
         let journal = sb.journal_fake_agent();
         let cli = http_client();
         let _core = sb.spawn_core();
-        let _webui = sb.spawn_webui(&sb.core_secret);
         wait_reachable(&cli, &sb).await;
 
         let project_id = scene_project_id(&cli, &sb).await;
@@ -5346,7 +3718,6 @@ mod mode_and_model {
         let journal = sb.journal_fake_agent();
         let cli = http_client();
         let _core = sb.spawn_core();
-        let _webui = sb.spawn_webui(&sb.core_secret);
         wait_reachable(&cli, &sb).await;
 
         // 1) 映射会话：菜单恰为 default + 启用档（强弱序），current 被帧观察覆盖。
@@ -5557,10 +3928,9 @@ mod mode_and_model {
     #[tokio::test]
     #[ignore = "process-level e2e; run with -- --ignored or invoke testsuite-e2e"]
     async fn test_model_switch_takes_effect_on_the_next_turn() {
-        use sebas_router::fake_provider::FINAL_TEXT;
+        use sebas_provider::fake_provider::FINAL_TEXT;
 
-        let (sb, _fake, _core, _webui) =
-            spawn_pi_fake_provider_stack("test-model-switch", None).await;
+        let (sb, _fake, _core) = spawn_pi_fake_provider_stack("test-model-switch", None).await;
         let cli = http_client();
         let mut ws = ws_subscribe(&sb).await;
         let project_id = scene_project_id(&cli, &sb).await;
@@ -5697,7 +4067,7 @@ mod mode_and_model {
         // 沙箱 config 追加 fakeacp agent（同 tasks.py 的 testsuite-webui 装配：
         // 广告 bad-model/ok-model、初始=第一个，对 bad-model 的
         // session/set_config_option 回类型化拒绝）。二进制与 sebas 同 target
-        // 目录（CARGO_BIN_EXE 只对同包 bin 有效，同 sebas_node_bin 的推法）。
+        // 目录（CARGO_BIN_EXE 只对同包 bin 有效，与既有 fake agent 的推法一致）。
         let fake_acp_name = if cfg!(windows) {
             "fake-acp-agent.exe"
         } else {
@@ -5726,7 +4096,6 @@ mod mode_and_model {
             .unwrap_or_else(|e| panic!("write config {}: {e}", sb.config_path.display()));
 
         let _core = sb.spawn_core();
-        let _webui = sb.spawn_webui(&sb.core_secret);
         wait_reachable(&cli, &sb).await;
 
         // 首回合开轮并完成（echo:<routing-id>），模型面随快照可达（初始 =
@@ -5921,10 +4290,10 @@ mod sandbox_and_state_dir {
     use super::*;
 
     /// add-workspace-root 4.3：workspace root 执法的进程级旅程——「注册后收紧根」
-    /// 变体，Windows 可跑（只重启 webui 单进程，不依赖 unix 信号）。
+    /// 变体，Windows 可跑（重启工作台单进程，不依赖 unix 信号）。
     ///
-    /// webui 以 env 携带更窄的根重启（`SEBAS_WORKSPACE_ROOT` > `[workspace] root`），
-    /// core 与其上的会话原地不动：注册过的项目就此成为「越界历史项目」。覆盖：
+    /// 工作台以 env 携带更窄的根重启（`SEBAS_WORKSPACE_ROOT` > `[workspace] root`），
+    /// 会话与库留在原沙箱：注册过的项目就此成为「越界历史项目」。覆盖：
     /// 1) 注册越界 → 400「路径超出允许范围」，越界 + 不存在同文案（范围判定
     ///    先行于存在性，不借文案差异探测根外目录）；
     /// 2) 越界历史项目从 GET /api/projects 隐藏，branch 探测按不可达；
@@ -5936,8 +4305,7 @@ mod sandbox_and_state_dir {
     async fn workspace_root_enforcement_after_tightening() {
         let mut sb = Sandbox::new("testsuite_e2e", "workspace-root");
         let cli = http_client();
-        let _core = sb.spawn_core();
-        let mut webui = sb.spawn_webui(&sb.core_secret);
+        let mut core = sb.spawn_core();
         wait_reachable(&cli, &sb).await;
 
         // 界内注册（沙箱 work 目录）+ 两个绑定它的 0-turn 占位会话。占位形态
@@ -5966,26 +4334,15 @@ mod sandbox_and_state_dir {
             "detail must read fine while in scope: {detail_before}"
         );
 
-        // 收紧根：只重启 webui（新端口避免复绑等待），core 与会话不动。
-        webui.kill().await.expect("kill webui");
+        // 收紧根：以更窄的根重启工作台（新端口避免复绑等待），库与会话留在
+        // 原沙箱，故重启后它们成为「越界历史项目」。
+        core.kill().await.expect("kill workbench");
+        let _ = core.wait().await;
         let scope = sb.path.join("scope");
         std::fs::create_dir_all(&scope).expect("mkdir scope");
-        let new_port = free_port();
-        let config = std::fs::read_to_string(&sb.config_path).expect("read config");
-        let patched = config.replace(
-            &format!("port = {}", sb.webui_port),
-            &format!("port = {new_port}"),
-        );
-        assert_ne!(patched, config, "[watchdog.webui] port line not found");
-        std::fs::write(&sb.config_path, patched).expect("write config");
-        sb.webui_port = new_port;
+        sb.webui_port = free_port();
         let scope_s = support::forward_slash(&scope);
-        let _webui2 = sb.spawn(
-            &["webui", "-c", &support::forward_slash(&sb.config_path)],
-            &sb.core_secret,
-            &[("SEBAS_WORKSPACE_ROOT", &scope_s)],
-            &sb.webui_log,
-        );
+        let _core = sb.spawn_core_extra(&[("SEBAS_WORKSPACE_ROOT", &scope_s)]);
         wait_reachable(&cli, &sb).await;
 
         // 1) 越界注册 400：界内已存在的 work 与「越界 + 不存在」的幽灵同文案。
@@ -6148,125 +4505,36 @@ mod sandbox_and_state_dir {
         );
     }
 
-    /// cli-service RENAMED「Sebas home derives every file location」的旅程级
-    /// 机械化（unify-sebas-home 5.2，原 `single_state_dir_journey_pins_every_
-    /// state_location` 扩族版）：只钉正名 `SEBAS_HOME`（HOME 一并钉进沙箱 =
-    /// fake 操作员主目录），config 特意不带 channel_path / [media] download_dir
-    /// / usage_db 三个键——它们的派生形态正是断言面。四进程完整旅程：core 免
-    /// `-c`（auto-arm）+ webui 免 `-c`（secret 文件发现）+ router --debug（免
-    /// 密订阅派生 socket）+ 真 sebas-node 免 `--state-dir` 配对。随后断言——
-    /// 1. config 缺省解析：core/webui 都不带 `-c`，靠 `<SEBAS_HOME>/config.toml`
-    ///    起来（webui 端口在场上 = 配置已加载）；auto-arm 的 core.secret 落在
-    ///    缺省 config 同目录 = home 根；
-    /// 2. 四库三 json 全在 home 内且域分离：settings/projects/auth/usage 四库
-    ///    + archive/nodes 两 json 实物（services.json 本拓扑无 watchdog 写入者
-    ///    ——映射表派生断言兜底，实物由 watchdog 覆盖层旅程负责）；
-    /// 3. `run/`（派生 core.sock 在场、SIGTERM 后移除）、`cache/downloads`
-    ///    （core 的 config 可写性校验建出）、`node/`（节点的派生状态目录）都在
-    ///    home 内；
-    /// 4. fake 主目录无痕（无 `.sebas/`）、退休名（sebas.db / projects.json）
-    ///    无处出现、启动日志无别名/退休变量告警（别名另行专测）；
-    /// 5. router 订阅侧（5.4 复核的套件内证据）：config 无 channel_path 时
-    ///    router 按同一映射表派生 `<home>/run/core.sock` 订阅成功。
+    /// 单进程工作台的自有落点旅程（lean-workbench-phase1 D10 + testsuite-process-e2e
+    /// 「沙箱全隔离」）：只钉正名 `SEBAS_HOME` / `HOME`，工作台免 `-c` 启动——
+    /// config 缺省解析 `<SEBAS_HOME>/config.toml`（webui 端口来自该文件 = 配置已
+    /// 加载）。跑一次完整旅程（注册项目 → fake-claude 回合 Done → 归档 →
+    /// SIGTERM）后断言：
+    /// 1. 三库与 archive.json 落在 home 内且域分离（settings/projects/usage_local）；
+    /// 2. 无通道痕迹：`run/` 不存在、无 core.secret、无 services.json / nodes.json，
+    ///    旧 `usage.db` 不被创建（D11：旧文件不读不写不建）；
+    /// 3. fake 操作员主目录无痕（无 `.sebas/`），退休文件名不出现；
+    /// 4. 正名钉法下启动日志无别名/退休变量告警（别名形态另行专测）。
     #[tokio::test]
     #[ignore = "process-level e2e; run with -- --ignored or invoke testsuite-e2e"]
     async fn sebas_home_journey_pins_every_file_location() {
-        let sb = Sandbox::new_derived_home("testsuite_e2e", "home");
-        sb.enable_node_link_derived_registry();
+        let sb = Sandbox::new("testsuite_e2e", "home");
         let cli = http_client();
-        let mut core = sb.spawn_core_default_config_no_secret();
-        let _webui = sb.spawn_webui_default_config_no_secret();
+        // 1) config 缺省解析：workbench 不带 `-c` / `--host` / `--port`。
+        let mut core = sb.spawn_core_default_config();
         wait_reachable(&cli, &sb).await;
 
-        // 1) config 缺省解析 + secret 锚定：免密 core 起来 = `<SEBAS_HOME>/
-        //    config.toml` 被读走（webui 端口来自该文件）；auto-arm 把钥匙写在
-        //    缺省 config 同目录 = home 根（webui 能连上 = 发现自这个文件）。
-        let secret_file = sb.path.join("core.secret");
-        assert!(
-            secret_file.exists(),
-            "auto-arm must write core.secret next to the default config (home root)"
-        );
-
-        // auth.db 的写入者是 webui 用户库；`auth = false` 的沙箱不开它——经
-        // CLI 供应一个用户（AGENTS.md 菜谱同款）让派生 `<home>/auth.db` 有实物
-        // （auth 子命令无 `-c`：用户库纯由 SEBAS_HOME 派生）。
-        let auth_log = sb.path.join("auth-cli.log");
-        let mut auth = sb.spawn(
-            &["auth", "add", "admin", "--password", "admin-pass-9"],
-            &sb.core_secret,
-            &[],
-            &auth_log,
-        );
-        let auth_exit = auth.wait().await.expect("auth add exit");
-        assert!(
-            auth_exit.success(),
-            "sebas auth add must succeed against the derived <home>/auth.db"
-        );
-
-        // 5) router：无 channel_path 键 → 订阅侧按同一映射表派生 run/core.sock；
-        //    免密 → 钥匙经 secret 文件发现（core 换钥自愈的同一机制）。
-        let _router = sb.spawn_router_debug_no_secret();
-        let router_addr = wait_router_addr(&sb).await;
-        {
-            let hint = sb.path.clone();
-            let log = sb.router_log.clone();
-            wait_for(
-                "router to subscribe on the derived <home>/run/core.sock",
-                Duration::from_secs(20),
-                &hint,
-                move || {
-                    let log = log.clone();
-                    Box::pin(async move {
-                        let text = std::fs::read_to_string(&log).ok()?;
-                        text.contains("core channel subscribed").then_some(())
-                    })
-                },
-            )
-            .await;
-        }
-        // router 自有库无 usage_db 键 → 派生 `<home>/usage.db`：跑一回合让行落库。
-        let (status, body) = post_json(
-            &cli,
-            &format!("{router_addr}/v1/messages"),
-            serde_json::json!({
-                "model": "test",
-                "max_tokens": 16,
-                "messages": [{ "role": "user", "content": "hi" }]
-            }),
-        )
-        .await
-        .expect("router debug test turn");
-        assert_eq!(status, 200, "debug test provider must answer: {body}");
-
-        // 项目注册（core projects.db 的 add 写入）。
+        // 2) 完整旅程：项目注册（projects.db）+ 会话回合（假 agent）+ 归档。
         let project_id = scene_project_id(&cli, &sb).await;
-        assert!(!project_id.is_empty(), "project registered");
-
-        // provider put（core settings.db 的 PersistedState 事务写入）。
         let (status, body) = post_json(
-            &cli,
-            &format!("{}/api/providers", sb.webui_url()),
-            serde_json::json!({
-                "name": "pinned",
-                "protocol": "anthropic",
-                "base_url_anthropic": "http://127.0.0.1:9",
-                "api_key": "sk-sandbox-dummy"
-            }),
-        )
-        .await
-        .expect("create provider");
-        assert_eq!(status, 201, "provider create: {body}");
-
-        // fake-claude 会话回合（完整旅程）→ archive（archive.json 的写入者）。
-        let (s, resp) = post_json(
             &cli,
             &format!("{}/api/sessions", sb.webui_url()),
             serde_json::json!({ "project_id": project_id, "prompt": "hello", "agent": "claude" }),
         )
         .await
         .expect("create session");
-        assert_eq!(s, 201, "create session: {resp}");
-        let key = resp["key"].as_str().expect("session key").to_string();
+        assert_eq!(status, 201, "create session: {body}");
+        let key = body["key"].as_str().expect("session key").to_string();
         let detail = state_dir_wait_done(&cli, &sb, &key).await;
         assert_eq!(detail["status_slug"], "done", "turn must complete");
         let (status, body) = post_json(
@@ -6278,129 +4546,33 @@ mod sandbox_and_state_dir {
         .expect("archive session");
         assert_eq!(status, 200, "archive: {body}");
 
-        // 节点配对：注册表落派生 `<home>/nodes.json`，节点状态目录落派生
-        // `<home>/node/`（--state-dir/--state_dir env/config 键三层全缺席）。
-        let token = wait_bootstrap_token(&sb).await;
-        let _node = sb.spawn_node_home("home-journey-node", Some(&token));
-        wait_node_status(&cli, &sb, "home-journey-node", "online").await;
-
-        // cache/downloads：core 启动的 config 可写性校验把派生 media 目录建出来。
-        let cache_downloads = sb.path.join("cache/downloads");
-        assert!(
-            cache_downloads.is_dir(),
-            "core's config validation must materialize <home>/cache/downloads"
-        );
-        // run/：派生 socket 在场（0700 目录 + 0600 socket 的形态断言在单测侧；
-        // 这里证实物与位置）。Windows 侧 IPC 是按路径映射的命名管道
-        // （sebas_ipc::bind → `\\.\pipe\sebas/<路径>`），路径本身不落文件——
-        // 派生目录 `<home>/run/` 就是文件系统侧的见证，管道名以该路径为键。
-        #[cfg(unix)]
-        let derived_socket = sb.path.join("run/core.sock");
-        #[cfg(unix)]
-        assert!(
-            derived_socket.exists(),
-            "the derived channel socket must live at <home>/run/core.sock"
-        );
-        #[cfg(windows)]
-        assert!(
-            sb.path.join("run").is_dir(),
-            "the derived run/ dir (named-pipe namespace key <home>/run/core.sock) must exist"
-        );
-        // node/：真节点的派生状态目录（身份已写入）。
-        let node_dir = sb.path.join("node");
-        assert!(
-            node_dir.is_dir(),
-            "the node state dir must derive to <home>/node"
-        );
-
-        // 映射表派生断言：全族 15 行——含本拓扑没有写入者的 services.json 与
-        // upgrade/（实物分别由 watchdog 覆盖层旅程 / 真实升级负责，派生归属性
-        // 在这里机械化）。
-        for p in [
-            sebas_domain::state_paths::StatePath::SettingsDb,
-            sebas_domain::state_paths::StatePath::ProjectsDb,
-            sebas_domain::state_paths::StatePath::AuthDb,
-            sebas_domain::state_paths::StatePath::UsageDb,
-            sebas_domain::state_paths::StatePath::Archive,
-            sebas_domain::state_paths::StatePath::ProjectRegistry,
-            sebas_domain::state_paths::StatePath::NodeRegistry,
-            sebas_domain::state_paths::StatePath::ServicesOverride,
-            sebas_domain::state_paths::StatePath::ConfigDefault,
-            sebas_domain::state_paths::StatePath::CoreSecretDefault,
-            sebas_domain::state_paths::StatePath::ChannelSocket,
-            sebas_domain::state_paths::StatePath::ControlSocket,
-            sebas_domain::state_paths::StatePath::MediaDownloads,
-            sebas_domain::state_paths::StatePath::NodeStateDir,
-            sebas_domain::state_paths::StatePath::UpgradeDataDir,
-        ] {
-            let derived = p.derived_in(&sb.path);
-            assert_eq!(
-                derived,
-                sb.path.join(p.rel_path()),
-                "{p:?} must derive inside the sebas home"
-            );
-        }
-
-        // SIGTERM core：优雅退出（state-store 通道生命周期）。
+        // 3) SIGTERM：优雅退出，进程结束、端口释放。
         #[cfg(unix)]
         {
-            let pid = core.id().expect("core pid");
-            unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
+            let pid = core.id().expect("workbench pid");
+            let status = std::process::Command::new("kill")
+                .args(["-TERM", &pid.to_string()])
+                .status()
+                .expect("spawn kill(1)");
+            assert!(status.success(), "kill -TERM {pid} failed");
         }
         #[cfg(not(unix))]
-        core.kill().await.expect("kill core");
+        core.kill().await.expect("kill workbench");
         let _ = core.wait().await;
-        assert!(
-            !sb.channel_path.exists(),
-            "graceful exit must remove the derived channel socket"
-        );
 
-        // ── 机械断言：全部状态产物都在钉住的 home 内 ──
-        let files = state_dir_walk(&sb.path);
-        // fake 主目录无痕：HOME 钉在沙箱，HOME 兜底的任何写都会露形为
-        // `<沙箱>/.sebas/...`——其不存在 = 旅程中没有一处状态逃出派生 home。
-        assert!(
-            files.iter().all(|f| !f.starts_with(".sebas/")),
-            "no state may escape into a home-relative .sebas: {files:?}"
-        );
-        // 退休名从不被创建（任何层级、任何子目录）。
-        assert!(
-            files
-                .iter()
-                .all(|f| !f.ends_with("/sebas.db") && f != "sebas.db"),
-            "the retired single-DB file name must never appear: {files:?}"
-        );
-        // migrate-project-registry 7.1：注册表落 `projects.db`，**`projects.json`
-        // 全程未被创建**。
-        assert!(
-            files
-                .iter()
-                .all(|f| !f.ends_with("/projects.json") && f != "projects.json"),
-            "the retired project-registry file must never be created: {files:?}"
-        );
-        // 启动日志安静面：正名钉法下不得出现别名/退休变量告警（别名形态另行
-        // 专测 legacy_alias_state_dir_still_works_and_warns）。
-        let core_log_text = std::fs::read_to_string(&sb.core_log).unwrap_or_default();
-        assert!(
-            !core_log_text.contains("SEBAS_STATE_DIR"),
-            "canonical pin must not emit alias or retired-var warnings: {}",
-            sb.core_log.display()
-        );
-        // 1) 四库在场且域分离。
+        // 4) 落点：三库 + archive 都在 home 根，域分离。
         let settings_db = sb.path.join("settings.db");
         let projects_db = sb.path.join("projects.db");
-        let auth_db = sb.path.join("auth.db");
-        let usage_db = sb.path.join("usage.db");
-        assert!(settings_db.exists(), "settings.db must exist in the home");
-        assert!(projects_db.exists(), "projects.db must exist in the home");
-        assert!(
-            auth_db.exists(),
-            "auth.db (webui user store) must exist in the home"
-        );
-        assert!(
-            usage_db.exists(),
-            "usage.db (router) must derive into the home"
-        );
+        let usage_local_db = sb.path.join("usage_local.db");
+        let archive_json = sb.path.join("archive.json");
+        for (path, what) in [
+            (&settings_db, "settings.db"),
+            (&projects_db, "projects.db"),
+            (&usage_local_db, "usage_local.db"),
+            (&archive_json, "archive.json"),
+        ] {
+            assert!(path.exists(), "{what} must derive into the sebas home");
+        }
         assert_eq!(
             state_dir_table_count(&settings_db, &["providers", "model_aliases", "settings"]),
             3,
@@ -6421,22 +4593,6 @@ mod sandbox_and_state_dir {
             0,
             "projects.db must not carry any configuration tables"
         );
-        // 2) 数据落在正确的库里。
-        {
-            let conn = rusqlite::Connection::open_with_flags(
-                &settings_db,
-                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-            )
-            .unwrap();
-            let n: i64 = conn
-                .query_row(
-                    "SELECT COUNT(*) FROM providers WHERE id = 'pinned'",
-                    [],
-                    |r| r.get(0),
-                )
-                .unwrap();
-            assert_eq!(n, 1, "provider row must live in settings.db");
-        }
         {
             let conn = rusqlite::Connection::open_with_flags(
                 &projects_db,
@@ -6447,37 +4603,51 @@ mod sandbox_and_state_dir {
                 .query_row("SELECT COUNT(*) FROM projects", [], |r| r.get(0))
                 .unwrap();
             assert!(n >= 1, "project row must live in projects.db");
-            // 节点的正式列与稳定 id 都在库里（migrate-project-registry 1.1/2.4）：
-            // id 是移除/重排/项目级默认 agent 的寻址键，落库时就该有值——只在读
-            // 路径回填会让按 id 的 UPDATE 全部匹配 0 行却返回 Ok（假装成功）。
-            let (id, node_id, path): (Option<String>, String, String) = conn
-                .query_row(
-                    "SELECT id, node_id, path FROM projects ORDER BY added_at LIMIT 1",
-                    [],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-                )
-                .unwrap();
+        }
+
+        // 5) 无通道痕迹（spec 场景「沙箱内无通道痕迹」）+ 旧文件不建。
+        assert!(
+            !sb.path.join("run").exists(),
+            "single-process workbench must create no run/ socket dir"
+        );
+        for retired in [
+            "core.secret",
+            "services.json",
+            "nodes.json",
+            "usage.db",
+            "auth.db",
+        ] {
             assert!(
-                path.contains("home"),
-                "registered scene project row: {path}"
-            );
-            assert_eq!(node_id, "local", "本机项目落 node_id = local");
-            assert!(
-                id.as_deref().is_some_and(|i| i.starts_with("proj-")),
-                "注册即落库稳定 id（不得留 NULL 等读路径回填）: {id:?}"
+                !sb.path.join(retired).exists(),
+                "phase-two file {retired} must never be created by the single-process workbench"
             );
         }
-        // 三 json 之二：archive（会话归档登记册）与 nodes（节点链路注册表，
-        // 注册表键未钉 → 派生缺省）都落 home 根。
-        let archive_json = sb.path.join("archive.json");
-        let nodes_json = sb.path.join("nodes.json");
+
+        // 6) 机械断言：状态不逃出钉住的 home。
+        let files = state_dir_walk(&sb.path);
         assert!(
-            archive_json.exists(),
-            "the archive registry must derive into the home root"
+            files.iter().all(|f| !f.starts_with(".sebas/")),
+            "no state may escape into a home-relative .sebas: {files:?}"
         );
         assert!(
-            nodes_json.exists(),
-            "the node-link registry must derive into the home root when unpinned"
+            files
+                .iter()
+                .all(|f| !f.ends_with("/sebas.db") && f != "sebas.db"),
+            "the retired single-DB file name must never appear: {files:?}"
+        );
+        assert!(
+            files
+                .iter()
+                .all(|f| !f.ends_with("/projects.json") && f != "projects.json"),
+            "the retired project-registry file must never be created: {files:?}"
+        );
+
+        // 7) 启动日志安静面：正名钉法下不得出现别名/退休变量告警。
+        let core_log_text = std::fs::read_to_string(&sb.core_log).unwrap_or_default();
+        assert!(
+            !core_log_text.contains("SEBAS_STATE_DIR"),
+            "canonical pin must not emit alias or retired-var warnings: {}",
+            sb.core_log.display()
         );
     }
 
@@ -6492,7 +4662,6 @@ mod sandbox_and_state_dir {
         sb.pin_home_via_legacy_alias();
         let cli = http_client();
         let _core = sb.spawn_core();
-        let _webui = sb.spawn_webui(&sb.core_secret);
         wait_reachable(&cli, &sb).await;
 
         // 冒烟：项目注册 + fake-claude 一回合 Done——别名下的解析与正名完全
@@ -6558,7 +4727,6 @@ mod sandbox_and_state_dir {
         let retired = retired_path.to_string_lossy().into_owned();
         let cli = http_client();
         let _core = sb.spawn_core_extra(&[("SEBAS_STATE_DB", &retired)]);
-        let _webui = sb.spawn_webui(&sb.core_secret);
         wait_reachable(&cli, &sb).await;
 
         // 退休变量被点名提示（run.rs 的启动 warn）。
@@ -6608,7 +4776,6 @@ mod sandbox_and_state_dir {
 
         let cli = http_client();
         let mut core = sb.spawn_core_extra(&[("SEBAS_PROJECTS_DB", &override_str)]);
-        let _webui = sb.spawn_webui(&sb.core_secret);
         wait_reachable(&cli, &sb).await;
 
         // 项目注册：经 core 通道写 projects 域——写的就是覆盖路径上的库。
@@ -6618,7 +4785,11 @@ mod sandbox_and_state_dir {
         #[cfg(unix)]
         {
             let pid = core.id().expect("core pid");
-            unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
+            let status = std::process::Command::new("kill")
+                .args(["-TERM", &pid.to_string()])
+                .status()
+                .expect("spawn kill(1)");
+            assert!(status.success(), "kill -TERM {pid} failed");
         }
         #[cfg(not(unix))]
         core.kill().await.expect("kill core");
@@ -6650,176 +4821,6 @@ mod sandbox_and_state_dir {
             "settings.db stays in the state dir"
         );
     }
-
-    /// watchdog spec「sandboxed watchdog does not touch the operator's
-    /// directory」+「a runtime override survives a watchdog restart」+「the
-    /// watchdog acquires no persistence layer」+「core still ignores the
-    /// override layer」的进程级旅程：监督形态下经 webui admin 控制面（HTTP，
-    /// 非浏览器）做 ServiceSet——services.json 落在状态目录内且是普通 JSON
-    /// 文件（非 SQLite）；core 的停用请求被拒、core 子进程照常存活；watchdog
-    /// 重启后 router 的期望态从文件读回、spawn 决策照旧。
-    #[cfg(target_os = "linux")] // find_child_pid 走 /proc/<pid>/cmdline
-    #[tokio::test]
-    #[ignore = "process-level e2e; run with -- --ignored or invoke testsuite-e2e"]
-    async fn watchdog_service_override_lives_in_state_dir_and_survives_restart() {
-        let sb = Sandbox::new("testsuite_e2e", "watchdog-state-dir");
-        sb.enable_supervised_core();
-        // 控制 socket（control.sock）缺省落 `<SEBAS_HOME>/run/`——SEBAS_HOME 已
-        // 钉进沙箱（XDG_RUNTIME_DIR 不再参与解析，保留注入无害）。
-        let xdg_run = sb.path.join("xdg-run");
-        std::fs::create_dir_all(&xdg_run).expect("mkdir xdg-run");
-        let xdg = support::forward_slash(&xdg_run);
-        let cfg = support::forward_slash(&sb.config_path);
-        let cli = http_client();
-        // 不带 --debug：router 初值 = config 开关（默认关）→ 初始无 router 子进程，
-        // 让「enable 持久化 + 重启后读回」有干净的起点。
-        let mut watchdog = sb.spawn(
-            &["run", "-c", &cfg],
-            &sb.core_secret,
-            &[("XDG_RUNTIME_DIR", &xdg)],
-            &sb.core_log,
-        );
-        wait_reachable(&cli, &sb).await;
-        let watchdog_pid = watchdog.id().expect("watchdog pid");
-        let hint = sb.path.clone();
-
-        // admin 控制面在场（standalone webui 持 ControlRpcAdminAdapter）。
-        let services_url = format!("{}/api/admin/services", sb.webui_url());
-        let services: serde_json::Value = cli
-            .get(&services_url)
-            .send()
-            .await
-            .expect("GET admin services")
-            .json()
-            .await
-            .expect("admin services json");
-        assert_eq!(
-            services["adapter_ok"], true,
-            "the supervised webui must carry the control adapter: {services}"
-        );
-
-        // 初始无 router 子进程（config 默认关、无覆盖层）。
-        assert!(
-            find_child_pid(watchdog_pid, "router").is_none(),
-            "router must not spawn while its desired state is off"
-        );
-
-        // ServiceSet(router on, persist)：写覆盖层 + 拉起 router 子进程。
-        let (status, body) = post_json(
-            &cli,
-            &format!("{services_url}/router/enable"),
-            serde_json::json!({}),
-        )
-        .await
-        .expect("enable router");
-        assert_eq!(status, 200, "router enable: {body}");
-
-        // 覆盖层落在状态目录内（派生落点——不是操作员配置目录）。
-        let services_json = sb.path.join("services.json");
-        wait_for(
-            "services.json to appear in the state dir",
-            Duration::from_secs(10),
-            &hint,
-            {
-                let services_json = services_json.clone();
-                move || {
-                    let services_json = services_json.clone();
-                    Box::pin(async move { services_json.exists().then_some(()) })
-                }
-            },
-        )
-        .await;
-        let raw = std::fs::read_to_string(&services_json).expect("read services.json");
-        // 普通文件、非任何数据库形态（watchdog 不引入持久层）。
-        assert!(
-            !raw.starts_with("SQLite format 3"),
-            "the override layer must stay a plain file"
-        );
-        let table: serde_json::Value = serde_json::from_str(&raw).expect("services.json parses");
-        assert_eq!(table["router"], "on", "recorded override: {table}");
-
-        // router 子进程被拉起。
-        wait_for("router child to spawn", Duration::from_secs(20), &hint, {
-            move || {
-                let pid = find_child_pid(watchdog_pid, "router");
-                Box::pin(async move { pid.map(|p| p as u64) })
-            }
-        })
-        .await;
-
-        let (core_status, core_body) = post_json(
-            &cli,
-            &format!("{services_url}/core/disable"),
-            serde_json::json!({}),
-        )
-        .await
-        .expect("disable core");
-        assert_ne!(
-            core_status, 200,
-            "core must reject being disabled via the override layer: {core_body}"
-        );
-        assert!(
-            core_body["error"].as_str().is_some_and(|e| !e.is_empty()),
-            "the rejection must name its cause: {core_body}"
-        );
-        assert!(
-            find_child_pid(watchdog_pid, "core").is_some(),
-            "core must stay supervised"
-        );
-
-        // watchdog 重启：router 的期望态从 services.json 读回——spawn 决策照旧。
-        unsafe { libc::kill(watchdog_pid as libc::pid_t, libc::SIGTERM) };
-        let _ = watchdog.wait().await;
-        // 旧 webui 子进程随监督关闭退出——等端口真正释放再起新 watchdog。
-        wait_for(
-            "old webui port to be released",
-            Duration::from_secs(15),
-            &hint,
-            {
-                let cli = cli.clone();
-                let url = format!("{}/health", sb.webui_url());
-                move || {
-                    let cli = cli.clone();
-                    let url = url.clone();
-                    Box::pin(async move { cli.get(&url).send().await.is_err().then_some(()) })
-                }
-            },
-        )
-        .await;
-
-        let watchdog2 = sb.spawn(
-            &["run", "-c", &cfg],
-            &sb.core_secret,
-            &[("XDG_RUNTIME_DIR", &xdg)],
-            &sb.core_log,
-        );
-        wait_reachable(&cli, &sb).await;
-        let watchdog2_pid = watchdog2.id().expect("watchdog2 pid");
-        let _router_pid = wait_for(
-            "router child respawned from the override file",
-            Duration::from_secs(20),
-            &hint,
-            {
-                move || {
-                    let pid = find_child_pid(watchdog2_pid, "router");
-                    Box::pin(async move { pid.map(|p| p as u64) })
-                }
-            },
-        )
-        .await;
-        // core 子进程照常无条件拉起（覆盖层从未被写入 core，重启后也不读它）。
-        assert!(
-            find_child_pid(watchdog2_pid, "core").is_some(),
-            "core must be spawned unconditionally after restart"
-        );
-
-        // 全程无 `.sebas` 逃逸（HOME 钉在沙箱）。
-        let files = state_dir_walk(&sb.path);
-        assert!(
-            files.iter().all(|f| !f.starts_with(".sebas/")),
-            "watchdog must not write outside the state dir: {files:?}"
-        );
-    }
 }
 
 mod streaming_and_transcript {
@@ -6838,7 +4839,6 @@ mod streaming_and_transcript {
         let sb = Sandbox::new("testsuite_e2e", "turn-append-ws");
         let cli = http_client();
         let _core = sb.spawn_core();
-        let _webui = sb.spawn_webui(&sb.core_secret);
         wait_reachable(&cli, &sb).await;
 
         // 创建并等首回合收敛（fake-claude 对任意 prompt 回 "hello world"）。
@@ -6933,7 +4933,6 @@ mod streaming_and_transcript {
         sb.set_turn_stall_timeout(2);
         let cli = http_client();
         let _core = sb.spawn_core();
-        let _webui = sb.spawn_webui(&sb.core_secret);
         wait_reachable(&cli, &sb).await;
 
         // 创建会话（"stall" → 一帧内容后子进程沉默）→ 等首帧内容上屏。
@@ -7077,7 +5076,6 @@ mod streaming_and_transcript {
         sb.set_turn_stall_timeout(2);
         let cli = http_client();
         let _core = sb.spawn_core();
-        let _webui = sb.spawn_webui(&sb.core_secret);
         wait_reachable(&cli, &sb).await;
 
         // "perm" → Bash 工具调用被 PreToolUse 审批泊住（等 hook 决定）。
@@ -7163,64 +5161,221 @@ mod streaming_and_transcript {
         );
     }
 
+    /// 单审批回合的 HTTP 驱动（lean-workbench-phase1 5.2：原
+    /// `*_over_core_channel` 旅程改走 webui 审批面）：等首个泊车审批 →
+    /// `POST /api/permissions/{rid}/answer` → 等回合静定，返回会话 detail。
+    async fn drive_single_perm_turn(
+        cli: &reqwest::Client,
+        sb: &Sandbox,
+        key: &str,
+        decision: &str,
+    ) -> serde_json::Value {
+        let approvals_url = format!("{}/api/sessions/{key}/approvals", sb.webui_url());
+        let notice = wait_for(
+            "parked permission approval",
+            Duration::from_secs(40),
+            &sb.path,
+            {
+                let cli = cli.clone();
+                let url = approvals_url.clone();
+                move || {
+                    let cli = cli.clone();
+                    let url = url.clone();
+                    Box::pin(async move {
+                        let v = cli
+                            .get(&url)
+                            .send()
+                            .await
+                            .ok()?
+                            .json::<serde_json::Value>()
+                            .await
+                            .ok()?;
+                        v["approvals"].as_array()?.iter().find_map(|a| {
+                            a["request_id"]
+                                .as_str()
+                                .filter(|r| !r.is_empty())
+                                .map(|_| a.clone())
+                        })
+                    })
+                }
+            },
+        )
+        .await;
+        let request_id = notice["request_id"]
+            .as_str()
+            .expect("request_id")
+            .to_string();
+        let (status, body) = post_json(
+            cli,
+            &format!("{}/api/permissions/{request_id}/answer", sb.webui_url()),
+            serde_json::json!({ "decision": { "decision": decision } }),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("answer parked approval {request_id}: {e}"));
+        assert_eq!(status, 200, "answer {request_id} must be delivered: {body}");
+        let detail_url = format!("{}/api/sessions/{key}", sb.webui_url());
+        wait_turn_done(cli, sb, &detail_url).await;
+        let (_status, detail) = get_json_status(cli, &detail_url)
+            .await
+            .expect("session detail");
+        detail
+    }
+
     /// allow_once：只放行本次，回合完成且 transcript 记录执行痕迹。
     #[tokio::test]
     #[ignore = "process-level e2e; run with -- --ignored or invoke testsuite-e2e"]
-    async fn permission_loop_allow_once_over_core_channel() {
+    async fn permission_loop_allow_once() {
         let sb = Sandbox::new("testsuite_e2e", "perm-loop-allow");
-        pin_absolute_channel(&sb);
+        let cli = http_client();
         let _core = sb.spawn_core();
-        wait_channel_accept(&sb).await;
-        let reader = open_subscriber(&sb).await;
-        drive_parked_perm_to_decision(&sb, reader, PermissionDecision::AllowOnce, "perm done")
-            .await;
+        wait_reachable(&cli, &sb).await;
+        let project_id = scene_project_id(&cli, &sb).await;
+        let (status, body) = post_json(
+            &cli,
+            &format!("{}/api/sessions", sb.webui_url()),
+            serde_json::json!({ "project_id": project_id, "prompt": "perm", "agent": "claude" }),
+        )
+        .await
+        .expect("create session");
+        assert_eq!(status, 201, "create session: {body}");
+        let key = body["key"].as_str().expect("key").to_string();
+
+        let detail = drive_single_perm_turn(&cli, &sb, &key, "allow_once").await;
+        assert_eq!(
+            detail["status_slug"].as_str(),
+            Some("done"),
+            "the allowed turn must settle Done: {detail}"
+        );
+        let entries = detail["entries"].as_array().cloned().unwrap_or_default();
+        assert!(
+            entries.iter().any(|e| e["content"]
+                .as_str()
+                .is_some_and(|c| c.contains("perm done"))),
+            "allow_once must record the executed tool result: {entries:?}"
+        );
     }
 
     /// deny：回合完成且 transcript 记录拒绝语义——fail-closed 的应答半边。
     #[tokio::test]
     #[ignore = "process-level e2e; run with -- --ignored or invoke testsuite-e2e"]
-    async fn permission_loop_deny_over_core_channel() {
+    async fn permission_loop_deny() {
         let sb = Sandbox::new("testsuite_e2e", "perm-loop-deny");
-        pin_absolute_channel(&sb);
+        let cli = http_client();
         let _core = sb.spawn_core();
-        wait_channel_accept(&sb).await;
-        let reader = open_subscriber(&sb).await;
-        drive_parked_perm_to_decision(&sb, reader, PermissionDecision::Deny, "denied by fake")
-            .await;
+        wait_reachable(&cli, &sb).await;
+        let project_id = scene_project_id(&cli, &sb).await;
+        let (status, body) = post_json(
+            &cli,
+            &format!("{}/api/sessions", sb.webui_url()),
+            serde_json::json!({ "project_id": project_id, "prompt": "perm", "agent": "claude" }),
+        )
+        .await
+        .expect("create session");
+        assert_eq!(status, 201, "create session: {body}");
+        let key = body["key"].as_str().expect("key").to_string();
+
+        let detail = drive_single_perm_turn(&cli, &sb, &key, "deny").await;
+        assert_eq!(
+            detail["status_slug"].as_str(),
+            Some("done"),
+            "a denied turn must still settle Done: {detail}"
+        );
+        let entries = detail["entries"].as_array().cloned().unwrap_or_default();
+        assert!(
+            entries.iter().any(|e| e["content"]
+                .as_str()
+                .is_some_and(|c| c.contains("denied by fake"))),
+            "deny must record the fail-closed tool result: {entries:?}"
+        );
     }
 
     /// allow_session：放行本次 + 会话切 auto——同 key 的第二个 "perm" 回合
-    /// **不再泊车**（无新 ApprovalRequested），直接执行完成。
+    /// **不再泊车**（无新审批），直接执行完成。
     #[tokio::test]
     #[ignore = "process-level e2e; run with -- --ignored or invoke testsuite-e2e"]
-    async fn permission_loop_allow_session_switches_auto_over_core_channel() {
+    async fn permission_loop_allow_session_switches_auto() {
         let sb = Sandbox::new("testsuite_e2e", "perm-loop-session");
-        pin_absolute_channel(&sb);
+        let cli = http_client();
         let _core = sb.spawn_core();
-        wait_channel_accept(&sb).await;
-        let reader = open_subscriber(&sb).await;
-        let key = ChannelKey::feishu("oc_perm_loop", None);
-        drive_parked_perm_to_decision(&sb, reader, PermissionDecision::AllowSession, "perm done")
-            .await;
+        wait_reachable(&cli, &sb).await;
+        let project_id = scene_project_id(&cli, &sb).await;
+        let (status, body) = post_json(
+            &cli,
+            &format!("{}/api/sessions", sb.webui_url()),
+            serde_json::json!({ "project_id": project_id, "prompt": "perm", "agent": "claude" }),
+        )
+        .await
+        .expect("create session");
+        assert_eq!(status, 201, "create session: {body}");
+        let key = body["key"].as_str().expect("key").to_string();
+
+        let detail = drive_single_perm_turn(&cli, &sb, &key, "allow_session").await;
+        assert_eq!(
+            detail["status_slug"].as_str(),
+            Some("done"),
+            "the first allowed turn must settle Done: {detail}"
+        );
 
         // 第二回合：mode 已 auto → fake-claude 跳过 hook 直接执行。泊住的回合
         // 永远写不出第二个 tool_result，所以「第二个 marker 到账」同时就是
-        // 「未再泊车」的对账——mode 没切上时这里 30s 超时爆掉。
-        let resp = raw_channel_request(
-            &sb.channel_path,
-            &sb.core_secret,
-            &CoreChannelRequest::EnsureMessage {
-                key: key.clone(),
-                message: "perm".into(),
-                attachments: vec![],
+        // 「未再泊车」的对账——mode 没切上时这里 40s 超时爆掉。
+        let (status, body) = post_json(
+            &cli,
+            &format!("{}/api/sessions/{key}/message", sb.webui_url()),
+            serde_json::json!({ "message": "perm" }),
+        )
+        .await
+        .expect("submit second perm");
+        assert_eq!(status, 200, "second message must be accepted: {body}");
+
+        let detail_url = format!("{}/api/sessions/{key}", sb.webui_url());
+        wait_for(
+            "second perm turn to complete without parking",
+            Duration::from_secs(40),
+            &sb.path,
+            {
+                let cli = cli.clone();
+                let url = detail_url.clone();
+                move || {
+                    let cli = cli.clone();
+                    let url = url.clone();
+                    Box::pin(async move {
+                        let v = cli
+                            .get(&url)
+                            .send()
+                            .await
+                            .ok()?
+                            .json::<serde_json::Value>()
+                            .await
+                            .ok()?;
+                        let markers = v["entries"]
+                            .as_array()?
+                            .iter()
+                            .filter(|e| {
+                                e["content"]
+                                    .as_str()
+                                    .is_some_and(|c| c.contains("perm done"))
+                            })
+                            .count();
+                        (markers >= 2).then_some(v)
+                    })
+                }
             },
         )
         .await;
-        assert!(
-            matches!(resp, CoreChannelResponse::Ok),
-            "second ensure must be accepted: {resp:?}"
+        let approvals: serde_json::Value = cli
+            .get(format!("{}/api/sessions/{key}/approvals", sb.webui_url()))
+            .send()
+            .await
+            .expect("approvals after the second turn")
+            .json()
+            .await
+            .expect("approvals json");
+        assert_eq!(
+            approvals["approvals"].as_array().map(|a| a.len()),
+            Some(0),
+            "allow_session must switch the session to auto, leaving no parked approval: {approvals}"
         );
-        wait_turn_marker(&sb, &key, "perm done", 2).await;
     }
 
     /// fix-webui-streaming-liveness 6.1：claude 会话流式 e2e（回合进行中分多次帧
@@ -7235,7 +5390,6 @@ mod streaming_and_transcript {
         let sb = Sandbox::new("testsuite_e2e", "claude-drip");
         let cli = http_client();
         let _core = sb.spawn_core();
-        let _webui = sb.spawn_webui(&sb.core_secret);
         wait_reachable(&cli, &sb).await;
 
         // 先连 WS，再建会话：订阅先于一切落账，首帧起不漏。webui 启动会与
@@ -7414,7 +5568,6 @@ mod streaming_and_transcript {
         sb.append_acp_args(&["--delta-gap-ms", "700"]);
         let cli = http_client();
         let _core = sb.spawn_core();
-        let _webui = sb.spawn_webui(&sb.core_secret);
         wait_reachable(&cli, &sb).await;
 
         // 同既有 drip 用例：先订阅、等 `session.resync`（订阅上线的信号）再建会话。
@@ -7541,7 +5694,6 @@ mod streaming_and_transcript {
         sb.append_acp_args(&["--delta-gap-ms", "700"]);
         let cli = http_client();
         let _core = sb.spawn_core();
-        let _webui = sb.spawn_webui(&sb.core_secret);
         wait_reachable(&cli, &sb).await;
 
         let mut ws: WsStream = ws_connect(&sb.webui_url()).await;
@@ -7650,9 +5802,9 @@ mod streaming_and_transcript {
     #[tokio::test]
     #[ignore = "process-level e2e; run with -- --ignored or invoke testsuite-e2e"]
     async fn native_turn_streams_deltas_to_the_webui() {
-        use sebas_router::fake_provider::FINAL_TEXT;
+        use sebas_provider::fake_provider::FINAL_TEXT;
 
-        let (sb, _fake, _core, _webui) = spawn_pi_fake_provider_stack("native-drip", None).await;
+        let (sb, _fake, _core) = spawn_pi_fake_provider_stack("native-drip", None).await;
         let cli = http_client();
         let mut ws = ws_subscribe(&sb).await;
 
@@ -7750,7 +5902,6 @@ mod streaming_and_transcript {
         let sb = Sandbox::new("testsuite_e2e", "summary-flood");
         let cli = http_client();
         let _core = sb.spawn_core();
-        let _webui = sb.spawn_webui(&sb.core_secret);
         wait_reachable(&cli, &sb).await;
 
         let project_id = scene_project_id(&cli, &sb).await;
@@ -7877,7 +6028,6 @@ mod streaming_and_transcript {
         let sb = Sandbox::new("testsuite_e2e", "archive-restore");
         let cli = http_client();
         let _core = sb.spawn_core();
-        let _webui = sb.spawn_webui(&sb.core_secret);
         wait_reachable(&cli, &sb).await;
 
         // 完整回合先落地：归档快照与恢复重建都必须带走它。
@@ -8049,7 +6199,6 @@ mod streaming_and_transcript {
         // 2s hang 阈值：阶梯 ≈ 2s 探测 + 3×2s interrupt 宽限 + 5s SIGKILL 宽限
         // ≈ 13s；给 90s 余量等退役（首回合的正常输出远快于阈值，不误杀）。
         let _core = sb.spawn_core_extra(&[("SEBAS_HANG_TIMEOUT_SECS", "2")]);
-        let _webui = sb.spawn_webui(&sb.core_secret);
         wait_reachable(&cli, &sb).await;
 
         // 先落一个完整回合：击杀前的产出必须保留（spec「the operator can see
@@ -8329,7 +6478,6 @@ mod streaming_and_transcript {
         // 默认 5 分钟 hang 阈值：取消必须远早于阶梯，可靠复现「回执窗口内的
         // 自助停止」。
         let _core = sb.spawn_core();
-        let _webui = sb.spawn_webui(&sb.core_secret);
         wait_reachable(&cli, &sb).await;
 
         let project_id = scene_project_id(&cli, &sb).await;
@@ -8485,7 +6633,6 @@ mod streaming_and_transcript {
         let sb = Sandbox::new("testsuite_e2e", "restore-naming");
         let cli = http_client();
         let _core = sb.spawn_core();
-        let _webui = sb.spawn_webui(&sb.core_secret);
         wait_reachable(&cli, &sb).await;
 
         let project_id = scene_project_id(&cli, &sb).await;
@@ -8617,10 +6764,9 @@ mod streaming_and_transcript {
     #[tokio::test]
     #[ignore = "process-level e2e; run with -- --ignored or invoke testsuite-e2e"]
     async fn native_tool_and_final_blocks_reach_the_transcript() {
-        use sebas_router::fake_provider::FINAL_TEXT;
+        use sebas_provider::fake_provider::FINAL_TEXT;
 
-        let (sb, _fake, _core, _webui) =
-            spawn_pi_fake_provider_stack("test-model-thinking", None).await;
+        let (sb, _fake, _core) = spawn_pi_fake_provider_stack("test-model-thinking", None).await;
         let cli = http_client();
         let mut ws = ws_subscribe(&sb).await;
         let project_id = scene_project_id(&cli, &sb).await;
@@ -8651,9 +6797,10 @@ mod streaming_and_transcript {
             "the follow-up turn converges on the final text: {}",
             next.joined()
         );
-        let entries = fetch_session_entries(&cli, &format!("{}/api/sessions/{key}", sb.webui_url()))
-            .await
-            .expect("session entries");
+        let entries =
+            fetch_session_entries(&cli, &format!("{}/api/sessions/{key}", sb.webui_url()))
+                .await
+                .expect("session entries");
         let transcript: String = entries.iter().map(|(_, c)| c.as_str()).collect();
         assert!(
             transcript.contains("✓ **") && transcript.matches(FINAL_TEXT).count() >= 2,
@@ -8671,9 +6818,9 @@ mod streaming_and_transcript {
     #[tokio::test]
     #[ignore = "process-level e2e; run with -- --ignored or invoke testsuite-e2e"]
     async fn native_empty_upstream_answer_is_retried_and_settles() {
-        use sebas_router::fake_provider::FINAL_TEXT;
+        use sebas_provider::fake_provider::FINAL_TEXT;
 
-        let (sb, _fake, _core, _webui) = spawn_pi_fake_provider_stack(
+        let (sb, _fake, _core) = spawn_pi_fake_provider_stack(
             "test-model-empty",
             Some((
                 "empty.json",
@@ -8723,7 +6870,7 @@ mod streaming_and_transcript {
     #[tokio::test]
     #[ignore = "process-level e2e; run with -- --ignored or invoke testsuite-e2e"]
     async fn native_turn_cancel_mid_tool_settles_and_the_session_stays_usable() {
-        use sebas_router::fake_provider::FINAL_TEXT;
+        use sebas_provider::fake_provider::FINAL_TEXT;
 
         let scenario = serde_json::json!([
             {
@@ -8736,7 +6883,7 @@ mod streaming_and_transcript {
                 "text": FINAL_TEXT
             }
         ]);
-        let (sb, _fake, _core, _webui) =
+        let (sb, _fake, _core) =
             spawn_pi_fake_provider_stack("test-model-long", Some(("long.json", scenario))).await;
         let cli = http_client();
         let mut ws = ws_subscribe(&sb).await;
@@ -8797,7 +6944,7 @@ mod streaming_and_transcript {
     #[tokio::test]
     #[ignore = "process-level e2e; run with -- --ignored or invoke testsuite-e2e"]
     async fn test_model_error_surfaces_and_the_session_stays_workable() {
-        let (sb, _fake, _core, _webui) = spawn_pi_fake_provider_stack(
+        let (sb, _fake, _core) = spawn_pi_fake_provider_stack(
             "test-model-error",
             Some(("error.json", serde_json::json!([{ "status": 500 }]))),
         )
@@ -8905,7 +7052,7 @@ mod streaming_and_transcript {
     #[tokio::test]
     #[ignore = "process-level e2e; run with -- --ignored or invoke testsuite-e2e"]
     async fn native_session_lifecycle_advances_working_done_on_the_operator_surface() {
-        let (sb, _fake, _core, _webui) =
+        let (sb, _fake, _core) =
             spawn_pi_fake_provider_stack("test-model-native-lifecycle", None).await;
         let cli = http_client();
         let mut ws = ws_subscribe(&sb).await;
@@ -8917,12 +7064,9 @@ mod streaming_and_transcript {
 
         let mut saw_working = false;
         let settle = loop {
-            let ev = tokio::time::timeout(
-                Duration::from_secs(60),
-                next_phase_frame(&mut ws, &key),
-            )
-            .await
-            .expect("timed out waiting for the settle frame");
+            let ev = tokio::time::timeout(Duration::from_secs(60), next_phase_frame(&mut ws, &key))
+                .await
+                .expect("timed out waiting for the settle frame");
             let slug = ev["params"]["status_slug"].as_str().unwrap_or("");
             let engaged = ev["params"]["turn_engaged"].as_bool();
             if slug == "working" {
@@ -8942,7 +7086,10 @@ mod streaming_and_transcript {
                 break ev;
             }
         };
-        assert!(saw_working, "the turn must announce working before settling");
+        assert!(
+            saw_working,
+            "the turn must announce working before settling"
+        );
         assert_eq!(
             settle["params"]["status_slug"].as_str(),
             Some("done"),
@@ -9014,7 +7161,8 @@ mod streaming_and_transcript {
     #[tokio::test]
     #[ignore = "process-level e2e; run with -- --ignored or invoke testsuite-e2e"]
     async fn native_turn_start_reannounces_turn_engaged_for_subsequent_turns() {
-        let (sb, _fake, _core, _webui) = spawn_pi_fake_provider_stack("test-model-native-rearm", None).await;
+        let (sb, _fake, _core) =
+            spawn_pi_fake_provider_stack("test-model-native-rearm", None).await;
         let cli = http_client();
         let mut ws = ws_subscribe(&sb).await;
         let project_id = scene_project_id(&cli, &sb).await;
@@ -9108,7 +7256,6 @@ mod scenario_projection {
         ]);
         let cli = http_client();
         let _core = sb.spawn_core();
-        let _webui = sb.spawn_webui(&sb.core_secret);
         wait_reachable(&cli, &sb).await;
 
         let project_id = scene_project_id(&cli, &sb).await;
@@ -9226,7 +7373,6 @@ mod scenario_projection {
         sb.append_acp_args(&["--scenario", "empty"]);
         let cli = http_client();
         let _core = sb.spawn_core();
-        let _webui = sb.spawn_webui(&sb.core_secret);
         wait_reachable(&cli, &sb).await;
 
         let project_id = scene_project_id(&cli, &sb).await;
@@ -9278,7 +7424,6 @@ mod scenario_projection {
         sb.append_acp_args(&["--scenario", "slow", "--delay-ms", "9000"]);
         let cli = http_client();
         let _core = sb.spawn_core();
-        let _webui = sb.spawn_webui(&sb.core_secret);
         wait_reachable(&cli, &sb).await;
 
         let project_id = scene_project_id(&cli, &sb).await;
@@ -9349,7 +7494,6 @@ mod scenario_projection {
         sb.append_acp_args(&["--scenario", "error"]);
         let cli = http_client();
         let _core = sb.spawn_core();
-        let _webui = sb.spawn_webui(&sb.core_secret);
         wait_reachable(&cli, &sb).await;
 
         let project_id = scene_project_id(&cli, &sb).await;
@@ -9415,7 +7559,6 @@ mod scenario_projection {
         sb.append_acp_args(&["--scenario", "no-such-scenario"]);
         let cli = http_client();
         let _core = sb.spawn_core();
-        let _webui = sb.spawn_webui(&sb.core_secret);
         wait_reachable(&cli, &sb).await;
 
         let project_id = scene_project_id(&cli, &sb).await;
@@ -9614,7 +7757,6 @@ mod scenario_projection {
         sb.append_acp_args(&["--journal", &support::forward_slash(&journal)]);
         let cli = http_client();
         let _core = sb.spawn_core();
-        let _webui = sb.spawn_webui(&sb.core_secret);
         wait_reachable(&cli, &sb).await;
 
         let project_id = scene_project_id(&cli, &sb).await;
@@ -9775,7 +7917,6 @@ mod scenario_projection {
         let sb = Sandbox::new("testsuite_e2e", "fake-parallel-decisions");
         let cli = http_client();
         let _core = sb.spawn_core();
-        let _webui = sb.spawn_webui(&sb.core_secret);
         wait_reachable(&cli, &sb).await;
         let project_id = scene_project_id(&cli, &sb).await;
 
@@ -9858,7 +7999,6 @@ mod scenario_projection {
         let sb = Sandbox::new("testsuite_e2e", "fake-parallel-determinism");
         let cli = http_client();
         let _core = sb.spawn_core();
-        let _webui = sb.spawn_webui(&sb.core_secret);
         wait_reachable(&cli, &sb).await;
         let project_id = scene_project_id(&cli, &sb).await;
 
@@ -9886,7 +8026,6 @@ mod scenario_projection {
         let sb = Sandbox::new("testsuite_e2e", "fake-parallel-reverse");
         let cli = http_client();
         let _core = sb.spawn_core();
-        let _webui = sb.spawn_webui(&sb.core_secret);
         wait_reachable(&cli, &sb).await;
         let project_id = scene_project_id(&cli, &sb).await;
         let (status, body) = post_json(
@@ -10036,7 +8175,6 @@ mod scenario_projection {
         sb.append_acp_args(&["--journal", &support::forward_slash(&journal)]);
         let cli = http_client();
         let _core = sb.spawn_core_extra(&[("RUST_LOG", "debug")]);
-        let _webui = sb.spawn_webui(&sb.core_secret);
         wait_reachable(&cli, &sb).await;
         let project_id = scene_project_id(&cli, &sb).await;
         let (status, body) = post_json(
@@ -10265,7 +8403,6 @@ mod scenario_projection {
         let sb = Sandbox::new("testsuite_e2e", "perm-hard-kill-restart");
         let cli = http_client();
         let core = sb.spawn_core();
-        let _webui = sb.spawn_webui(&sb.core_secret);
         wait_reachable(&cli, &sb).await;
         let project_id = scene_project_id(&cli, &sb).await;
 
@@ -10594,7 +8731,6 @@ mod agent_catalog {
         let sb = Sandbox::new("testsuite_e2e", "agent-catalog-journey");
         let cli = http_client();
         let _core = sb.spawn_core();
-        let _webui = sb.spawn_webui(&sb.core_secret);
         wait_reachable(&cli, &sb).await;
         let project_id = scene_project_id(&cli, &sb).await;
         let agents_url = format!("{}/api/agents", sb.webui_url());
@@ -10825,7 +8961,6 @@ mod agent_catalog {
         let sb = Sandbox::new("testsuite_e2e", "agent-upgrade-restart");
         let cli = http_client();
         let mut core = sb.spawn_core();
-        let _webui = sb.spawn_webui(&sb.core_secret);
         wait_reachable(&cli, &sb).await;
 
         // 升级前：正常使用中——一个已完成回合的既有会话。
@@ -10850,10 +8985,12 @@ mod agent_catalog {
         // 语义由 unix 侧钉住——与文件内既有 cfg(unix) 守卫同一取舍）。
         #[cfg(unix)]
         {
-            let pid = core.id().expect("core pid") as libc::pid_t;
-            unsafe {
-                libc::kill(pid, libc::SIGTERM);
-            }
+            let pid = core.id().expect("core pid");
+            let status = std::process::Command::new("kill")
+                .args(["-TERM", &pid.to_string()])
+                .status()
+                .expect("spawn kill(1)");
+            assert!(status.success(), "kill -TERM {pid} failed");
         }
         #[cfg(not(unix))]
         {
@@ -10990,7 +9127,6 @@ mod agent_catalog {
         let sb = Sandbox::new("testsuite_e2e", "agent-path-raw");
         let cli = http_client();
         let _core = sb.spawn_core();
-        let _webui = sb.spawn_webui(&sb.core_secret);
         wait_reachable(&cli, &sb).await;
         let agents_url = format!("{}/api/agents", sb.webui_url());
         let fake = forward_slash(Path::new(env!("CARGO_BIN_EXE_fake-claude")));
@@ -11108,12 +9244,7 @@ mod auto_title {
     async fn sandbox_with_title_provider(
         sub: &str,
         title_text: &str,
-    ) -> (
-        Sandbox,
-        reqwest::Client,
-        tokio::process::Child,
-        tokio::process::Child,
-    ) {
+    ) -> (Sandbox, reqwest::Client, tokio::process::Child) {
         let sb = Sandbox::new("testsuite_e2e", sub);
         std::fs::write(
             sb.path.join("defaults.json"),
@@ -11125,7 +9256,6 @@ mod auto_title {
         let port = spawn_title_stub_upstream(title_text, release, journal).await;
         let cli = http_client();
         let core = sb.spawn_core();
-        let webui = sb.spawn_webui(&sb.core_secret);
         wait_reachable(&cli, &sb).await;
         let (status, body) = post_json(
             &cli,
@@ -11139,7 +9269,7 @@ mod auto_title {
         .await
         .expect("create title provider");
         assert_eq!(status, 201, "create title provider: {body}");
-        (sb, cli, core, webui)
+        (sb, cli, core)
     }
 
     /// 出站标题调用的 journal 行（断言模型/prompt/凭据/路径用）。
@@ -11159,8 +9289,7 @@ mod auto_title {
     #[tokio::test]
     #[ignore = "process-level e2e; run with -- --ignored or invoke testsuite-e2e"]
     async fn auto_title_arrives_after_the_turn_and_survives_archive_restore() {
-        let (sb, cli, _core, _webui) =
-            sandbox_with_title_provider("title-main", STUB_TITLE_RAW).await;
+        let (sb, cli, _core) = sandbox_with_title_provider("title-main", STUB_TITLE_RAW).await;
         let release = sb.path.join("title-release");
         let journal = sb.path.join("title-journal.jsonl");
 
@@ -11358,7 +9487,6 @@ mod auto_title {
         // 短路（不发请求）。
         let cli = http_client();
         let _core = sb.spawn_core();
-        let _webui = sb.spawn_webui(&sb.core_secret);
         wait_reachable(&cli, &sb).await;
 
         let project_id = scene_project_id(&cli, &sb).await;
@@ -11394,8 +9522,7 @@ mod auto_title {
     #[tokio::test]
     #[ignore = "process-level e2e; run with -- --ignored or invoke testsuite-e2e"]
     async fn operator_label_set_before_the_late_title_wins() {
-        let (sb, cli, _core, _webui) =
-            sandbox_with_title_provider("title-label", STUB_TITLE_RAW).await;
+        let (sb, cli, _core) = sandbox_with_title_provider("title-label", STUB_TITLE_RAW).await;
         let release = sb.path.join("title-release");
         let journal = sb.path.join("title-journal.jsonl");
 
@@ -11516,8 +9643,8 @@ exit 0
         script
     }
 
-    /// PATH 垫法：fake npm 目录前置 + 沙箱 webui 子进程继承的 PATH 兜底
-    /// （脚本内 mkdir/chmod 仍需解析）。返回给 `spawn_webui_extra` 的 extra env。
+    /// PATH 垫法：fake npm 目录前置 + 工作台进程继承的 PATH 兜底
+    /// （脚本内 mkdir/chmod 仍需解析）。结果作 `spawn_core_extra` 的 PATH env。
     #[cfg(unix)]
     fn padded_path(npm_dir: &Path) -> String {
         let real = std::env::var("PATH").unwrap_or_default();
@@ -11547,9 +9674,8 @@ exit 0
         let path_env = padded_path(&npm_dir);
 
         let cli = http_client();
-        let _core = sb.spawn_core();
-        // PATH 垫进 webui 子进程 env：handler 的 npm 探测与安装都走它。
-        let _webui = sb.spawn_webui_extra(&sb.core_secret, &[("PATH", &path_env)]);
+        let _core = sb.spawn_core_extra(&[("PATH", path_env.as_str())]);
+        // PATH 垫进工作台进程 env：handler 的 npm 探测与安装都走它。
         wait_reachable(&cli, &sb).await;
         let agents_url = format!("{}/api/agents", sb.webui_url());
 
@@ -11714,12 +9840,12 @@ exit 0
     #[ignore = "process-level e2e; run with -- --ignored or invoke testsuite-e2e"]
     async fn install_without_npm_is_a_typed_400_and_leaves_no_trace() {
         let sb = Sandbox::new("testsuite_e2e", "agent-auto-install-nonpm");
-        // 垫一个**非空但无 npm** 的目录：webui 的 npm 探测必然失败。
+        // 垫一个**非空但无 npm** 的目录作 PATH：工作台的 npm 探测必然失败。
         let empty_dir = sb.path.join("empty-bin");
         std::fs::create_dir_all(&empty_dir).expect("mkdir empty-bin");
+        let path_env = support::forward_slash(&empty_dir);
         let cli = http_client();
-        let _core = sb.spawn_core();
-        let _webui = sb.spawn_webui_extra(&sb.core_secret, &[("PATH", &forward_slash(&empty_dir))]);
+        let _core = sb.spawn_core_extra(&[("PATH", path_env.as_str())]);
         wait_reachable(&cli, &sb).await;
 
         let (status, body) = post_json(
@@ -11740,15 +9866,14 @@ exit 0
     }
 }
 
-// ── embed-pi-agent-runtime：内置 `native`（PI）槽位的进程级旅程（task 6.3）
+// ── embed-pi-agent-runtime 6.3：内置 `native`（PI）槽位的进程级旅程 ───────────
 // ─────────────────────────────────────────────────────────────────────────────
 //
-// 内置槽位执行体在 core 进程内 embedded 运行 pi（display `PI`），不再依赖
-// 外部 pi / Node。本组用 `sebas fake-provider` 作 LLM 上游（内置 agent-loop
-// 确定性规则），经 BFF 登记 provider 接线——无需真实凭据即可确定性复现。
-// 刻意用 **进程内 webui**（`sebas core --webui`）形态：只有
-// `DualSessionBackend` 承载 `execution_bodies`，catalog 的 native 行可达性才
-// 有真源（detached 形态由独立的 detached 旅程覆盖）。
+// 内置槽位执行体在 core 进程内 embedded 运行 pi（display `PI`），不再依赖外部
+// pi / Node。本组用 `sebas fake-provider` 作 LLM 上游（内置 agent-loop 确定性
+// 规则），经 BFF 登记 provider 接线——无需真实凭据即可确定性复现。单进程装配
+// 下 in-process webui 恒随工作台进程，catalog 的 native 行可达性直接来自同一
+// 进程的 execution_bodies。
 mod builtin_pi_agent {
     use super::*;
 
@@ -11778,19 +9903,6 @@ mod builtin_pi_agent {
             },
         )
         .await;
-    }
-
-    /// 注册沙箱场景项目（in-process webui 的 dashboard 端口），返回 project_id。
-    async fn register_project(cli: &reqwest::Client, dashboard: &str, sb: &Sandbox) -> String {
-        let (status, body) = post_json(
-            cli,
-            &format!("{dashboard}/api/projects"),
-            serde_json::json!({ "path": forward_slash(&sb.path) }),
-        )
-        .await
-        .expect("register scene project");
-        assert_eq!(status, 201, "register scene project: {body}");
-        body["id"].as_str().expect("project id").to_string()
     }
 
     /// 等 native 行出现在 catalog 且 `reachable` 符合期望，返回该行。
@@ -11830,251 +9942,6 @@ mod builtin_pi_agent {
         .await
     }
 
-    /// `/proc/<pid>/environ` 里是否有以 `prefix` 开头的条目。
-    fn env_has(environ: &[u8], prefix: &str) -> bool {
-        environ
-            .split(|b| *b == 0)
-            .any(|kv| kv.starts_with(prefix.as_bytes()))
-    }
-
-    /// fake-provider journal 的任一请求头值是否恰为 `key`（x-api-key 形态）
-    /// 或 `Bearer <key>`（pi 对本凭据形态的实际传输）。
-    fn journal_carries_key(journal: &Path, key: &str) -> bool {
-        let Ok(body) = std::fs::read_to_string(journal) else {
-            return false;
-        };
-        body.lines()
-            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
-            .any(|entry| {
-                entry["headers"].as_object().is_some_and(|headers| {
-                    headers.values().any(|value| {
-                        value.as_str().is_some_and(|raw| {
-                            raw == key || raw.strip_prefix("Bearer ") == Some(key)
-                        })
-                    })
-                })
-            })
-    }
-
-    /// task 6.3 主旅程：内置 `native` 槽位在 core 进程内 embedded 运行——不装
-    /// pi、不起子进程。沙箱配置钉 `[acp.agents.pi] sessions_dir`；上游是
-    /// `sebas fake-provider`；经 BFF 登记 anthropic provider 后：
-    /// catalog native 行可达 → 建会话走工具环收敛 → 模型面来自注册表 →
-    /// 用户面切模型往返 → 桥文件只含 provider 级 `baseUrl`、无 `auth.json`、
-    /// core 进程 env 无 `SEBAS_PI_KEY_*` / `PI_CODING_AGENT_DIR`，而上游
-    /// journal 确实收到注入的内存凭据。
-    #[cfg(unix)]
-    #[tokio::test]
-    #[ignore = "process-level e2e; run with -- --ignored or invoke testsuite-e2e"]
-    async fn native_slot_runs_pi_via_sebas_bridge() {
-        use sebas_router::fake_provider::FINAL_TEXT;
-
-        let sb = Sandbox::new("testsuite_e2e", "builtin-pi");
-        let pi_sessions = sb.path.join("pi-sessions");
-        std::fs::create_dir_all(&pi_sessions).expect("mkdir pi-sessions");
-        sb.set_agent_pi_sessions_dir(&forward_slash(&pi_sessions));
-        write_pi_defaults(&sb);
-
-        let fake = sb.spawn_fake_provider(None).await;
-        let cli = http_client();
-        let (mut core, dashboard_port) = sb.spawn_core_inprocess_webui(&[]);
-        let dashboard = format!("http://127.0.0.1:{dashboard_port}");
-        wait_dashboard_health(&cli, &dashboard, &sb.path).await;
-        let core_pid = core.id().expect("core pid");
-
-        // 经 BFF 建 provider（embedded pi 的凭据/端点解析源），指向 fake 上游。
-        let (status, body) = post_json(
-            &cli,
-            &format!("{dashboard}/api/providers"),
-            serde_json::json!({
-                "name": "piup",
-                "protocol": "anthropic",
-                "base_url_anthropic": fake.base_url,
-                "api_key": PI_E2E_KEY,
-            }),
-        )
-        .await
-        .expect("create pi provider");
-        assert_eq!(status, 201, "provider create: {body}");
-
-        // catalog：native 行 display=PI、reachable=true（provider 注册表可解析）。
-        let agents_url = format!("{dashboard}/api/agents");
-        let native = wait_native_row(&cli, &agents_url, &sb.path, true).await;
-        assert_eq!(
-            native["display"], "PI",
-            "built-in slot displays as PI: {native}"
-        );
-        assert!(
-            native["cause"].is_null() || native["cause"] == "",
-            "a reachable native row carries no cause: {native}"
-        );
-
-        // 建会话：agent=native → 会话 key 为 web 形态（非 feishu/agent-*）。
-        let project_id = register_project(&cli, &dashboard, &sb).await;
-        let (status, body) = post_json(
-            &cli,
-            &format!("{dashboard}/api/sessions"),
-            serde_json::json!({
-                "prompt": "hello",
-                "agent": "native",
-                "project_id": project_id,
-            }),
-        )
-        .await
-        .expect("create native(PI) session");
-        assert_eq!(status, 201, "native spawn must not be rejected: {body}");
-        let key = body["key"].as_str().expect("session key").to_string();
-        assert!(
-            key.starts_with("web"),
-            "the native slot runs on pi under a web-form key, not feishu/agent-*: {key}"
-        );
-        assert!(
-            !key.contains("agent-"),
-            "a newly created native session must not be a legacy kernel key: {key}"
-        );
-
-        // 回合完成：fake 上游的内置规则驱动 tool_use → 工具结果 → 终文本；
-        // 模型面来自注册表（`anthropic/*`），不是桩自广告。
-        let detail_url = format!("{dashboard}/api/sessions/{key}");
-        let detail = wait_for(
-            "the pi turn to complete with the registry model surface",
-            Duration::from_secs(60),
-            &sb.path.clone(),
-            {
-                let cli = cli.clone();
-                let url = detail_url.clone();
-                move || {
-                    let cli = cli.clone();
-                    let url = url.clone();
-                    Box::pin(async move {
-                        let v = cli
-                            .get(&url)
-                            .send()
-                            .await
-                            .ok()?
-                            .json::<serde_json::Value>()
-                            .await
-                            .ok()?;
-                        let text: String = v["entries"]
-                            .as_array()?
-                            .iter()
-                            .filter_map(|e| e["content"].as_str())
-                            .collect();
-                        let models = v["available_models"].as_array()?;
-                        let has_models = models
-                            .iter()
-                            .filter_map(|m| m.as_str())
-                            .any(|m| m.starts_with("anthropic/"));
-                        (text.contains(FINAL_TEXT) && has_models).then_some(v)
-                    })
-                }
-            },
-        )
-        .await;
-        assert!(
-            detail["available_models"]
-                .as_array()
-                .expect("available_models")
-                .iter()
-                .filter_map(|m| m.as_str())
-                .any(|m| m.starts_with("anthropic/")),
-            "the composer model surface comes from the provider registry: {detail}"
-        );
-
-        // 切模型：POST .../model → embedded set_model 往返 → current_model 跟随。
-        let current = detail["current_model"].as_str().unwrap_or_default().to_string();
-        let target = detail["available_models"]
-            .as_array()
-            .expect("available_models")
-            .iter()
-            .filter_map(|m| m.as_str())
-            .find(|m| m.starts_with("anthropic/") && *m != current)
-            .expect("a second anthropic model is advertised")
-            .to_string();
-        let (status, body) = post_json(
-            &cli,
-            &format!("{dashboard}/api/sessions/{key}/model"),
-            serde_json::json!({ "model_id": target }),
-        )
-        .await
-        .expect("switch model");
-        assert_eq!(status, 200, "model switch must be delivered: {body}");
-        wait_for(
-            "the embedded set_model round-trip to update current_model",
-            Duration::from_secs(15),
-            &sb.path.clone(),
-            {
-                let cli = cli.clone();
-                let url = detail_url.clone();
-                let target = target.clone();
-                move || {
-                    let cli = cli.clone();
-                    let url = url.clone();
-                    let target = target.clone();
-                    Box::pin(async move {
-                        let v = cli
-                            .get(&url)
-                            .send()
-                            .await
-                            .ok()?
-                            .json::<serde_json::Value>()
-                            .await
-                            .ok()?;
-                        (v["current_model"].as_str() == Some(target.as_str())).then_some(v)
-                    })
-                }
-            },
-        )
-        .await;
-
-        // 桥文件：sebas 私有目录生成 models.json，端点来自注册表，只有 baseUrl。
-        let pi_agent_dir = sb.path.join("pi-agent");
-        let bridge_path = pi_agent_dir.join("models.json");
-        let bridge: serde_json::Value = serde_json::from_str(
-            &std::fs::read_to_string(&bridge_path)
-                .unwrap_or_else(|e| panic!("read bridge {}: {e}", bridge_path.display())),
-        )
-        .expect("bridge is valid JSON");
-        assert_eq!(
-            bridge["providers"]["anthropic"]["baseUrl"], fake.base_url,
-            "the bridge's anthropic.baseUrl equals the registry endpoint: {bridge}"
-        );
-        assert!(
-            bridge["providers"]["anthropic"].get("apiKey").is_none(),
-            "the bridge must not carry credentials: {bridge}"
-        );
-        let bridge_bytes = std::fs::read_to_string(&bridge_path).unwrap_or_default();
-        assert!(
-            !bridge_bytes.contains(PI_E2E_KEY),
-            "the key must never reach the bridge: {bridge_bytes}"
-        );
-        assert!(
-            !pi_agent_dir.join("auth.json").exists(),
-            "pi's disk auth store must never be created"
-        );
-
-        // 凭据边界：上游确实收到内存注入的真值（不落盘、不进 env 的证据链）。
-        assert!(
-            journal_carries_key(&fake.journal, PI_E2E_KEY),
-            "the upstream must receive the in-memory credential"
-        );
-        let environ = std::fs::read(format!("/proc/{core_pid}/environ"))
-            .expect("read core process environ");
-        for prefix in [
-            "SEBAS_PI_KEY_0=",
-            "SEBAS_PI_KEY_1=",
-            "SEBAS_PI_KEY_2=",
-            "PI_CODING_AGENT_DIR=",
-        ] {
-            assert!(
-                !env_has(&environ, prefix),
-                "the core process env must not carry {prefix}"
-            );
-        }
-
-        let _ = &mut core;
-    }
-
     /// task 6.3 第二条：**未配置任何 provider** 的沙箱 → native 行
     /// reachable=false，cause 指配置面（Settings → Models），不提安装/二进制/
     /// env 变量（embedded pi 无需安装）。
@@ -12105,74 +9972,6 @@ mod builtin_pi_agent {
                 && !cause.contains("SEBAS_AGENT_ROUTER_URL"),
             "the cause must not name the retired kernel env vars: {native}"
         );
-    }
-
-    /// task 6.3 第三条（原 4.2 恢复）：detached 拓扑（core + webui 两独立进程）
-    /// 下，独立 webui 的 `GET /api/agents` 经 core 会话通道的
-    /// `StateSnapshot { domain: "agents" }.execution_bodies` 拿到 native 行的
-    /// 真值——不再落 trait 默认 `None` 而恒置灰。
-    ///
-    /// 可达性口径 = provider 注册表（至少一个 provider 能解析端点 + 密钥），
-    /// 与二进制无关。两态：① 登记 provider → `reachable: true`；② 未配置 →
-    /// `reachable: false` 且 cause 指 Settings → Models。
-    #[cfg(unix)]
-    #[tokio::test]
-    #[ignore = "process-level e2e; run with -- --ignored or invoke testsuite-e2e"]
-    async fn detached_topology_native_reachability_transmitted() {
-        // ① 登记 provider：detached webui 的 native 行可达（修复前恒 false）。
-        {
-            let sb = Sandbox::new("testsuite_e2e", "detached-native-reach");
-            let pi_sessions = sb.path.join("pi-sessions");
-            std::fs::create_dir_all(&pi_sessions).expect("mkdir pi-sessions");
-            sb.set_agent_pi_sessions_dir(&forward_slash(&pi_sessions));
-            write_pi_defaults(&sb);
-            let _fake = sb.spawn_fake_provider(None).await;
-
-            let cli = http_client();
-            let _core = sb.spawn_core();
-            let _webui = sb.spawn_webui(&sb.core_secret);
-            wait_reachable(&cli, &sb).await;
-
-            let (status, body) = post_json(
-                &cli,
-                &format!("{}/api/providers", sb.webui_url()),
-                serde_json::json!({
-                    "name": "piup",
-                    "protocol": "anthropic",
-                    "base_url_anthropic": _fake.base_url,
-                    "api_key": PI_E2E_KEY,
-                }),
-            )
-            .await
-            .expect("create pi provider via detached webui BFF");
-            assert_eq!(status, 201, "provider create: {body}");
-
-            let agents_url = format!("{}/api/agents", sb.webui_url());
-            let native = wait_native_row(&cli, &agents_url, &sb.path, true).await;
-            assert_eq!(native["display"], "PI", "detached native row: {native}");
-        }
-
-        // ② 未配置 provider：detached webui 的 native 行如实不可达，cause 指
-        //    配置面（Settings → Models），不提安装。
-        {
-            let sb = Sandbox::new("testsuite_e2e", "detached-native-absent");
-            let cli = http_client();
-            let _core = sb.spawn_core();
-            let _webui = sb.spawn_webui(&sb.core_secret);
-            wait_reachable(&cli, &sb).await;
-
-            let agents_url = format!("{}/api/agents", sb.webui_url());
-            let native = wait_native_row(&cli, &agents_url, &sb.path, false).await;
-            let cause = native["cause"].as_str().unwrap_or_default();
-            assert!(
-                cause.contains("provider") && cause.contains("Settings → Models"),
-                "the cause must point at the provider configuration surface: {native}"
-            );
-            assert!(
-                !cause.contains("安装"),
-                "embedded pi never asks for an install: {native}"
-            );
-        }
     }
 }
 
@@ -12294,7 +10093,6 @@ mod task_center {
             ("BEADS_ACTOR", "alice"),
         ];
         let _core = sb.spawn_core_extra(&extra);
-        let _webui = sb.spawn_webui_extra(&sb.core_secret, &extra);
         support::wait_reachable(&cli, &sb).await;
 
         // 1) 项目注册（workspace root 内的新目录）。
@@ -12319,8 +10117,7 @@ mod task_center {
                     "method": "tasks.watch",
                     "params": { "project_id": project_id },
                 })
-                .to_string()
-                .into(),
+                .to_string(),
             ))
             .await
             .expect("send tasks.watch");
@@ -12427,9 +10224,9 @@ mod task_center {
             &task_url,
             "task auto-advances to in-review",
             |v| {
-            v["labels"]
-                .as_array()
-                .is_some_and(|labels| labels.iter().any(|label| label == "in-review"))
+                v["labels"]
+                    .as_array()
+                    .is_some_and(|labels| labels.iter().any(|label| label == "in-review"))
             },
         )
         .await;
@@ -12477,13 +10274,14 @@ mod task_center {
     async fn task_center_disabled_gates_every_endpoint() {
         let sb = Sandbox::new("testsuite_e2e", "task-center-disabled");
         // 沙箱模板缺省不写该键（= 默认 true）；spawn 前在 [service.webui]
-        // 段内追加显式关闭，core/webui 两个进程都读到 false。
+        // 段内追加显式关闭，单进程工作台读到 false。
         let config = std::fs::read_to_string(&sb.config_path).expect("read sandbox config");
+        let port_line = format!("port = {}", sb.webui_port);
         let patched = config.replace(
-            "auth = false\n",
-            "auth = false\ntask_center_enabled = false\n",
+            &port_line,
+            &format!("{port_line}\ntask_center_enabled = false"),
         );
-        assert_ne!(patched, config, "[service.webui] 段应含 auth = false");
+        assert_ne!(patched, config, "[service.webui] 段应含 port 行");
         std::fs::write(&sb.config_path, patched).expect("write sandbox config");
 
         let project_dir = sb.path.join("gated-project");
@@ -12492,7 +10290,6 @@ mod task_center {
 
         let cli = http_client();
         let _core = sb.spawn_core_extra(&[]);
-        let _webui = sb.spawn_webui_extra(&sb.core_secret, &[]);
         support::wait_reachable(&cli, &sb).await;
 
         // 项目注册面不受任务开关影响（它不属于任务面）。
@@ -12555,8 +10352,7 @@ mod task_center {
                     "method": "tasks.watch",
                     "params": { "project_id": project_id },
                 })
-                .to_string()
-                .into(),
+                .to_string(),
             ))
             .await
             .expect("send tasks.watch");

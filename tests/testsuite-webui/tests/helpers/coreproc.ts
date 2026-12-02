@@ -1,13 +1,13 @@
 /**
- * Single-process core process control (core --webui topologies).
+ * Single-process workbench process control (`sebas -c … --host --port`).
  *
- * The freeze/dead journeys drive the HARNESS-SPAWNED core process itself:
- * SIGSTOP freezes it (process alive, TCP established, HTTP + WS both silent —
- * the "hung upstream" shape no route-injection can reproduce), SIGCONT thaws
- * it, SIGKILL kills it outright. The harness publishes the pids at
- * `<scene>/pids.json` (`{"core": …, "router": …}`) for exactly this purpose;
- * TESTSUITE_ALLOW_CORE_DEATH=1 tells the harness to keep serving the scene
- * after the core process exits (the dead-core journey would otherwise trip
+ * The freeze/dead journeys drive the HARNESS-SPAWNED workbench process itself
+ * (the web UI runs in-process): SIGSTOP freezes it (process alive, TCP
+ * established, HTTP + WS both silent — the "hung upstream" shape no
+ * route-injection can reproduce), SIGCONT thaws it, SIGKILL kills it outright.
+ * The harness publishes the pid at `<scene>/pids.json` for exactly this
+ * purpose; TESTSUITE_ALLOW_CORE_DEATH=1 tells the harness to keep serving the
+ * scene after the process exits (the dead-core journey would otherwise trip
  * the harness's child-death teardown mid-test).
  *
  * POSIX only by design: SIGSTOP/SIGCONT have no Windows equivalent and the
@@ -19,7 +19,6 @@ import { sceneDir } from './scene.js'
 
 interface SandboxPids {
   core?: number | null
-  router?: number | null
 }
 
 function readPids(scene: string): SandboxPids {
@@ -41,20 +40,20 @@ function pidAlive(pid: number): boolean {
 
 function requirePosix(): void {
   if (process.platform === 'win32') {
-    throw new Error('core process freeze/kill journeys need POSIX signals (linux-first suite)')
+    throw new Error('workbench process freeze/kill journeys need POSIX signals (linux-first suite)')
   }
 }
 
-/** The harness-spawned core (core --webui) pid; throws honestly when absent. */
+/** The harness-spawned workbench pid; throws honestly when absent. */
 export function sandboxCorePid(scene: string = sceneDir()): number {
   const pid = readPids(scene).core
   if (pid === null || pid === undefined || !pidAlive(pid)) {
-    throw new Error(`sandbox core pid not found/alive via ${path.join(scene, 'pids.json')}`)
+    throw new Error(`sandbox workbench pid not found/alive via ${path.join(scene, 'pids.json')}`)
   }
   return pid
 }
 
-/** Freeze the core: alive but silent (SIGSTOP). Idempotent for our purposes. */
+/** Freeze the workbench: alive but silent (SIGSTOP). Idempotent for our purposes. */
 export function freezeCore(scene: string = sceneDir()): void {
   requirePosix()
   process.kill(sandboxCorePid(scene), 'SIGSTOP')

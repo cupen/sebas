@@ -6,7 +6,7 @@ rust-version = "1.97"
 
 [workspace]
 resolver = "2"
-members = ["sebas-im", "sebas-dispatch", "sebas-feishu", "sebas-acp", "sebas-router", "sebas-webui", "sebas-ipc", "sebas-startup", "sebas-node", "sebas-node-link", "xtask", "sebas-agent", "sebas-channels", "sebas-schema-derive", "sebas-domain", "sebas-db", "sebas-models", "sebas-pi-embedded"]
+members = ["sebas-dispatch", "sebas-acp", "sebas-provider", "sebas-webui", "xtask", "sebas-agent", "sebas-channels", "sebas-schema-derive", "sebas-domain", "sebas-db", "sebas-models", "sebas-pi-embedded"]
 # vendor 目录里的 path 依赖默认会被自动收编为 workspace 成员，进而以它自己的
 # default features（含 ftui → nightly-only E0554）参与 `cargo check --workspace`。
 # 显式排除：只经 `sebas-pi-embedded`（default-features=false）消费。
@@ -48,20 +48,15 @@ debug = false
 # 审批通知里的会话键必须与前端认的那张键逐字一致。
 urlencoding = "2"
 sebas-dispatch = { path = "sebas-dispatch" }
-sebas-im = { path = "sebas-im" }
-sebas-ipc = { path = "sebas-ipc" }
-sebas-feishu = { path = "sebas-feishu" }
 sebas-acp = { path = "sebas-acp" }
 # （embed-pi-agent-runtime 4.1）driver="pi" 的进程内执行体；装配点从这里取
 # `EmbeddedPiDriver` 与内存凭据类型（pi 子进程驱动已退役）。
 sebas-pi-embedded = { path = "sebas-pi-embedded" }
-sebas-router = { path = "sebas-router" }
+# 模型目录 / provider 定义 / fake 上游（lean-workbench-phase1 D4）。
+sebas-provider = { path = "sebas-provider" }
 sebas-webui = { path = "sebas-webui" }
 sebas-agent = { path = "sebas-agent" }
 sebas-channels = { path = "sebas-channels" }
-sebas-startup = { path = "sebas-startup" }
-# 链路契约类型：主控与执行节点两侧共用（add-remote-execution-node D0）。
-sebas-node-link = { path = "sebas-node-link" }
 # 编译期 schema 提取：Row struct 即建表事实源（sqlite-auto-schema-sync D1）。
 sebas-schema-derive = { path = "sebas-schema-derive" }
 # 中立共享域层：跨角色域概念的唯一定义处（add-domain-layer）。
@@ -85,18 +80,10 @@ chrono = "0.4"
 reqwest = { version = "0.13", features = ["json", "rustls"], default-features = false }
 rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "std"] }
 futures-util = "0.3"
-tokio-tungstenite = "0.24"
 async-trait = "0.1"
 
-# Feishu WebSocket long-connection inbound. v0.19.0+ adds `register_raw`
-# which sidesteps the dispatcher-key bug present in v0.14.0 (handlers
-# never matched because registered keys vs. emit keys were different).
-openlark = { version = "0.20", default-features = false, features = ["communication", "websocket"] }
-cc-agent-sdk = { version = "0.1.7"}
-# cc-agent-sdk = { version = "0.1.6", path = "vendor/cc-agent-sdk" }
 sha2 = "0.11"
 hex = "0.4"
-getrandom = "0.4"
 rusqlite = { version = "0.40", features = ["bundled"] }
 # skills add 的 git 形态要 clone 到临时目录（add-agent-skills 2.3）；原本只是
 # dev-dependency，运行时路径现在也要用。
@@ -110,15 +97,13 @@ chrono = { version = "0.4", default-features = false, features = ["clock"] }
 [dev-dependencies]
 tempfile = "3"
 libc = "0.2"
-# 端到端链路测试需要在同一个进程里同时驱动**真节点**与**真控制面**。
-# 只是 dev-dependency：不进入 `sebas` 的运行时依赖图，也不影响节点侧的依赖隔离
-# （隔离检查看的是 `cargo tree -p sebas-node`，方向相反）。
-sebas-node = { path = "sebas-node" }
 # /api/skills* handler 级测试（add-agent-skills 5.1）：在根 crate 的集成测试里
 # 用真 FsSkillsService 驱动 webui router。版本随 sebas-webui（同一依赖图）。
 axum = { version = "0.8", features = ["ws"] }
 tower = { version = "0.5", features = ["util"] }
 http-body-util = "0.1"
+# 进程级 e2e / support 的 WS 客户端（生产面走 axum 自带升级）。
+tokio-tungstenite = "0.24"
 
 [[bin]]
 name = "sebas"

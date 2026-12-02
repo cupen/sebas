@@ -42,9 +42,8 @@ pub struct DispatchNativeBridge {
     default_native: bool,
     /// （add-local-usage-statistics 3.2）native 直连回合的本地落账 sink：
     /// pump 在 `SessionSummary` 帧结算一行交它（满载丢弃语义在 sink 侧）。
-    /// `None` = 本装配经 router（`SEBAS_AGENT_ROUTER_URL` 已注入，router 已
-    /// 记账）→ **不本地记**（双算规避的写入侧分叉，design D1）；装配在
-    /// Arc 之后完成，所以走 `RwLock` 注入而非构造参数。
+    /// `router` provider 模式退役后 native 回合恒直连上游，run.rs 恒注入
+    /// `Some`（D5）。装配在 Arc 之后完成，所以走 `RwLock` 注入而非构造参数。
     local_usage: std::sync::RwLock<Option<crate::usage_local::LocalUsageSink>>,
 }
 
@@ -70,15 +69,12 @@ impl DispatchNativeBridge {
     }
 
     /// （add-local-usage-statistics 3.2）装配点注入 native 直连回合的本地
-    /// 落账 sink（run.rs 按 `SEBAS_AGENT_ROUTER_URL` 门控后传入；`None` =
-    /// 经 router 的装配，不本地记）。桥以 `Arc` 共享、装配晚于构造，所以是
-    /// 后注入方法；幂等覆盖（重复 set 以最后一次为准）。sink 是廉价 Clone
-    /// （通道发送端 + 查询句柄），按值注入。
+    /// 落账 sink（run.rs 恒传 `Some`；`None` 仅保留给测试/未装配态）。
+    /// 桥以 `Arc` 共享、装配晚于构造，所以是后注入方法；幂等覆盖（重复
+    /// set 以最后一次为准）。sink 是廉价 Clone（通道发送端 + 查询句柄），
+    /// 按值注入。
     pub fn set_local_usage(&self, sink: Option<crate::usage_local::LocalUsageSink>) {
-        *self
-            .local_usage
-            .write()
-            .unwrap_or_else(|e| e.into_inner()) = sink;
+        *self.local_usage.write().unwrap_or_else(|e| e.into_inner()) = sink;
     }
 
     /// 编码 `ChannelKey` 为 router/通道侧形态（复用 router 的共享实现）。
@@ -149,9 +145,8 @@ impl DispatchNativeBridge {
                     // fold-tool-calls-into-process-tree 3.1：结果条目同为一等
                     // tool 条目；ToolEnd wire 无 args → 标题退化 `✓ {tool}`
                     // （与 ACP 面同一口径），call id 与配对调用相等。
-                    let mut entry = TurnEntry::tool(0, rendered).with_title(
-                        sebas_dispatch::tool_entry_title(true, &tool_name, None),
-                    );
+                    let mut entry = TurnEntry::tool(0, rendered)
+                        .with_title(sebas_dispatch::tool_entry_title(true, &tool_name, None));
                     if let Some(id) = &tool_use_id {
                         entry = entry.with_tool_use_id(id.clone());
                     }
@@ -182,10 +177,7 @@ impl DispatchNativeBridge {
                         .await;
                 }
                 AgentEvent::Finished { .. } => {
-                    last_terminal = Some((
-                        crate::usage_local::TURN_STATUS_FINISHED,
-                        None,
-                    ));
+                    last_terminal = Some((crate::usage_local::TURN_STATUS_FINISHED, None));
                     bridge.router.touch_native_session(&key).await;
                 }
                 AgentEvent::Error {
@@ -219,8 +211,9 @@ impl DispatchNativeBridge {
                         .unwrap_or_else(|e| e.into_inner())
                         .clone()
                     {
-                        let (status, error) =
-                            last_terminal.take().unwrap_or((crate::usage_local::TURN_STATUS_FINISHED, None));
+                        let (status, error) = last_terminal
+                            .take()
+                            .unwrap_or((crate::usage_local::TURN_STATUS_FINISHED, None));
                         sink.record(usage.unwrap_or_default().into_turn_record(
                             crate::usage_local::PROTOCOL_NATIVE,
                             status,
@@ -443,9 +436,7 @@ mod tests {
         let turns = router.session_turns(&key, 0).await.expect("transcript");
         let tools: Vec<_> = turns
             .iter()
-            .filter(|t| {
-                t.element_type == sebas_domain::session::TurnElementType::Tool
-            })
+            .filter(|t| t.element_type == sebas_domain::session::TurnElementType::Tool)
             .collect();
         assert_eq!(tools.len(), 2, "call + result both land as tool entries");
         // 调用条目：一等 tool + `Read · src/main.rs` 形态标题 + call id。
@@ -464,11 +455,10 @@ mod tests {
         assert_eq!(tools[1].title.as_deref(), Some("✓ read"));
     }
 
-    // ---- add-local-usage-statistics 2.4：双算规避的两种装配分叉 ----
+    // ---- add-local-usage-statistics 2.4：本地落账接线 ----
     //
-    // run.rs 的装配门控（`native_records_locally_from_env`）只有两个出口：
-    // 直连装配注入 sink（Some）→ pump 落行；经 router 的装配注入 None →
-    // pump 零动作（router 已记）。ACP 会话恒落的半边由
+    // run.rs 的装配恒注入 sink（Some）→ pump 落行；`None` 只剩测试/未装配
+    // 态的语义（pump 零动作）。ACP 会话恒落的半边由
     // sebas-dispatch/tests/local_usage_capture_test.rs 钉住（钩子无条件装配）。
 
     /// 桥 + 真实本地账本的一轮回合 harness：fake 内核一段带 usage 的文本
@@ -521,10 +511,12 @@ mod tests {
         use sebas_db::record::Record;
         let conn = sebas_db::conn::open(db).expect("open local usage db");
         let mut stmt = conn
-            .prepare("SELECT id, key, protocol, model, provider, upstream_model, status,
+            .prepare(
+                "SELECT id, key, protocol, model, provider, upstream_model, status,
                              latency_ms, ttft_ms, input_tokens, output_tokens,
                              cache_read_tokens, cache_creation_tokens, error, ts
-                      FROM local_usage_records ORDER BY id")
+                      FROM local_usage_records ORDER BY id",
+            )
             .expect("prepare");
         stmt.query_map([], crate::usage_local::LocalUsageRow::from_row)
             .expect("query")
@@ -538,7 +530,7 @@ mod tests {
         let db = dir.path().join("usage_local.db");
         let sink = crate::usage_local::LocalUsageSink::spawn(
             &db,
-            sebas_router::usage::RetentionPolicy {
+            sebas_domain::usage::RetentionPolicy {
                 prune_interval_secs: 0,
                 ..Default::default()
             },
@@ -560,7 +552,7 @@ mod tests {
         let db = dir.path().join("usage_local.db");
         let sink = crate::usage_local::LocalUsageSink::spawn(
             &db,
-            sebas_router::usage::RetentionPolicy {
+            sebas_domain::usage::RetentionPolicy {
                 prune_interval_secs: 0,
                 ..Default::default()
             },
@@ -608,17 +600,23 @@ mod tests {
         use sebas_db::record::Record;
         let conn = sebas_db::conn::open(&db).expect("open local usage db");
         let mut stmt = conn
-            .prepare("SELECT id, key, protocol, model, provider, upstream_model, status,
+            .prepare(
+                "SELECT id, key, protocol, model, provider, upstream_model, status,
                              latency_ms, ttft_ms, input_tokens, output_tokens,
                              cache_read_tokens, cache_creation_tokens, error, ts
-                      FROM local_usage_records ORDER BY id")
+                      FROM local_usage_records ORDER BY id",
+            )
             .expect("prepare");
         let rows = stmt
             .query_map([], crate::usage_local::LocalUsageRow::from_row)
             .expect("query")
             .collect::<sebas_db::rusqlite::Result<Vec<_>>>()
             .expect("collect");
-        assert_eq!(rows.len(), 1, "无 usage 回合也有一行（请求数），got {rows:?}");
+        assert_eq!(
+            rows.len(),
+            1,
+            "无 usage 回合也有一行（请求数），got {rows:?}"
+        );
         assert_eq!(rows[0].input_tokens, None, "未上报保 NULL，不冒充零");
         assert_eq!(rows[0].output_tokens, None);
         assert_eq!(rows[0].status, 200);
@@ -632,7 +630,7 @@ mod tests {
         // sink 全程保活（库与表在场），只是不交给桥。
         let sink = crate::usage_local::LocalUsageSink::spawn(
             &db,
-            sebas_router::usage::RetentionPolicy {
+            sebas_domain::usage::RetentionPolicy {
                 prune_interval_secs: 0,
                 ..Default::default()
             },

@@ -10,7 +10,6 @@ use crate::session_boot::{
 use sebas_acp::claude::manager::SessionManager;
 use sebas_channels::ChannelKey;
 use sebas_dispatch::engine::{DispatchHandle, Out};
-use sebas_router::config::RouterConfig;
 use std::sync::Arc;
 use std::time::Duration;
 use tracing::{debug, info, warn};
@@ -27,7 +26,6 @@ pub(crate) async fn dispatch_out_without_feishu(
     cfg: &Config,
     router: &DispatchHandle,
     mgr: &Arc<SessionManager>,
-    router_cfg: Option<&RouterConfig>,
     out: Out,
 ) -> anyhow::Result<()> {
     match out {
@@ -48,13 +46,11 @@ pub(crate) async fn dispatch_out_without_feishu(
             let cfg = cfg.clone();
             let router = router.clone();
             let mgr = mgr.clone();
-            let router_cfg = router_cfg.cloned();
             tokio::spawn(async move {
                 handle_web_spawn(
                     &cfg,
                     &router,
                     &mgr,
-                    router_cfg.as_ref(),
                     key,
                     prompt,
                     project_dir,
@@ -75,13 +71,11 @@ pub(crate) async fn dispatch_out_without_feishu(
             let cfg = cfg.clone();
             let router = router.clone();
             let mgr = mgr.clone();
-            let router_cfg = router_cfg.cloned();
             tokio::spawn(async move {
                 handle_spawn_resume_without_feishu(
                     &cfg,
                     &router,
                     &mgr,
-                    router_cfg.as_ref(),
                     key,
                     old_sid,
                     prompt,
@@ -112,7 +106,6 @@ async fn handle_web_spawn(
     cfg: &Config,
     router: &DispatchHandle,
     mgr: &Arc<SessionManager>,
-    router_cfg: Option<&RouterConfig>,
     key: ChannelKey,
     prompt: String,
     project_dir: Option<String>,
@@ -139,7 +132,7 @@ async fn handle_web_spawn(
     // store 行（或 re-registration）把驱动实例 upsert 进注册表——claude 驱动
     // 携带各自的模型别名表，acp 走通用驱动，pi 走进程内 embedded（凭据在此
     // 从 provider 注册表重解析）。
-    crate::agent_store::ensure_registered(mgr, &kind, &agent, router_cfg).await;
+    crate::agent_store::ensure_registered(mgr, &kind, &agent).await;
     // （add-agent-mode-selection）控制面 mode → 子进程 argv：只有 claude
     // 驱动认识 `--permission-mode`；其它执行体接受请求但不生效（非致命，
     // 同 model 的既有语义）。argv 是模式的单一出处（driver 解析它初始化
@@ -163,7 +156,6 @@ async fn handle_web_spawn(
         agent.driver_tag(),
         command,
         project_dir.or_else(|| agent.work_dir()),
-        router_cfg,
         model,
         mapping.as_ref(),
     )
@@ -248,7 +240,6 @@ async fn handle_spawn_resume_without_feishu(
     cfg: &Config,
     router: &DispatchHandle,
     mgr: &Arc<SessionManager>,
-    router_cfg: Option<&RouterConfig>,
     key: ChannelKey,
     old_sid: String,
     prompt: String,
@@ -267,7 +258,7 @@ async fn handle_spawn_resume_without_feishu(
             return Ok(());
         }
     };
-    crate::agent_store::ensure_registered(mgr, &kind, &agent, router_cfg).await;
+    crate::agent_store::ensure_registered(mgr, &kind, &agent).await;
     let command = agent.command();
     // （add-agent-mode-selection）resume 读取映射里的 desired mode：子进程
     // 是新建的，`--permission-mode` 必须随 argv 重新下发，否则恢复出来的
@@ -287,7 +278,6 @@ async fn handle_spawn_resume_without_feishu(
         agent.driver_tag(),
         command,
         agent.work_dir(),
-        router_cfg,
         // webui resume 路径暂无模型参数（创建/中程切换走 POST model）。
         None,
         mapping.as_ref(),
@@ -344,8 +334,6 @@ async fn handle_spawn_resume_without_feishu(
 }
 #[cfg(test)]
 mod tests {
-    use sebas_dispatch::commands::RouterAction;
-
     // ---- add-agent-settings-and-session-titles 3.1：spawn 动态解析 ----
 
     /// fake-claude 桩的绝对路径（cargo build 产出；与既有停滞握手测试同源）。
@@ -402,7 +390,6 @@ mod tests {
             &cfg,
             &router,
             &mgr,
-            None,
             Out::WebSpawn {
                 key,
                 prompt: "hello".into(),
@@ -483,7 +470,6 @@ mod tests {
             &cfg,
             &router,
             &mgr,
-            None,
             Out::WebSpawn {
                 key: ChannelKey::web_new(),
                 prompt: "store-only hello".into(),
@@ -566,7 +552,6 @@ mod tests {
                 &cfg,
                 &router,
                 &mgr,
-                None,
                 Out::WebSpawn {
                     key: ChannelKey::web_new(),
                     prompt: "hello".into(),
@@ -634,72 +619,5 @@ mod tests {
         let base = vec!["opencode".to_string()];
         let argv = super::resume_command_with_mode("opencode", base.clone(), Some("auto"));
         assert_eq!(argv, base, "non-claude kind must not get the flag");
-    }
-
-    /// `/router on|off` 归一化为 ServiceSet(router, persist=false)；
-    /// `/router status` 归一化为 ServiceStatusFor(router)；
-    /// `/router restart` 归一化为 ServiceRestart(router)。这是 WebUI/Feishu
-    /// 共享的归一化契约（openspec/specs/watchdog/spec.md；跨 adapter 一致性
-    /// 背景见 docs/design-history.md ADR-6）。
-    fn router_control_request(
-        action: RouterAction,
-    ) -> crate::watchdog::control_rpc::RpcControlRequest {
-        use crate::watchdog::control_rpc::RpcControlRequest;
-        match action {
-            RouterAction::On => RpcControlRequest::ServiceSet {
-                service: "router".into(),
-                desired: "on".into(),
-                persist: false,
-                force: false,
-            },
-            RouterAction::Off => RpcControlRequest::ServiceSet {
-                service: "router".into(),
-                desired: "off".into(),
-                persist: false,
-                force: false,
-            },
-            RouterAction::Status => RpcControlRequest::ServiceStatusFor {
-                service: "router".into(),
-            },
-            RouterAction::Restart => RpcControlRequest::ServiceRestart {
-                service: "router".into(),
-            },
-        }
-    }
-
-    #[test]
-    fn router_actions_normalize_to_control_requests() {
-        use crate::watchdog::control_rpc::RpcControlRequest;
-
-        assert_eq!(
-            router_control_request(RouterAction::On),
-            RpcControlRequest::ServiceSet {
-                service: "router".into(),
-                desired: "on".into(),
-                persist: false,
-                force: false,
-            }
-        );
-        assert_eq!(
-            router_control_request(RouterAction::Off),
-            RpcControlRequest::ServiceSet {
-                service: "router".into(),
-                desired: "off".into(),
-                persist: false,
-                force: false,
-            }
-        );
-        assert_eq!(
-            router_control_request(RouterAction::Status),
-            RpcControlRequest::ServiceStatusFor {
-                service: "router".into(),
-            }
-        );
-        assert_eq!(
-            router_control_request(RouterAction::Restart),
-            RpcControlRequest::ServiceRestart {
-                service: "router".into(),
-            }
-        );
     }
 }

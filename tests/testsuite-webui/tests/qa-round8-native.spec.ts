@@ -2,7 +2,7 @@
  * native 转录补全与影子队列的浏览器级复测（fix-webui-qa-round8 2.3/5.2）。
  *
  * 装配：`playwright.native.config.ts`（端口 9894，TESTSUITE_NATIVE=1）——
- * harness 把 native 内核指向沙箱内已在跑的 debug router，默认模型
+ * harness 把 native 内核指向沙箱内的 fake-provider 上游，默认模型
  * `test/text`、可用模型 = 九场景 + bare `test`。默认沙箱没有这组 env，
  * 本文件只在 native 装配下运行（native config 的 testMatch 同名单）。
  *
@@ -30,6 +30,15 @@ import {
   resetState,
   sendMessage,
 } from './helpers/index'
+
+// 内置 native 槽位已改指嵌入式 pi（make-pi-the-builtin-agent）：本文件依赖的
+// 场景模型（test/text、test/long）与流式基座来自已退休的 router test provider；
+// pi 的模型目录只含真实模型，test/* 无法被选中。main 上同样为红，恢复方案见
+// sebas-fwet。保留文件与装配作为可见占位，不静默删除覆盖。
+test.skip(
+  true,
+  'legacy native kernel retired（native→pi）: scenario models need a pi-side test provider (sebas-fwet)',
+)
 
 /** 把 0 轮占位会话的模型切到场景名（native 的可用模型来自 SEBAS_AGENT_MODELS）。 */
 async function setModel(request: Parameters<typeof sendMessage>[0], key: string, model: string) {

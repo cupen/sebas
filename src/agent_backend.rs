@@ -1414,12 +1414,6 @@ fn remote_node_of(node: Option<&str>) -> Option<&str> {
 pub struct DualSessionBackend {
     pub acp: Arc<dyn SessionBackend>,
     pub native: Arc<NativeAgentBackend>,
-    /// （embed-pi-agent-runtime 4.5）内置槽位（`native`/PI）的可用性判定不再
-    /// 探测 pi 二进制/`pi auth check`：改为按 provider 注册表判定（至少一个
-    /// provider 能解析出 endpoint + key）。router 模式需要 `[router]` 段，
-    /// 装配点经 [`DualSessionBackend::with_router_config`] 传入；`None` = 未
-    /// 声明 router（Direct/Off 模式不需要）。
-    router_cfg: Option<sebas_router::config::RouterConfig>,
     events: broadcast::Sender<SessionEvent>,
     /// 实时回合内容的合流出口（fix-webui-streaming-liveness 2.1，D2）：
     /// acp 桥与 native pump 两路 turn 流在此合成一条，webui WS 只订阅本后端。
@@ -1459,18 +1453,6 @@ impl DualSessionBackend {
 
     pub fn new(acp: Arc<dyn SessionBackend>, native: Arc<NativeAgentBackend>) -> Arc<Self> {
         Self::with_usage_sources(acp, native, None, None)
-    }
-
-    /// （embed-pi-agent-runtime 4.5）带 router 配置的构造：内置槽位在 Router
-    /// 模式下经 `[router] listen` 生成 pi 桥，需要这份配置。构造即装配、无
-    /// 别名，故可经 `Arc::get_mut` 就地补字段。
-    pub fn with_router_config(
-        mut self: Arc<Self>,
-        router_cfg: Option<sebas_router::config::RouterConfig>,
-    ) -> Arc<Self> {
-        let inner = Arc::get_mut(&mut self).expect("router cfg injected before clone");
-        inner.router_cfg = router_cfg;
-        self
     }
 
     /// （add-usage-statistics 2.2 / add-local-usage-statistics 4.1）带 usage
@@ -1583,7 +1565,6 @@ impl DualSessionBackend {
         Arc::new(Self {
             acp,
             native,
-            router_cfg: None,
             events,
             turn_events,
             notices,
@@ -1631,7 +1612,7 @@ impl DualSessionBackend {
     /// 不探测 pi 二进制、不跑 `pi auth check`；不可达时 cause 只指向配置面
     /// （Settings → Models）。
     async fn native_body(&self) -> sebas_webui::session_backend::ExecutionBodyStatus {
-        let (ok, cause) = crate::spawn_env::pi_provider_ready(self.router_cfg.as_ref()).await;
+        let (ok, cause) = crate::spawn_env::pi_provider_ready().await;
         sebas_webui::session_backend::ExecutionBodyStatus {
             name: "native".into(),
             ok,
@@ -1718,7 +1699,7 @@ impl SessionBackend for DualSessionBackend {
         tz_offset: i32,
     ) -> Result<serde_json::Value, sebas_webui::session_backend::UsageQueryError> {
         use sebas_webui::session_backend::UsageQueryError;
-        let params = sebas_router::usage_query::parse_params(
+        let params = sebas_domain::usage::parse_params(
             Some(granularity),
             Some(&days.to_string()),
             Some(&tz_offset.to_string()),

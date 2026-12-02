@@ -1,160 +1,136 @@
-[feishu]
-app_id = ""
-app_secret = ""
-# owner_id = "ou_xxx"        # 单用户鉴权；留空 = 不过滤发送者（启动时 warn）
-# hello_msg = "你好，我又回来了"   # 启动时发给每个恢复会话
+# sebas configuration — single-process workbench.
+#
+# The bare `sebas` binary IS the workbench: session core + web UI in one
+# process, web UI always on (default 127.0.0.1:9797). Start it with:
+#
+#   sebas -c /path/to/config.toml [--host 0.0.0.0] [--port 9797]
+#
+# `-c` defaults to `<SEBAS_HOME>/config.toml`; with no config file the process
+# still boots from environment variables (env-only bootstrap) with defaults.
+#
+# Removed in phase 1: the standalone router process, the watchdog / self-update
+# supervisor, Feishu, remote execution nodes, control sockets and multi-user
+# login/RBAC. Retired sections and keys ([router], [watchdog.*], [feishu],
+# [node_link], [service.core] channel_path/secret, [service.webui] auth) are
+# still accepted: parsing succeeds and one warning names every ignored key.
+# Delete them to silence the warning.
 
-# Agent 接入（[acp.agents.<name>]）：
-#   driver = "claude"  → Claude Code CLI（stream-json + control protocol）
-#   driver = "pi"      → pi coding agent（进程内 embedded，无子进程、无需安装）
-#   driver = "acp"     → 任意支持 Agent Client Protocol v1 的 CLI（opencode/gemini…）
+# ── Agents ────────────────────────────────────────────────────────────────
+# [acp.agents.<name>] entries are a SEED source: the process imports them into
+# the state database on start (an existing store row wins). Add/remove/edit
+# agents in Settings → Agents; changes take effect without a restart and are
+# never written back to this file.
 #
-# 本段只是**种子源**（add-agent-settings-and-session-titles）：core 启动时把
-# 这里的条目幂等导入状态库 agents 表（同 id 已存在则以 Settings 管理的行
-# 为准、本段被忽略）。之后 agent 目录的增删改在 WebUI Settings → Agents
-# 进行（免重启生效），不写回本文件。
+# driver tags:
+#   claude → Claude Code CLI (stream-json + control protocol)
+#   pi     → pi coding agent (in-process runtime, no subprocess)
+#   acp    → any Agent Client Protocol v1 CLI (opencode, gemini, …)
 #
-# 默认 agent（add-pi-driver）：显式 `default` 永远优先；只配一个 agent 时它
-# 即隐式默认；一个都没配时回退内置 pi（进程内执行体，不探测二进制）。把默认
-# 换回 claude 只需改下面这一行（或删掉它、只留 claude 段）。
+# `default` names the kind used when a session does not request one. With a
+# single agent it is implicit; with none configured the default is the built-in
+# in-process pi (no external binary needed). Startup only probes a binary when
+# the chosen default is not pi-driven.
 [acp]
 default = "pi"
 
-[acp.agents.pi]
-driver = "pi"
-# pi 在 core 进程内运行（embed-pi-agent-runtime）：不再 spawn 子进程，
-# `path` / `args` 仅为向后兼容保留、**已忽略**（配置了也只在启动时告警）。
-# sessions_dir 缺省 = "~/.pi/agent/sessions"；provider 端点与密钥来自
-# Settings → Models 的 provider 注册表（内存注入，不落盘、不进 env）。
-# path = "/custom/pi"                  # 已忽略
-# args = ["--provider", "anthropic"]   # 已忽略
-
 [acp.agents.claude]
 driver = "claude"
-# 附加 CLI 参数必须用键值形式（`--flag value`；fix-webui-qa-defects 6.2）。
-# 位置参数（如 "thinking"）无法表达进子进程 argv——解析期直接报错，不再
-# 静默丢弃。
+# path defaults to "claude" (PATH lookup).
+# args must use key/value form (`--flag value`); positional arguments are
+# rejected at parse time because they never reach the child argv.
 # args = ["--scenario", "thinking"]
-#
-# 模型档位映射（add-claude-model-slots，可选）：固定四档 fable/opus/sonnet/
-# haiku（序即强弱），各档从模型目录（provider 模型 + router 别名同权）选一个
-# 模型 id，`default` 点名默认档。spawn 时按映射注入 ANTHROPIC_MODEL（默认档）
-# 与各启用档的 ANTHROPIC_DEFAULT_{FABLE,OPUS,SONNET,HAIKU}_MODEL、
-# CLAUDE_CODE_SUBAGENT_MODEL（最弱启用档）；未启用档不注入；未配映射则一个
-# 模型键都不注入。**旧裸数组形态（`models = ["opus","sonnet"]`）已不再支持，
-# 解析期以点名 models 键的错误拒绝。** 也可在 WebUI Settings → Agents 齿轮
-# 表单里配置（免重启生效）。
+
+# Optional claude model-slot mapping: fable / opus / sonnet / haiku pick one
+# model id each from the model catalog, `default` names the default slot.
 # [acp.agents.claude.models]
-# opus = "glm-5.3"
-# sonnet = "glm-4.7"
+# opus = "claude-opus-4"
+# sonnet = "claude-sonnet-4"
 # default = "sonnet"
+
+# [acp.agents.pi]
+# driver = "pi"
 
 # [acp.agents.opencode]
 # driver = "acp"
 # command = ["opencode", "acp"]
 
-# 卡片流（全部可选，契约见 openspec/specs/feishu-cards/spec.md）
-# [card]
-# max_user_text_chars = 4000
-# max_tool_output_chars = 0    # 0 = 不输出 tool call 结果内容
-# fold_long_output = true
-# thinking = "show"
+# ── Paths / workspace ───────────────────────────────────────────────────
+[media]
+download_dir = "~/.sebas/cache/downloads"
 
-# LLM provider 网关（三协议纯透传：Anthropic / OpenAI chat-completions /
-# OpenAI Responses，契约见 openspec/specs/router-core/spec.md）。router 只以
-# 独立进程运行：`sebas router -c <path>`（手工）或 watchdog 托管
-# [service.router]（拉起同一入口的子进程）；`--debug`
-# 注入内置 test provider（固定文字+回显，不拨上游，跳过鉴权）。
-#
-# provider 写顶层 [provider.<name>]，名称即 preset
-# （anthropic/openai/deepseek/kimi/glm/minimax/ark/dashscope/gemini）。
-# preset 的 base_url / models 跟随代码内置表：派生条目显式写这些字段即
-# 配置错误；用户只配密钥（api_key / api_key_env）。统一槽 base_url_openai
-# 已移除——三槽位为 base_url_anthropic / base_url_openai_chat /
-# base_url_openai_responses，缺槽 = 该协议 400。
-# [router]
-# listen = "127.0.0.1:8787"     # 独立进程（含 watchdog 托管的 router 子进程）都读这里
-# default_provider = "deepseek" # 无 model 请求（如 GET /v1/models）的兜底
-# auth_token = ["sk-local-dev"] # 不配置 = 不校验下游 token（启动时 warn）
-#
-# 用量库（persist-router-usage）：router 自有的 SQLite 文件，一行一条记录
-# （时间戳/协议/模型/provider/上游模型/状态/延迟/ttft/四类 token 计数/error；
-# key 字段恒空——无 per-key 归属）。缺省落在 sebas home 下（`usage.db`，
-# SEBAS_ROUTER_USAGE_DB 可覆盖）；router 是唯一写入者，且**不打开** core 的
-# 状态库。
-# 旧的 `usage_file`（NDJSON）键已删除——残留会以未知键报错。
-# usage_db = "~/.sebas/usage.db"
-#
-# 保留期（双闸，后台定期清理；两闸都设 0 = 不清理，库会无限增长）：
-#   usage_retention_days       时间闸，默认 30（保守值）；0 = 关闸
-#   usage_max_rows             行数闸，默认 200000；0 = 关闸
-#   usage_prune_interval_secs  清理间隔，默认 3600（秒）；0 = 不跑后台清理
-# 清理动作写 INFO 日志（aged_pruned / excess_pruned 计数），数据不会悄悄消失。
-# usage_retention_days = 30
-# usage_max_rows = 200000
-# usage_prune_interval_secs = 3600
-#
-# 直接查库（不新增导出 CLI；非标准查询手写 SQL 即可）：
-#   sqlite3 ~/.sebas/usage.db \
-#     "SELECT ts, provider, model, status, input_tokens, output_tokens \
-#        FROM usage_records WHERE model = 'claude-sonnet-4' ORDER BY id DESC LIMIT 20"
-#   sqlite3 ~/.sebas/usage.db \
-#     "SELECT provider, model, COUNT(*), SUM(output_tokens) \
-#        FROM usage_records GROUP BY provider, model ORDER BY 3 DESC"
+# The single machine-level containment boundary for project registration,
+# sessions and browse-dirs. `SEBAS_WORKSPACE_ROOT` overrides this key. When
+# both are absent it falls back to the process cwd and logs a warning.
+[workspace]
+root = "~/projects"
+
+# Operator-level skill repository (agentskills layout: one directory per skill
+# with a SKILL.md). A missing directory is an empty repository, not an error.
+[skills]
+dir = "~/.agents/skills"
+
+[log]
+level = "info"
+# file = "~/.sebas/sebas.log"
+
+# ── Session dispatch ────────────────────────────────────────────────────
+[dispatch]
+# channel_buffer = 256
+# max_concurrent_sessions = 8
+# turn_stall_timeout = 600           # seconds; 0 = disabled
+# checkpoint_interval_secs = 30      # seconds; 0 = event-driven checkpoints only
+
+# Local usage ledger retention (`usage_local.db`). 0 disables a gate.
+# [usage_local]
+# retention_days = 30
+# max_rows = 200000
+# prune_interval_secs = 3600
+
+# ── Web UI (retained keys) ──────────────────────────────────────────────
+# host/port apply only when --host/--port are not given on the command line.
+# `enabled` is accepted for old configs but has no effect: the web UI is
+# always on. A non-loopback bind works but logs a "no access control"
+# warning — phase 1 has no login.
+[service.webui]
+host = "127.0.0.1"
+port = 9797
+# enabled = true
+# archive_retention_days = 30
+# task_center_enabled = true
+#   Project task center (beads). Requires the local `bd` CLI (>= 1.3.4);
+#   `SEBAS_BD_BIN` overrides the binary, otherwise PATH is used. Without `bd`
+#   the task panel shows installation guidance; the rest of the UI is fine.
+#   false = task routes return 503 naming this key.
+
+# ── Providers ───────────────────────────────────────────────────────────
+# Top-level [provider.<name>]; the name is the preset
+# (anthropic/openai/deepseek/kimi/glm/minimax/ark/dashscope/gemini).
+# Presets carry base_url/models from the built-in table — writing those fields
+# on a preset entry is a config error. User-owned fields are api_key and
+# api_key_env. Credentials can also be set in Settings → Models (state DB).
 #
 # [provider.anthropic]
-# # api_key = "..."    # 明文可落 overlay（WebUI/卡片写入）；config.toml 建议 env
+# api_key_env = "ANTHROPIC_API_KEY"
 #
 # [provider.deepseek]
+# api_key = "..."
 #
-# 自定义 provider：三个槽位至少配一个。
+# Custom providers must set at least one of the three base_url slots.
 # [provider.my-gateway]
 # base_url_anthropic = "https://my-gateway.example/anthropic"
 # base_url_openai_chat = "https://my-gateway.example/v1"
 # base_url_openai_responses = "https://my-gateway.example/v1"
 # api_key_env = "MY_GATEWAY_KEY"
-#
-# 路由表：model（可含 glob，键加引号）→ provider 数组，顺序 = 优先级。
-# "deepseek-*" = ["deepseek", "ark"]
 
-# watchdog 托管的服务开关。不写 = core 恒启动、webui 开、router 关；
-# 在 WebUI 服务页启停（core 除外）会持久化到 ~/.sebas/services.json，优先于此处。
-# [service.webui]     # 默认启用；端口冲突自动降级 degraded
-# host = "127.0.0.1"
-# port = 9797
-# auth = true          # 登录鉴权开关。开启（默认）= 全部 /api 与 /ws 需登录：
-#                      #   零用户首启走 WebUI 设置页引导建 root（loopback），
-#                      #   或事先用 SEBAS_WEBUI_USER + SEBAS_WEBUI_PASSWORD
-#                      #   环境变量 / `sebas auth add <name>`
-#                      #   建户（用户库默认 ~/.sebas/auth.db，env
-#                      #   SEBAS_WEBUI_AUTH_DB 覆盖）。
-#                      # false = 全路由免登录（仅测试用）；host 非 loopback
-#                      # 时无论开关与否都拒绝启动（安全门）。
-# task_center_enabled = true
-#                      # 项目任务中心开关（agent-task-center）。开启（默认）=
-#                      #   `/api/projects/{id}/tasks/*` 与 `tasks.watch` WS 订阅
-#                      #   可用：任务即项目目录的 beads issue（`.beads/` 首次
-#                      #   进入面板时惰性 `bd init`，已存在则只强制
-#                      #   events-journal=true），人/agent 以 beads 原子 claim
-#                      #   协作，会话终态联动给任务加 in-review 标签。
-#                      # **外部依赖**：任务中心 spawn 本机 `bd` CLI（beads，
-#                      #   ≥ 1.3.4；`SEBAS_BD_BIN` 可指定路径，缺省走 PATH）。
-#                      #   `bd` 不在 PATH 时任务面板内联显示安装指引，其余
-#                      #   WebUI 面不受影响。
-#                      # false = 任务面（HTTP + WS 订阅）503 并点名本键。
-#                      # 单机边界：`.beads/` 必须是本机仓库；`bd dolt pull`
-#                      #   跨机同步后请点「Refresh tasks」重新基线（journal 是
-#                      #   per-replica 的，见 AGENTS.md「Task center」）。
-#
-# core 恒启动（会话核心，无开关）。[service.core] 只配置通道路径：
-# [service.core]
-# channel_path = "~/.sebas/run/core.sock"  # 缺省 <SEBAS_HOME>/run/core.sock
-#                                          # （unify-sebas-home；不再查 XDG）
-# secret_file = "~/.sebas/core.secret"     # 缺省 <config 目录>/core.secret
-#                                          # （config 缺省即 <SEBAS_HOME>/）
-#
-# [service.router]    # router 受管子进程；watchdog --debug 强制启用
-# enabled = true
+# ── Card rendering (fallback for the settings page) ─────────────────────
+# Stored preferences in the state DB take precedence; this section is the
+# fallback when the DB has no value yet.
+# [card]
+# max_user_text_chars = 4000
+# max_tool_output_chars = 0
+# fold_long_output = true
+# thinking = "show"
 
-# env 覆盖（优先级高于本文件）：SEBAS_ROUTER_LISTEN /
-# SEBAS_FEISHU_APP_ID / SEBAS_FEISHU_APP_SECRET / SEBAS_LOG_LEVEL
+# ── Environment overrides (higher priority than this file) ──────────────
+# SEBAS_HOME (one variable pinning every sebas-owned location),
+# SEBAS_WORKSPACE_ROOT, SEBAS_LOG_LEVEL, SEBAS_BD_BIN.

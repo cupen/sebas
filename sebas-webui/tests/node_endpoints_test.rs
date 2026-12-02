@@ -1,5 +1,4 @@
-//! `GET /api/nodes` + project registration with a node dimension + remote
-//! session presentation (add-remote-execution-node 8.1/8.2/8.4/8.5).
+//! Project registration with a node dimension + remote session presentation (add-remote-execution-node 8.1/8.2/8.4/8.5).
 //!
 //! Drives the endpoints in-process against the `FakeBackend` so the node
 //! registry is an injected source (never the host's real node link). The
@@ -14,9 +13,8 @@ use http_body_util::BodyExt;
 use sebas_dispatch::engine::DispatchHandle;
 use sebas_dispatch::state::SessionMap;
 use sebas_dispatch::{RemoteSessionView, SessionInfo};
-use sebas_feishu::cards::CardConfig;
+use sebas_dispatch::CardConfig;
 use sebas_webui::models::RouterInfo;
-use sebas_webui::server::build_router_with_workspace_root;
 use sebas_webui::session_backend::{NodeInfo, PathCheck};
 use sebas_webui::{SessionBackend, build_router, session_backend::FakeBackend};
 use serde_json::Value;
@@ -65,15 +63,14 @@ async fn app_with_root(
     backend.enable_projects_store();
     let dyn_backend: Arc<dyn SessionBackend> = backend.clone();
     let app = match workspace_root {
-        Some(root) => build_router_with_workspace_root(
+        Some(root) => sebas_webui::build_router_with(
             dyn_backend,
             RouterInfo::default(),
             CardConfig::default(),
-            Arc::new(sebas_webui::agent_kinds::ConfigAgentKindProvider::new(
-                Vec::new(),
-            )),
-            Arc::new(sebas_webui::auth::AuthHandle::disabled()),
-            root.to_path_buf(),
+            sebas_webui::WebUiOptions {
+                workspace_root: root.to_path_buf(),
+                ..Default::default()
+            },
         ),
         None => build_router(dyn_backend, RouterInfo::default(), CardConfig::default()),
     };
@@ -87,7 +84,7 @@ async fn send(
     uri: &str,
     body: Option<Value>,
 ) -> (StatusCode, Value) {
-    let mut req = Request::builder().method(method).uri(uri);
+    let mut req = Request::builder().header("host", "127.0.0.1:9797").method(method).uri(uri);
     let body = match body {
         Some(v) => {
             req = req.header("content-type", "application/json");
@@ -100,47 +97,6 @@ async fn send(
     let bytes = resp.into_body().collect().await.unwrap().to_bytes();
     let json: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
     (status, json)
-}
-
-// ── GET /api/nodes ────────────────────────────────────────────────────────
-
-#[tokio::test]
-async fn nodes_always_lists_the_local_node_as_online() {
-    let (app, _backend) = app_with(Some(vec![])).await;
-    let (status, body) = send(&app, "GET", "/api/nodes", None).await;
-    assert_eq!(status, StatusCode::OK);
-    let nodes = body["nodes"].as_array().unwrap();
-    assert_eq!(nodes.len(), 1, "空注册表只有本机: {body}");
-    assert_eq!(nodes[0]["id"], LOCAL);
-    assert_eq!(nodes[0]["status"], "online");
-    assert_eq!(nodes[0]["local"], true);
-    assert_eq!(body["remote_available"], true);
-}
-
-#[tokio::test]
-async fn nodes_reports_registry_unavailable_instead_of_no_nodes() {
-    // `None` = 后端不承载注册表 → 明确区别于「注册表可达但没有节点」。
-    let (app, _backend) = app_with(None).await;
-    let (status, body) = send(&app, "GET", "/api/nodes", None).await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(
-        body["remote_available"], false,
-        "不可得必须如实上报: {body}"
-    );
-    assert!(body["cause"].as_str().is_some_and(|c| !c.is_empty()));
-    assert_eq!(body["nodes"].as_array().unwrap().len(), 1, "本机仍在列");
-}
-
-#[tokio::test]
-async fn nodes_lists_remote_entries_with_status_and_last_seen() {
-    let (app, _backend) = app_with(Some(vec![node("dev-box", "offline")])).await;
-    let (status, body) = send(&app, "GET", "/api/nodes", None).await;
-    assert_eq!(status, StatusCode::OK);
-    let nodes = body["nodes"].as_array().unwrap();
-    assert_eq!(nodes.len(), 2);
-    let remote = nodes.iter().find(|n| n["id"] == "dev-box").unwrap();
-    assert_eq!(remote["status"], "offline");
-    assert!(remote["last_seen_unix"].is_i64());
 }
 
 // ── POST /api/projects with a node dimension (8.1) ────────────────────────

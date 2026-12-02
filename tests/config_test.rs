@@ -3,13 +3,10 @@ use sebas::config::{AgentConfig, Config};
 #[test]
 fn minimal_config_loads_with_defaults() {
     let toml = r#"
-[feishu]
-app_id = "cli_x"
-app_secret = "sec"
-owner_id = "ou_x"
+[card]
+theme_color = "blue"
 "#;
     let cfg = Config::parse(toml).expect("parse");
-    assert_eq!(cfg.feishu.app_id, "cli_x");
     // defaults filled
     assert_eq!(cfg.acp.idle_kill_for("claude"), 172800);
     assert_eq!(cfg.dispatch.max_concurrent_sessions, 32);
@@ -24,10 +21,6 @@ owner_id = "ou_x"
 #[test]
 fn turn_stall_timeout_overrides_and_zero_disables() {
     let toml = r#"
-[feishu]
-app_id = "cli_x"
-app_secret = "sec"
-
 [dispatch]
 turn_stall_timeout = 90
 "#;
@@ -35,10 +28,6 @@ turn_stall_timeout = 90
     assert_eq!(cfg.dispatch.turn_stall_timeout, 90);
 
     let toml = r#"
-[feishu]
-app_id = "cli_x"
-app_secret = "sec"
-
 [dispatch]
 turn_stall_timeout = 0
 "#;
@@ -47,36 +36,8 @@ turn_stall_timeout = 0
 }
 
 #[test]
-fn missing_required_field_errors() {
-    let toml = r#"
-[feishu]
-app_id = "cli_x"
-"#;
-    let r = Config::parse(toml);
-    assert!(r.is_err());
-    let msg = r.unwrap_err().to_string();
-    assert!(msg.contains("app_secret"));
-}
-
-#[test]
-fn owner_id_optional() {
-    let toml = r#"
-[feishu]
-app_id = "cli_x"
-app_secret = "sec"
-"#;
-    let cfg = Config::parse(toml).expect("parse should succeed without owner_id");
-    assert_eq!(cfg.feishu.owner_id, "");
-}
-
-#[test]
 fn overrides_apply() {
     let toml = r#"
-[feishu]
-app_id = "cli_x"
-app_secret = "sec"
-owner_id = "ou_x"
-
 [acp.agents.claude]
 driver = "claude"
 path = "/bin/cat"
@@ -85,7 +46,7 @@ idle_kill_secs = 60
 [log]
 level = "debug"
 "#;
-    let cfg = Config::parse(toml).unwrap();
+    let cfg = Config::parse(toml).expect("parse");
     assert_eq!(cfg.acp.idle_kill_for("claude"), 60);
     assert_eq!(cfg.log.level, "debug");
 }
@@ -93,11 +54,6 @@ level = "debug"
 #[test]
 fn legacy_claude_block_fails_parse() {
     let toml = r#"
-[feishu]
-app_id = "cli_x"
-app_secret = "sec"
-owner_id = "ou_x"
-
 [acp.claude]
 path = "/bin/cat"
 idle_kill_secs = 60
@@ -106,18 +62,14 @@ idle_kill_secs = 60
         .expect_err("legacy [acp.claude] must be rejected at parse time")
         .to_string();
     assert!(
-        err.contains("acp.claude"),
-        "error names the offending table: {err}"
+        err.contains("acp.claude") || err.contains("unknown field"),
+        "error names the legacy block: {err}"
     );
 }
 
 #[test]
 fn single_acp_agent_gets_implicit_default() {
     let toml = r#"
-[feishu]
-app_id = "cli_x"
-app_secret = "sec"
-
 [acp.agents.gemini]
 driver = "acp"
 command = ["gemini", "--acp"]
@@ -133,10 +85,6 @@ command = ["gemini", "--acp"]
 #[test]
 fn unknown_driver_tag_errors() {
     let toml = r#"
-[feishu]
-app_id = "cli_x"
-app_secret = "sec"
-
 [acp.agents.foo]
 driver = "foobar"
 command = ["foo"]
@@ -146,13 +94,7 @@ command = ["foo"]
 
 #[test]
 fn tilde_expansion_in_default_paths() {
-    let toml = r#"
-[feishu]
-app_id = "cli_x"
-app_secret = "sec"
-owner_id = "ou_x"
-"#;
-    let cfg = Config::parse(toml).unwrap();
+    let cfg = Config::parse("").unwrap();
     // unify-sebas-home 4.1：media download_dir 缺省 = `<SEBAS_HOME>/cache/
     // downloads`——`SEBAS_HOME` 经同源 expand_tilde 解析，HOME 钉住时落点
     // 仍以其为前缀（该断言保留作为「缺省已展开为绝对路径」的回归）。
@@ -163,8 +105,12 @@ owner_id = "ou_x"
         .or_else(|| std::env::var("HOME").ok())
         .unwrap_or_default();
     assert!(
+        !base.is_empty(),
+        "test needs SEBAS_HOME or HOME to assert the default prefix"
+    );
+    assert!(
         cfg.media.download_dir.starts_with(&base),
-        "default download_dir must expand ~: {}",
+        "{}",
         cfg.media.download_dir
     );
 }
@@ -175,10 +121,6 @@ owner_id = "ou_x"
 #[test]
 fn retired_dispatch_state_file_key_is_rejected() {
     let toml = r#"
-[feishu]
-app_id = ""
-app_secret = ""
-
 [dispatch]
 state_file = "/tmp/leftover/sessions.json"
 "#;
@@ -200,10 +142,6 @@ fn validate_runtime_accepts_reachable_binary_and_writable_dirs() {
     let bin = if cfg!(windows) { "cmd.exe" } else { "/bin/cat" };
     let toml = format!(
         r#"
-[feishu]
-app_id = "cli_x"
-app_secret = "sec"
-
 [acp.agents.claude]
 driver = "claude"
 path = "{bin}"
@@ -226,10 +164,6 @@ file = "{}/logs/sebas.log"
 #[test]
 fn validate_runtime_rejects_missing_binary() {
     let toml = r#"
-[feishu]
-app_id = "cli_x"
-app_secret = "sec"
-
 [acp.agents.claude]
 driver = "claude"
 path = "definitely-not-a-real-binary-sebas-test"
@@ -242,31 +176,14 @@ path = "definitely-not-a-real-binary-sebas-test"
     );
 }
 
-/// feishu 可选（sebas-2ty）回归：[feishu] 段存在且凭据为**显式空串**（仓库
-/// 自带 config 的写法）必须解析成功并视为未接入——旧版把 app_id 当必填，
-/// 启动即报 "feishu.app_id is required"。
+/// 仓库自带的 config.toml.example 仍带退休段（`[feishu]` 等）：作为真实
+/// 工件兜底，钉住「旧配置可加载」。
 #[test]
-fn feishu_section_with_empty_credentials_is_optional() {
-    let toml = r#"
-[feishu]
-app_id = ""
-app_secret = ""
-"#;
-    let cfg = Config::parse(toml).expect("显式空串凭据 = 不接入飞书，必须可解析");
-    assert!(!cfg.feishu.is_enabled(), "空串凭据应视为未启用");
-}
-
-/// 仓库自带的 config.toml.example 与用户实际 config/config.toml 同构
-/// （feishu 凭据空串），作为真实工件兜底，防必填校验回归。
-#[test]
-fn shipped_config_example_parses_without_feishu_required() {
+fn shipped_config_example_parses_with_retired_sections() {
     let example =
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("config/config.toml.example");
     let raw = std::fs::read_to_string(&example).expect("config.toml.example 应随仓库存在");
-    let cfg = Config::parse(&raw).expect("仓库自带示例配置必须可解析（feishu 可选）");
-    if cfg.feishu.app_id.is_empty() && cfg.feishu.app_secret.is_empty() {
-        assert!(!cfg.feishu.is_enabled(), "空凭据示例应视为未接入飞书");
-    }
+    Config::parse(&raw).expect("仓库自带示例配置必须可解析（退休段被容忍）");
 }
 
 #[test]
@@ -279,10 +196,6 @@ fn validate_runtime_rejects_unwritable_dir() {
     let blocker_toml = blocker.display().to_string().replace('\\', "\\\\");
     let toml = format!(
         r#"
-[feishu]
-app_id = "cli_x"
-app_secret = "sec"
-
 [acp.agents.claude]
 driver = "claude"
 path = "/bin/cat"

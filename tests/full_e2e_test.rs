@@ -71,7 +71,6 @@ async fn dispatch_text_drives_bridge_to_finished_emoji() {
         Some(work_dir_a.path().to_string_lossy().into_owned()),
         None,
         None,
-        None,
     )
     .await
     .expect("spawn fake CLI through production fn");
@@ -185,7 +184,6 @@ async fn slow_stream_exposes_full_fsm_via_debounced_pump() {
         Some(work_dir_b.path().to_string_lossy().into_owned()),
         None,
         None,
-        None,
     )
     .await
     .expect("spawn fake CLI");
@@ -277,7 +275,6 @@ async fn second_perm_turn_parks_in_the_engine_read_model() {
         "claude", // driver tag
         vec![fake.to_str().unwrap().to_string()],
         Some(work.path().to_string_lossy().into_owned()),
-        None,
         None,
         None,
     )

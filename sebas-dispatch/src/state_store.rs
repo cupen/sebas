@@ -498,7 +498,7 @@ fn validate_and_normalize_provider_item(name: &str, item: &mut Item) -> Result<(
                 .split(',')
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .map(sebas_router::models::ModelEntry::text_only)
+                .map(sebas_provider::models::ModelEntry::text_only)
                 .map(|e| serde_json::to_value(&e).expect("ModelEntry serializes"))
                 .collect();
             item.insert("models".into(), Value::Array(entries));
@@ -506,7 +506,7 @@ fn validate_and_normalize_provider_item(name: &str, item: &mut Item) -> Result<(
         Some(Value::Array(arr)) => {
             let mut entries = Vec::with_capacity(arr.len());
             for el in arr {
-                let e: sebas_router::models::ModelEntry = serde_json::from_value(el.clone())
+                let e: sebas_provider::models::ModelEntry = serde_json::from_value(el.clone())
                     .map_err(|e| format!("put: provider '{name}' 字段 'models' 条目非法: {e}"))?;
                 entries.push(serde_json::to_value(&e).expect("ModelEntry serializes"));
             }
@@ -612,7 +612,7 @@ pub async fn providers_mutation(
 
 /// 纯解析：provider 条目（含 preset 代码表物化）→ 抓取目标 `(url, key)`。
 /// URL 槽位优先级 openai_chat → openai_responses → anthropic（specs delta
-/// 原文；失败不回退其他槽位，由 [`sebas_router::probe::fetch_models`] 的
+/// 原文；失败不回退其他槽位，由 [`sebas_provider::probe::fetch_models`] 的
 /// 单 URL 语义承担）。无可用槽位 → Err（typed rejection naming that
 /// reason，且不发上游请求）。
 ///
@@ -625,7 +625,7 @@ pub fn provider_fetch_target(item: &Item) -> Result<(String, Option<String>), St
         crate::engine::provider_card::effective_field(item, "base_url_openai_responses"),
         crate::engine::provider_card::effective_field(item, "base_url_anthropic"),
     );
-    let (url, _kind) = sebas_router::probe::resolve_fetch_url(
+    let (url, _kind) = sebas_provider::probe::resolve_fetch_url(
         slots.0.as_deref(),
         slots.1.as_deref(),
         slots.2.as_deref(),
@@ -649,7 +649,7 @@ pub fn provider_fetch_target(item: &Item) -> Result<(String, Option<String>), St
             .map(str::to_string)
             .or_else(|| {
                 let preset_name = item.get("preset").and_then(Value::as_str)?;
-                sebas_router::config::presets()
+                sebas_provider::config::presets()
                     .iter()
                     .find(|p| p.name == preset_name)
                     .map(|p| p.api_key_env.to_string())
@@ -682,7 +682,7 @@ pub async fn providers_fetch_models(
         .ok_or_else(|| format!("fetch_models: provider '{name}' 不存在（store 无此条目）"))?;
     let (url, key) =
         provider_fetch_target(item).map_err(|e| format!("fetch_models: provider '{name}' {e}"))?;
-    sebas_router::probe::fetch_models(&sebas_router::probe::fetch_client(), &url, key.as_deref())
+    sebas_provider::probe::fetch_models(&sebas_provider::probe::fetch_client(), &url, key.as_deref())
         .await
         .map_err(|e| format!("fetch_models: provider '{name}' 上游抓取失败: {e}"))
 }

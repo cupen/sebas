@@ -2,8 +2,7 @@
  * 场景模型（native）浏览器级呈现（extend-test-model-scenarios 3.10）。
  *
  * 装配：`playwright.native.config.ts`（端口 9894，`TESTSUITE_NATIVE=1`）——
- * harness 把 native 内核指向沙箱内已在跑的 debug router（端口随本装配的 webui
- * 端口派生，见 tasks.py 的 `_router_port_for`），
+ * harness 把 native 内核指向沙箱内的 fake-provider 上游（场景模型由它应答），
  * 默认模型 `test/text`、可用模型 = 九个场景 + bare `test`。默认沙箱没有这组
  * env，本文件只在 native 装配下运行。
  *
@@ -30,6 +29,13 @@ import {
   resetState,
   sendMessage,
 } from './helpers/index'
+
+// native→pi 后 test/<scenario> 模型无法被 pi 目录选中，并行工具卡前提（审批
+// 门控）在 pi 上也不存在（工具直跑）。main 上同样为红，恢复方案见 sebas-fwet。
+test.skip(
+  true,
+  'legacy native kernel retired（native→pi）: scenario models / approval gating unavailable (sebas-fwet)',
+)
 
 /** 把 0 轮占位会话的模型切到场景名（native 的可用模型来自 SEBAS_AGENT_MODELS）。 */
 async function setModel(request: Parameters<typeof sendMessage>[0], key: string, model: string) {

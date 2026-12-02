@@ -35,16 +35,22 @@ bd dolt push            # Push beads data to remote
   2. Exception: few commits and no new feature → rebase onto `main` and
      fast-forward (no merge commit).
 
-## Crate 速查表（持久层与共享层）
+## Crate 速查表（单进程工作台）
 
 | Crate | 定位 |
 |---|---|
 | `sebas-domain` | 中立共享域层：跨角色域概念的唯一定义处（准入：≥2 个 crate 需要 + 角色中立）。 |
 | `sebas-db` | **持久层 runtime**（唯一提供者）：连接配方（WAL + busy_timeout=5s + foreign_keys=ON）、schema 原语与启动同步、单写 actor（`StateWriter`/`StateHandle`）、泛型 `Record` trait。**域无关**：不知道任何域表/域类型；叶子 crate（`cargo tree -p sebas-db` 不得出现 sebas-*，机械断言在 `tests/persistence_runtime_test.rs`）。 |
-| `sebas-models` | core 各表的 **ActiveRecord struct**（一表一 struct、一行一实例）+ 返回 struct 实例的域查询。依赖 `sebas-db`/`sebas-domain`；`sebas-node` 不依赖它（节点依赖图里没有 SQLite）。 |
+| `sebas-models` | core 各表的 **ActiveRecord struct**（一表一 struct、一行一实例）+ 返回 struct 实例的域查询。依赖 `sebas-db`/`sebas-domain`。 |
 | 根 crate `sebas_state` | 域接线：五表注册表（手写 DDL，`CREATE TABLE` 只允许在这里）、`DbStateEngine`（dispatch 端口实现）、`StateWriter` 域包装、PersistedState/CardConfig 存储胶水。 |
-| `sebas-webui` / `sebas-router` | 各自的行 struct 按写入者归属：`User`/`UserRow`（auth.db）在 webui，`UsageRecord`（usage.db）在 router。 |
-| `sebas-ipc` | **跨进程协议之家**：transport（`bind`/`connect`/`accept`/`split`）+ 各边界的 wire 类型与握手/framing 助手（`protocol` / `secret`）。准入：只可依赖中立叶子（`sebas-domain` / `sebas-channels`），**不得**含任何角色实现与域表名（机械断言在 `tests/ipc_protocol_home_test.rs`）。协议类型只允许有一份定义——角色要说话就依赖它。 |
+| `sebas-provider` | provider 目录 / preset / 探测、Anthropic wire 与 agent loop；`test/<scenario>` 场景模型与 `sebas fake-provider`（`--listen` / `--journal` / `--scenario`）都在这里。前端模型目录与本地用量之外，provider 真值只有状态库注册表。 |
+| `sebas-webui` | 浏览器唯一客户端：React 前端 + JSON HTTP API + WebSocket。无登录/用户库/RBAC（Host 护栏 + WS 同源）；行 struct 按写入者归属。 |
+| `sebas-acp` | ACP 会话驱动与 `claude` CLI 桥（stream-json + control protocol）。 |
+| `sebas-dispatch` | 会话调度与状态（`DispatchHandle`、会话表、用量账本写入者）。 |
+| `sebas-pi-embedded` | `driver = "pi"` 的**进程内**执行体（`EmbeddedPiDriver`）：每个会话一条命名线程 + 自有 runtime，凭据只经内存注入。 |
+| `sebas-agent` | 原生内核（native 回合循环、工具面）。 |
+| `sebas-channels` | 中立通道适配器抽象（本期无 IM 实现；保留类型给 drafts 恢复用）。 |
+| `sebas-schema-derive` | 编译期 schema 提取：Row struct 即建表事实源。 |
 
 准入规则（extract-sebas-db，spec `persistence-runtime`）：
 
@@ -56,32 +62,23 @@ bd dolt push            # Push beads data to remote
    delete_by），定义在消费方 crate（core 表在 `sebas-models`）；非标准查询
    （排序、聚合、按非键列条件）可手写 SQL，但必须返回表 struct 实例或标量，
    禁止 `Map<String, Value>` 式无类型载体。
-3. **模式统一、归属按写入者**：auth.db / usage.db 的模型不进
-   `sebas-models`——同一个 trait + derive 在写入者 crate 内生成 impl；
-   多表原子性经 `StateHandle::exec` 闭包（unit-of-work）表达。
+3. **模式统一、归属按写入者**：各库的行 struct 定义在写入者 crate（usage
+   账本在根 crate 的 `usage_local`，webui 的 store 行在 `sebas-webui`），
+   不集中塞 `sebas-models`；多表原子性经 `StateHandle::exec` 闭包
+   （unit-of-work）表达。
 4. **事务行为调用方自选**：settings.db / projects.db（single-state-dir 分层
-   库）走单写线程 + 默认 deferred；
-   auth.db 自持 `Mutex` + `sebas_db::conn::transaction_immediate`——共享层
-   不替调用方改选，也不统一两库的版本机制（`schema_meta` 日期戳 vs
-   `user_version`，统一已推迟）。
+   库）走单写线程 + 默认 deferred。登录面退役后没有第二个库的例外
+   （auth.db 随 `webui-user-management` 进 drafts）。
 
-### 协议演进三规则（unify-ipc-protocol-home 6.3）
+### 二期移出与草稿索引
 
-跨进程 wire 形状是**兼容面**，演进来回只有三条规则（spec
-`ipc-protocol-home`「Forward compatibility rules are explicit and enforced」，
-机械闸门是 `tests/ipc_protocol_contract_test.rs` 的 golden fixture）：
-
-1. **新增字段必须带 serde 默认值**——对端不发也能读。要老的字节形状零变化
-   就再加 `skip_serializing_if`（缺省值不上 wire）；不带默认值的新字段会让
-   旧对端整帧解码失败。
-2. **取 wire 值的枚举必须保留未知值路径**——`#[serde(other)] Unknown`
-   （范例：`sebas-node-link` 的 `RejectCode`），未知取值被如实呈现而不是让
-   整帧失败。清单与逐条口径见
-   `openspec/changes/unify-ipc-protocol-home/audit-enum-unknown-paths.md`。
-3. **删字段 / 改字段名 / 改枚举取值 = 破坏性变更**——必须在 change 里显式
-   声明并说明对端的迁移路径，且**同 change 更新对应 fixture**；不得作为
-   别的改动的副作用顺手发生。fixture 比对的是序列化字节 + 字段名集合，
-   所以这类改动必红（1.2 / 4.3 / 5.1 各附过一次失败演示）。
+router / watchdog（自更新与监督）/ 远程节点 / 飞书 IM / 多用户登录与 RBAC /
+跨进程通道与 IPC 协议面均属二期，已整体移出产品：对应子命令是隐藏拒绝桩，
+进程拓扑只有一个 `sebas`。规格原样保存在
+`openspec/drafts/`（索引：[README](openspec/drafts/README.md)），恢复时先从
+`drafts/specs/` 移回 `openspec/specs/` 再写增量 change，别把草稿当现行规格。
+跟进项（bd issue id 与两个待裁决设计问题）见
+`openspec/changes/lean-workbench-phase1/implementation-log.md` 的 5.7 节。
 
 ## Frontend/Backend Integration Testing (联调)
 
@@ -101,124 +98,76 @@ The operator's real sebas (AppImage, port **9797**, real `~/.sebas` /
 bind its ports, read/copy its credentials, or point sandbox processes at its
 files.
 
-**WebUI sandbox shortcut**: `invoke testsuite-webui-sandbox` spins up a
-throwaway webui on port 9879 with auth **disabled by default** (login-free GUI
-testing); `invoke testsuite-webui-sandbox --auth` turns auth on with the test
-account **admin / admin**, provisioned into the sandbox-local
-`SEBAS_WEBUI_AUTH_DB` (add-webui-multiuser-rbac) via
-`sebas auth add admin --password-stdin` — the first user in a
-fresh user store defaults to the root role (`sebas auth` only warns on
-passwords shorter than 8 chars; the interactive `--auth` login prompt is
-username `admin` + password `admin`). Ctrl-C stops it and deletes the sandbox
-dir. The same assembly serves
-Playwright (`invoke testsuite-webui-server` on port 9899, 9898 with `TESTSUITE_AUTH=1`);
-both live in tasks.py — the old `scripts/*sandbox*.sh` harnesses were removed
-(their configs used stale keys the current binary rejects, e.g.
-`[acp.claude]`, `[router] state_file`).
+**WebUI sandbox shortcut**: `invoke testsuite-webui-sandbox` starts a
+throwaway single-process workbench on port **9879** (sandbox-local
+`SEBAS_HOME`/`HOME`, no login — the product has no auth surface any more).
+`--native` selects the native assembly; Ctrl-C stops it and deletes the
+sandbox dir. The same harness serves Playwright (`invoke
+testsuite-webui-server`, main suite 9899 / native 9894 / react 9893 /
+dead-core 9895); all of it lives in tasks.py.
 
 1. Keep every sandbox path under one throwaway dir (e.g. `/tmp/sebas-itest/`)
    and override **all** defaults that would fall back to the real `~/.sebas`:
 
    - config `-c` path (with `SEBAS_HOME` pinned the default resolves to
-     `<SEBAS_HOME>/config.toml` — the recipe still passes `-c` explicitly to
-     guard against a mis-pinned home), with
-     `[media] download_dir`,
-     `[acp.agents.<name>] sessions_dir` / `work_dir`,
-     `[service.core] channel_path`, `[skills] dir` (defaults to the real
-     `~/.agents/skills` — pin it or `GET /api/skills` scans the operator's
-     real store; reading is already out of bounds), and `[service.webui]`
-     host/port
-     (port ≠ 9797, e.g. 9877) all set inside it — decide the auth posture
-     explicitly: `auth = false` for login-free sandboxing, or keep the
-     default-on switch and provision a user into a sandbox-local
-     `SEBAS_WEBUI_AUTH_DB` (below). Left alone with zero users, a loopback
-     webui stops at the first-run setup page (whoever hits it first creates
-     root) and the user store would land in the real `~/.sebas`;
-     (persist-session-map: `[dispatch] state_file` is **retired** — the
-     session map lives in the state store's `projects.db`; a leftover
-     `state_file` key is rejected as unknown at parse time)
-   - `[workspace] root` pointing at the sandbox dir (node processes:
-     `[node] workspace_root` or env `SEBAS_WORKSPACE_ROOT`). It is the single
-     boundary for project register/list, session detail/message/switch, and
-     browse-dirs; left unset it falls back to the process cwd with a startup
-     warn, and sandbox journeys break in confusing ways;
-   - env: **one home variable** (`SEBAS_HOME`, unify-sebas-home) pins every
-     sebas-owned location — the layered databases `settings.db`
-     (providers / model_aliases / settings) and `projects.db` (projects /
-     session_map), plus `auth.db`, `archive.json`, `services.json`,
-     `nodes.json`, the config default (`<SEBAS_HOME>/config.toml`),
-     `core.secret`, the sockets (`run/core.sock`, `run/control.sock`), the
-     media cache (`cache/downloads`), sebas-node state (`node/`) and watchdog
-     upgrade data (`upgrade/`) all derive inside it.
-     Per-file variables (`SEBAS_SETTINGS_DB`, `SEBAS_PROJECTS_DB`,
-     `SEBAS_WEBUI_AUTH_DB`, `SEBAS_ROUTER_USAGE_DB`, `SEBAS_ARCHIVE_PATH`,
-     `SEBAS_SERVICES_FILE`, `SEBAS_CORE_SOCKET`, `SEBAS_CONTROL_SOCKET`,
-     `SEBAS_NODE_DIR`) are optional explicit
-     overrides — no longer mandatory pins. `SEBAS_STATE_DIR` is now a
+     `<SEBAS_HOME>/config.toml`), with `[media] download_dir`,
+     `[acp.agents.<name>] sessions_dir` / `work_dir`, `[skills] dir`
+     (defaults to the real `~/.agents/skills` — pin it or `GET /api/skills`
+     scans the operator's real store; reading is already out of bounds), and
+     `[service.webui] host/port` (port ≠ 9797, e.g. 9877) all set inside it.
+     `[dispatch] state_file` is retired: the session map lives in the state
+     store's `projects.db`; a leftover key is rejected at parse time.
+   - `[workspace] root` pointing at the sandbox dir (env
+     `SEBAS_WORKSPACE_ROOT` overrides). It is the single boundary for project
+     register/list, session detail/message/switch, and browse-dirs; left unset
+     it falls back to the process cwd with a startup warn.
+   - env: **one home variable** (`SEBAS_HOME`) pins every sebas-owned location
+     — the layered databases `settings.db` (providers / agents / settings) and
+     `projects.db` (projects / session_map), plus `archive.json`, the config
+     default (`<SEBAS_HOME>/config.toml`), the media cache
+     (`cache/downloads`), `usage_local.db` and the pi bridge directory
+     (`pi-agent/`, rebuilt on demand). Per-file variables
+     (`SEBAS_SETTINGS_DB`, `SEBAS_PROJECTS_DB`, `SEBAS_ARCHIVE_PATH`) are
+     optional explicit overrides — not mandatory pins. `SEBAS_STATE_DIR` is a
      **legacy alias** (still honored, startup warns; `SEBAS_HOME` wins when
-     both are set) — pin `SEBAS_HOME`, not the alias. `SEBAS_STATE_DB` is **retired**:
-     exporting it changes nothing (startup logs a warning if it is set).
-     `SEBAS_PROJECTS_PATH` is **retired** too (migrate-project-registry): the
-     project registry lives in `projects.db`, there is no `projects.json` any
-     more, and exporting the variable changes nothing.
-     Keep `HOME` pinned for paths
-     still resolved via home (skills sync targets).
-     Do **not** set `SEBAS_CORE_SECRET`: the core
-     auto-arms (generates a key, writes it to `<config dir>/core.secret`,
-     0600) and clients discover it from that file on every connect attempt —
-     the env var is only for explicitly simulating a wrong-secret refusal.
+     both are set). Retired: `SEBAS_STATE_DB`, `SEBAS_PROJECTS_PATH`,
+     `SEBAS_CORE_SECRET` (there is no core channel or secret any more) —
+     exporting them changes nothing.
+     Keep `HOME` pinned too (skills sync targets and the pi global-dir guard
+     resolve through home).
 
-   Provisioning a WebUI login user (only needed when `auth` stays on):
-   either `sebas auth add <name> [--role root|admin|member|viewer]
-   [--password-stdin|--password]` against the state-dir-derived
-   `auth.db` (`SEBAS_WEBUI_AUTH_DB` overrides; first user defaults to root,
-   later ones to member), or export `SEBAS_WEBUI_USER` + `SEBAS_WEBUI_PASSWORD`
-   before starting the webui (bootstraps root at first start, idempotent on
-   restart). Login is always username + password — the retired single-field
-   token / JSON credentials file forms no longer exist.
+   What a sandbox must NOT configure: `[router]`, `[watchdog.*]`, `[feishu]`,
+   `[node_link]`, `[service.core]`, `[service.webui] auth` — all retired.
+   Parsing still succeeds but every ignored key is named in one startup
+   warning; delete them for silence.
 
-2. Run the two halves exactly as the watchdog would:
+2. Run the workbench the way packaging does — one process, no subcommands:
 
    ```bash
+   cargo build
    SEBAS_HOME=/tmp/sebas-itest \
-     target/debug/sebas core -c /tmp/sebas-itest/config.toml         # core
-   SEBAS_HOME=/tmp/sebas-itest \
-     target/debug/sebas webui -c /tmp/sebas-itest/config.toml        # webui
+     target/debug/sebas -c /tmp/sebas-itest/config.toml \
+     --host 127.0.0.1 --port 9877 > /tmp/sebas-itest/sebas.log 2>&1 &
    ```
 
    With `SEBAS_HOME` pinned, `-c` may be omitted (the config default resolves
-   to `<SEBAS_HOME>/config.toml`) — but the recipe keeps the explicit `-c` to
-   guard against a mis-pinned home.
+   to `<SEBAS_HOME>/config.toml`) — the recipe keeps the explicit `-c` to
+   guard against a mis-pinned home. Default bind is `127.0.0.1:9797`; always
+   pass `--port` in a sandbox.
 
 3. Verify over HTTP on the sandbox port (`/health`, `/api/summary`,
    `/api/sessions`, `POST /api/sessions` + `/{key}/message`), and/or open
    `http://127.0.0.1:<sandbox-port>/` — `cargo build` bakes the current
    `frontend/dist` into the binary, so the sandbox serves the real UI.
 
-4. Clean up: SIGTERM the core (graceful exit removes the channel socket —
-   itself worth asserting; session_map 已逐变更落库、无关停 dump，转录/审批/
-   usage 由 session-transcript-durability 的 checkpoint 承载), stop the webui
-   and the standalone router process, delete the sandbox dir, and confirm the
-   ports are free. 沙箱内驱动看门狗探针语义：每活会话每秒一条
-   `set_permission_mode` 控制帧——属存活探测，fake-claude journal 会放大显示。
+4. Clean up: SIGTERM the workbench, delete the sandbox dir, confirm the port
+   is free. Every artifact (state DBs, logs, sessions, usage ledger) lives
+   inside `<SB>`, so deleting the dir is complete.
 
-### services.json：越界点已修，仍是文件（single-state-dir D6 例外说明）
-
-watchdog 的服务期望态覆盖层 `services.json` 此前硬编码 `~/.sebas/services.json`
-（无 env、无配置键）——是「今天就无法被钉进沙箱」的越界点。single-state-dir
-已把它收编进落点映射表（unify-sebas-home 后即 sebas home 映射表）：默认
-`<SEBAS_HOME>/services.json` 派生，`SEBAS_SERVICES_FILE` 可显式覆盖——钉住
-sebas home 即钉住它，漏钉风险消失。
-
-它**仍是普通文件**、不进任何库：写入者是 watchdog 自己（ServiceSet 的终点是
-watchdog 的 control RPC socket，core 不在路径上），而 `settings.db` 的写入者
-是 core——并入即违反「一个文件一个写入者」，且会让监督者的记忆依赖被监督者
-的心跳（core 挂掉时恰恰最需要记录 `router: off`）。它是操作员配置（与
-config.toml 同类），watchdog 对它只做「启动时读、ServiceSet 时写」，不引入
-持久层。**验证方式**：`src/watchdog/services.rs` 的
-`pinned_lifecycle_never_touches_operator_home`（钉住 sebas home 跑完整覆盖层
-生命周期，断言 fake 操作员主目录的清单与 mtime 逐项未变）+
-`src/watchdog.rs` 的落点派生两条单测。
+`GET /api/summary` no longer carries a `reachability` block (no core
+channel); `execution_bodies` still reports per-body availability. In a
+credential-less sandbox the acp body is `ok` (fake-claude stub), the native
+body is `ok: false` until a provider is registered — report that honestly.
 
 ### Sandbox debug recipe (proven end-to-end, agent-runnable)
 
@@ -228,29 +177,35 @@ config.toml 同类），watchdog 对它只做「启动时读、ServiceSet 时写
 见 `tests/acceptance/COVERAGE.md`）：`invoke testsuite-acceptance` 或
 `cargo test --test testsuite_acceptance_test -- --ignored`。
 
-`--debug` makes the router inject a built-in `test` provider that answers
-itself (fixed text + echo, no upstream dial, downstream auth skipped), and
-pointing `[acp.agents.claude] path` at the `tests/bin` fake-claude stub
-(built by `cargo build`) lets ACP sessions complete full turns with zero real
-credentials. Let `<SB>` be the throwaway dir (e.g. `/tmp/sebas-debug`).
+两个零凭据插件让沙箱跑完整回合：
 
-fake-claude 桩的触发词面（`perm`/`parallel`/`drip`/`flood`/`stream`/`table`/
-`crash`/`refuse` 等，按原文匹配）：`perm` 在 **bypassPermissions（Auto 档）**
-按桩设计走直接执行分支——tool_result 后**没有**「perm turn finished」收尾正文
-（stub 的 early return，非缺陷；O-B-01/fix-webui-qa-round10 6.2 核实结论）。
-审批路径（ask/edit 档）才有环后正文；allow 与 auto 同为放行档（round2 M-C6），
-无审批卡无环后正文。GUI 验收时 Auto 档 perm 回合以
-「✓ perm done tool_result + Done 终态」为完整预期，勿把缺正文记为缺陷。
+- **fake-claude 桩**（`tests/bin/fake-claude.rs`，`cargo build` 产出）：把
+  `[acp.agents.claude].path` 指向它，ACP 会话即可完成完整回合，应答是合成
+  文案。触发词面（`perm`/`parallel`/`drip`/`flood`/`stream`/`table`/`crash`/
+  `refuse` 等，按原文匹配）：`perm` 在 **bypassPermissions（Auto 档）** 按桩
+  设计走直接执行分支——tool_result 后**没有**「perm turn finished」收尾正文
+  （stub 的 early return，非缺陷）。审批路径（ask/edit 档）才有环后正文；
+  allow 与 auto 同为放行档。GUI 验收时 Auto 档 perm 回合以
+  「✓ perm done tool_result + Done 终态」为完整预期。
+- **`sebas fake-provider`**（`sebas-provider` 内的独立子命令）：真听
+  Anthropic `/v1/messages` 的假上游，bind 后 stdout 打 `fake-provider
+  listening addr=127.0.0.1:<port>`。把 provider 经 BFF
+  `POST /api/providers`（`protocol = "anthropic"`、哑 key、`base_url_anthropic`
+  指该 addr）登记进状态库，`agent = "native"` 或 `driver = "pi"` 会话就能跑
+  真实回合路径。内置规则零剧本驱动标准工具环（带 tools 无 tool_result →
+  tool_use；有 → 终文本），秒回也让限流场景确定性复现。
+  `--journal <path>` 逐行 NDJSON 记 method/path/headers/body，透传断言（key
+  注入、hop-by-hop 不泄漏）全部离线读它完成。**journal 明文记 header——只应
+  指向 dummy key 的 fake 上游，绝不可把生产凭据指过去。**
 
-`--debug` 的 `test` provider 是一个**场景模型**：请求体的 `model` 决定应答形状
-（`test/<scenario>`，未知场景回落到 bare `test` 的 echo），零凭据、零外呼、形状确定
-——**工作台行为类验收默认用它**（extend-test-model-scenarios；进程级 journey 在
-`tests/testsuite_e2e_test.rs`，native 浏览器装配见 `playwright.native.config.ts` +
-`TESTSUITE_NATIVE=1`）：
+场景模型（`test/<scenario>`）住在 `sebas-provider`：请求体的 `model` 决定应答
+形状，未知场景回落到 bare `test` 的 echo，零凭据、零外呼、形状确定——
+**工作台行为类验收默认用它**（native 浏览器装配见 `playwright.native.config.ts`
++ `TESTSUITE_NATIVE=1`；进程级 journey 在 `tests/testsuite_e2e_test.rs`）：
 
 | 模型 | 用途 | 确定性形状 |
 |---|---|---|
-| `test`（bare） | 既有冒烟/echo 面（路径零改动） | 固定文案 + 回显用户消息，usage 全零 |
+| `test`（bare） | 冒烟/echo 面 | 固定文案 + 回显用户消息，usage 全零 |
 | `test/text` | 纯正文回合（对话连续性、模型切换对照） | 单 text 块，echo = 最后一条用户消息原文 |
 | `test/long` | 流式背压/增量呈现/流式中取消 | 固定长文（>1000 字符），按 32 字符窗口滴流下发 |
 | `test/thinking` | thinking 呈现形态 | thinking 块（带 signature）+ 正文，块序 thinking → text |
@@ -260,201 +215,101 @@ fake-claude 桩的触发词面（`perm`/`parallel`/`drip`/`flood`/`stream`/`tabl
 | `test/empty` | 零输出回合通知路径 | 零 content 块、`end_turn`，usage 全零 |
 | `test/error` | 失败呈现 + 会话可用性 | HTTP 5xx + `api_error`（OpenAI 家族为对应错误形状），native 不重试 |
 
-场景名的另一侧是 **native 内核**（`SEBAS_AGENT_ROUTER_URL` 指 debug router +
-`SEBAS_AGENT_MODEL=test/<scenario>`），真实 claude-code 也能吃同一套场景
-（`test/tool-use` journey 3.11 实测）。
-
-需要「可拨的真上游」来压透传链路时，用 `sebas fake-provider --listen
-127.0.0.1:0 --journal <SB>/fake-journal.jsonl`（独立子命令，与 debug `test`
-provider 是两回事：test 在 router 内部自答、从不经过拨号路径）。它只服务
-Anthropic `/v1/messages`，bind 后 stdout 打 `fake-provider listening
-addr=127.0.0.1:<port>`，router 侧用自定义 provider（`[provider.fake]` 哑 key +
-`base_url_anthropic` 指向它）零改动接入；报文与 `[provider.*]` 用法无关，照抄
-即可。journal 逐行 NDJSON 记 method/path/headers/body，透传断言（上游 key 注入、
-下游 key 与 hop-by-hop 不泄漏）全部离线读它完成。**journal 明文记 header——只应
-指向 dummy key 的 fake 上游，绝不可把生产凭据指过去。** 内置规则可零剧本驱动标准
-工具环（带 tools 无 tool_result → tool_use；有 tool_result → 终文本），fake 秒回
-也让限流用例确定性复现。
-
 **pi agent 沙箱配方（add-pi-driver；embed-pi-agent-runtime 修订）**：pi 是第三个
-一等 driver（`driver = "pi"`），**在 core 进程内运行**（embedded，无
+一等 driver（`driver = "pi"`），**在工作台进程内运行**（embedded，无
 `pi --mode rpc` 子进程，无需 Node/npm/pi 安装）。每个会话一条命名线程
 （`pi-session-<routing_id>`）+ 自有 asupersync runtime，panic 由 `catch_unwind`
-收口在该会话，不拖垮 core。
+收口在该会话，不拖垮进程。
 
 - **协议语义级（默认，零外部依赖）**：`sebas-pi-embedded/tests/embedded_driver_test.rs`
   用 `EmbeddedPiDriver` + `sebas fake-provider` 跑建会话/回合/取消/切模型/恢复/
-  看门狗探针/无权限等旅程；`tests/pi_driver_integration_test.rs` 经
-  `SessionManager` 生产 seam 覆盖同样语义。不需要任何外部二进制。
+  探针/无权限等旅程；`tests/pi_driver_integration_test.rs` 经 `SessionManager`
+  生产 seam 覆盖同样语义。不需要任何外部二进制。
 - **进程级旅程**：`testsuite_e2e_test.rs` / `testsuite_acceptance_test.rs` 的 pi
-  旅程不再装配 fake pi 桩——起 `sebas fake-provider`，经 BFF
-  `POST /api/providers`（`protocol = "anthropic"`、哑 key、`base_url_anthropic`
-  指 fake 的 `addr`）登记 provider，再建 `agent = "native"` 会话；回合由 fake
-  内置规则驱动（带 tools 无 tool_result → tool_use；有 → 终文本）。
+  旅程不装配 fake pi 桩——起 `sebas fake-provider`，经 BFF
+  `POST /api/providers` 登记 provider，再建 `agent = "native"` 会话；回合由
+  fake 内置规则驱动。
 - **凭据边界（embed-pi-agent-runtime D4）**：sebas 在**自己的**目录
   `<SEBAS_HOME>/pi-agent/` 写 `models.json` 桥，只含 provider 级 `baseUrl`
   （激活 pi 内置模型目录，**不写 `apiKey`**）。密钥真值经会话创建期的内存
   `AuthStorage` 注入驱动，**不落盘、不进进程 env、不进 argv**，`auth.json`
-  永不创建。`PI_CODING_AGENT_DIR` / `${SEBAS_PI_KEY_n}` 均已退役：pi 全局目录
-  由 `WorkspaceTrustGuard::global_dir` 钉在 `PiAgentDir`，**绝不触碰操作员
-  `~/.pi`**（沙箱仍应钉 `SEBAS_HOME` 与 `HOME`）。`pi-agent/` 随 `SEBAS_HOME`
-  派生，目录缺失时 core 启动/下次 spawn 重建。
-- **可达性**：只看 provider 注册表（`settings.db` providers ∪ `[router]` 段）——
-  至少一个 provider 能解析出 endpoint + key 即可达；空注册表 → 不可达，cause
-  指向 Settings → Models（不提安装、二进制或 env 变量名）。
-- **detached 可达性**：`sebas run` 的独立 webui 经 core 会话通道的
-  `StateSnapshot { domain: "agents" }` 载荷读 `execution_bodies`（逐体可达性），
-  native 行据此如实呈现——不再落 trait 默认 `None` 而恒置灰。
+  永不创建。pi 全局目录由 `WorkspaceTrustGuard::global_dir` 钉在 `PiAgentDir`，
+  **绝不触碰操作员 `~/.pi`**（沙箱仍应钉 `SEBAS_HOME` 与 `HOME`）。
+- **可达性**：只看 provider 注册表（`settings.db` providers）——至少一个
+  provider 能解析出 endpoint + key 即可达；空注册表 → 不可达，cause 指向
+  Settings → Models（不提安装、二进制或 env 变量名）。
 - **v1 无权限**：pi 无内置权限系统，工具在会话线程内直跑；`SetMode` 返回非终态
-  「不支持」（不产生审批卡）——看门狗周期探针因此被容忍，GUI 验收勿记为缺陷。
+  「不支持」（不产生审批卡），GUI 验收勿记为缺陷。
 
 1. `mkdir -p` every dir the config references — `work_dir` must **exist on
-   disk before any ACP session spawns** — then write `<SB>/config.toml`:
+   disk before any ACP session spawns** — then write `<SB>/config.toml`. The
+   canonical, fully commented example lives at
+   `config/config.toml.example`; a minimal sandbox config is:
 
    ```toml
-   [feishu]
-   enabled = false
-
-   # fix-webui-qa-defects 8.1：现行 agent 配置形态 = `[acp] default` +
-   # `[acp.agents.<name>]`（driver 标签）。旧的 `[acp.claude]` 段已被
-   # deny_unknown_fields 在解析期拒绝。场景参数用键值形式（`--flag value`）——
-   # 位置参数（如 `args = ["thinking"]`）无法到达子进程 argv，解析期直接报错。
    [acp]
    default = "claude"
 
    [acp.agents.claude]
    driver = "claude"
-   path = "<repo>/target/debug/fake-claude.exe"   # no .exe suffix on unix
+   path = "<repo>/target/debug/fake-claude"      # no .exe suffix on unix
    sessions_dir = "<SB>/claude-sessions"
    work_dir = "<SB>/work"
-   # args = ["--scenario", "thinking"]            # 键值形式示例
-   # add-claude-model-slots：claude 模型档位映射（可选；旧裸数组
-   # `models = ["opus","sonnet"]` 形态解析期报错并点名 models 键）。四档
-   # fable/opus/sonnet/haiku 从模型目录（provider 模型 + router 别名同权）
-   # 各选一个 id，default 点名默认档；spawn 时注入 ANTHROPIC_MODEL +
-   # 各启用档 ANTHROPIC_DEFAULT_*_MODEL + CLAUDE_CODE_SUBAGENT_MODEL（最弱
-   # 启用档）。也可在 Settings → Agents 齿轮表单配置。
-   # [acp.agents.claude.models]
-   # opus = "deepseek-v4-pro"
-   # sonnet = "deepseek-v4-flash"
-   # default = "sonnet"
-
-   # add-agent-settings-and-session-titles：`[acp.agents.*]` 只是**种子源**——
-   # core 启动时把条目幂等导入状态库 agents 表（同 id 已存在则 Settings 管理的
-   # store 行赢）。agent 目录的增删改走 WebUI Settings → Agents（免重启生效），
-   # 不写回 config；沙箱里 store 行随 SEBAS_HOME 落 settings.db，删沙箱
-   # 目录即全清。
-
-   # persist-session-map：`[dispatch] state_file` 已退休——会话映射落
-   # 状态库（projects.db 的 session_map 表，随 SEBAS_HOME 派生），
-   # 残留该键会在解析期以未知键报错。
+   # args = ["--scenario", "thinking"]            # key/value form only
 
    [media]
    download_dir = "<SB>/downloads"
 
-   # add-workspace-root：沙箱钉根。项目注册/列表、会话面与 browse-dirs 的
-   # 唯一边界收敛在 <SB> 内；不配会回退进程 cwd 并打启动 warn。
    [workspace]
    root = "<SB>"
 
-   # add-agent-skills：skill 仓钉进沙箱。缺省 ~/.agents/skills 经 expand_tilde
-   # （Known Folder，不吃 HOME env）展开到操作员真实仓——不钉，GET /api/skills
-   # 就会扫真实仓（只读也是越界）。sync 的 backend 落点（~/.claude/skills）另
-   # 经 HOME env 解析，跑 sync 的沙箱要把 HOME 也钉进 <SB>。
    [skills]
    dir = "<SB>/agents-skills"
 
-   [service.core]
-   channel_path = "<SB>/core-channel.sock"
-
    [service.webui]
-   enabled = false          # bare core owns the webui via --webui-port
-   auth = false             # 登录免了：零用户 + 默认开的 auth 会停在首启
-                            # 设置页——沙箱内要么显式关，要么把用户库
-                            # （sebas home 下的 auth.db，SEBAS_WEBUI_AUTH_DB 可
-                            # 覆盖）建上户（sebas auth add / env 引导）
+   host = "127.0.0.1"
+   port = 9877
 
-   # [router] / [provider.*] 都是可选段——纯会话核心不写它们也能启动。
-   # --debug 下省略 [provider.*] 也行：内置 test provider 在 parse 之后注入，
-   # 自答自话、不拨上游。
-   [provider.anthropic]
+   [provider.anthropic]          # optional; seeds the Settings → Models form
    api_key = "sk-sandbox-dummy"
-
-   [router]
-   # `provider_overlay` 已退休（retire-legacy-state-json 3.5）——router 不再读
-   # 任何 provider overlay 文件，写这个键不再有任何效果（provider 变更经
-   # core state channel 下发）。
-   # persist-router-usage：用量落 router 自有的 SQLite 库（默认 sebas home 下的
-   # usage.db，SEBAS_ROUTER_USAGE_DB 可覆盖）。旧的 `usage_file`（NDJSON）键
-   # 已删除——残留会以未知键报错。保留期双闸（默认 30 天 / 20 万行，后台
-   # 每小时清理）见 config/config.toml.example。
-   usage_db = "<SB>/usage.db"
    ```
 
-2. Start the two processes（unify-router-process-shape：router 只以独立进程
-   `sebas router --config <path> [--debug]` 运行，core 旗标里没有 router）
-   with no `SEBAS_CORE_SECRET` — auto-arm writes the generated key to
-   `<SB>/core.secret` and clients discover it. unify-sebas-home 起 env
-   只需 `SEBAS_HOME` 一个（两库 settings.db / projects.db 与
-   auth.db / archive.json / services.json / nodes.json、config 缺省、
-   `run/` socket、`cache/downloads`、`node/`、`upgrade/` 全部由它派生；
-   `[service.core] channel_path` 显式钉进 `<SB>` 的写法照旧可用）：
+   `[acp.agents.*]` is only a **seed** source: startup imports entries into
+   the state database agents table (an existing store row wins). Add/remove/
+   edit agents in Settings → Agents; changes take effect without a restart and
+   are never written back to config.
 
-   ```bash
-   cargo build
-   SEBAS_HOME="<SB>" \
-     target/debug/sebas core -c "<SB>/config.toml" \
-     --webui --webui-port 9877 > "<SB>/core.log" 2>&1
-   SEBAS_HOME="<SB>" \
-     target/debug/sebas router -c "<SB>/config.toml" \
-     --debug > "<SB>/router.log" 2>&1 &
-   ```
-
-   Router 地址来自独立进程日志：读 `<SB>/router.log` 里的
-   `sebas router listening addr=127.0.0.1:<port>`（想钉固定端口就在 config
-   的 `[router] listen` 配一个；默认 `127.0.0.1:8787` 是固定值，别与操作员
-   实例的托管 router 相撞）。
+2. Start ONE process (see recipe step 2 above). There is no second process,
+   no router, no secret file, no control socket.
 
 3. Verify:
-   - `GET /health` → `ok`; `/api/summary` → `reachability.ok = true` and
-     `execution_bodies` shows acp `ok: true` (`native` stays `ok: false` in
-     the sandbox — it needs `SEBAS_AGENT_PROVIDER_API_KEY`; report that
-     honestly, don't fix).
-   - router `POST /v1/messages` with `{"model":"test",…}` → 200
-     `msg_test_debug`; the namespace form `test/<anything>` routes there too.
-   - round-trip: `POST /api/sessions` with `{"prompt":"hello","backend":"acp"}`
-     (the real request shape — `{"channel","message"}` is silently
-     deserialized into an empty placeholder session), then
-     `GET /api/sessions/<encoded_key>` → fake-claude's "hello world", status
-     Done.
-   - Windows Git Bash curl gotcha: non-ASCII text in `-d '…'` is sent as GBK,
-     the router's JSON parse fails, and the request dies with a misleading
-     502 `no_route` **even though routing is fine** (check `/admin/stats`:
-     `routes: 1` means the debug route is present). Use ASCII payloads or
-     `-d @file.json` (UTF-8).
-   - 用量记录落 `usage.db`（不是 jsonl）；直接查库核对：
+   - `GET /health` → `ok`; `/api/summary` → `execution_bodies` lists acp
+     `ok: true` (fake-claude) and native truthfully.
+   - provider round-trip: `sebas fake-provider --listen 127.0.0.1:0` in one
+     shell, register it via `POST /api/providers`, then
+     `POST /api/sessions` with `{"prompt":"hello","backend":"acp"}` and
+     `GET /api/sessions/<encoded_key>` → fake-claude's "hello world", Done.
+   - 用量记录落 SQLite（`usage_local.db`，不是 jsonl）；直接查库核对：
 
      ```bash
-     sqlite3 "<SB>/usage.db" \
+     sqlite3 "<SB>/usage_local.db" \
        "SELECT ts, provider, model, status, input_tokens, output_tokens \
           FROM usage_records ORDER BY id DESC LIMIT 10"
      ```
 
-4. Clean up per rule 4 — every artifact (incl. the state DB) lives inside
-   `<SB>`, so deleting the dir is complete.
+4. Clean up per rule 4.
 
 ### What a sandbox can and cannot verify
 
-Verifiable: route surface; channel/socket lifecycle (present while running,
-removed on graceful exit); webui↔core connect/reconnect (`reachability` in
-`/api/summary` flips `ok`/`cause`); spawn/message round-trips; typed
-rejections; wrong-secret refusal (set `SEBAS_CORE_SECRET` explicitly on one
-side only). With the fake-claude stub as the ACP agent,
-a full session turn completes end-to-end — against synthetic answers, not a
-real model. **Not** verifiable without the operator's provider credentials: a
-REAL ACP child completing a turn — without the stub, sessions spawn then the
-child dies honestly; that is not a channel failure. Report such limits
-explicitly instead of marking the task done.
+Verifiable: the single-process boot path; HTTP surface; spawn/message
+round-trips; typed rejections; provider registration and the fake-provider
+passthrough (`--journal`); embedded pi turns and cancellation against the
+fake upstream; `GET /api/summary` execution-body status. With the fake-claude
+stub as the ACP agent, a full session turn completes end-to-end — against
+synthetic answers, not a real model. **Not** verifiable without the operator's
+provider credentials: a REAL ACP child completing a turn — without the stub,
+sessions spawn then the child dies honestly; that is not a wiring failure.
+Report such limits explicitly instead of marking the task done.
 
 ### 真实环境冒烟（operator 手跑，agent 禁触）
 
@@ -471,13 +326,12 @@ env posture 结论。
   `SEBAS_SMOKE_PROVIDER_JSON` 指向一份**专用** provider JSON
   （`{"base_url_anthropic": "https://…", "api_key": "sk-…"}`
   或 `{"api_key_env": "变量名"}`）——指向真实 `~/.sebas` 之下会被拒绝。
-- **拓扑**：AGENTS.md 沙箱菜谱的最简单进程形态——单进程 bare core
-  （`--webui --webui-port 9877`）+ 真实 `claude` CLI（PATH 查找）。全部
-  自有落点（config、dispatch、media、acp、workspace、skills、channel、
-  `SEBAS_HOME`）钉进一次性目录
-  `sebas-smoke-*`，跑完即毁（`--keep` 留现场调试）。
-  不起独立 router：凭据走继承 env（provider 模式 Off），router 不在回合路径
-  上，省掉真实凭据落盘。
+- **拓扑**：AGENTS.md 沙箱菜谱的最简单进程形态——单个 `sebas -c … --host
+  127.0.0.1 --port 9877` 工作台进程 + 真实 `claude` CLI（PATH 查找）。全部
+  自有落点（config、dispatch、media、acp、workspace、skills、
+  `SEBAS_HOME`）钉进一次性目录 `sebas-smoke-*`，跑完即毁（`--keep` 留现场
+  调试）。凭据走继承 env（provider 模式 Off），不落盘；产品里没有第二个
+  进程可起。
 - **用法**：预置凭据后 `invoke smoke-real`（`--timeout 120` 单回合轮询上限，
   `--keep` 保留现场）；退出码 0 = 通过，非 0 = 拒绝或回合失败。
 - **agent 注意**：允许做的是**哑凭据演练**（`sebas fake-provider` 做上游 +
@@ -492,7 +346,7 @@ env posture 结论。
 
 七层（对应 skill 的构建/集成/e2e 三层）：产物镜像（生产 Dockerfile 同管线）→ 后端
 `cargo test --workspace` → 前端 `pnpm test` → 进程级旅程 → 验收旅程 → GUI（Playwright
-react 装配）→ 产物冒烟（起镜像打 `/health`/登录/注册项目/任务面）。
+react 装配）→ 产物冒烟（起镜像打 `/health`/注册项目/任务面，无登录面）。
 
 - **隔离**：命名空间 `qa-sebas`（容器/卷/网络），端口 9890（GUI 装配自带 9893 + 5290 由
   其 webServer 管），凭据只来自 `qa/env/.env.qa`（占位值）；`down -v` 全清。容器内
@@ -579,7 +433,7 @@ in_progress → closed` + `in-review` 标签（`in_review` 不是 status）。
 ### 手动沙箱冒烟（人跑一遍完整旅程）
 
 ```bash
-invoke testsuite-webui-sandbox --auth     # 端口 9879，登录 admin / admin
+invoke testsuite-webui-sandbox           # 端口 9879，免登录（单进程工作台）
 ```
 
 注册一个沙箱内项目 → 打开 Tasks 标签（首次访问自动 `bd init`）→ 新建任务

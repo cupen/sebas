@@ -16,7 +16,7 @@
  * 的 DOM 契约。
  *
  * 与 native 侧 test/thinking（extend-test-model-scenarios 进程级 journey）是**有意
- * 双载体**：事件生产者不同（ACP 子进程 vs router 内答），互不替代。
+ * 双载体**：事件生产者不同（ACP 子进程 vs fake-provider 内答），互不替代。
  *
  * retries: 0：实现缺陷不得被 retry 掩盖。零固定 sleep。
  */

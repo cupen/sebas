@@ -901,6 +901,29 @@ impl SessionMap {
         self.persist_upsert(key).await;
     }
 
+    /// （review 补修：0-turn 占位的模型预选）记录首条消息 spawn 时要用的
+    /// 模型。占位还没有 routing session_id，`SetModel` 无处投递；把选择记在
+    /// `pending_model` 上，spawn 时按创建期 model 参数同语义带出。同时写
+    /// `current_model` 让快照/选择器立即呈现操作者的选择（spawn 后由执行体
+    /// 回报覆盖为实际生效值）。非占位映射返回 `false`（调用方转 UnknownSession）。
+    pub async fn set_pending_model(&self, key: &ChannelKey, model_id: String) -> bool {
+        let hit = {
+            let mut g = self.inner.write().await;
+            match g.get_mut(key) {
+                Some(m) if m.session_id().is_none() && m.awaiting_first_prompt() => {
+                    m.pending_model = Some(model_id.clone());
+                    m.current_model = Some(model_id);
+                    true
+                }
+                _ => false,
+            }
+        };
+        if hit {
+            self.persist_upsert(key).await;
+        }
+        hit
+    }
+
     /// 设置/清空会话 label（fix-webui-approval-restore-and-session-identity
     /// 5.1，design D6）：`None` = 清空（命名回退首条 prompt 预览 / 短 id）。
     /// 任何映射状态都可命名——0-turn 占位（无 session_id）同样可以（label 是
@@ -2319,6 +2342,33 @@ mod spawning_settle_tests {
                 .await
                 .is_err(),
             "幂等重放不得再发 spawn 指令"
+        );
+    }
+
+    /// 0-turn 占位的模型预选：没有 routing session_id 的占位可把选择记进
+    /// `pending_model`（首条消息 spawn 时消费），快照的 current_model 同步
+    /// 呈现；非占位/未知名一律拒绝并交调用方转 UnknownSession。
+    #[tokio::test]
+    async fn pending_model_only_applies_to_placeholders() {
+        let map = SessionMap::restore_rows(seeded_state_rows(), usize::MAX);
+        let placeholder = ChannelKey::new("web", "web-restore-sp");
+        assert!(map.set_pending_model(&placeholder, "opus-new".into()).await);
+        let m = map.get(&placeholder).await.unwrap();
+        assert_eq!(m.pending_model.as_deref(), Some("opus-new"));
+        assert_eq!(m.current_model.as_deref(), Some("opus-new"));
+
+        // 占位标记被消费后（仿真落定后的 spawn-in-flight）不再接受预选。
+        let flume = ChannelKey::new("web", "web-flume");
+        map.begin_spawn_with(flume.clone(), Some("claude".into()), None, None, false)
+            .await
+            .unwrap();
+        assert!(!map.set_pending_model(&flume, "opus-new".into()).await);
+
+        let dormant = ChannelKey::new("web", "web-restore-dormant");
+        assert!(!map.set_pending_model(&dormant, "opus-new".into()).await);
+        assert!(
+            !map.set_pending_model(&ChannelKey::new("web", "web-absent"), "x".into())
+                .await
         );
     }
 

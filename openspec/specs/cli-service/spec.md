@@ -2,45 +2,57 @@
 
 ## Purpose
 Defines the command-line surface of the `sebas` binary: the subcommand
-tree, the systemd service installation semantics (unit generation, privilege
-drop, exit codes), configuration file discovery, environment-variable
-overrides, and the control-plane client.
+tree (the retained tool subcommands and the no-argument workbench start),
+configuration file discovery, and environment-variable overrides.
 
 ## Requirements
 
 ### Requirement: Subcommand tree
-The CLI SHALL provide subcommands: `service`, `service --install/--uninstall`, `run` (watchdog), `core`, `webui`, `router`, `im` (standalone IM service), `auth` (组命令：`auth add`/`auth passwd`/`auth list`，见 `auth-cli` 能力), `agent-kinds`, `ctl` (alias `control`; with `status` and `services` available as top-level shorthand commands for `control status` / `control services`), `update`, `record`, `replay`, `node-link` (execution-node link), `agent-bench`, `feishu` (一次性会话外直连飞书发送文本/图片的调试命令), `skills` (skill 仓管理: list/add/remove/sync), `fake-provider` (本地 Anthropic 线协议假上游，测试与演示用). **补充退出码语义**：每个子命令的进程退出码 SHALL 区分两类失败——启动失败（启动阶段未能达到 ready 或同等成功信号）与运行时崩溃（启动后正常服务中的崩溃）。启动失败 SHALL 以 EX_TEMPFAIL (75) 退出——systemd `Restart=on-failure` 看到 75 会走指数退避（默认 5 s 起跳），避免无限快速重启掩盖错误。运行时崩溃 SHALL 沿用既有退出码语义（典型为 1）。CLI 启动失败 SHALL 同时把失败摘要写入 stderr 的最后一行（"startup-failure: <可读原因>"）以便 CI / 操作员一眼定位。
 
-#### Scenario: core startup failure exits 75
+The CLI SHALL provide exactly the subcommands `fake-provider` (本地 Anthropic 线协议假上游，测试与演示用，见 `fake-provider-upstream` 能力), `agent-kinds`, `agent-bench`, and `skills` (skill 仓管理: list/add/remove/sync). Invoking `sebas` with no subcommand SHALL start the workbench — the single process defined by the `single-process-workbench` capability — instead of printing a usage error. Any other subcommand name, including the names of the supervisor and control plane, the separate processes, remote nodes, user management, and the chat-channel tooling, SHALL be refused: the process SHALL exit non-zero without starting anything and print one line naming the subcommand as unavailable in this phase and pointing at `sebas` without arguments, as specified by `single-process-workbench`. A runtime crash after the workbench has started SHALL keep the existing exit-code semantics (typically 1), distinct from the plain non-zero start-up failure.
 
-- **WHEN** `sebas core --config bad.toml` 因配置错误在 ready 之前 fatal
-- **THEN** 进程以 EX_TEMPFAIL (75) 退出、stderr 末行为 `startup-failure: <原因>`、触发者（systemd / 操作员）即时可见失败
+#### Scenario: bare invocation starts the workbench
 
-#### Scenario: webui startup failure exits 75
-
-- **WHEN** `sebas webui --config <path>` 因 port bind 失败在 ready 之前 fatal（watchdog secret 缺失不是 fatal：warn 后 admin 控制面只读降级）
-- **THEN** 进程以 EX_TEMPFAIL (75) 退出、stderr 末行为 `startup-failure: <原因>`
-
-#### Scenario: runtime crash uses existing exit codes
-
-- **WHEN** core 已经 ready 后因 panic 退出
-- **THEN** 进程退出码沿用既有语义（典型为 1），与 startup failure 区分
-
-#### Scenario: startup failure summary line
-
-- **WHEN** 任何 sebas 子命令进入 `failed-startup` 终态
-- **THEN** stderr 最后一行 SHALL 为 `startup-failure: <可读原因>`；`SEBAS_STARTUP_ERROR_FILE`（若设置） SHALL 同样包含该摘要
+- **WHEN** the operator runs `sebas` with no arguments
+- **THEN** the workbench process starts, hosting the session core and the web UI in-process
 
 #### Scenario: bare invocation rejected
 
 - **WHEN** the user runs `sebas` with no arguments
-- **THEN** the CLI prints a usage error and exits nonzero without starting
-  any service
+- **THEN** the former usage-error behavior is reversed: the workbench starts;
+  no usage error is printed and no separate service is spawned
+
+#### Scenario: core startup failure exits 75
+
+- **WHEN** `sebas core --config bad.toml` is invoked
+- **THEN** the retired subcommand is refused with the pointer notice and exits
+  non-zero without starting anything; there is no EX_TEMPFAIL (75) convention —
+  the single process exits plainly non-zero on a start-up failure
+
+#### Scenario: webui startup failure exits 75
+
+- **WHEN** `sebas webui --config <path>` is invoked, or the workbench process
+  itself cannot bind its configured address
+- **THEN** the retired subcommand is refused with the pointer notice; a bind
+  failure of the one process prints the cause on stderr and exits plainly
+  non-zero — no 75 code and no startup-error file
+
+#### Scenario: startup failure summary line
+
+- **WHEN** the workbench process fails during start-up
+- **THEN** the cause is printed on stderr; there is no `startup-failure:`
+  summary line, and `SEBAS_STARTUP_ERROR_FILE` is neither read nor written
 
 #### Scenario: status alias
 
-- **WHEN** the user runs `sebas status --secret ...`
-- **THEN** the command behaves as `sebas control status`
+- **WHEN** the user runs `sebas status`
+- **THEN** the removed control-plane shorthand is refused with the pointer
+  notice and exits non-zero without contacting anything
+
+#### Scenario: removed subcommand refused with a pointer
+
+- **WHEN** `sebas run` or `sebas router` is invoked
+- **THEN** the process exits non-zero, prints one line naming the subcommand as unavailable and pointing at `sebas` without arguments, and starts nothing
 
 #### Scenario: pre-rename subcommand aliases rejected
 
@@ -48,117 +60,21 @@ The CLI SHALL provide subcommands: `service`, `service --install/--uninstall`, `
 - **THEN** the CLI reports an unknown subcommand and exits nonzero without
   starting any service
 
+#### Scenario: retired webui-passwd rejected
+
+- **WHEN** the user runs `sebas webui-passwd ...`
+- **THEN** the CLI refuses it as an unavailable subcommand (non-zero, pointer
+  notice); account management does not exist in this phase
+
 #### Scenario: fake-provider 启动假上游
 
 - **WHEN** the user runs `sebas fake-provider --listen 127.0.0.1:0`
 - **THEN** the CLI 在 127.0.0.1 上以系统分配端口启动 fake 上游并输出实际绑定地址，Anthropic `/v1/messages` 可被拨号应答
 
-#### Scenario: retired webui-passwd rejected
+#### Scenario: runtime crash uses existing exit codes
 
-- **WHEN** the user runs `sebas webui-passwd ...`
-- **THEN** the CLI reports an unknown subcommand and exits nonzero；账户管理改用 `sebas auth`（`add`/`passwd`/`list`）
-
-### Requirement: Service unit generation
-
-`sebas service --install` SHALL write a systemd **system** unit to
-`/etc/systemd/system/sebas.service` with: `After=`/`Wants=`
-`network-online.target`, `Type=simple`, `User=`/`Group=` set to the
-`--user` value (the service never runs as root). The unit's `ExecStart`
-SHALL run the **run** entrypoint — the watchdog daemon
-(`<fixed-binary> run --config <absolute config>`) — not the bare core. The
-fixed binary path SHALL be `<data_dir>/bin/sebas`, where `data_dir` is
-resolved from the config's `[watchdog.storage].data_dir` and falls back to
-the `--user` home-derived data dir when unset. At install time the current
-binary SHALL be seeded to `<data_dir>/bin/sebas`; update replaces that file
-in place so a machine reboot runs the latest version. Installation requires
-EUID 0. The unit SHALL include hardening directives `NoNewPrivileges`,
-`ProtectSystem=full`, `ProtectHome=read-only`, and `PrivateTmp`; it SHALL
-NOT set `ProtectSystem=strict` (self-upgrade must be able to replace the
-binary). The rendered `ExecStart` paths SHALL be systemd-escaped so paths
-containing whitespace or special characters remain valid. `RUST_LOG` SHALL
-be taken from `--log-level` when given, otherwise inherited from the
-installing environment (falling back to `info` when unset/empty). A
-best-effort symlink at `/usr/local/bin/sebas` SHALL point to the fixed
-binary path (failure to create it is not an error). `Restart=on-failure`,
-`RestartSec=5`, `WantedBy=multi-user.target` are unchanged.
-
-#### Scenario: unit content
-
-- **WHEN** installing as root with `--user sebas`
-- **THEN** the unit runs `<data_dir>/bin/sebas run --config <config>` under
-  the `sebas` user, restarts on failure after 5 s, and boots at multi-user
-  target
-
-#### Scenario: privilege required
-
-- **WHEN** `sebas service --install` runs as a non-root user
-- **THEN** the command exits with code 4 without writing anything
-
-#### Scenario: fixed binary seeded at install
-
-- **WHEN** installing when `<data_dir>/bin/sebas` does not yet exist
-- **THEN** the current binary is copied there and the unit's `ExecStart`
-  references it
-
-#### Scenario: paths with spaces escaped
-
-- **WHEN** the config path contains a space
-- **THEN** the rendered `ExecStart` is quoted/escaped and systemd parses it
-  as a single argument
-
-### Requirement: Service install validation and exit codes
-
-The service installer SHALL validate and fail with distinct exit codes: 2
-for argument conflicts (missing action, both install and uninstall); 3 when
-the unit exists (without `--force`) or is absent on uninstall; 4 for
-non-root, an empty or root `--user`, a nonexistent `--user` account, or a
-non-absolute binary path; 5 for a missing or non-absolute `--config`; 6 on
-unsupported platforms (macOS/Windows). `--force` overwrites an existing
-unit. A `--log-level` flag SHALL be accepted (install only, ignored by
-uninstall) and validated to be a non-empty string.
-
-#### Scenario: user must not be root
-
-- **WHEN** installing with `--user root`
-- **THEN** the command exits 4
-
-#### Scenario: existing unit
-
-- **WHEN** the unit file exists and `--force` is not passed
-- **THEN** the command exits 3 leaving the existing unit untouched
-
-#### Scenario: nonexistent user
-
-- **WHEN** installing with `--user nosuchuser`
-- **THEN** the command exits 4 before writing anything
-
-### Requirement: Service start and uninstall
-
-With `--auto-start`, install SHALL run `systemctl daemon-reload` and
-`systemctl enable --now sebas.service`; without it, install only writes the
-unit and daemon-reloads, printing manual enable instructions. In both cases,
-after writing the unit and daemon-reload, if the unit is currently active
-(started), install SHALL explicitly `systemctl restart sebas.service` so a
-repeated `install` is a deterministic "reload config and take effect"
-operation. Uninstall requires the unit to exist, then best-effort stops and
-disables it, removes the unit file, and daemon-reloads.
-
-#### Scenario: manual start path
-
-- **WHEN** installing without `--auto-start`
-- **THEN** the service is not enabled or started and the output tells the
-  user how to do so
-
-#### Scenario: uninstall absent unit
-
-- **WHEN** uninstalling when no unit file exists
-- **THEN** the command exits 3
-
-#### Scenario: reinstall restarts a running service
-
-- **WHEN** installing over an existing, currently-active unit
-- **THEN** the unit is rewritten, daemon-reloaded, and restarted so the new
-  config takes effect
+- **WHEN** the workbench process has finished starting and then exits via panic
+- **THEN** the process exit code follows the existing semantics (typically 1), distinct from a start-up failure
 
 ### Requirement: Config discovery
 
@@ -167,12 +83,11 @@ Every subcommand SHALL take an explicit `--config`/`-c` path defaulting to
 there is no multi-path search and no `SEBAS_CONFIG` environment override. An
 explicit `--config`/`-c` flag SHALL always win over the default, and a path
 that is unreadable or absent keeps the existing env-only bootstrap behavior.
-The router's reload source (`SEBAS_ROUTER_CONFIG`) SHALL keep precedence over
-that same default when it is unset.
 
 #### Scenario: default path
 
-- **WHEN** `sebas core` is invoked with no `-c` while `SEBAS_HOME` is unset
+- **WHEN** `sebas` is invoked with no subcommand and no `-c` while
+  `SEBAS_HOME` is unset
 - **THEN** the configuration file resolves to `<home>/.sebas/config.toml`
   and is loaded when present
 
@@ -184,50 +99,60 @@ that same default when it is unset.
 
 ### Requirement: Env-only bootstrap for core
 
-When the `core` config file is unreadable or absent, `sebas core` SHALL
-fabricate a minimal config from `SEBAS_FEISHU_APP_ID` and
-`SEBAS_FEISHU_APP_SECRET` (with a placeholder owner) instead of failing —
-enabling container/env-driven deployments with no config file.
+When the workbench's config file is unreadable or absent, invoking `sebas`
+with no subcommand SHALL fabricate a minimal configuration from the
+environment variables it still honors instead of failing — enabling
+container/env-driven deployments with no config file.
 
 #### Scenario: no config file
 
-- **WHEN** `sebas core --config ./missing.toml` runs with both Feishu env
-  vars set
-- **THEN** the core starts using the env-provided credentials
+- **WHEN** `sebas --config ./missing.toml` runs with the honored
+  environment variables set
+- **THEN** the workbench starts using the env-provided values
 
 ### Requirement: Config precedence and environment variables
 
 Configuration precedence SHALL be: environment overrides over TOML over
-built-in defaults. The env override set comprises `SEBAS_FEISHU_APP_ID`,
-`SEBAS_FEISHU_APP_SECRET`, `SEBAS_LOG_LEVEL` (empty values ignored so a
-blank variable never blanks a configured credential). Additionally
-`SEBAS_CONTROL_SOCKET` and `SEBAS_CONTROL_SECRET` feed the control client,
-`SEBAS_IPC` marks watchdog supervision, and `RUST_LOG` drives tracing for
-the router/webui/watchdog entrypoints (the core filters on `[log] level`).
-The pre-rename names `SEBAS_GATEWAY_PROVIDER_OVERLAY`,
-`SEBAS_AGENT_GATEWAY_URL`, and `SEBAS_AGENT_GATEWAY_AUTH` SHALL NOT be
-honored — only the new names (`SEBAS_AGENT_ROUTER_URL`,
-`SEBAS_AGENT_ROUTER_AUTH`) take effect. The retired state-file and
-provider-overlay variables SHALL NOT be honored either: they are no longer
-part of the override set, and setting them SHALL have no effect on where
-state is read or written.
+built-in defaults. The env override set comprises `SEBAS_LOG_LEVEL` (empty
+values ignored so a blank variable never blanks a configured value) and
+`RUST_LOG`, which drives tracing for the workbench process (which filters on
+`[log] level`); `SEBAS_HOME` sets the sebas home per its own requirement.
+Variables of moved-out capabilities — the Feishu credential variables, the
+control socket and control secret variables, the watchdog supervision mark
+(`SEBAS_IPC`), and the agent router URL/auth variables — SHALL NOT be
+honored: startup SHALL log one warning naming them as ignored, and they
+SHALL have no effect. The retired state-file and provider-overlay variables
+SHALL NOT be honored either: they are no longer part of the override set,
+and setting them SHALL have no effect on where state is read or written.
+
+#### Scenario: env satisfies the log level
+
+- **WHEN** the TOML omits the log level but `SEBAS_LOG_LEVEL` is set
+- **THEN** the log level comes from the environment
 
 #### Scenario: env satisfies required field
 
-- **WHEN** the TOML omits `feishu.app_secret` but
-  `SEBAS_FEISHU_APP_SECRET` is set
-- **THEN** parsing succeeds
+- **WHEN** the TOML omits `feishu.app_secret` and `SEBAS_FEISHU_APP_SECRET`
+  is set
+- **THEN** no credential is required: the Feishu section is retired, the
+  variable is ignored with a warning, and the workbench starts
 
 #### Scenario: empty env ignored
 
-- **WHEN** `SEBAS_FEISHU_APP_ID=""` is exported and the TOML has an app id
+- **WHEN** `SEBAS_LOG_LEVEL=""` is exported and the TOML sets a log level
 - **THEN** the TOML value is kept
+
+#### Scenario: removed-capability variables are warned and ignored
+
+- **WHEN** `SEBAS_AGENT_ROUTER_URL` or `SEBAS_CONTROL_SOCKET` is exported
+- **THEN** startup warns that the variable is ignored
+- **AND** the variable has no effect on the workbench process
 
 #### Scenario: pre-rename env names are not honored
 
 - **WHEN** only `SEBAS_GATEWAY_PROVIDER_OVERLAY` is set
-- **THEN** the router uses the provider overlay from its config (or none)
-  and never reads the pre-rename variable
+- **THEN** no router exists to read a provider overlay; the variable is ignored
+  with the removed-capability warning and changes nothing
 
 #### Scenario: retired state-file variables are not honored
 
@@ -236,80 +161,20 @@ state is read or written.
 - **THEN** the configured state database is used
 - **AND** the retired variable changes neither the read nor the write path
 
-### Requirement: Control client
-
-`sebas control` SHALL expose the sub-subcommands `status`, `events
---since`, `update --dev --dry-run`, `rollback --dry-run`, `restart-core`,
-and `services`, with output `--format human|json` (default human). Socket
-resolution: `--socket` over `SEBAS_CONTROL_SOCKET` over the default path;
-secret: `--secret` over `SEBAS_CONTROL_SECRET` — with neither, the command
-fails with an actionable hint (the secret is never persisted). A `Rejected`
-response exits with code 2.
-
-#### Scenario: secret missing
-
-- **WHEN** `sebas control status` runs with no secret flag or env var
-- **THEN** the command fails with a hint explaining how to supply the
-  secret
-
-#### Scenario: rejected exits 2
-
-- **WHEN** the control plane rejects a request (e.g. unauthorized)
-- **THEN** the CLI process exits with code 2
-
-### Requirement: Router runs standalone-only
-
-The router SHALL run only as a standalone process: `sebas router --config
-<path> [--debug]`. The `core` entrypoint SHALL NOT embed a router
-server — the `--router` and `--debug` flags on `core` SHALL be removed
-(BREAKING): passing them SHALL fail with an unknown-argument error rather
-than starting any in-process router. `sebas run` retains a `--debug` flag as
-a debugging bypass: it starts the standalone router in debug mode alongside
-the managed services (the router child is force-enabled when `--debug` is
-given even though its service switch defaults to off). Deployments that want the router SHALL
-run `sebas router` as its own process — manually, as a compose sidecar, or
-via the watchdog's managed router child (which spawns the same standalone
-entrypoint). The debug `test` provider remains available via
-`sebas router --debug`.
-
-#### Scenario: embedded router flag is rejected
-
-- **WHEN** `sebas core --config <path> --router` is invoked
-- **THEN** it fails with an unknown-argument error and no router starts
-  inside the core process
-
-#### Scenario: standalone router with debug provider
-
-- **WHEN** `sebas router --config <path> --debug` is invoked
-- **THEN** the standalone router starts and the debug `test` model answers
-  without dialing any upstream
-
-#### Scenario: manual and managed forms share one entrypoint
-
-- **WHEN** the watchdog spawns its managed router child and, separately, an
-  operator runs `sebas router` manually
-- **THEN** both are the same standalone `sebas router` entrypoint with the
-  same HTTP surface
-
 ### Requirement: Sebas home derives every file location
 
 The system SHALL resolve every sebas-owned file location — the layered state
-databases, the WebUI user store, the archive registry, the project registry,
-the node-link registry, the watchdog's service-override file, the
-configuration file default, the channel secret file default, the channel
-socket, the control socket, the media download cache, the sebas-node state
-directory, and the watchdog's upgrade data directory — from a single sebas
-home directory. `SEBAS_HOME` SHALL be the one environment variable that sets
-it, and it SHALL otherwise default to `~/.sebas`. Derived paths SHALL be
-fixed names inside it: databases and registry files flat in the home root,
-sockets under `run/`, the media cache under `cache/downloads/`, node state
-under `node/`, and upgrade data under `upgrade/`. The legacy alias
-`SEBAS_STATE_DIR` SHALL still be honored when `SEBAS_HOME` is unset, with a
-startup warning announcing the rename; when both are set `SEBAS_HOME` SHALL
-win. A per-file environment variable or configuration key SHALL remain
-honored as an explicit override of that one location, taking precedence over
-the derived path; the channel secret file keeps its rule of defaulting
-alongside the configuration file, which itself defaults inside the home. No
+databases (settings, projects, and the local usage ledger), the archive
+registry, the project registry, the configuration file default, and the
+media download cache — from a single sebas home directory. `SEBAS_HOME`
+SHALL be the one environment variable that sets it, and it SHALL otherwise
+default to `~/.sebas`. Derived paths SHALL be fixed names inside it:
+databases and registry files flat in the home root, and the media cache
+under `cache/downloads/`. The legacy alias `SEBAS_STATE_DIR` SHALL still be
+honored when `SEBAS_HOME` is unset, with a startup warning announcing the
+rename; when both are set `SEBAS_HOME` SHALL win. A per-file environment
+variable or configuration key SHALL remain honored as an explicit override
+of that one location, taking precedence over the derived path. No
 sebas-owned location SHALL default outside the sebas home. The retired
 single-database variable SHALL NOT be honored, so that a leftover value
 cannot silently point state at a file the system no longer uses.
@@ -317,9 +182,8 @@ cannot silently point state at a file the system no longer uses.
 #### Scenario: one variable relocates every state file
 
 - **WHEN** only `SEBAS_HOME` is set
-- **THEN** every sebas-owned file and socket — databases, registries,
-  configuration default, sockets, caches, node and upgrade state — resolves
-  inside that directory
+- **THEN** every sebas-owned file — databases, registries, configuration
+  default, caches — resolves inside that directory
 - **AND** no sebas-owned file is created or read outside it
 
 #### Scenario: a per-file override wins over the derived path
@@ -343,13 +207,21 @@ cannot silently point state at a file the system no longer uses.
 - **THEN** every sebas-owned file that is created or modified lies inside it
 - **AND** a file outside it is a defect, reported by the mechanical check
 
-#### Scenario: a file with no previous override becomes pinnable
+#### Scenario: every derived location stays pinnable
 
-- **WHEN** the sebas home is set and the service-override file, the
-  node-link registry, a socket, the media cache, the node state directory,
-  or the upgrade data directory is written
+- **WHEN** the sebas home is set and a per-file-overridable location (for
+  example the media cache) is written
 - **THEN** it is written inside the sebas home
 - **AND** it can be relocated without editing any configuration file
+
+#### Scenario: a file with no previous override becomes pinnable
+
+- **WHEN** the sebas home is set and a retained location (a database, the
+  configuration default, the media cache) is written
+- **THEN** it is written inside the sebas home and can be relocated without
+  editing any configuration file; locations of moved-out capabilities (the
+  service-override file, the node-link registry, sockets, node and upgrade
+  state) no longer exist, and any leftover file is left untouched
 
 #### Scenario: the retired database variable has no effect
 
@@ -375,8 +247,30 @@ cannot silently point state at a file the system no longer uses.
 
 #### Scenario: a socket leaves XDG_RUNTIME_DIR
 
-- **WHEN** `XDG_RUNTIME_DIR` is set or unset and the channel socket is
-  created with no explicit override
-- **THEN** the socket is created at `<sebas home>/run/core.sock`
-- **AND** no path under `XDG_RUNTIME_DIR` or a per-uid temporary directory
-  is consulted
+- **WHEN** `XDG_RUNTIME_DIR` is set or unset and the workbench starts with no
+  explicit override
+- **THEN** no channel or control socket is created at all, and no path under
+  `XDG_RUNTIME_DIR` or a per-uid temporary directory is consulted
+
+### Requirement: Inherited provider env posture is reported at startup
+
+当 core 或 webui 进程启动时，若 OS 环境携带会引导 Claude 子进程的 `ANTHROPIC_*`
+变量（`ANTHROPIC_BASE_URL`、`ANTHROPIC_AUTH_TOKEN`、`ANTHROPIC_MODEL`、
+`ANTHROPIC_DEFAULT_OPUS_MODEL`、`ANTHROPIC_DEFAULT_SONNET_MODEL`、
+`ANTHROPIC_DEFAULT_HAIKU_MODEL`、`ANTHROPIC_SMALL_FAST_MODEL`），而当前 provider
+解析模式不会以 cover 语义强制覆盖其中任一变量，系统 SHALL 在启动日志 emit 一条
+WARN，逐变量点名「继承自 shell、将在 Claude 子进程生效」。当 cover 语义覆盖全部
+被检变量时 MUST NOT 告警。该检测 SHALL 只报告不篡改——MUST NOT 改变 env 的实际
+传递行为。
+
+#### Scenario: 未覆盖的继承 env 触发告警
+
+- **WHEN** shell 导出 `ANTHROPIC_BASE_URL` 与 `ANTHROPIC_MODEL` 后，以不覆盖
+  env 的 provider 模式启动 core
+- **THEN** 启动日志出现一条 WARN，点名这两个变量继承自 shell 并将作用于
+  Claude 子进程
+
+#### Scenario: 全覆盖时保持安静
+
+- **WHEN** provider 解析为 covering 模式，五个 cover 变量全部被强制覆盖
+- **THEN** 启动日志不出现 env posture 告警

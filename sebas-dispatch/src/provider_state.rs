@@ -100,13 +100,12 @@ mod tests {
     }
 
     #[test]
-    fn provider_mode_round_trips_all_three_variants() {
+    fn provider_mode_round_trips_all_variants() {
         for mode in [
             ProviderMode::Off,
             ProviderMode::Direct {
                 provider: "deepseek".into(),
             },
-            ProviderMode::Router,
         ] {
             let json = serde_json::to_string(&mode).unwrap();
             let back: ProviderMode = serde_json::from_str(&json).unwrap();
@@ -127,10 +126,6 @@ mod tests {
             })
             .unwrap(),
             serde_json::json!({"kind": "direct", "provider": "x"})
-        );
-        assert_eq!(
-            serde_json::to_value(ProviderMode::Router).unwrap(),
-            serde_json::json!({"kind": "router"})
         );
     }
 
@@ -153,11 +148,18 @@ mod tests {
     fn update_mutates_and_persists() {
         let _engine = crate::test_engine::install_fresh();
         let updated = update(|s| {
-            s.mode = ProviderMode::Router;
+            s.mode = ProviderMode::Direct {
+                provider: "openai".into(),
+            };
             s.default_selection = Some(DefaultSelection::new("openai"));
         })
         .unwrap();
-        assert_eq!(updated.mode, ProviderMode::Router);
+        assert_eq!(
+            updated.mode,
+            ProviderMode::Direct {
+                provider: "openai".into()
+            }
+        );
         assert_eq!(
             updated
                 .default_selection
@@ -179,8 +181,7 @@ mod tests {
             err.to_string().contains("不可用"),
             "错误须点名状态库不可用: {err}"
         );
-        assert!(update(|s| s.mode = ProviderMode::Router).is_err());
+        assert!(update(|s| s.mode = ProviderMode::Off).is_err());
         assert_eq!(load(), ProviderRuntimeState::default());
     }
-
 }

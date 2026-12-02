@@ -1,5 +1,7 @@
 # 远程执行节点（`sebas-node`）
 
+> **二期草稿（历史文档）**：远程执行节点已随 `lean-workbench-phase1` 移出产品，规格见 `openspec/drafts/specs/execution-node/spec.md`；本文仅作历史参考，现行形态见 README。
+
 > **定位**：把 agent 会话放到主控以外的机器上执行。节点是**独立二进制**
 > `sebas-node`，**出站** websocket 连回主控；节点机上不需要、也不包含主控角色
 > （core / webui / router / im）。设计意图见

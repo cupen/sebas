@@ -5,34 +5,20 @@ edition = "2024"
 
 [dependencies]
 sebas-dispatch = { path = "../sebas-dispatch" }
-sebas-feishu = { path = "../sebas-feishu" }
 sebas-channels = { path = "../sebas-channels" }
 sebas-acp = { path = "../sebas-acp" }
 # make-core-own-provider-data 3.1：provider 管理面改由 core 状态库承载后，
-# preset 代码表的只读读取直接复用 `sebas_router::config::presets()`（preset
+# preset 代码表的只读读取直接复用 `sebas_provider::config::presets()`（preset
 # 数据跟随代码，BFF 与 core 读同一张表）。
-sebas-router = { path = "../sebas-router" }
+sebas-provider = { path = "../sebas-provider" }
 # 中立共享域层（add-domain-layer）：跨角色域概念的唯一定义处。
 sebas-domain = { path = "../sebas-domain" }
 # migrate-project-registry 2.1：规范项目记录（ProjectRow=ProjectEntry）在
 # core 各表 ActiveRecord 之家，webui 经 serde 形状消费。
 sebas-models = { path = "../sebas-models" }
-# 持久层 runtime（extract-sebas-db）：连接配方与 ActiveRecord 生成代码的
-# 落点（auth.db 不再手抄 pragma 组合）。
-sebas-db = { path = "../sebas-db" }
-sebas-schema-derive = { path = "../sebas-schema-derive" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-# 鉴权：PBKDF2-HMAC-SHA256 密码哈希 + OS CSPRNG（盐 / 会话 token）。
-sha2 = "0.11"
-hmac = "0.13"
-getrandom = "0.4"
-dirs = "7"
-# add-webui-multiuser-rbac：多用户用户库 auth.db（与根 crate 的 rusqlite
-# 同版本同 bundled 特性，workspace 惯例）。
-rusqlite = { version = "0.40", features = ["bundled"] }
 tokio = { version = "1.40", features = ["full"] }
-tokio-stream = { version = "0.1", features = ["sync"] }
 axum = { version = "0.8", features = ["ws"] }
 tracing = "0.1"
 chrono = "0.4"
@@ -44,7 +30,6 @@ urlencoding = "2"
 # 的入参归一兜底）。
 dunce = "1"
 async-trait = "0.1"
-hex = "0.4"
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "json"] }
 rust-embed = { version = "8.12.0", features = ["interpolate-folder-path", "compression"] }
 futures-util = "0.3.34"

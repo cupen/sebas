@@ -11,13 +11,12 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
 /// Provider 路由模式（runtime 决策）：
-/// - `Off`：直连 sebas 自带的 default 模型，跳过 router。
+/// - `Off`：直连 sebas 自带的 default 模型，不注入 provider env。
 /// - `Direct { provider }`：把请求路由到名为 `provider` 的 provider，
-///   但不经过 router（直连上游）。
-/// - `Router`：所有请求走 router（router 自己负责选 provider）。
+///   直连上游。
 ///
-/// 注意：与 router 内部 `RouterConfig.mode`（`off`/`upstream`）语义
-/// 不完全相同 —— 这里是 sebas 这一侧对 spawn 路径的开关。
+/// lean-workbench-phase1 D5：`Router` 模式随模型网关移出二期——持久化词表
+/// 只接受 `off` / `direct`，旧值 `router` / `gateway` 一律解析失败。
 #[derive(Default, Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ProviderMode {
@@ -27,7 +26,6 @@ pub enum ProviderMode {
     Direct {
         provider: String,
     },
-    Router,
 }
 
 /// openspec/specs/provider-management/spec.md：DIRECT 模式默认 (provider, model)。
@@ -161,10 +159,21 @@ mod tests {
             .unwrap(),
             serde_json::json!({"kind": "direct", "provider": "x"})
         );
-        assert_eq!(
-            serde_json::to_value(ProviderMode::Router).unwrap(),
-            serde_json::json!({"kind": "router"})
-        );
+    }
+
+    /// lean-workbench-phase1 D5 / provider-management「pre-rename state value
+    /// rejected」：词表只认 `off` / `direct`；`router`（已移出二期）与
+    /// `gateway`（旧名）都解析失败，不做别名猜测。
+    #[test]
+    fn retired_mode_values_are_rejected() {
+        for kind in ["router", "gateway"] {
+            let err = serde_json::from_str::<ProviderMode>(&format!(r#"{{"kind":"{kind}"}}"#))
+                .expect_err("retired mode must not parse");
+            assert!(
+                err.to_string().contains(kind),
+                "解析错误应点名非法值 {kind}: {err}"
+            );
+        }
     }
 
     #[test]

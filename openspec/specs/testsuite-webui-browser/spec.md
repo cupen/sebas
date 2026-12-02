@@ -8,25 +8,17 @@
 
 ### Requirement: 沙箱装配与清理边界
 
-套件 SHALL 以一次性沙箱目录装配被测后端：`sebas core --config <path>
---webui` 与 `sebas router --config <path> --debug` **两进程形态**（router
-不再内嵌于 core；core 旗标不含 `--router`），agent 为仓库自带 fake-claude
-桩；MUST 覆盖全部默认路径与凭据 env（state DB、state file、provider
-overlay、core secret、auth file），MUST NOT 绑定 9797 或读写真实
-`~/.sebas`。套件结束（无论成败）SHALL 结束后端进程（含 router 子进程）
-并删除沙箱目录——POSIX 上后端 SHALL 优雅退出（SIGTERM），Windows 上允许
-硬终止、目录删除尽力而为；失败时 SHALL 保留现场目录并在输出中给出路径，
-供排障复用。
+套件 SHALL 以一次性沙箱目录装配被测后端：`sebas`（无子命令）**单进程形态**（工作台与 web UI 同进程，无 router 进程、无核心通道），agent 为仓库自带 fake-claude 桩；MUST 把全部默认路径钉进沙箱（`SEBAS_HOME` 与 `HOME` 指向沙箱目录，workspace root 与 skills dir 钉在沙箱内），MUST NOT 绑定 9797 或读写真实 `~/.sebas`。套件结束（无论成败）SHALL 结束后端进程并删除沙箱目录——POSIX 上后端 SHALL 优雅退出（SIGTERM），Windows 上允许硬终止、目录删除尽力而为；失败时 SHALL 保留现场目录并在输出中给出路径，供排障复用。
 
 #### Scenario: 启动即隔离
 
 - **WHEN** 套件拉起后端
-- **THEN** 全部状态（config、DB、media、ACP 会话目录、auth 文件）位于一次性沙箱目录，webui 端口 ≠ 9797，进程 env 不含指向真实 `~/.sebas` 的路径；core 与 router 为两个独立进程且 router 带 debug test provider
+- **THEN** 全部状态（config、DB、media、ACP 会话目录）位于一次性沙箱目录，工作台端口 ≠ 9797，进程 env 不含指向真实 `~/.sebas` 的路径；后端为单个 sebas 进程，无 router 进程、无通道 socket 或 secret
 
 #### Scenario: 成功退出清理
 
 - **WHEN** 全部用例通过、套件退出
-- **THEN** 后端进程（core 与 router）结束、沙箱目录被删除、端口恢复可用；POSIX 上后端为 SIGTERM 优雅退出，Windows 上允许硬终止（清理尽力而为）
+- **THEN** 后端进程结束、沙箱目录被删除、端口恢复可用；POSIX 上后端为 SIGTERM 优雅退出，Windows 上允许硬终止（清理尽力而为）
 
 #### Scenario: 失败保留现场
 
@@ -75,25 +67,6 @@ overlay、core secret、auth file），MUST NOT 绑定 9797 或读写真实
 
 - **WHEN** 操作员点击 allow-session 后再次触发同类工具调用
 - **THEN** 不再出现 review card，工具直接执行
-
-### Requirement: 鉴权与访问旅程
-
-套件 SHALL 在鉴权关闭、鉴权开启已有用户、鉴权开启零用户三种形态下分别验证：关闭时应用免登录直达 workbench 且无任何门禁元素（含可达性轮询窗口内）；开启已有用户时未登录访问被重定向到登录页、错误凭据被拒绝、admin/admin 登录成功进入 workbench、登出后回到未鉴权态；开启零用户时渲染首启设置页（root 建户就地校验、建户进入 workbench、会话经刷新存活、再次 setup 请求被 409 拒绝），且该页 SHALL 在可达性轮询窗口内保持稳定不被翻转成登录页。沙箱装配 SHALL 支持以参数切换三种形态（登录形态统一测试账户 admin/admin；零用户形态不预建户）。
-
-#### Scenario: 免登录直达
-
-- **WHEN** 鉴权关闭时打开根路径
-- **THEN** 直接渲染 workbench，无登录页
-
-#### Scenario: 登录闭环
-
-- **WHEN** 鉴权开启时以 admin/admin 登录、登出
-- **THEN** 登录后进入 workbench，登出后再次访问需重新登录；错误凭据被拒绝且不进入应用
-
-#### Scenario: 首启 root 引导
-
-- **WHEN** 鉴权开启且用户库零用户时打开根路径（第三种沙箱形态）
-- **THEN** 渲染首启设置页并跨越两个可达性轮询间隔保持稳定（不翻转成登录页）；建 root 后进入 workbench 且会话经刷新存活；再次 setup 请求被 409 拒绝
 
 ### Requirement: 工作台、项目与会话管理面旅程
 
@@ -307,33 +280,21 @@ overlay、core secret、auth file），MUST NOT 绑定 9797 或读写真实
 
 ### Requirement: 设置面只读呈现覆盖
 
-套件 SHALL 覆盖设置弹窗只读分区的浏览器呈现：Services 分区的 Router 服务
-状态卡片、About 分区的构建信息表、Env 分区的环境变量表。具体用例 SHALL 以
-对应 JSON API（Services 分区以 `/api/admin/services`、About 分区以
-`/api/about`）为真值做包含断言（不断字面量：listen 地址、uptime 随沙箱而
-变），Env 分区 SHALL 断关键变量行存在且值为占位语义（不泄露真实值）。退役
-的 `GET /api/router` SHALL 不再作为任何分区的真值来源。
+套件 SHALL 覆盖设置弹窗只读分区的浏览器呈现：About 分区的构建信息表、Env 分区的环境变量表。具体用例 SHALL 以对应 JSON API（About 分区以 `/api/about`）为真值做包含断言（不断字面量：listen 地址、uptime 随沙箱而变），Env 分区 SHALL 断关键变量行存在且值为占位语义（不泄露真实值）。Services 分区及其 `/api/admin/services` 真值来源随监督面移出，SHALL NOT 再作为呈现或断言对象。
 
 #### Scenario: 只读分区与 API 对账
 
-- **WHEN** 打开设置弹窗并切换到 Services/About/Env 分区
-- **THEN** 各分区渲染值与 API 真值一致（服务 desired/actual/uptime、
-  provider 数/version），无需修订本 spec 即可接纳新增分区用例
+- **WHEN** 打开设置弹窗并切换到 About/Env 分区
+- **THEN** 各分区渲染值与 API 真值一致（provider 数、version 等构建信息与占位环境变量行），无需修订本 spec 即可接纳新增分区用例
 
 ### Requirement: 设置面写操作诚实降级覆盖
 
-core 不可达时一切 provider 写操作注定 503，套件 SHALL 覆盖该形态下的诚实
-语义：provider 新建/编辑/删除/探测与 defaults 写入的失败 SHALL 以内联错
-误外显（`.callout-error`），provider 列表与 defaults 真值 SHALL 不变，对
-话框 SHALL 保持可交互（可取消重试）。客户端前置校验（如空名称）SHALL 不
-经过网络即报错。具体用例 SHALL 只断「失败外显与状态不变」，不断错误文案
-字面量；写持久化不断言（待 core 可达沙箱形态）。
+工作台进程停止时一切设置面写操作注定失败（请求无法送达），套件 SHALL 覆盖该形态下的诚实语义：provider 新建/编辑/删除/探测与 defaults 写入的失败 SHALL 以内联错误外显（`.callout-error`），provider 列表与 defaults 真值 SHALL 不变（进程重启后经 API 复核），对话框 SHALL 保持可交互（可取消重试）。客户端前置校验（如空名称）SHALL 不经过网络即报错。具体用例 SHALL 只断「失败外显与状态不变」，不断错误文案字面量。
 
 #### Scenario: 写降级失败外显且状态不变
 
-- **WHEN** 在 core 不可达沙箱中执行任一设置面写操作
-- **THEN** 内联错误可见、服务端列表与 defaults 与操作前一致，无需修订本
-  spec 即可接纳新增写面用例
+- **WHEN** 在工作台进程停止的沙箱中（页面保持打开）执行任一设置面写操作
+- **THEN** 内联错误可见、对话框保持可交互，进程重启后服务端列表与 defaults 与操作前一致，无需修订本 spec 即可接纳新增写面用例
 
 ### Requirement: 项目选择器交互覆盖
 
@@ -344,39 +305,30 @@ core 不可达时一切 provider 写操作注定 503，套件 SHALL 覆盖该形
 - **WHEN** 经树点选添加项目，或提交空/非法路径
 - **THEN** 树选路径下项目正常落栏；非法输入下错误内显、对话框不关、注册表不变
 
-### Requirement: detached 部署态旅程
-
-套件 SHALL 提供 detached 双进程沙箱变体（core + 独立 webui，auth 关闭），供部署态旅程在浏览器级验证——现有浏览器沙箱为 `core --webui` 单进程形态，通道客户端不在场，无法触达"核心不可达"路径。
-
-#### Scenario: 一键运行 detached 旅程用例
-
-- **WHEN** `invoke testsuite-webui --case deployment` 以 detached 变体运行
-- **THEN** chromium 指向独立 webui 端口，旅程按下列场景执行并在结束自清理
-
 ### Requirement: 核心不可达横幅与降级提示旅程
 
-在 detached 变体下，套件 SHALL 验证全局横幅与降级提示的诚实呈现。
+套件 SHALL 验证工作台进程停止期间，打开中的页面如实呈现连接中断与降级提示；进程重启后页面无需重载即恢复。
 
 #### Scenario: core 停止后横幅出现
 
-- **WHEN** 双进程装配达可达后终止 core，页面处于任意视图
-- **THEN** 全局"核心不可达"横幅出现且包含上报 cause
+- **WHEN** 单进程装配达可达后终止工作台进程，页面处于任意视图
+- **THEN** 全局连接中断横幅出现且包含如实的失败提示
 
 #### Scenario: core 停止期间加项目出现降级提示
 
-- **WHEN** core 停止期间经项目选择器注册一个合法目录
-- **THEN** 项目落栏且伴随"核心不可达，已写入本地注册表"降级提示；composer 提交门禁同时呈现不可达态
+- **WHEN** 停止期间经页面提交消息或注册项目
+- **THEN** 请求失败被如实呈现（不可达态），不伪装成功
 
 #### Scenario: core 恢复后横幅与降级态消失
 
-- **WHEN** core 重新启动并完成通道握手
+- **WHEN** 工作台进程以同一沙箱配置重新启动
 - **THEN** 无需刷新页面，横幅消失，composer 恢复可提交
 
 ### Requirement: ACP 桩驱动的浏览器呈现覆盖
 
 浏览器级工作台旅程中凡断言 **ACP 驱动器行为**（并行审批卡片、thinking 呈现、流式结算形态）的用例，SHALL 以 `fake-claude` 桩剧本经浏览器沙箱装配驱动；沙箱配置按既有惯例（claude-empty / claude-stream）为所需剧本各提供独立 agent 装配段。
 
-**与 `extend-test-model-scenarios` 的双载体分工（有意并行，非重复覆盖）**：同一浏览器呈现面在两条执行通路上各有独立用例，两者的**事件生产者不同**——本 change 经 ACP 子进程（`fake-claude` 桩）产生审批请求与流式帧，`extend-test-model-scenarios` 经 router 内置 `test` 模型（native 内核通路）产生。浏览器呈现层虽同，但从生产者到 UI 的链路（ACP 驱动解析 / hook 泊车 / 帧投递 vs native 内核直投）不同，任一通路的回归都不能被另一通路发现。因此 `并行审批卡片` 在两侧各有一条浏览器旅程：本侧为桩驱动的 ACP 通路权威，test 模型侧为 native 通路权威；两侧 SHALL NOT 相互替代、SHALL NOT 因对方存在而豁免，账本按各自 capability 分别记行。桩剧本无法驱动而只能由 router test 模型驱动的浏览器呈现，SHALL 留给 `extend-test-model-scenarios`。
+**与场景模型侧（`test 场景驱动的浏览器呈现覆盖`）的双载体分工（有意并行，非重复覆盖）**：同一浏览器呈现面在两条执行通路上各有独立用例，两者的**事件生产者不同**——本侧经 ACP 子进程（`fake-claude` 桩）产生审批请求与流式帧，场景模型侧经 native 内核（模型直连 `sebas fake-provider` 场景上游）产生。浏览器呈现层虽同，但从生产者到 UI 的链路（ACP 驱动解析 / hook 泊车 / 帧投递 vs native 内核直投）不同，任一通路的回归都不能被另一通路发现。因此 `并行审批卡片` 在两侧各有一条浏览器旅程：本侧为桩驱动的 ACP 通路权威，场景模型侧为 native 通路权威；两侧 SHALL NOT 相互替代、SHALL NOT 因对方存在而豁免，账本按各自 capability 分别记行。桩剧本无法驱动而只能由场景模型驱动的浏览器呈现，SHALL 留给场景模型侧。
 
 #### Scenario: 并行审批卡片各自独立（桩驱动）
 
@@ -398,11 +350,11 @@ core 不可达时一切 provider 写操作注定 503，套件 SHALL 覆盖该形
 
 ### Requirement: test 场景驱动的浏览器呈现覆盖
 
-浏览器级工作台旅程中凡断言 **LLM 响应形状**的用例，SHALL 以 `test/<scenario>` 场景会话驱动（凡会话执行路径可达 router 的形态——含 native 内核经 router URL 的通路；native 通路的可用性遵循 `testsuite-acceptance`「native 链路验收策略」的 spike 门控）。`fake-claude` 桩的既有用例继续作为其**驱动器专属契约**（deny / crash / 流式触发词等 ACP 驱动行为）的权威，迁移按账本节奏进行且 SHALL NOT 降低覆盖口径。
+浏览器级工作台旅程中凡断言 **LLM 响应形状**的用例，SHALL 以 `test/<scenario>` 场景会话驱动（模型经 provider 配置直连 `sebas fake-provider` 场景上游；native 内核经该上游取得场景应答，装配遵循 `testsuite-acceptance`「native 链路验收策略」）。`fake-claude` 桩的既有用例继续作为其**驱动器专属契约**（deny / crash / 流式触发词等 ACP 驱动行为）的权威，迁移按账本节奏进行且 SHALL NOT 降低覆盖口径。
 
-**与 `add-acp-stream-approval-journeys` 的双载体分工（有意并行，非重复覆盖）**：`并行审批卡片` 的浏览器旅程在两侧各有一条，因两者的**事件生产者与执行通路不同**——本侧经 router 内置 `test` 模型（native 内核通路）产生审批请求与流式帧，该 change 经 ACP 子进程（`fake-claude` 桩）产生。浏览器呈现层虽同，生产者到 UI 的链路（native 内核直投 vs ACP 驱动解析 / hook 泊车 / 帧投递）不同，任一通路的回归都不能被另一通路发现。两侧 SHALL NOT 相互替代、SHALL NOT 因对方存在而豁免，账本按各自 capability 分别记行。同理，`流式中经 UI 取消` 亦为双载体：既有 `stop-settle.spec.ts` 以 `fake-claude --slow-ms` 桩驱动（ACP 通路，账本 ✅），本 spec 的 `test/long` 用例是 native 通路的对应件，不构成重复。
+**与 `add-acp-stream-approval-journeys` 的双载体分工（有意并行，非重复覆盖）**：`并行审批卡片` 的浏览器旅程在两侧各有一条，因两者的**事件生产者与执行通路不同**——本侧经 native 内核（模型直连 `sebas fake-provider` 场景上游）产生审批请求与流式帧，该 change 经 ACP 子进程（`fake-claude` 桩）产生。浏览器呈现层虽同，生产者到 UI 的链路（native 内核直投 vs ACP 驱动解析 / hook 泊车 / 帧投递）不同，任一通路的回归都不能被另一通路发现。两侧 SHALL NOT 相互替代、SHALL NOT 因对方存在而豁免，账本按各自 capability 分别记行。同理，`流式中经 UI 取消` 亦为双载体：既有 `stop-settle.spec.ts` 以 `fake-claude --slow-ms` 桩驱动（ACP 通路，账本 ✅），本 spec 的 `test/long` 用例是 native 通路的对应件，不构成重复。
 
-test 模型使其**可确定性驱动、且桩驱动不了**的浏览器呈现 SHALL 纳入覆盖方向（新增用例按本 spec 既有规则落子功能并在 `COVERAGE.md` 加行）：
+场景模型使其**可确定性驱动、且桩驱动不了**的浏览器呈现 SHALL 纳入覆盖方向（新增用例按本 spec 既有规则落子功能并在 `COVERAGE.md` 加行）：
 
 - 同回合多个 tool_use 的**并行审批卡片**（各自独立弹出与决策）；
 - 零输出回合的**通知呈现**；
@@ -432,3 +384,40 @@ test 模型使其**可确定性驱动、且桩驱动不了**的浏览器呈现 S
 - **WHEN** 会话先以 `test/text` 完成一回合，经 UI 切换模型为 `test/tool-use` 后提交含工具的任务
 - **THEN** 下一回合出现审批卡片（新场景行为生效）
 - **AND** 切换前后的回合各自保留其呈现形状
+
+### Requirement: 浏览器旅程按用户语义适配新交互
+
+既有鉴权、项目、会话、模型、审批、流式、设置、通知、主题与用量浏览器旅程 SHALL 在新应用中等价保留，并 SHALL 将旧框架内部 DOM 断言迁移为语义角色、可访问名称、用户可见状态或稳定测试标识。原有 ACP 与 native 两种执行通路的独立覆盖 SHALL NOT 相互替代或删减。
+
+#### Scenario: 新旧旅程覆盖对账
+
+- **WHEN** 迁移浏览器测试并更新覆盖账本
+- **THEN** 每条既有旅程标记为等价迁移、因已评审交互变更而调整或明确删除并说明依据，不得以框架替换为由静默缩面
+
+#### Scenario: 双执行通路保持独立
+
+- **WHEN** 验收审批、thinking 或流式呈现
+- **THEN** ACP 桩与 native test 场景分别运行对应真实浏览器旅程
+
+### Requirement: 新交互与响应式视觉纳入发布门槛
+
+浏览器套件 SHALL 覆盖新导航、设置工作区、会话内待办、键盘操作、375px 窄屏、深浅主题和减少动态效果，并检查关键页面无意外横向溢出、遮挡、焦点丢失及布局跳动。视觉验收 SHALL 基于评审蓝图，而非仅检查页面可以渲染。
+
+#### Scenario: 窄屏关键旅程
+
+- **WHEN** 在 375px 视口完成会话切换、消息发送和审批
+- **THEN** 导航抽屉、输入与待办均可操作，关键内容不被遮挡
+
+#### Scenario: 主题与键盘关键旅程
+
+- **WHEN** 在深浅主题下以键盘完成主要工作流并启用减少动态效果
+- **THEN** 焦点、状态及通知可辨识，页面无非必要运动
+
+### Requirement: 迁移结果必须与真实预存失败区分
+
+迁移开始 SHALL 在明确基线运行并记录现有失败；最终验收 SHALL 在同一沙箱与真实构建路径下运行完整套件。任何预存红、环境缺失或跳过用例 SHALL 如实报告，不得通过降低断言、增加固定等待或依赖重试来制造新版全绿结论。
+
+#### Scenario: 基线与候选结果可比较
+
+- **WHEN** 汇总迁移前基线和发布候选结果
+- **THEN** 报告按旅程列出通过、回归、预存失败及跳过项，并保留相应日志或现场路径

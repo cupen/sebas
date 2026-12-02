@@ -7,9 +7,9 @@ use axum::http::{Request, StatusCode};
 use http_body_util::BodyExt;
 use sebas_dispatch::engine::DispatchHandle;
 use sebas_dispatch::state::SessionMap;
-use sebas_feishu::cards::CardConfig;
+use sebas_dispatch::CardConfig;
 use sebas_webui::agent_kinds::{AgentKindInfo, AgentKindProvider};
-use sebas_webui::build_router_with_agent_kind_provider;
+use sebas_webui::{WebUiOptions, build_router_with};
 use sebas_webui::models::RouterInfo;
 use serde_json::Value;
 use std::sync::Arc;
@@ -52,21 +52,24 @@ async fn app_with_default(kinds: Vec<AgentKindInfo>, default_kind: String) -> ax
     let (router, _rx) = DispatchHandle::new(map);
     let backend: Arc<dyn sebas_webui::SessionBackend> =
         Arc::new(sebas_webui::session_backend::InProcessBackend::new(router));
-    build_router_with_agent_kind_provider(
+    build_router_with(
         backend,
         RouterInfo::default(),
         CardConfig::default(),
-        Arc::new(CannedProvider {
-            kinds,
-            default_kind,
-        }),
+        WebUiOptions {
+            agent_kinds: Arc::new(CannedProvider {
+                kinds,
+                default_kind,
+            }),
+            ..Default::default()
+        },
     )
 }
 
 async fn get_json(app: &axum::Router, uri: &str) -> (StatusCode, Value) {
     let resp = app
         .clone()
-        .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+        .oneshot(Request::builder().header("host", "127.0.0.1:9797").uri(uri).body(Body::empty()).unwrap())
         .await
         .unwrap();
     let status = resp.status();
@@ -153,14 +156,17 @@ async fn native_availability_follows_the_execution_body() {
         cause: Some("未配置 provider — 到 Settings → Models 配置".into()),
     }]));
     let backend: Arc<dyn sebas_webui::SessionBackend> = fake.clone();
-    let app = build_router_with_agent_kind_provider(
+    let app = build_router_with(
         backend,
         RouterInfo::default(),
         CardConfig::default(),
-        Arc::new(CannedProvider {
-            kinds: vec![],
-            default_kind: "claude".to_string(),
-        }),
+        WebUiOptions {
+            agent_kinds: Arc::new(CannedProvider {
+                kinds: vec![],
+                default_kind: "claude".to_string(),
+            }),
+            ..Default::default()
+        },
     );
     let (status, v) = get_json(&app, "/api/agents").await;
     assert_eq!(status, StatusCode::OK);
@@ -252,14 +258,17 @@ mod store_row_probe {
         // config 种子面为空：catalog 里的非 native 行只来自 store union。
         let fake = FakeBackend::new();
         fake.set_state_domain("agents", Some(snapshot));
-        build_router_with_agent_kind_provider(
+        build_router_with(
             Arc::new(fake),
             RouterInfo::default(),
             CardConfig::default(),
-            Arc::new(CannedProvider {
-                kinds: vec![],
-                default_kind: "claude".to_string(),
-            }),
+            WebUiOptions {
+                agent_kinds: Arc::new(CannedProvider {
+                    kinds: vec![],
+                    default_kind: "claude".to_string(),
+                }),
+                ..Default::default()
+            },
         )
     }
 

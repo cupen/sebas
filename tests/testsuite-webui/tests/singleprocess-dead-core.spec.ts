@@ -1,12 +1,12 @@
 /**
- * Journey — 单进程形态（core --webui）下 core 进程死亡：SPA 诚实降级。
+ * Journey — 单进程工作台进程死亡：SPA 诚实降级。
  *
- * detached 拓扑的停机窗口由 deployment.spec / tiered-notices.spec 覆盖；
- * 这里 webui 服务本身死掉，页面只剩已加载的 React SPA——断连靠 WS 关闭
- * 自感，提交靠 fetch 失败自感。
+ * 唯一的产品进程（`sebas -c <config> --host --port`，web UI 进程内）被
+ * SIGKILL 后，页面只剩已加载的 React SPA——断连靠 WS 关闭自感，提交靠
+ * fetch 失败自感。
  *
  * 断言（GUI 验收 2026-09-22 实测行为收口）：
- * - ws-down 横幅出现（琥珀色重连提示，非 detached 的 fatal 锁定）；
+ * - ws-down 横幅出现（琥珀色重连提示）；
  * - rail 诚实报「无法连接服务器」+ 重试入口，不装作列表新鲜；
  * - 提交面 5s 内 NetworkError 内显（composer 内 role=alert），草稿保留，
  *   转录无伪成功条目。

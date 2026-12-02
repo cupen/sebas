@@ -32,7 +32,6 @@ import {
   type SessionRow,
   type Summary,
 } from '../../api/client.js'
-import { AuthStore } from '../state/auth-store.js'
 import { SessionStore } from '../state/session-store.js'
 import { Shell } from './Shell.js'
 
@@ -145,15 +144,6 @@ function makeSessions(rows: SessionRow[]): SessionStore {
   })
 }
 
-function makeAuth(): AuthStore {
-  return new AuthStore({
-    authMe: async () => ({ enabled: false, authenticated: true }) as never,
-    authLogin: async () => ({}),
-    authSetup: async () => ({}),
-    authLogout: async () => ({}),
-  })
-}
-
 function stubApi(detailFor: (key: string) => SessionDetail, tasks: BeadsIssue[]): void {
   vi.spyOn(api, 'agents').mockResolvedValue({
     agents: [{ id: 'claude', display: 'Claude', reachable: true }],
@@ -193,7 +183,7 @@ describe('Shell task ↔ session navigation', () => {
     const sessions = makeSessions([sessionRow('oc_linked', 'bd-42')])
     await sessions.refresh()
 
-    render(<Shell auth={makeAuth()} sessions={sessions} role="member" username="cupen" />)
+    render(<Shell sessions={sessions} role={null} username={null} />)
 
     // 会话详情头渲染回链（9.1）。
     const link = await screen.findByTestId('session-task-link')
@@ -221,7 +211,7 @@ describe('Shell task ↔ session navigation', () => {
       .spyOn(api, 'createSession')
       .mockResolvedValue({ key: 'oc_new' } as never)
 
-    render(<Shell auth={makeAuth()} sessions={sessions} role="member" username="cupen" />)
+    render(<Shell sessions={sessions} role={null} username={null} />)
 
     // 选中项目 → 打开任务详情。
     fireEvent.click(await screen.findByLabelText('alpha 1'))

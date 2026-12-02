@@ -1,7 +1,7 @@
 # acp-driver Specification
 
 ## Purpose
-Owns the lifecycle of one Claude Code subprocess per sebas session: spawn, resume, streaming event pump, interrupt-and-heal, hang detection with escalating kill, and a guaranteed single terminal event on death. Provides a stable `AcpCommand` / `AcpEvent` vocabulary to the router so the engine underneath (currently `cc-agent-sdk` over stream-json + control protocol) can be replaced without changing the router contract.
+Owns the lifecycle of one Claude Code subprocess per sebas session: spawn, resume, streaming event pump, interrupt-and-heal, hang detection with escalating kill, and a guaranteed single terminal event on death. Provides a stable `AcpCommand` / `AcpEvent` vocabulary to the session backend so the engine underneath (currently `cc-agent-sdk` over stream-json + control protocol) can be replaced without changing the backend contract.
 
 ## Requirements
 
@@ -57,7 +57,7 @@ The system SHALL detect a resume rejection (Claude reports "No conversation foun
 
 ### Requirement: Streaming event pump
 
-The system SHALL stream agent events to the router as they occur, without waiting for turn completion. The driver SHALL translate SDK messages into the stable `AcpEvent` vocabulary and SHALL track tool `tool_use_id → tool_name` so `tool_result` frames can be surfaced with the correct tool name.
+The system SHALL stream agent events to the session backend as they occur, without waiting for turn completion. The driver SHALL translate SDK messages into the stable `AcpEvent` vocabulary and SHALL track tool `tool_use_id → tool_name` so `tool_result` frames can be surfaced with the correct tool name.
 
 #### Scenario: Events stream during a turn
 
@@ -79,7 +79,7 @@ The system SHALL implement turn cancellation as `interrupt()` followed by a tran
 - **WHEN** a `Cancel` command is issued mid-turn
 - **THEN** the current child is interrupted
 - **AND** a new child is spawned with `resume` set to the same session id
-- **AND** the session routing id is unchanged from the router's perspective
+- **AND** the session routing id is unchanged from the workbench's perspective
 - **AND** subsequent prompts continue the same conversation
 
 ### Requirement: Hang detection with escalating kill
@@ -113,7 +113,7 @@ The system SHALL detect a hung child while a turn is active and run a kill ladde
 
 ### Requirement: Single terminal event guarantee
 
-The system SHALL emit exactly one terminal `AcpEvent::Error{terminal: true}` when a session dies without an explicit `kill`, regardless of the cause (crash, EOF, watchdog, connect failure).
+The system SHALL emit exactly one terminal `AcpEvent::Error{terminal: true}` when a session dies without an explicit `kill`, regardless of the cause (crash, EOF, driver hang kill, connect failure).
 
 #### Scenario: Child exit surfaces one terminal event
 
@@ -134,7 +134,7 @@ The system SHALL merge `extra_env` (e.g. `ANTHROPIC_BASE_URL`, `ANTHROPIC_AUTH_T
 
 #### Scenario: Direct mode injects Anthropic env
 
-- **WHEN** the router resolves provider mode to Direct with an Anthropic-protocol provider
+- **WHEN** provider mode resolves to Direct with an Anthropic-protocol provider
 - **THEN** the spawn passes `ANTHROPIC_BASE_URL` and `ANTHROPIC_AUTH_TOKEN` via `extra_env`
 - **AND** the child uses those values instead of any OS-level values
 
@@ -234,7 +234,7 @@ The generic ACP driver SHALL accept a session command to set the model and trans
 
 ### Requirement: Claude 会话的启动权限模式
 
-claude driver SHALL 支持在 spawn 时应用会话请求的权限模式：控制面 mode 按约定映射（`ask` → 不传 `--permission-mode`（CLI 默认逐次询问）、`edit` → `acceptEdits`、`allow`/`auto` → `bypassPermissions`），作为子进程参数下发。请求为缺省（不携带 mode）时行为与今日一致（不传该参数）。映射失败或 agent 不接受 SHALL NOT 使会话失败。
+claude driver SHALL 支持在 spawn 时应用会话请求的权限模式：请求的 mode 按约定映射（`ask` → 不传 `--permission-mode`（CLI 默认逐次询问）、`edit` → `acceptEdits`、`allow`/`auto` → `bypassPermissions`），作为子进程参数下发。请求为缺省（不携带 mode）时行为与今日一致（不传该参数）。映射失败或 agent 不接受 SHALL NOT 使会话失败。
 
 #### Scenario: spawn argv 携带映射后的权限模式
 
@@ -262,7 +262,7 @@ claude driver SHALL 支持运行时切换权限模式（SDK `set_permission_mode
 
 ### Requirement: 存活探针不得覆盖会话权限模式
 
-watchdog 存活探针目前周期性下发 `set_permission_mode(Default)` 作为无副作用 liveness 探针；该探针 SHALL 发送会话当前配置的 mode（或会话未配置 mode 时的 Default），SHALL NOT 把操作者设置的权限模式覆盖回默认。
+claude driver 的存活探针周期性下发 `set_permission_mode` 作为无副作用 liveness 探针；该探针 SHALL 发送会话当前配置的 mode（或会话未配置 mode 时的 Default），SHALL NOT 把操作者设置的权限模式覆盖回默认。
 
 #### Scenario: 探针后 mode 保持
 

@@ -1,17 +1,40 @@
 # live-turn-stream Specification
 
 ## Purpose
-定义回合内容从 core 经 webui 到浏览器的实时流式契约：哪些增量、如何合并、按什么顺序与容错规则到达浏览器，以及流式到达与已读锚（session-unread-badge）如何保持一致。
+定义回合内容从工作台进程到浏览器的实时流式契约：哪些增量、如何合并、按什么顺序与容错规则到达浏览器，以及流式到达与已读锚（session-unread-badge）如何保持一致。本阶段为单进程，不存在独立 core 或通道跃点。
 
 ## Requirements
 
 ### Requirement: Turn content streams to the browser
 
-core SHALL 把本机会话执行体产生的回合事件（文本增量、思考增量、工具开始/进度/结束）经核心通道转发给 webui；webui SHALL 把它们作为新 WebSocket 事件广播给所有已连接客户端。文本与思考增量 SHALL 在传输侧按时间窗（约 250ms，含大小上限的立即冲刷）合并后发送——传输合并 SHALL NOT 改变落库的回合条目内容（日志仍是唯一事实）。事件 SHALL 携带会话标识与回合内定位信息（回合位置、条目位置、事件序号），浏览器据此把内容追加进正确的对话块。前端 SHALL 容忍乱序、重复与迟到的流事件：以快照重取为收敛基准，流事件只是增量补充。回合进行中，正文增量 SHALL 在合并窗口内可见，而不是等回合结束。
+The workbench process SHALL turn the turn events produced by the local
+session driver (text deltas, thinking deltas, tool start/progress/end) into
+WebSocket events broadcast to every connected client. There is no separate
+core process and no channel hop: the producer and the WebSocket server live
+in the same process. Text and thinking deltas SHALL be coalesced on the
+transport side within a time window (about 250 ms, with an immediate flush
+at a size cap) — coalescing SHALL NOT change the persisted turn entries; the
+log remains the only truth. Events SHALL carry the session identifier and
+intra-turn positioning (turn position, entry position, event sequence) so
+the browser appends content to the right block. The front end SHALL tolerate
+out-of-order, duplicate, and late stream events: snapshot refetch is the
+convergence baseline and stream events are only increments. Body deltas
+SHALL be visible within the coalescing window while the turn is running, not
+only after it ends.
 
-执行体 SHALL 在生成过程中产生增量事件：支持 partial 流的 agent 驱动（如 claude）SHALL 启用 token 级部分消息并映射为文本增量，不得只在完整消息/块边界发事件；native 执行体在任何呈现面（webui、IM 桥）SHALL 逐增量转发文本事件，不得攒积到回合结束或工具边界才整块上屏。webui 面与 IM 面对同一执行体的流式粒度 SHALL 一致。
+The driver SHALL emit increments during generation: an agent driver that
+supports partial streams (such as claude) SHALL enable token-level partial
+messages and map them to text deltas rather than emitting only at
+message/block boundaries. The native execution body SHALL forward text
+increments one by one to the workbench WebSocket surface, not accumulate
+them until turn end or a tool boundary. This phase has no IM surface, so the
+former webui/IM parity clause reduces to the webui stream alone.
 
-慢消费者丢帧 SHALL 可收敛：任一推送层（webui WS、核心通道）检测到订阅落后（broadcast Lagged）时，SHALL 向该客户端发出重新同步信号并继续连接；客户端收到重新同步信号后 SHALL 重取受影响会话的快照，不得静默丢弃增量后等待下一次无关刷新。
+Slow consumers SHALL converge: when the WebSocket push layer detects a
+lagged subscription (`broadcast` Lagged) it SHALL send a resync signal to
+that client and keep the connection; on receiving the signal the client
+SHALL refetch the affected session snapshot and SHALL NOT silently drop
+increments until some unrelated refresh.
 
 #### Scenario: text streams during a turn
 
@@ -26,7 +49,7 @@ core SHALL 把本机会话执行体产生的回合事件（文本增量、思考
 #### Scenario: native session streams on webui like on IM
 
 - **WHEN** a native-kind session produces text deltas
-- **THEN** the webui receives the same per-delta stream the IM bridge receives, instead of one block at turn/tool boundaries
+- **THEN** the workbench WebSocket surface receives the per-delta stream directly, instead of one block at turn/tool boundaries; the IM bridge no longer exists in this phase
 
 #### Scenario: tool cards appear live
 
@@ -71,3 +94,33 @@ core SHALL 把本机会话执行体产生的回合事件（文本增量、思考
 
 - **WHEN** the operator reads a streaming turn to the bottom and then switches away and back
 - **THEN** the stored segment anchor equals the session's current message count, so no badge or seam reappears for the content just read
+
+### Requirement: Submission acknowledgment is bounded
+
+Submission SHALL be acknowledged within a bounded time even when the backend
+is slow: the composer SHALL show a visible accepted/queued indicator within
+5 seconds, then align with the in-process dispatch once the turn actually
+starts. The former channel-confirmation hop does not exist, so the bound
+applies to the in-process dispatch handoff.
+
+#### Scenario: 提交即时可见
+
+- **WHEN** 用户在 composer 提交一条消息
+- **THEN** 5 秒内提交面出现可见的已接收/排队指示
+
+#### Scenario: 慢后端不吞反馈
+
+- **WHEN** 回合启动前的处理延迟超过 5 秒
+- **THEN** 提交面仍在 5 秒内呈现本地排队指示（乐观呈现即满足），后端确认后对齐
+
+### Requirement: 零输出判定在终态时点求值
+
+空回合 notice 的判定 SHALL 在回合终态（含错误条目落地）之后进行；以错误收尾的回合 SHALL NOT 被附加「零输出」notice。
+
+#### Scenario: 错误回合不误报空回合
+- **WHEN** 一个回合以错误形态收尾（上游 5xx 等）
+- **THEN** 转录只呈现错误形态，不出现「本回合无输出」类 notice
+
+#### Scenario: 真空回合 notice 不回归
+- **WHEN** 一个回合确实零内容块且正常收尾
+- **THEN** 空回合 notice 按既有语义照常出现

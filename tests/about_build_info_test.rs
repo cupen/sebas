@@ -1,14 +1,15 @@
-//! 机械断言（add-about-build-info tasks 3.1）：两处 webui 装配点必须把根
-//! crate 编译期可见的构建信息接进 `sebas_webui::BuildInfo`。
+//! 机械断言（add-about-build-info tasks 3.1）：webui 装配点必须把根 crate
+//! 编译期可见的构建信息接进 `sebas_webui::BuildInfo`。
 //!
-//! 漏接一个装配点不会让任何行为测试变红——About 只会如实显示 unknown（D3
-//! 兜底），属静默回归，只有重跑 5.1 沙箱 HTTP 核对才会发现。这里把 tasks 3.1
-//! 的一次性人工 grep 固化为常驻闸门，钉三件事：
-//! - `src/webui_cmd.rs`（`sebas webui`）与 `src/run.rs`（`sebas core --webui`）
-//!   都构造 `sebas_webui::BuildInfo`；
+//! lean-workbench-phase1 后只剩一个 webui 装配点（`src/run.rs` 的进程内
+//! 工作台；独立 `sebas webui` 已退役）。漏接不会让任何行为测试变红——About
+//! 只会如实显示 unknown（D3 兜底），属静默回归，只有重跑 5.1 沙箱 HTTP
+//! 核对才会发现。这里把 tasks 3.1 的一次性人工 grep 固化为常驻闸门，钉三件
+//! 事：
+//! - `src/run.rs` 构造 `sebas_webui::BuildInfo`；
 //! - `version` 一律取 `env!("CARGO_PKG_VERSION")`（与 `sebas --version` 同源
 //!   ——clap derive 的 `--version` 也读这同一个变量）；
-//! - build_time / git 字段一律经 `crate::upgrade::*` 助手（option_env! 兜底
+//! - build_time / git 字段一律经 `crate::build_info::*` 助手（option_env! 兜底
 //!   unknown），不得在装配点自拼来源。
 
 use std::fs;
@@ -29,16 +30,11 @@ fn assert_assembly_wires_build_info(rel: &str) {
     );
     for helper in ["build_time", "git_branch", "git_hash"] {
         assert!(
-            src.contains(&format!("crate::upgrade::{helper}()")),
-            "{rel} 的 BuildInfo.{helper} 未走 crate::upgrade::{helper}()——构建信息只能\
-             经 upgrade.rs 助手（option_env! 兜底 unknown），不得在装配点自拼来源"
+            src.contains(&format!("crate::build_info::{helper}()")),
+            "{rel} 的 BuildInfo.{helper} 未走 crate::build_info::{helper}()——构建信息只能\
+             经 build_info.rs 助手（option_env! 兜底 unknown），不得在装配点自拼来源"
         );
     }
-}
-
-#[test]
-fn webui_cmd_assembly_wires_build_info() {
-    assert_assembly_wires_build_info("src/webui_cmd.rs");
 }
 
 #[test]

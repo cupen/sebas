@@ -1,7 +1,7 @@
 # shared-domain-layer Specification
 
 ## Purpose
-Establishes the neutral shared domain layer: the single place where cross-role domain concepts — session identity and status, session key encoding, provider and model descriptors, session events, turn entries, approval decisions, and the neutral primitives they need — are defined, so that the control plane and the execution node share one definition and one implementation instead of each carrying its own copy. A concept whose one canonical form is also a persisted row (the project record is the first) is defined once in the crate that owns the table instead, and the layer carries no copy of it; that placement rule is part of this contract, so that "one definition" never decays into "one definition plus a shadow copy in the layer". This capability is an architectural contract, not user-facing behavior: it constrains the workspace's shape so that later changes can reuse the layer rather than duplicate it again.
+Establishes the neutral shared domain layer: the single place where cross-role domain concepts — session identity and status, session key encoding, provider and model descriptors, session events, turn entries, approval decisions, and the neutral primitives they need — are defined, so that every consumer in the workspace shares one definition and one implementation instead of each carrying its own copy. A concept whose one canonical form is also a persisted row (the project record is the first) is defined once in the crate that owns the table instead, and the layer carries no copy of it; that placement rule is part of this contract, so that "one definition" never decays into "one definition plus a shadow copy in the layer". This capability is an architectural contract, not user-facing behavior: it constrains the workspace's shape so that later changes can reuse the layer rather than duplicate it again.
 
 ## Requirements
 
@@ -15,13 +15,13 @@ The workspace SHALL place each concept by its persistence nature. A concept whos
 
 - **WHEN** the workspace is searched for implementations of the `channel\0reference` session key encoding
 - **THEN** exactly one implementation exists, in the neutral channels crate
-- **AND** every consumer (core node-link projection, web UI routes, dispatch engine, IM frontend, native bridge) calls it instead of computing the encoding locally
+- **AND** every consumer (web UI routes, dispatch engine, native bridge) calls it instead of computing the encoding locally
 
 #### Scenario: adding a consumer adds no copy
 
 - **WHEN** a further module begins to consume session keys
 - **THEN** it depends on the canonical implementation and no second codec is introduced
-- **AND** the test pinning byte-identical encoding for the former six call sites passes unchanged
+- **AND** the test pinning byte-identical encoding for the canonical call sites passes unchanged
 
 #### Scenario: tilde expansion has one implementation
 
@@ -44,56 +44,74 @@ The workspace SHALL place each concept by its persistence nature. A concept whos
 
 ### Requirement: Neutral leaf dependency
 
-The shared domain layer SHALL be a leaf crate depending only on neutral primitives. It SHALL NOT depend on any control-plane role implementation (the core, web UI, router, or IM layer) and SHALL NOT depend on the execution node. It SHALL NOT depend on the persistence runtime, and SHALL NOT absorb a concept whose canonical form is a persisted row — the layer stays usable by a role that cannot link the persistence runtime. It SHALL be usable by both the control plane and the execution node without either pulling in the other.
+The shared domain layer SHALL be a leaf crate depending only on neutral primitives. It SHALL NOT depend on any role implementation (the workbench binary, its web UI, or the dispatch engine). It SHALL NOT depend on the persistence runtime, and SHALL NOT absorb a concept whose canonical form is a persisted row — the layer stays usable by a consumer that cannot link the persistence runtime.
 
 #### Scenario: the shared layer carries no role implementation
 
 - **WHEN** the dependency graph of the shared domain crate is listed
-- **THEN** it contains no role implementation and no execution node
+- **THEN** it contains no role implementation
+
+#### Scenario: the shared layer is reachable from every consumer
+
+- **WHEN** any crate (root binary, web UI, dispatch) needs a shared domain concept
+- **THEN** it obtains that concept from the shared layer through a normal path dependency
+- **AND** no crate is forced to copy a definition because the original is unreachable
 
 #### Scenario: adopting the shared layer does not break node isolation
 
-- **WHEN** the execution node depends on the shared domain layer
-- **THEN** `cargo tree -p sebas-node` still contains no control-plane role implementation
-- **AND** the node artifact still contains only what running the node's own sessions needs
+- **WHEN** a crate that runs agent sessions depends on the shared domain layer
+- **THEN** its dependency tree contains no control-plane role implementation
+- **AND** the execution-node crate no longer exists in this phase, so the
+  isolation it required is trivially preserved
 
 #### Scenario: the shared layer is reachable from every role
 
-- **WHEN** any crate (root binary, web UI, dispatch, router, IM, node) needs a shared domain concept
-- **THEN** it obtains that concept from the shared layer through a normal path dependency
-- **AND** no crate is forced to copy a definition because the original is unreachable
+- **WHEN** any remaining crate (the workbench binary, the web UI, the dispatch
+  engine) needs a shared domain concept
+- **THEN** it obtains that concept from the shared layer through a normal path
+  dependency
+- **AND** no crate is forced to copy a definition because the original is
+  unreachable
 
 #### Scenario: the shared layer does not take on persistence
 
 - **WHEN** a concept's canonical form is a persisted row
 - **THEN** the shared layer neither defines nor re-declares it, and adds no persistence runtime dependency to carry one
 - **AND** the shared layer's dependency graph still contains no SQLite runtime
-- **AND** a role that cannot link the persistence runtime keeps obtaining its own persistence-free concepts from the shared layer
+- **AND** a consumer that cannot link the persistence runtime keeps obtaining its own persistence-free concepts from the shared layer
 
 #### Scenario: a shared protocol crate can be built on the layer without a cycle
 
-- **WHEN** a crate carrying wire protocol types depends on the shared domain layer
-- **THEN** each role that must speak that protocol can depend on it
-- **AND** no dependency cycle is formed, because the protocol crate does not depend on any role implementation
+- **WHEN** a crate carrying wire protocol types depends on the shared domain
+  layer
+- **THEN** every role that must speak that protocol can depend on it
+- **AND** no dependency cycle is formed, because the protocol crate does not
+  depend on any role implementation
 
 ### Requirement: Wire and on-disk compatibility preserved
 
-The refactor SHALL NOT change any cross-process wire shape or any persisted on-disk shape. JSON field names and enum tags, newline-delimited framing, and SQLite table and column names and affinities SHALL remain byte-identical to the pre-refactor system. Any such change SHALL be an explicitly declared breaking change in its own change, never a side effect of relocating a definition.
+The refactor SHALL NOT change any wire shape that remains — the workbench's
+browser-facing HTTP and WebSocket surfaces and the agent-driver protocol
+faces — or any persisted on-disk shape. JSON field names and enum tags,
+newline-delimited framing, and SQLite table and column names and affinities
+SHALL remain byte-identical to the pre-change system. Any such change SHALL
+be an explicitly declared breaking change in its own change, never a side
+effect of relocating a definition.
 
 #### Scenario: golden wire fixtures are unchanged
 
-- **WHEN** the recorded wire fixtures for the session channel, node link, and WebUI WebSocket and HTTP surfaces are compared with post-refactor serialization
+- **WHEN** the recorded wire fixtures for the WebUI WebSocket and HTTP surfaces and the agent-driver protocol faces are compared with post-change serialization
 - **THEN** they are byte-identical
 
 #### Scenario: persisted state still opens and survives
 
-- **WHEN** an existing state database and the existing JSON state files are opened by the post-refactor binary
+- **WHEN** an existing state database and the existing JSON state files are opened by the post-change binary
 - **THEN** no schema difference is reported
 - **AND** no row is dropped, reset, or rewritten
 
 #### Scenario: an unrepresentable storage change is refused
 
-- **WHEN** a step of this refactor would require renaming or removing a persisted column, or merging two persisted shapes into one
+- **WHEN** a step of this change would require renaming or removing a persisted column, or merging two persisted shapes into one
 - **THEN** that step is rejected as out of scope and deferred, rather than performed silently
 
 ### Requirement: Shape boundaries use explicit typed conversions

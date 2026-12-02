@@ -9,7 +9,7 @@ use sebas_acp::claude::AcpEvent;
 use sebas_channels::ChannelKey;
 use sebas_dispatch::engine::DispatchHandle;
 use sebas_dispatch::state::{Mapping, SessionMap};
-use sebas_feishu::cards::CardConfig;
+use sebas_dispatch::CardConfig;
 use sebas_webui::SessionBackend;
 use sebas_webui::build_router;
 use sebas_webui::models::RouterInfo;
@@ -54,15 +54,14 @@ async fn fixture() -> (
     // add-workspace-root：本机项目注册必须落在 workspace root 内。本文件的
     // 注册路径全部位于系统临时目录下，fixture 把根钉到那里——既有用例的
     // 路径全部界内，边界语义照常生效。
-    let app = sebas_webui::server::build_router_with_workspace_root(
+    let app = sebas_webui::build_router_with(
         backend,
         RouterInfo::default(),
         CardConfig::default(),
-        Arc::new(sebas_webui::agent_kinds::ConfigAgentKindProvider::new(
-            Vec::new(),
-        )),
-        Arc::new(sebas_webui::auth::AuthHandle::disabled()),
-        std::env::temp_dir(),
+        sebas_webui::WebUiOptions {
+            workspace_root: std::env::temp_dir(),
+            ..Default::default()
+        },
     );
     (router, rx, app)
 }
@@ -81,7 +80,7 @@ async fn switch_session_marks_active_and_returns_redirect() {
     let resp = app
         .clone()
         .oneshot(
-            Request::builder()
+            Request::builder().header("host", "127.0.0.1:9797")
                 .method("POST")
                 .uri(format!("/api/sessions/{encoded}/switch"))
                 .body(Body::empty())
@@ -113,7 +112,7 @@ async fn switch_session_marks_active_and_returns_redirect() {
     let resp2 = app
         .clone()
         .oneshot(
-            Request::builder()
+            Request::builder().header("host", "127.0.0.1:9797")
                 .uri("/api/sessions")
                 .body(Body::empty())
                 .unwrap(),
@@ -133,7 +132,7 @@ async fn switch_unknown_session_returns_404() {
     let encoded = encode(&ChannelKey::feishu("oc_ghost", None));
     let resp = app
         .oneshot(
-            Request::builder()
+            Request::builder().header("host", "127.0.0.1:9797")
                 .method("POST")
                 .uri(format!("/api/sessions/{encoded}/switch"))
                 .body(Body::empty())
@@ -161,7 +160,7 @@ async fn close_active_session_drops_mapping_and_returns_200() {
 
     let resp = app
         .oneshot(
-            Request::builder()
+            Request::builder().header("host", "127.0.0.1:9797")
                 .method("POST")
                 .uri(format!("/api/sessions/{encoded}/close"))
                 .body(Body::empty())
@@ -191,7 +190,7 @@ async fn close_dormant_session_returns_200_without_child_kill() {
 
     let resp = app
         .oneshot(
-            Request::builder()
+            Request::builder().header("host", "127.0.0.1:9797")
                 .method("POST")
                 .uri(format!("/api/sessions/{encoded}/close"))
                 .body(Body::empty())
@@ -219,7 +218,7 @@ async fn close_spawning_placeholder_returns_200_and_drops_it() {
 
     let resp = app
         .oneshot(
-            Request::builder()
+            Request::builder().header("host", "127.0.0.1:9797")
                 .method("POST")
                 .uri(format!("/api/sessions/{encoded}/close"))
                 .body(Body::empty())
@@ -244,7 +243,7 @@ async fn close_unknown_session_returns_404() {
     let encoded = encode(&ChannelKey::feishu("oc_ghost", None));
     let resp = app
         .oneshot(
-            Request::builder()
+            Request::builder().header("host", "127.0.0.1:9797")
                 .method("POST")
                 .uri(format!("/api/sessions/{encoded}/close"))
                 .body(Body::empty())
@@ -260,7 +259,7 @@ async fn close_malformed_key_returns_400() {
     let (_router, _rx, app) = fixture().await;
     let resp = app
         .oneshot(
-            Request::builder()
+            Request::builder().header("host", "127.0.0.1:9797")
                 .method("POST")
                 .uri("/api/sessions/not-a-real-key/close")
                 .body(Body::empty())
@@ -291,7 +290,7 @@ async fn cancel_idle_session_returns_409_and_keeps_session() {
     let resp = app
         .clone()
         .oneshot(
-            Request::builder()
+            Request::builder().header("host", "127.0.0.1:9797")
                 .method("POST")
                 .uri(format!("/api/sessions/{encoded}/cancel"))
                 .body(Body::empty())
@@ -314,7 +313,7 @@ async fn cancel_unknown_session_returns_404() {
     let encoded = encode(&ChannelKey::feishu("oc_ghost", None));
     let resp = app
         .oneshot(
-            Request::builder()
+            Request::builder().header("host", "127.0.0.1:9797")
                 .method("POST")
                 .uri(format!("/api/sessions/{encoded}/cancel"))
                 .body(Body::empty())
@@ -345,7 +344,7 @@ async fn cancel_working_session_returns_200() {
         .await;
     let resp = app
         .oneshot(
-            Request::builder()
+            Request::builder().header("host", "127.0.0.1:9797")
                 .method("POST")
                 .uri(format!("/api/sessions/{encoded}/cancel"))
                 .body(Body::empty())
@@ -373,7 +372,7 @@ async fn cancel_without_core_is_503() {
     let encoded = encode(&ChannelKey::feishu("oc_any", None));
     let resp = app
         .oneshot(
-            Request::builder()
+            Request::builder().header("host", "127.0.0.1:9797")
                 .method("POST")
                 .uri(format!("/api/sessions/{encoded}/cancel"))
                 .body(Body::empty())
@@ -397,7 +396,7 @@ async fn close_focused_session_clears_active_pointer() {
 
     let resp = app
         .oneshot(
-            Request::builder()
+            Request::builder().header("host", "127.0.0.1:9797")
                 .method("POST")
                 .uri(format!("/api/sessions/{encoded}/close"))
                 .body(Body::empty())
@@ -422,7 +421,7 @@ async fn detail_read_marks_session_active() {
 
     let resp = app
         .oneshot(
-            Request::builder()
+            Request::builder().header("host", "127.0.0.1:9797")
                 .uri(format!("/api/sessions/{encoded}"))
                 .body(Body::empty())
                 .unwrap(),
@@ -444,7 +443,7 @@ async fn spa_fallback_serves_entry_for_client_routes() {
     for path in ["/", "/settings", "/sessions", "/admin/status"] {
         let resp = app
             .clone()
-            .oneshot(Request::builder().uri(path).body(Body::empty()).unwrap())
+            .oneshot(Request::builder().header("host", "127.0.0.1:9797").uri(path).body(Body::empty()).unwrap())
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::OK, "GET {path} must serve SPA");
@@ -458,7 +457,7 @@ async fn spa_fallback_serves_entry_for_client_routes() {
     // Unknown API path stays a JSON-ish 404, never the SPA document.
     let resp = app
         .oneshot(
-            Request::builder()
+            Request::builder().header("host", "127.0.0.1:9797")
                 .uri("/api/nonexistent")
                 .body(Body::empty())
                 .unwrap(),
@@ -500,7 +499,7 @@ async fn project_id_after_add(app: &axum::Router, path: &str) -> String {
     let resp = app
         .clone()
         .oneshot(
-            Request::builder()
+            Request::builder().header("host", "127.0.0.1:9797")
                 .uri("/api/projects")
                 .body(Body::empty())
                 .unwrap(),
@@ -531,7 +530,7 @@ async fn temp_project_id(app: &axum::Router, tag: &str) -> String {
     let resp = app
         .clone()
         .oneshot(
-            Request::builder()
+            Request::builder().header("host", "127.0.0.1:9797")
                 .method("POST")
                 .uri("/api/projects")
                 .header("content-type", "application/json")
@@ -552,7 +551,7 @@ async fn projects_list_empty() {
     let (_router, _rx, app) = fixture().await;
     let resp = app
         .oneshot(
-            Request::builder()
+            Request::builder().header("host", "127.0.0.1:9797")
                 .uri("/api/projects")
                 .body(Body::empty())
                 .unwrap(),
@@ -577,7 +576,7 @@ async fn projects_add_and_list() {
     let resp = app
         .clone()
         .oneshot(
-            Request::builder()
+            Request::builder().header("host", "127.0.0.1:9797")
                 .method("POST")
                 .uri("/api/projects")
                 .header("content-type", "application/json")
@@ -600,7 +599,7 @@ async fn projects_add_and_list() {
     let resp = app
         .clone()
         .oneshot(
-            Request::builder()
+            Request::builder().header("host", "127.0.0.1:9797")
                 .uri("/api/projects")
                 .body(Body::empty())
                 .unwrap(),
@@ -637,7 +636,7 @@ async fn project_default_agent_follows_last_use() {
         let resp = app
             .clone()
             .oneshot(
-                Request::builder()
+                Request::builder().header("host", "127.0.0.1:9797")
                     .method("POST")
                     .uri("/api/projects")
                     .header("content-type", "application/json")
@@ -661,7 +660,7 @@ async fn project_default_agent_follows_last_use() {
         let resp = app
             .clone()
             .oneshot(
-                Request::builder()
+                Request::builder().header("host", "127.0.0.1:9797")
                     .method("POST")
                     .uri("/api/sessions")
                     .header("content-type", "application/json")
@@ -681,7 +680,7 @@ async fn project_default_agent_follows_last_use() {
         let resp = app
             .clone()
             .oneshot(
-                Request::builder()
+                Request::builder().header("host", "127.0.0.1:9797")
                     .uri("/api/projects")
                     .body(Body::empty())
                     .unwrap(),
@@ -726,7 +725,7 @@ async fn projects_add_nonexistent_rejected() {
     let (_router, _rx, app) = fixture().await;
     let resp = app
         .oneshot(
-            Request::builder()
+            Request::builder().header("host", "127.0.0.1:9797")
                 .method("POST")
                 .uri("/api/projects")
                 .header("content-type", "application/json")
@@ -759,7 +758,7 @@ async fn projects_add_file_rejected() {
 
     let resp = app
         .oneshot(
-            Request::builder()
+            Request::builder().header("host", "127.0.0.1:9797")
                 .method("POST")
                 .uri("/api/projects")
                 .header("content-type", "application/json")
@@ -787,7 +786,7 @@ async fn projects_remove_project() {
     let resp = app
         .clone()
         .oneshot(
-            Request::builder()
+            Request::builder().header("host", "127.0.0.1:9797")
                 .method("POST")
                 .uri("/api/projects")
                 .header("content-type", "application/json")
@@ -805,7 +804,7 @@ async fn projects_remove_project() {
         &body_string(
             app.clone()
                 .oneshot(
-                    Request::builder()
+                    Request::builder().header("host", "127.0.0.1:9797")
                         .uri("/api/projects")
                         .body(Body::empty())
                         .unwrap(),
@@ -821,7 +820,7 @@ async fn projects_remove_project() {
     let resp = app
         .clone()
         .oneshot(
-            Request::builder()
+            Request::builder().header("host", "127.0.0.1:9797")
                 .method("POST")
                 .uri(format!("/api/projects/{id}/remove"))
                 .body(Body::empty())
@@ -838,7 +837,7 @@ async fn projects_remove_project() {
     let resp = app
         .clone()
         .oneshot(
-            Request::builder()
+            Request::builder().header("host", "127.0.0.1:9797")
                 .uri("/api/projects")
                 .body(Body::empty())
                 .unwrap(),
@@ -858,7 +857,7 @@ async fn projects_remove_unknown_returns_404() {
     let (_router, _rx, app) = fixture().await;
     let resp = app
         .oneshot(
-            Request::builder()
+            Request::builder().header("host", "127.0.0.1:9797")
                 .method("POST")
                 .uri("/api/projects/nonexistent/remove")
                 .body(Body::empty())
@@ -875,7 +874,7 @@ async fn projects_add_missing_path_field() {
     let (_router, _rx, app) = fixture().await;
     let resp = app
         .oneshot(
-            Request::builder()
+            Request::builder().header("host", "127.0.0.1:9797")
                 .method("POST")
                 .uri("/api/projects")
                 .header("content-type", "application/json")
@@ -902,7 +901,7 @@ async fn projects_reorder_persists_user_order() {
         let resp = app
             .clone()
             .oneshot(
-                Request::builder()
+                Request::builder().header("host", "127.0.0.1:9797")
                     .method("POST")
                     .uri("/api/projects")
                     .header("content-type", "application/json")
@@ -921,7 +920,7 @@ async fn projects_reorder_persists_user_order() {
         let resp = app
             .clone()
             .oneshot(
-                Request::builder()
+                Request::builder().header("host", "127.0.0.1:9797")
                     .uri("/api/projects")
                     .body(Body::empty())
                     .unwrap(),
@@ -950,7 +949,7 @@ async fn projects_reorder_persists_user_order() {
     let resp = app
         .clone()
         .oneshot(
-            Request::builder()
+            Request::builder().header("host", "127.0.0.1:9797")
                 .method("POST")
                 .uri("/api/projects/reorder")
                 .header("content-type", "application/json")
@@ -976,7 +975,7 @@ async fn projects_reorder_persists_user_order() {
     let resp = app
         .clone()
         .oneshot(
-            Request::builder()
+            Request::builder().header("host", "127.0.0.1:9797")
                 .uri("/api/projects")
                 .body(Body::empty())
                 .unwrap(),
@@ -1010,7 +1009,7 @@ async fn projects_branch_returns_null_for_non_git_dir() {
     let resp = app
         .clone()
         .oneshot(
-            Request::builder()
+            Request::builder().header("host", "127.0.0.1:9797")
                 .method("POST")
                 .uri("/api/projects")
                 .header("content-type", "application/json")
@@ -1027,7 +1026,7 @@ async fn projects_branch_returns_null_for_non_git_dir() {
     let resp = app
         .clone()
         .oneshot(
-            Request::builder()
+            Request::builder().header("host", "127.0.0.1:9797")
                 .uri(format!("/api/projects/{id}/branch"))
                 .body(Body::empty())
                 .unwrap(),
@@ -1060,7 +1059,7 @@ async fn projects_branch_detects_git_head() {
     let resp = app
         .clone()
         .oneshot(
-            Request::builder()
+            Request::builder().header("host", "127.0.0.1:9797")
                 .method("POST")
                 .uri("/api/projects")
                 .header("content-type", "application/json")
@@ -1077,7 +1076,7 @@ async fn projects_branch_detects_git_head() {
     let resp = app
         .clone()
         .oneshot(
-            Request::builder()
+            Request::builder().header("host", "127.0.0.1:9797")
                 .uri(format!("/api/projects/{id}/branch"))
                 .body(Body::empty())
                 .unwrap(),
@@ -1103,7 +1102,7 @@ async fn projects_branch_unreachable_core_answers_503_not_404() {
     let app = core_down_app();
     let resp = app
         .oneshot(
-            Request::builder()
+            Request::builder().header("host", "127.0.0.1:9797")
                 .uri("/api/projects/never-registered/branch")
                 .body(Body::empty())
                 .unwrap(),
@@ -1126,7 +1125,7 @@ async fn detail_projection_carries_the_owning_project_id() {
     let resp = app
         .clone()
         .oneshot(
-            Request::builder()
+            Request::builder().header("host", "127.0.0.1:9797")
                 .method("POST")
                 .uri("/api/sessions")
                 .header("content-type", "application/json")
@@ -1148,7 +1147,7 @@ async fn detail_projection_carries_the_owning_project_id() {
 
     let resp = app
         .oneshot(
-            Request::builder()
+            Request::builder().header("host", "127.0.0.1:9797")
                 .uri(format!("/api/sessions/{key_str}"))
                 .body(Body::empty())
                 .unwrap(),
@@ -1177,7 +1176,7 @@ async fn create_session_with_project_dir_binds_to_path() {
     let resp = app
         .clone()
         .oneshot(
-            Request::builder()
+            Request::builder().header("host", "127.0.0.1:9797")
                 .method("POST")
                 .uri("/api/projects")
                 .header("content-type", "application/json")
@@ -1194,7 +1193,7 @@ async fn create_session_with_project_dir_binds_to_path() {
     let resp = app
         .clone()
         .oneshot(
-            Request::builder()
+            Request::builder().header("host", "127.0.0.1:9797")
                 .method("POST")
                 .uri("/api/sessions")
                 .header("content-type", "application/json")
@@ -1271,7 +1270,7 @@ async fn create_session_with_model_threads_spawn_and_mid_session_model_switch_wo
     let resp = app
         .clone()
         .oneshot(
-            Request::builder()
+            Request::builder().header("host", "127.0.0.1:9797")
                 .method("POST")
                 .uri("/api/sessions")
                 .header("content-type", "application/json")
@@ -1315,7 +1314,7 @@ async fn create_session_with_model_threads_spawn_and_mid_session_model_switch_wo
     let resp = app
         .clone()
         .oneshot(
-            Request::builder()
+            Request::builder().header("host", "127.0.0.1:9797")
                 .method("POST")
                 .uri(format!("/api/sessions/{key_str}/model"))
                 .header("content-type", "application/json")
@@ -1357,7 +1356,7 @@ async fn create_session_with_mode_threads_spawn_and_mid_session_mode_switch_work
     let resp = app
         .clone()
         .oneshot(
-            Request::builder()
+            Request::builder().header("host", "127.0.0.1:9797")
                 .method("POST")
                 .uri("/api/sessions")
                 .header("content-type", "application/json")
@@ -1400,7 +1399,7 @@ async fn create_session_with_mode_threads_spawn_and_mid_session_mode_switch_work
     let resp = app
         .clone()
         .oneshot(
-            Request::builder()
+            Request::builder().header("host", "127.0.0.1:9797")
                 .method("POST")
                 .uri(format!("/api/sessions/{key_str}/mode"))
                 .header("content-type", "application/json")
@@ -1429,7 +1428,7 @@ async fn create_session_with_mode_threads_spawn_and_mid_session_mode_switch_work
     let resp = app
         .clone()
         .oneshot(
-            Request::builder()
+            Request::builder().header("host", "127.0.0.1:9797")
                 .method("POST")
                 .uri("/api/sessions")
                 .header("content-type", "application/json")
@@ -1451,7 +1450,7 @@ async fn create_session_with_mode_threads_spawn_and_mid_session_mode_switch_work
     // 4) 未知 mode：切换同样 400。
     let resp = app
         .oneshot(
-            Request::builder()
+            Request::builder().header("host", "127.0.0.1:9797")
                 .method("POST")
                 .uri(format!("/api/sessions/{key_str}/mode"))
                 .header("content-type", "application/json")
@@ -1480,7 +1479,7 @@ async fn create_session_without_mode_reads_back_the_ask_default() {
     let resp = app
         .clone()
         .oneshot(
-            Request::builder()
+            Request::builder().header("host", "127.0.0.1:9797")
                 .method("POST")
                 .uri("/api/sessions")
                 .header("content-type", "application/json")
@@ -1502,7 +1501,7 @@ async fn create_session_without_mode_reads_back_the_ask_default() {
     let resp = app
         .clone()
         .oneshot(
-            Request::builder()
+            Request::builder().header("host", "127.0.0.1:9797")
                 .method("GET")
                 .uri(format!("/api/sessions/{key_str}"))
                 .body(Body::empty())
@@ -1520,7 +1519,7 @@ async fn create_session_without_mode_reads_back_the_ask_default() {
     // 列表行同读数。
     let resp = app
         .oneshot(
-            Request::builder()
+            Request::builder().header("host", "127.0.0.1:9797")
                 .method("GET")
                 .uri("/api/sessions")
                 .body(Body::empty())
@@ -1577,7 +1576,7 @@ async fn post_json(
 ) -> axum::response::Response {
     app.clone()
         .oneshot(
-            Request::builder()
+            Request::builder().header("host", "127.0.0.1:9797")
                 .method("POST")
                 .uri(uri)
                 .header("content-type", "application/json")
@@ -1592,7 +1591,7 @@ async fn post_json(
 async fn get_json(app: &axum::Router, uri: &str) -> (StatusCode, serde_json::Value) {
     let resp = app
         .clone()
-        .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+        .oneshot(Request::builder().header("host", "127.0.0.1:9797").uri(uri).body(Body::empty()).unwrap())
         .await
         .unwrap();
     let status = resp.status();
@@ -2116,15 +2115,14 @@ fn core_down_app() -> axum::Router {
 /// 注册面用例专用：workspace root 钉到系统临时目录（add-workspace-root：
 /// 本机注册必须落在根内——本文件的注册路径全部位于临时目录下）。
 fn projects_app(backend: Arc<dyn sebas_webui::SessionBackend>) -> axum::Router {
-    sebas_webui::server::build_router_with_workspace_root(
+    sebas_webui::build_router_with(
         backend,
         RouterInfo::default(),
         CardConfig::default(),
-        Arc::new(sebas_webui::agent_kinds::ConfigAgentKindProvider::new(
-            Vec::new(),
-        )),
-        Arc::new(sebas_webui::auth::AuthHandle::disabled()),
-        std::env::temp_dir(),
+        sebas_webui::WebUiOptions {
+            workspace_root: std::env::temp_dir(),
+            ..Default::default()
+        },
     )
 }
 
@@ -2359,7 +2357,7 @@ async fn projects_add_refused_when_core_unreachable() {
     let resp = app
         .clone()
         .oneshot(
-            Request::builder()
+            Request::builder().header("host", "127.0.0.1:9797")
                 .method("POST")
                 .uri("/api/projects")
                 .header("content-type", "application/json")
@@ -2394,7 +2392,7 @@ async fn projects_add_refused_when_core_unreachable() {
     // 被拒的注册没有留下任何项目（无文件回退）：列表仍为空。
     let resp = app
         .oneshot(
-            Request::builder()
+            Request::builder().header("host", "127.0.0.1:9797")
                 .uri("/api/projects")
                 .body(Body::empty())
                 .unwrap(),
@@ -2427,7 +2425,7 @@ async fn projects_mutations_answer_503_when_store_unreachable() {
     let resp = app
         .clone()
         .oneshot(
-            Request::builder()
+            Request::builder().header("host", "127.0.0.1:9797")
                 .method("POST")
                 .uri("/api/projects/proj-doesnotmatter/remove")
                 .body(Body::empty())
@@ -2454,7 +2452,7 @@ async fn projects_mutations_answer_503_when_store_unreachable() {
     let resp = app
         .clone()
         .oneshot(
-            Request::builder()
+            Request::builder().header("host", "127.0.0.1:9797")
                 .method("POST")
                 .uri("/api/projects/reorder")
                 .header("content-type", "application/json")
@@ -2493,7 +2491,7 @@ async fn projects_unavailable_clears_when_store_comes_back() {
     let resp = app
         .clone()
         .oneshot(
-            Request::builder()
+            Request::builder().header("host", "127.0.0.1:9797")
                 .uri("/api/projects")
                 .body(Body::empty())
                 .unwrap(),
@@ -2526,7 +2524,7 @@ async fn projects_unavailable_clears_when_store_comes_back() {
     );
     let resp = app
         .oneshot(
-            Request::builder()
+            Request::builder().header("host", "127.0.0.1:9797")
                 .uri("/api/projects")
                 .body(Body::empty())
                 .unwrap(),
@@ -2559,7 +2557,7 @@ async fn projects_add_status_store_path_has_no_degraded_marker() {
     let resp = app
         .clone()
         .oneshot(
-            Request::builder()
+            Request::builder().header("host", "127.0.0.1:9797")
                 .method("POST")
                 .uri("/api/projects")
                 .header("content-type", "application/json")
@@ -2582,7 +2580,7 @@ async fn projects_add_status_store_path_has_no_degraded_marker() {
     // 健康路径的写入真的落库：列表读回同一条。
     let resp = app
         .oneshot(
-            Request::builder()
+            Request::builder().header("host", "127.0.0.1:9797")
                 .uri("/api/projects")
                 .body(Body::empty())
                 .unwrap(),
@@ -2606,7 +2604,7 @@ async fn tq_post_empty(app: &axum::Router, uri: &str) -> (StatusCode, String) {
     let resp = app
         .clone()
         .oneshot(
-            Request::builder()
+            Request::builder().header("host", "127.0.0.1:9797")
                 .method("POST")
                 .uri(uri.to_string())
                 .body(Body::empty())
@@ -2622,7 +2620,7 @@ async fn tq_post_json(app: &axum::Router, uri: &str, json: &str) -> (StatusCode,
     let resp = app
         .clone()
         .oneshot(
-            Request::builder()
+            Request::builder().header("host", "127.0.0.1:9797")
                 .method("POST")
                 .uri(uri.to_string())
                 .header("content-type", "application/json")
@@ -2639,7 +2637,7 @@ async fn tq_get(app: &axum::Router, uri: &str) -> (StatusCode, serde_json::Value
     let resp = app
         .clone()
         .oneshot(
-            Request::builder()
+            Request::builder().header("host", "127.0.0.1:9797")
                 .uri(uri.to_string())
                 .body(Body::empty())
                 .unwrap(),
@@ -2951,7 +2949,7 @@ async fn sessions_list_rows_carry_msg_count() {
 
     let resp = app
         .oneshot(
-            Request::builder()
+            Request::builder().header("host", "127.0.0.1:9797")
                 .uri("/api/sessions")
                 .body(Body::empty())
                 .unwrap(),
@@ -2990,7 +2988,7 @@ async fn projects_remove_blocked_while_live_sessions_exist() {
     let resp = app
         .clone()
         .oneshot(
-            Request::builder()
+            Request::builder().header("host", "127.0.0.1:9797")
                 .method("POST")
                 .uri("/api/projects")
                 .header("content-type", "application/json")
@@ -3014,7 +3012,7 @@ async fn projects_remove_blocked_while_live_sessions_exist() {
     let resp = app
         .clone()
         .oneshot(
-            Request::builder()
+            Request::builder().header("host", "127.0.0.1:9797")
                 .method("POST")
                 .uri(format!("/api/projects/{id}/remove"))
                 .body(Body::empty())
@@ -3034,7 +3032,7 @@ async fn projects_remove_blocked_while_live_sessions_exist() {
         &body_string(
             app.clone()
                 .oneshot(
-                    Request::builder()
+                    Request::builder().header("host", "127.0.0.1:9797")
                         .uri("/api/projects")
                         .body(Body::empty())
                         .unwrap(),
@@ -3057,7 +3055,7 @@ async fn projects_remove_blocked_while_live_sessions_exist() {
     let resp = app
         .clone()
         .oneshot(
-            Request::builder()
+            Request::builder().header("host", "127.0.0.1:9797")
                 .method("POST")
                 .uri(format!("/api/projects/{id}/remove"))
                 .body(Body::empty())
@@ -3189,7 +3187,7 @@ async fn detail_entries_after_non_numeric_is_400() {
     let resp = app
         .clone()
         .oneshot(
-            Request::builder()
+            Request::builder().header("host", "127.0.0.1:9797")
                 .uri(format!("/api/sessions/{encoded}?entries_after=abc"))
                 .body(Body::empty())
                 .unwrap(),

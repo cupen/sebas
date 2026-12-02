@@ -204,9 +204,9 @@ fn agent_kinds_reports_pi_reachable_from_the_settings_registry() {
     );
 }
 
-/// （3c-fix 缺陷 2）core 的配置在 `init_tracing` 之前解析：启动期必须在
-/// subscriber 装好后补报「已忽略」。真实起一次 core（临时 home + 日志文件），
-/// 断言日志点名被忽略的 `path` / `args`。
+/// （3c-fix 缺陷 2）配置在 `init_tracing` 之前解析：启动期必须在
+/// subscriber 装好后补报「已忽略」。真实起一次工作台进程（临时 home +
+/// 日志文件），断言日志点名被忽略的 `path` / `args`。
 #[test]
 fn core_startup_warns_ignored_pi_launch_keys() {
     let sandbox = tempfile::tempdir().expect("tempdir");
@@ -224,18 +224,22 @@ fn core_startup_warns_ignored_pi_launch_keys() {
     )
     .expect("write config");
 
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .expect("probe free port")
+        .local_addr()
+        .expect("local addr")
+        .port();
     let mut child = Command::new(env!("CARGO_BIN_EXE_sebas"))
-        .arg("core")
-        .arg("--no-webui")
         .arg("-c")
         .arg(&config)
+        .args(["--host", "127.0.0.1", "--port", &port.to_string()])
         .env_remove("SEBAS_STATE_DIR")
         .env_remove("SEBAS_SETTINGS_DB")
         .env("SEBAS_HOME", &home)
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
-        .expect("spawn sebas core");
+        .expect("spawn sebas workbench");
 
     // core 常驻；轮询日志直到告警出现（或超时），随后立即收尾。
     let mut content = String::new();

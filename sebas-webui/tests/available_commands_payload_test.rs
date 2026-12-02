@@ -20,7 +20,7 @@ use sebas_acp::claude::AcpEvent;
 use sebas_channels::ChannelKey;
 use sebas_dispatch::engine::DispatchHandle;
 use sebas_dispatch::state::{Mapping, SessionMap};
-use sebas_feishu::cards::CardConfig;
+use sebas_dispatch::CardConfig;
 use sebas_webui::models::RouterInfo;
 use std::sync::Arc;
 use tower::ServiceExt;
@@ -38,15 +38,14 @@ async fn app_with(map: SessionMap) -> axum::Router {
     let backend: Arc<dyn sebas_webui::SessionBackend> = Arc::new(
         sebas_webui::session_backend::InProcessBackend::new(router.clone()),
     );
-    sebas_webui::server::build_router_with_workspace_root(
+    sebas_webui::build_router_with(
         backend,
         RouterInfo::default(),
         CardConfig::default(),
-        Arc::new(sebas_webui::agent_kinds::ConfigAgentKindProvider::new(
-            Vec::new(),
-        )),
-        Arc::new(sebas_webui::auth::AuthHandle::disabled()),
-        std::env::temp_dir(),
+        sebas_webui::WebUiOptions {
+            workspace_root: std::env::temp_dir(),
+            ..Default::default()
+        },
     )
 }
 
@@ -54,7 +53,7 @@ async fn get_json(app: &axum::Router, uri: &str) -> (StatusCode, serde_json::Val
     let resp = app
         .clone()
         .oneshot(
-            Request::builder()
+            Request::builder().header("host", "127.0.0.1:9797")
                 .method("GET")
                 .uri(uri)
                 .body(Body::empty())
@@ -124,15 +123,14 @@ async fn available_commands_event_reaches_http_payloads() {
     let backend: Arc<dyn sebas_webui::SessionBackend> = Arc::new(
         sebas_webui::session_backend::InProcessBackend::new(router.clone()),
     );
-    let app = sebas_webui::server::build_router_with_workspace_root(
+    let app = sebas_webui::build_router_with(
         backend,
         RouterInfo::default(),
         CardConfig::default(),
-        Arc::new(sebas_webui::agent_kinds::ConfigAgentKindProvider::new(
-            Vec::new(),
-        )),
-        Arc::new(sebas_webui::auth::AuthHandle::disabled()),
-        std::env::temp_dir(),
+        sebas_webui::WebUiOptions {
+            workspace_root: std::env::temp_dir(),
+            ..Default::default()
+        },
     );
 
     // 广告两个命令（即时路径 dispatch_acp_event；pump 路径 apply_event 的

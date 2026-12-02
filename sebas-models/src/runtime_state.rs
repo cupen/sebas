@@ -25,24 +25,28 @@ pub const RUNTIME_STATE_KEY: &str = "runtime_state";
 /// legacy defaults 一次性导入的标记键（在场即不再读 legacy defaults.json）。
 pub const DEFAULTS_IMPORTED_KEY: &str = "defaults_imported";
 
-/// 从 DB 加载 runtime 状态 (mode + default_selection)。行缺失/损坏时取
-/// 缺省值（与既有行为一致：损坏 warn 后回落 default）。
-pub fn load_runtime_state(conn: &mut Connection) -> (ProviderMode, Option<DefaultSelection>) {
-    let raw: Option<String> =
-        SettingRow::find(conn, RUNTIME_STATE_KEY)
-            .ok()
-            .flatten()
-            .map(|row| row.value);
+/// 从 DB 加载 runtime 状态 (mode + default_selection)。
+///
+/// 行缺失 = 缺省值。行在场但无法解析（包括旧词表值 `router` / `gateway`
+/// ——lean-workbench-phase1 D5 只接受 `off` / `direct`）→ **Err 并点名
+/// settings 存储**：不静默猜一个模式（provider-management「pre-rename
+/// state value rejected」）。
+pub fn load_runtime_state(
+    conn: &mut Connection,
+) -> Result<(ProviderMode, Option<DefaultSelection>), String> {
+    let raw: Option<String> = SettingRow::find(conn, RUNTIME_STATE_KEY)
+        .ok()
+        .flatten()
+        .map(|row| row.value);
 
     match raw {
         Some(raw) => match serde_json::from_str::<RuntimeStateRow>(&raw) {
-            Ok(row) => (row.mode, row.default_selection),
-            Err(e) => {
-                tracing::warn!(error = %e, "failed to parse runtime_state, using defaults");
-                (ProviderMode::default(), None)
-            }
+            Ok(row) => Ok((row.mode, row.default_selection)),
+            Err(e) => Err(format!(
+                "settings 存储（settings.db）的 runtime_state 解析失败: {e}"
+            )),
         },
-        None => (ProviderMode::default(), None),
+        None => Ok((ProviderMode::default(), None)),
     }
 }
 
@@ -50,7 +54,8 @@ pub fn load_runtime_state(conn: &mut Connection) -> (ProviderMode, Option<Defaul
 /// 取 `&Connection`：`&mut Connection` 自动转借，事务句柄 `&Transaction`
 /// 经 Deref 也可直接传入。
 pub fn save_runtime_state(conn: &Connection, state: &RuntimeStateRow) -> Result<(), String> {
-    let value = serde_json::to_string(state).map_err(|e| format!("序列化 runtime state 失败: {e}"))?;
+    let value =
+        serde_json::to_string(state).map_err(|e| format!("序列化 runtime state 失败: {e}"))?;
     SettingRow {
         key: RUNTIME_STATE_KEY.to_string(),
         value,
@@ -133,29 +138,51 @@ mod tests {
 
     fn conn() -> (tempfile::TempDir, Connection) {
         let dir = tempfile::tempdir().unwrap();
-        let (conn, _) = sebas_db::schema::open_and_sync(&dir.path().join("t.db"), KV_TABLES)
-            .unwrap();
+        let (conn, _) =
+            sebas_db::schema::open_and_sync(&dir.path().join("t.db"), KV_TABLES).unwrap();
         (dir, conn)
     }
 
     #[test]
     fn runtime_state_round_trips() {
         let (_dir, mut conn) = conn();
-        let (mode, sel) = load_runtime_state(&mut conn);
+        let (mode, sel) = load_runtime_state(&mut conn).expect("missing row is default");
         assert_eq!(mode, ProviderMode::default());
         assert_eq!(sel, None);
 
+        let direct = ProviderMode::Direct {
+            provider: "p".into(),
+        };
         save_runtime_state(
             &conn,
             &RuntimeStateRow {
-                mode: ProviderMode::Router,
+                mode: direct.clone(),
                 default_selection: Some(DefaultSelection::with_model("p", "m")),
             },
         )
         .unwrap();
-        let (mode, sel) = load_runtime_state(&mut conn);
-        assert_eq!(mode, ProviderMode::Router);
+        let (mode, sel) = load_runtime_state(&mut conn).expect("valid row parses");
+        assert_eq!(mode, direct);
         assert_eq!(sel, Some(DefaultSelection::with_model("p", "m")));
+    }
+
+    /// lean-workbench-phase1 D5 / provider-management「pre-rename state value
+    /// rejected」：库里存着 `router` / `gateway` 时解析失败并点名 settings
+    /// 存储，而不是猜一个模式。
+    #[test]
+    fn retired_mode_value_is_rejected_naming_the_store() {
+        for kind in ["router", "gateway"] {
+            let (_dir, mut conn) = conn();
+            SettingRow {
+                key: RUNTIME_STATE_KEY.to_string(),
+                value: format!(r#"{{"mode":{{"kind":"{kind}"}}}}"#),
+            }
+            .save(&conn)
+            .unwrap();
+            let err = load_runtime_state(&mut conn).expect_err("retired mode must fail");
+            assert!(err.contains("settings"), "错误须点名存储: {err}");
+            assert!(err.contains(kind), "错误须点名非法值: {err}");
+        }
     }
 
     #[test]
@@ -171,13 +198,15 @@ mod tests {
         save_runtime_state(
             &conn,
             &RuntimeStateRow {
-                mode: ProviderMode::Router,
+                mode: ProviderMode::Direct {
+                    provider: "user-pick".into(),
+                },
                 default_selection: Some(DefaultSelection::new("user-pick")),
             },
         )
         .unwrap();
         assert!(!import_defaults_once(&mut conn, DefaultSelection::new("legacy2")).unwrap());
-        let (_, sel) = load_runtime_state(&mut conn);
+        let (_, sel) = load_runtime_state(&mut conn).expect("valid row parses");
         assert_eq!(sel, Some(DefaultSelection::new("user-pick")));
     }
 }

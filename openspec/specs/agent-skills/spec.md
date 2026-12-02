@@ -40,18 +40,38 @@ The system SHALL treat one directory (default `~/.agents/skills/`, overridable v
 
 ### Requirement: Webui is a viewing and removal window, not an editor
 
-The webui Settings/Skills page SHALL list the store's skills, render each skill's `SKILL.md` (with attachment file browsing), delete an entry, refresh the listing from disk, and trigger projection. The page SHALL NOT offer create or edit affordances: creation and modification flow through the CLI or community tools (`git`, `npx skills add`), after which the user clicks refresh.
+The webui Settings/Skills page SHALL list the store's skills, render each skill's `SKILL.md` (with attachment file browsing), delete an entry, refresh the listing from disk, and trigger projection. The page SHALL NOT offer create or edit affordances: creation and modification flow through the CLI or community tools (`git`, `npx skills add`), after which the operator clicks refresh. Deletion and projection (sync) are store- and backend-mutating actions — sync re-projects the store into the backend placements and removes entries it previously projected that are gone from the store.
 
 #### Scenario: Refresh reflects on-disk community changes
 
 - **WHEN** a skill has been added to `~/.agents/skills/` by `git clone` outside sebas
-- **AND** the user clicks refresh on the Skills page
+- **AND** the operator clicks refresh on the Skills page
 - **THEN** the newly added skill appears in the listing
 
 #### Scenario: Webui delete removes from the store
 
-- **WHEN** the user deletes skill `beads` on the Skills page
+- **WHEN** the operator deletes skill `beads` on the Skills page
 - **THEN** `<store>/beads/` is removed from disk and subsequent listings (webui and CLI) no longer show it
+
+#### Scenario: viewer cannot delete a skill
+
+- **WHEN** the operator opens the Skills page in this phase (there is no login and there are no roles)
+- **THEN** no role-based gate exists: the delete affordance is available to the operator, a direct delete request is served, and the store directory on disk changes as requested
+
+#### Scenario: member cannot delete a skill
+
+- **WHEN** the operator issues a skill delete request in this phase (there is no member role)
+- **THEN** the request is served — no role-based permission error exists — and the store is mutated as requested
+
+#### Scenario: viewer sees no sync affordance
+
+- **WHEN** the operator opens the Skills page in this phase
+- **THEN** the sync control is rendered alongside the refresh control — no role hides it, because there are no roles
+
+#### Scenario: viewer cannot trigger projection
+
+- **WHEN** a client issues the sync request directly
+- **THEN** the request is served — no typed role permission error exists — and the backend placement directories are written or cleaned as the projection dictates
 
 ### Requirement: Manual projection with mirror semantics
 
@@ -84,9 +104,17 @@ Each backend kind SHALL either declare a skill-directory convention (where its c
 
 ### Requirement: Local-machine scope only
 
-Projection SHALL target only backend directories on the local machine. Delivery of skills to remote execution nodes over node-link is out of scope for this capability; the store remains visible to remote-node flows only through the pre-existing operator-materials channel (execution-node spec), which this change does not modify.
+Projection SHALL target only backend directories on the machine the workbench runs on. Skills SHALL NOT be delivered to any other machine: there are no remote execution surfaces in this phase, and neither the store nor its projection SHALL reach beyond the local machine.
 
 #### Scenario: Sync with a remote node configured writes nothing remotely
 
-- **WHEN** a remote execution node is configured and connected
-- **THEN** `sebas skills sync` writes only to local backend directories and emits no node-link traffic for skills purposes
+- **WHEN** the operator runs `sebas skills sync`
+- **THEN** only the local backend directories of the configured dialects are written — remote nodes no longer exist in this phase, so nothing is written or sent to any other machine
+
+### Requirement: 技能预览只渲染正文
+
+技能详情预览 SHALL 只渲染 SKILL.md frontmatter 之后的正文内容，SHALL NOT 把 frontmatter 块当作正文渲染。
+
+#### Scenario: 打开带 frontmatter 的技能预览
+- **WHEN** 操作者点击技能名展开 SKILL.md 预览
+- **THEN** 预览内容自正文开始，不含 `---` 包裹的元数据头块

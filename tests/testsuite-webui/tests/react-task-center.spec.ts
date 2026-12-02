@@ -1,8 +1,9 @@
 /**
  * 任务中心 GUI 验收（agent-task-center 需求 6/8/10/11 + agent-workbench 三条）。
  *
- * 真实浏览器跑 React 生产入口（`playwright.react.config.ts`：Vite 5290 代理到
- * 沙箱 9893），后端是**真的 beads 仓库**：每个用例在沙箱场景目录下新建自己
+ * 真实浏览器跑 React 生产入口（主配置的 Vite 源代理到单进程沙箱，react
+ * 配置亦单独跑同名文件；端口由装配决定，用例不钉死），后端是**真的 beads
+ * 仓库**：每个用例在沙箱场景目录下新建自己
  * 的项目子目录，首访任务面板时由 WebUI 惰性 `bd init`，所有流转都走真实的
  * `bd` 子进程与 journal 事件泵。
  *
@@ -210,6 +211,8 @@ test.describe('task center GUI', () => {
     await openBoard(pageB, project.name)
     await expect(boardB).toBeVisible({ timeout: 20_000 })
     await expect(boardB).toContainText('未认领')
+    // B 页签的源（端口随装配变化）：收尾断言它仍在同一前端源上。
+    const boardOrigin = new URL(pageB.url()).origin
 
     // 页签 A 也进入同一项目看板（两个订阅者同时在线）。
     await openBoard(page, project.name)
@@ -246,7 +249,7 @@ test.describe('task center GUI', () => {
       frames.some((frame) => frame.includes('"task_updated"') && frame.includes(seed.id)),
       '应收到携带该 issue 的 task_updated 帧',
     ).toBe(true)
-    expect(pageB.url()).toContain('127.0.0.1:5290')
+    expect(new URL(pageB.url()).origin).toBe(boardOrigin)
 
     await pageB.close()
   })

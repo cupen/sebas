@@ -328,18 +328,34 @@ export class SettingsModal {
   async openViaSidebar(): Promise<void> {
     await this.page.getByRole('complementary', { name: '项目导航' }).getByRole('button', { name: /设\s*置/ }).click()
     await expect(this.panel).toBeVisible()
+    // 等入场淡入的 CSS transition 收尾：在 180ms 淡入中点就点关闭会把
+    // rc-motion 卡进 enter→leave 竞态（全量套件里表现为第二次关闭永不完成）。
+    await this.panel.evaluate(
+      () =>
+        new Promise<void>((resolve) =>
+          requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
+        ),
+    )
+    await expect
+      .poll(
+        () =>
+          this.page.evaluate(() =>
+            document
+              .getAnimations()
+              .some((a) => (a as CSSTransition).transitionProperty === 'opacity'),
+          ),
+        { timeout: 5_000, intervals: [50] },
+      )
+      .toBe(false)
   }
 
   async openSection(
     label:
       | '通用'
+      | '外观'
       | '模型'
-      | '别名'
       | 'Agent'
       | '技能'
-      | '服务'
-      | '用户'
-      | '外观'
       | '关于'
       | '环境变量',
   ): Promise<void> {
@@ -350,6 +366,8 @@ export class SettingsModal {
 
   async close(): Promise<void> {
     await this.closeButton.click()
-    await expect(this.panel).toBeHidden()
+    // 全量套件下偶尔出现关闭动画延迟（rc-motion 收尾被主线程挤后），
+    // 5s 的缺省断言预算会误报「没关掉」——放宽到 10s，仍以真实隐藏为判据。
+    await expect(this.panel).toBeHidden({ timeout: 10_000 })
   }
 }

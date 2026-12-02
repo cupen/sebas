@@ -2,15 +2,15 @@
 
 ## Purpose
 
-Gives the operator a per-session unread count in the project rail so agent replies that arrive in unfocused sessions are visible at a glance, without opening each session. The count is computed server-side against an explicit chat-message definition and reconciled with a per-browser read cursor that is shared with the transcript's seen-boundary seam.
+Gives the operator a per-session unread count in the project rail so agent replies that arrive in unfocused sessions are visible at a glance, without opening each session. The count is computed server-side against an explicit session-message definition and reconciled with a per-browser read cursor that is shared with the transcript's seen-boundary seam.
 
 ## Requirements
 
 ### Requirement: Chat message counting
 
-For each session the system SHALL maintain a monotonic count of chat messages. A chat message is a run of operator-visible agent content in the transcript: contiguous `markdown` entries of one agent reply fold into ONE message, an `error` entry counts as one message on its own, and empty entries neither count nor interrupt a run. Operator prompts, `thinking` entries, and `tool` entries SHALL NOT increment the count. The count SHALL be present in the session list projection and SHALL reach connected clients carried inside the session update event itself (the `session.updated` frame SHALL include the session's current message count) — clients SHALL be able to update the badge from the frame alone, with the rail's periodic refresh remaining only as a fallback. Count-bearing updates SHALL arrive without a manual reload. (Note: the badge counts reply segments, while the unseen-turn seam counts turns — the two numbers are different units by design and need not be equal.)
+For each session the system SHALL maintain a monotonic count of session messages. A message is a run of operator-visible agent content in the transcript: contiguous `markdown` entries of one agent reply fold into ONE message, an `error` entry counts as one message on its own, and empty entries neither count nor interrupt a run. Operator prompts, `thinking` entries, and `tool` entries SHALL NOT increment the count. The count SHALL be present in the session list projection and SHALL reach connected clients carried inside the session update event itself (the `session.updated` frame SHALL include the session's current message count) — clients SHALL be able to update the badge from the frame alone, with the rail's periodic refresh remaining only as a fallback. Count-bearing updates SHALL arrive without a manual reload. (Note: the badge counts reply segments, while the unseen-turn seam counts turns — the two numbers are different units by design and need not be equal.)
 
-The `session.updated` frame SHALL be the single source of truth for lifecycle semantics on the wire: its shape SHALL be `{ session_id, status_slug, turn_engaged, msg_count, pending }` with every key present on every frame — `status_slug` SHALL be one of `starting | queued | working | done | failed | waiting | dormant` (the projection of `(MappingState, card phase, parked approvals)` into the operator-facing word), `turn_engaged` SHALL be a boolean present on every frame (no "only present when true" rule), `msg_count` SHALL be present on every frame, and `pending` SHALL be the current queue of pending submissions in delivery order. The legacy `status` string field is removed entirely; no backwards-compatibility key is kept, because the core, webui, and frontend ship in the same binary and the wire protocol carries no independent version. The backend emits such a frame on every FSM phase flip — entering Spawning, WORKING start, Finished→DONE, terminal Error→FAILED, parked-approval entry/exit, stall watchdog force-settle — so the wire carries an explicit lifecycle event at every boundary; the rail, the composer submit affordance, and any other surface SHALL consume these flips in real time rather than poll the detail endpoint or fall back to `status_slug === 'working'` string heuristics. The `session.created` frame SHALL carry the same complete field set as `session.updated` (initially `status_slug: "starting"`, `turn_engaged: true`, `msg_count: 0`, `pending: []`).
+The `session.updated` frame SHALL be the single source of truth for lifecycle semantics on the wire: its shape SHALL be `{ session_id, status_slug, turn_engaged, msg_count, pending }` with every key present on every frame — `status_slug` SHALL be one of `starting | queued | working | done | failed | waiting | dormant` (the projection of the session's mapping state, turn phase, and parked approvals into the operator-facing word), `turn_engaged` SHALL be a boolean present on every frame (no "only present when true" rule), `msg_count` SHALL be present on every frame, and `pending` SHALL be the current queue of pending submissions in delivery order. The legacy `status` string field is removed entirely; no backwards-compatibility key is kept, because the workbench ships as one process and the wire protocol carries no independent version. The backend emits such a frame on every FSM phase flip — entering Spawning, WORKING start, Finished→DONE, terminal Error→FAILED, parked-approval entry/exit, stall watchdog force-settle — so the wire carries an explicit lifecycle event at every boundary; the rail, the composer submit affordance, and any other surface SHALL consume these flips in real time rather than poll the detail endpoint or fall back to `status_slug === 'working'` string heuristics. The `session.created` frame SHALL carry the same complete field set as `session.updated` (initially `status_slug: "starting"`, `turn_engaged: true`, `msg_count: 0`, `pending: []`).
 
 #### Scenario: an agent reply increments the count
 
@@ -39,7 +39,7 @@ The `session.updated` frame SHALL be the single source of truth for lifecycle se
 
 #### Scenario: every lifecycle flip emits a frame
 
-- **WHEN** a session transitions across any lifecycle boundary — Spawning inserted, first agent event flips the card to WORKING, Finished flips to DONE, terminal Error flips to FAILED, a parked approval appears (Waiting), or the stall watchdog force-settles
+- **WHEN** a session transitions across any lifecycle boundary — Spawning inserted, first agent event flips the session to working, Finished flips to DONE, terminal Error flips to FAILED, a parked approval appears (Waiting), or the stall watchdog force-settles
 - **THEN** the corresponding `session.updated` frame for that transition carries the new `status_slug` at the moment it flips, and the browser observes the boundary as a discrete event, not as the eventual result of the next HTTP poll
 
 ### Requirement: Unread badge on session rows
@@ -148,3 +148,15 @@ The read anchor SHALL be stored per browser (localStorage), keyed by session, an
 
 - **WHEN** 会话完成第二回合（服务端 msg_count=2）且操作员随即聚焦该会话
 - **THEN** 存储读锚推进到 2（不是回合前的 1），徽标不再复燃
+
+### Requirement: 未读锚只反映已见内容
+
+会话的未读锚 SHALL 只在内容被操作者真正看到时推进；切走会话或回合定稿不得把未见内容计为已见。会话在后台收到新内容时，项目树徽标 SHALL 如实亮起。
+
+#### Scenario: 后台回合完成
+- **WHEN** 会话 A 处于非聚焦状态且其回合产生新内容
+- **THEN** 项目树中会话 A 的未读徽标出现并计数，不因切换会话的时序竞速被清零
+
+#### Scenario: 打开会话清零
+- **WHEN** 操作者打开带未读徽标的会话并看到新内容
+- **THEN** 徽标与未读缝按既有语义清除，锚推进到已见位置

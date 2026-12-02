@@ -21,7 +21,6 @@
 
 use sebas_channels::ChannelKey;
 use sebas_channels::key::{decode_session_key, encode_session_key};
-use sebas_domain::node::NodeView;
 use sebas_domain::session::{
     PendingApproval, PendingDisposition, PendingReason, PendingSubmission, PermissionDecision,
     PermissionNotice, RemoteSessionView, SessionEvent, SessionIdentity, SessionInfo,
@@ -29,7 +28,7 @@ use sebas_domain::session::{
 };
 
 /// 审计表（任务 2.1）覆盖的五类 wire 键：普通 web、飞书复合 reference、
-/// node_link 嵌套行键、percent 边界、unicode。
+/// node 嵌套行键、percent 边界、unicode。
 fn sample_keys() -> Vec<(&'static str, &'static str)> {
     vec![
         ("web", "web-1"),
@@ -306,67 +305,6 @@ impl TagName for SessionEvent {
             SessionEvent::Resync => "resync",
         }
     }
-}
-
-// ---- 3. 帧级 wire 形状（R3 的可回归载体）---------------------------------
-
-/// spec「golden wire fixtures are unchanged」在 core 通道 NDJSON 帧级的
-/// 长期钉：Snapshot / Rejected / NodeLink(Nodes) 三种帧与重构前逐字段一致
-/// ——尤其 NodeView 合一后远端行**不带 local 键**（任务 4.1 的承诺），
-/// desired_mode 恒上 wire、可选键缺席。
-#[test]
-fn core_channel_frames_keep_their_pre_refactor_wire_shape() {
-    use sebas::core_channel::protocol::{CoreChannelResponse, NodeLinkOutcome};
-
-    // Snapshot 帧：SessionInfo 形状（域层形状钉的帧级镜像）。
-    let resp = CoreChannelResponse::Snapshot {
-        sessions: vec![domain_session_info("web", "web-1")],
-    };
-    let v = serde_json::to_value(&resp).unwrap();
-    assert_eq!(v["cmd"], "snapshot");
-    let s = &v["sessions"][0];
-    assert_eq!(s["desired_mode"], "edit", "desired_mode 恒上 wire（D5b）");
-    assert_eq!(s["backend"], "acp");
-    assert!(s.get("remote").is_none(), "None 遥视图不上 wire");
-    assert!(s.get("label").is_none());
-    assert!(s.get("spawn_failure_reason").is_none());
-    let back: CoreChannelResponse = serde_json::from_value(v).unwrap();
-    assert_eq!(back, resp);
-
-    // Rejected 帧：typed rejection flatten，code/载荷不换壳。
-    let resp = CoreChannelResponse::Rejected {
-        rejection: SessionRejection::Capacity { limit: 7 },
-    };
-    let v = serde_json::to_value(&resp).unwrap();
-    assert_eq!(v["cmd"], "rejected");
-    assert_eq!(v["code"], "capacity");
-    assert_eq!(v["limit"], 7);
-    let back: CoreChannelResponse = serde_json::from_value(v).unwrap();
-    assert_eq!(back, resp);
-
-    // NodeLink(Nodes) 帧：远端 NodeView 行不带 local 键（合并前 core 通道
-    // 上的 JSON 逐字节一致——add-domain-layer 4.1）。
-    let resp = CoreChannelResponse::NodeLink(NodeLinkOutcome::Nodes {
-        nodes: vec![NodeView {
-            id: "node-a".into(),
-            status: "online".into(),
-            last_seen_unix: Some(1_700_000_000),
-            created_unix: 1_600_000_000,
-            local: false,
-        }],
-    });
-    let v = serde_json::to_value(&resp).unwrap();
-    assert_eq!(v["cmd"], "node_link");
-    assert_eq!(v["result"], "nodes");
-    let node = &v["nodes"][0];
-    assert_eq!(node["id"], "node-a");
-    assert_eq!(node["last_seen_unix"], 1_700_000_000);
-    assert!(
-        node.get("local").is_none(),
-        "远端节点的 local:false 不上 wire（合并前形状）：{node}"
-    );
-    let back: CoreChannelResponse = serde_json::from_value(v).unwrap();
-    assert_eq!(back, resp);
 }
 
 // ---- 4. 呈现视图 ↔ canonical 的序列化层对齐（S4.1 的强断言）--------------

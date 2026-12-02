@@ -21,7 +21,7 @@ The default selection SHALL comprise a provider name and an optional model; the 
 
 ### Requirement: Runtime state is not persisted by this store
 
-The store SHALL NOT persist the permission allowlist, outstanding permission cards, card states, or in-flight spawn placeholders. The agent session map SHALL be dumped to the dispatch state file on the core's graceful-shutdown path (after the children are stopped, before exit) and reloaded at startup; per-mutation durability of the session map in the SQLite state store is a deferred migration (state-store keeps `session_map` as a reserved placeholder table until then). An unclean exit therefore loses only mutations since the last graceful shutdown, and the loaded map SHALL be tolerated as possibly stale.
+The store SHALL NOT persist the permission allowlist, outstanding permission cards, card states, or in-flight spawn placeholders; interactive-session plane state (turn transcripts, parked approvals, per-session usage) is owned by the `session-transcript-durability` capability's checkpoints in the core state store, not by this provider store. The agent session map SHALL be persisted per mutation in the core state store's `session_map` table (the former graceful-shutdown dump-to-file path is retired — not written, not read); an unclean exit therefore loses only in-flight mutations, and consumers SHALL tolerate the loaded map as possibly stale.
 
 #### Scenario: Allowlist survives no restart
 
@@ -35,8 +35,8 @@ The store SHALL NOT persist the permission allowlist, outstanding permission car
 
 #### Scenario: Session map survives graceful shutdown only
 
-- **WHEN** core is stopped gracefully (SIGTERM) while sessions exist
-- **THEN** the state file is dumped before exit and the session map at next start reflects that last graceful shutdown; after an unclean kill the map is the last dump and may be stale
+- **WHEN** core is stopped (gracefully or by a hard kill) while sessions exist and then restarts
+- **THEN** the session registry reflects the last per-mutation writes in the state store — no state file is dumped or read, and no transcript content is implied by the registry alone
 
 ### Requirement: Legacy JSON state files are retired
 

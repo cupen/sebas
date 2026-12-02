@@ -17,15 +17,13 @@ import type {
  * this one only records what ran so `scripts/testsuite_report.py` can render
  * `.artifacts/verify/report-webui.html` + the terminal tree.
  *
- * The webui suite is **nine Playwright runs** (main / auth / auth-setup /
- * deployment / detached / dead-core / react / react-auth / react-setup
- * configs), so each
- * run writes its own shard
- * and the report generator merges the shards into one tree (design D2/D3). The
- * shard is keyed by the config file stem — `playwright.config.ts` → the bare
- * `<out>.json`, every other config → `<out>-<stem>.json`. Later shards merge
- * into earlier ones by test id, so re-running one config only refreshes its
- * slice instead of dropping the rest.
+ * The webui suite is **four Playwright runs** (main / native / react /
+ * dead-core configs), so each run writes its own shard and the report
+ * generator merges the shards into one tree (design D2/D3). The shard is keyed
+ * by the config file stem — `playwright.config.ts` → the bare `<out>.json`,
+ * every other config → `<out>-<stem>.json`. Later shards merge into earlier
+ * ones by test id, so re-running one config only refreshes its slice instead
+ * of dropping the rest.
  *
  * Where the shard goes:
  *   - `TESTSUITE_REPORT_JSON` (env) — tasks.py pins `.artifacts/verify/` here;
@@ -44,14 +42,14 @@ const REPO_ROOT = path.resolve(import.meta.dirname, '../../../..')
 const OUT_BASE =
   process.env.TESTSUITE_REPORT_JSON ?? path.join(REPO_ROOT, '.artifacts', 'verify', 'webui-results.json')
 
-/** Shards carry the config identity so the nine runs stay distinguishable.
- *  `playwright.config.ts` → `<out>.json`; e.g. `playwright.auth.config.ts` →
- *  `<out>-auth.json`. tasks.py merges exactly this set. */
+/** Shards carry the config identity so the four runs stay distinguishable.
+ *  `playwright.config.ts` → `<out>.json`; e.g. `playwright.native.config.ts` →
+ *  `<out>-native.json`. tasks.py merges exactly this set. */
 const shardPath = (configFile: string): string => {
   const base = path.basename(configFile || 'playwright.config.ts')
   // Strip the `.config.ts` suffix FIRST, then the `playwright.` prefix, so
-  // `playwright.config.ts` → '' (the bare shard) and `playwright.auth.config.ts`
-  // → 'auth'.
+  // `playwright.config.ts` → '' (the bare shard) and `playwright.native.config.ts`
+  // → 'native'.
   const stem = base.replace(/\.config\.ts$/, '').replace(/^playwright\.?/, '')
   if (!stem) return OUT_BASE
   return OUT_BASE.replace(/\.json$/, `-${stem}.json`)

@@ -124,7 +124,11 @@ test.describe.serial('Settings → Agents 统一目录与 claude 档位映射', 
     const prov = await request.post('/api/providers', {
       data: {
         name: PROVIDER,
+        // 哑上游即可：provider 注册表是内置 PI 槽位可达性的唯一来源，
+        // 旅程需要 native 行可点（单进程沙箱缺省无 provider）。
         base_url_openai_chat: 'http://127.0.0.1:9/v1',
+        base_url_anthropic: 'http://127.0.0.1:9',
+        api_key: 'sk-slot-dummy',
         models: [{ id: 'm-opus' }, { id: 'm-sonnet' }, { id: 'm-haiku' }],
       },
     })

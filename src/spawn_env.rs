@@ -24,7 +24,6 @@
 use sebas_acp::claude::{ClaudeCodeDriver, ProviderResolution};
 use sebas_dispatch::provider_state::{ProviderMode, ProviderRuntimeState};
 use sebas_models::agent::ModelSlotMapping;
-use sebas_router::config::RouterConfig;
 use serde_json::{Map, Value};
 
 /// Claude Code 模型 env 覆盖集的 4 个 `ANTHROPIC_MODEL` 键 + 1 个
@@ -45,12 +44,10 @@ const CLAUDE_SUBAGENT_MODEL_ENV: &str = "CLAUDE_CODE_SUBAGENT_MODEL";
 /// provider 轮换因此只影响之后创建的会话。空注册表 → 无凭据（native 槽位如
 /// 实不可达）；桥文件仍走一次 [`write_bridge`]（空条目时它会清掉陈旧桥，
 /// 避免旧端点残留）。
-pub async fn resolve_pi_credentials(
-    router_cfg: Option<&RouterConfig>,
-) -> Vec<sebas_pi_embedded::ProviderCredential> {
+pub async fn resolve_pi_credentials() -> Vec<sebas_pi_embedded::ProviderCredential> {
     let persisted = sebas_dispatch::state_store::load_async().await;
     let state = ProviderRuntimeState::from(&persisted);
-    let (entries, diagnostics) = pi_bridge_entries(&state, &persisted, router_cfg);
+    let (entries, diagnostics) = pi_bridge_entries(&state, &persisted);
     for d in &diagnostics {
         tracing::warn!(detail = %d, "pi bridge: provider 跳过");
     }
@@ -78,10 +75,9 @@ pub const PI_NO_PROVIDER_CAUSE: &str = "未配置 provider — 到 Settings → 
 /// `(ok, cause)`；`ok=false` 时 cause 恒为 [`PI_NO_PROVIDER_CAUSE`]。
 pub fn pi_provider_ready_with(
     persisted: &sebas_dispatch::state_store::PersistedState,
-    router_cfg: Option<&RouterConfig>,
 ) -> (bool, Option<String>) {
     let state = ProviderRuntimeState::from(persisted);
-    let (entries, _diagnostics) = pi_bridge_entries(&state, persisted, router_cfg);
+    let (entries, _diagnostics) = pi_bridge_entries(&state, persisted);
     if entries.is_empty() {
         (false, Some(PI_NO_PROVIDER_CAUSE.to_string()))
     } else {
@@ -91,9 +87,9 @@ pub fn pi_provider_ready_with(
 
 /// （4.5）内置 PI 槽位可用性：从进程内 state engine 读注册表后按
 /// [`pi_provider_ready_with`] 判定。CLI 面没有 engine，改用只读库快照 + 纯函数。
-pub async fn pi_provider_ready(router_cfg: Option<&RouterConfig>) -> (bool, Option<String>) {
+pub async fn pi_provider_ready() -> (bool, Option<String>) {
     let persisted = sebas_dispatch::state_store::load_async().await;
-    pi_provider_ready_with(&persisted, router_cfg)
+    pi_provider_ready_with(&persisted)
 }
 
 /// （1.2）provider 注册表 → pi 桥条目。返回 `(entries, diagnostics)`。
@@ -104,37 +100,10 @@ pub async fn pi_provider_ready(router_cfg: Option<&RouterConfig>) -> (bool, Opti
 fn pi_bridge_entries(
     state: &ProviderRuntimeState,
     persisted: &sebas_dispatch::state_store::PersistedState,
-    router_cfg: Option<&RouterConfig>,
 ) -> (Vec<crate::pi_provider_bridge::BridgeEntry>, Vec<String>) {
     use crate::pi_provider_bridge::{ProviderFamily, ResolvedProvider, bridge_entries};
 
     let mut diagnostics: Vec<String> = Vec::new();
-
-    // Router 模式：单一 anthropic 目标（不枚举 provider）。
-    if matches!(state.mode, ProviderMode::Router) {
-        let Some(cfg) = router_cfg else {
-            diagnostics.push("router 模式但无 router 配置，pi 桥未生成".into());
-            return (Vec::new(), diagnostics);
-        };
-        let listen = cfg.listen.trim();
-        if listen.is_empty() {
-            diagnostics.push("router 模式但 router.listen 为空，pi 桥未生成".into());
-            return (Vec::new(), diagnostics);
-        }
-        let key = cfg.auth_token.first().cloned().unwrap_or_default();
-        if key.is_empty() {
-            diagnostics.push("router 模式但 router.auth_token 为空，pi 将以无凭据调用".into());
-        }
-        let provider = ResolvedProvider {
-            name: "router".into(),
-            family: ProviderFamily::Anthropic,
-            base_url: format!("http://{listen}"),
-            api_key: key,
-        };
-        let (entries, skipped) = bridge_entries(&[provider], Some("router"));
-        diagnostics.extend(skipped);
-        return (entries, diagnostics);
-    }
 
     // Direct / 隐式 Direct：枚举注册表；默认 provider 优先占名。
     //
@@ -146,7 +115,6 @@ fn pi_bridge_entries(
     let default_provider = match &state.mode {
         ProviderMode::Direct { provider } => Some(provider.clone()),
         ProviderMode::Off => state.default_selection.as_ref().map(|d| d.provider.clone()),
-        ProviderMode::Router => unreachable!("handled above"),
     };
 
     // 枚举顺序：有默认 → 默认第一（占名），其余按名字典序（确定性）；
@@ -190,7 +158,7 @@ fn pi_bridge_entries(
                     "provider '{name}' 无法映射为 pi 桥（{reason}），已跳过"
                 ));
             }
-            // Router/Off 由本函数前半段处理；Direct 枚举里不该出现。
+            // Off / 遗留 Router 变体不在 pi 桥的 Direct 路径上。
             _ => continue,
         }
     }
@@ -210,9 +178,8 @@ fn pi_bridge_entries(
 /// 名字不在 providers 里 / 已 tombstone → `None`（不报错，让上层决定 graceful
 /// fallback 到 `Off`）。
 ///
-/// `default_model` 只在条目上（router `ProviderConfig` 没有这字段，故意不向
-/// router 同步 —— sebas-63f.4 设计决定），所以必须从这里读，不能从
-/// `router_cfg.providers` 拿。
+/// `default_model` 只存在于状态库条目上（sebas-63f.4 设计决定），所以必须
+/// 从这里读，不能从别处拿。
 fn read_overlay_item(name: &str) -> Option<Map<String, Value>> {
     if sebas_dispatch::state_store::engine().is_none() {
         // 库不可用：如实上报成因，不冒充权威、也不去找文件。
@@ -244,11 +211,10 @@ fn read_overlay_item(name: &str) -> Option<Map<String, Value>> {
 ///
 /// 密钥优先级：`api_key` 明文（debug 提示）> `api_key_env` 读 env（preset
 /// 派生条目缺省继承 preset 的默认 env 名）；env 缺失/空 → `Error` + warn。
-/// 和 `RouterConfig::resolve_api_keys` 走同一套优先级，行为一致。
 fn direct_resolution_from_overlay(name: &str, item: &Map<String, Value>) -> ProviderResolution {
     // preset 物化源：条目带 `preset` 字段时从代码表取连接数据。
     let preset = item.get("preset").and_then(Value::as_str).and_then(|pn| {
-        sebas_router::config::presets()
+        sebas_provider::config::presets()
             .iter()
             .find(|p| p.name == pn)
     });
@@ -369,50 +335,27 @@ fn direct_resolution_from_overlay(name: &str, item: &Map<String, Value>) -> Prov
     }
 }
 
-/// 从 `RouterConfig` 派生 `ProviderResolution::Router`。
-///
-/// URL 取 `router_cfg.listen`（如 `127.0.0.1:8787`），前面补 `http://`。
-/// Auth token 取 `auth_token[0]`（空数组或空字符串 → 不带 auth，但 warn）。
-/// 至少 `listen` 必须非空 —— 否则 `Off` + warn。
-fn router_resolution(cfg: &RouterConfig) -> ProviderResolution {
-    let listen = cfg.listen.trim();
-    if listen.is_empty() {
-        let reason = "ProviderMode::Router but router.listen is empty in config".to_string();
-        tracing::warn!("ProviderMode::Router but router.listen is empty; aborting spawn");
-        return ProviderResolution::Error { reason };
-    }
-    let url = format!("http://{listen}");
-    let auth_token = cfg.auth_token.first().cloned().unwrap_or_default();
-    if auth_token.is_empty() {
-        tracing::warn!(
-            listen = %listen,
-            "ProviderMode::Router but router.auth_token is empty; agent will call without Bearer/x-api-key"
-        );
-    }
-    ProviderResolution::Router { url, auth_token }
-}
-
 /// 解析 `ProviderMode` + `DefaultSelection` → `ProviderResolution`（**仅凭据
 /// 半边**；add-claude-model-slots 2.1 起不再派生 `--model` 模型 id）。
 ///
-/// openspec/specs/provider-management/spec.md 三处决策点：
+/// openspec/specs/provider-management/spec.md 决策点：
 ///
 /// 1. **Off + default_selection 已设** → 视为隐式 Direct，按
 ///    `default_selection.provider` 解析（同 Direct{...} 路径）。
-/// 2. **Off + default_selection 未设** → `ProviderResolution::Off`（保持
-///    旧行为，claude 用自己的默认）。
+/// 2. **Off + default_selection 未设** → `ProviderResolution::Off`（claude
+///    用自己的默认）。
 /// 3. **Direct / 隐式 Direct**：只解析端点/凭据；provider 的 `default_model`
 ///    与 `default_selection.model` 不再钉扎 claude 子进程的模型（provider
 ///    元数据仅作目录/探测用）。
+///
+/// 本阶段没有 router：`ProviderMode` 只有 Off / Direct，provider 数据只来自
+/// 状态库注册表（`[provider.*]` 在启动时幂等种子入库）。
 ///
 /// 失败语义（openspec/specs/provider-management/spec.md）：一律 `Error { reason }` + warn。绝不
 /// panic / 绝不静默回退 `Off` —— 旧 silent Off 让用户看到「claude 启动了
 /// 但啥都没发生」时无法定位是 sebas 配置问题还是 claude 自己 env 的问题。
 /// 新行为：spawn wrapper 检测 `SEBAS_PROVIDER_ERROR` 后 print + exit(1)。
-pub fn compute_provider_resolution(
-    state: &ProviderRuntimeState,
-    router_cfg: Option<&RouterConfig>,
-) -> ProviderResolution {
+pub fn compute_provider_resolution(state: &ProviderRuntimeState) -> ProviderResolution {
     // 把「Off 但 default_selection.provider 已设」归一为隐式 Direct。
     let effective_mode: ProviderMode = match &state.mode {
         ProviderMode::Off => state
@@ -426,107 +369,17 @@ pub fn compute_provider_resolution(
     };
     match &effective_mode {
         ProviderMode::Off => ProviderResolution::Off,
-        ProviderMode::Router => match router_cfg {
-            Some(cfg) => router_resolution(cfg),
-            // 没有可用的 router（config.toml 没有 [router] 段）→ 回退 Off +
-            // warn，而不是拒绝启动。mode=router 但 router 没起来时，让 claude
-            // 走自己 env 配置（Off 的语义）比整 bot 卡死在「refusing to
-            // launch」强。真把 router 配坏了（listen 空）仍由 router_resolution
-            // 返回 Error（显式失败语义保留）。
-            None => {
-                tracing::warn!(
-                    "ProviderMode::Router but no router config provided; falling back to Off"
-                );
-                ProviderResolution::Off
-            }
-        },
         ProviderMode::Direct { provider } => {
-            // 优先读 overlay（用户 bot 里改的）；overlay 缺则回退到
-            // router_cfg 里的同名 provider（仅 config.toml 种子，没经过
-            // /provider 编辑的 provider 走这条路径）。
             if let Some(item) = read_overlay_item(provider) {
                 direct_resolution_from_overlay(provider, &item)
-            } else if let Some(cfg) = router_cfg
-                && let Some(p) = cfg.providers.get(provider)
-            {
-                // router 侧 resolution：已经过 preset 解析与 overlay 合并。
-                // 这里用 router 自己的 ProviderConfig 反推 Direct 给 agent：
-                //   - base_url_anthropic/openai 决定协议；
-                //   - api_key_env 读 env，api_key 明文兜底。
-                build_direct_from_router_config(provider, p)
             } else {
-                // 两者都缺 → 这位 provider 名既不指向 overlay 项、也不指向
-                // router seed。按持久化层的约定（state_store.rs 的契约：「必须
-                // 存在于 providers 或 router_cfg，否则 spawn-time 兜底回退
-                // Off + warn」），回退 Off + warn，而不是拒绝启动。
                 tracing::warn!(
                     provider = %provider,
-                    "Direct provider not found in overlay or router config; falling back to Off"
+                    "Direct provider not found in the provider registry; falling back to Off"
                 );
                 ProviderResolution::Off
             }
         }
-    }
-}
-
-/// 从 `sebas_router::config::ProviderConfig` 构造 `ProviderResolution::Direct`。
-/// 与 `direct_resolution_from_overlay` 语义一致，只是输入形状不同 —— 复用
-/// 同一套协议选择 + 密钥优先级，避免两套逻辑漂移。
-fn build_direct_from_router_config(
-    name: &str,
-    p: &sebas_router::config::ProviderConfig,
-) -> ProviderResolution {
-    // anthropic 槽优先，其次 chat 槽；responses-only provider 不可 spawn
-    // （agent 不说 Responses 协议）。
-    let (proto, base_url) = if let Some(u) = p.base_url_anthropic.as_deref() {
-        (sebas_acp::claude::AgentProtocol::Anthropic, u.to_string())
-    } else if let Some(u) = p.base_url_openai_chat.as_deref() {
-        (sebas_acp::claude::AgentProtocol::OpenAi, u.to_string())
-    } else {
-        let reason = format!(
-            "direct provider '{name}' in router config has no base_url_anthropic or base_url_openai_chat (a responses-only provider is not spawnable in Direct mode)"
-        );
-        tracing::warn!(
-            provider = %name,
-            "Direct provider missing spawnable URLs in router config; aborting spawn"
-        );
-        return ProviderResolution::Error { reason };
-    };
-    let auth_token = if let Some(env_var) = &p.api_key_env {
-        match std::env::var(env_var) {
-            Ok(v) if !v.is_empty() => v,
-            _ => {
-                let reason =
-                    format!("direct provider '{name}' api_key_env '{env_var}' is unset or empty");
-                tracing::warn!(
-                    provider = %name,
-                    env_var = %env_var,
-                    "Direct provider api_key_env unset/empty; aborting spawn"
-                );
-                return ProviderResolution::Error { reason };
-            }
-        }
-    } else if let Some(plain) = &p.api_key {
-        tracing::debug!(
-            provider = %name,
-            "Direct provider uses plaintext api_key (config.toml-supplied); prefer api_key_env"
-        );
-        plain.clone()
-    } else {
-        let reason = format!(
-            "direct provider '{name}' has neither api_key_env nor api_key in router config"
-        );
-        tracing::warn!(
-            provider = %name,
-            "Direct provider has neither api_key_env nor api_key; aborting spawn"
-        );
-        return ProviderResolution::Error { reason };
-    };
-
-    ProviderResolution::Direct {
-        proto,
-        base_url,
-        auth_token,
     }
 }
 
@@ -618,15 +471,12 @@ pub fn inherited_uncovered_provider_env(
 /// `SEBAS_PROVIDER_ERROR` 显式失败（见 [`SEBAS_PROVIDER_ERROR_ENV`]），
 /// 继承 env 不会真的在 Claude 子进程生效——此时告警 env posture 只会把
 /// 注意力从真正的配置错误上引开。
-pub fn inherited_provider_env_posture(
-    state: &ProviderRuntimeState,
-    router_cfg: Option<&RouterConfig>,
-) -> Vec<String> {
+pub fn inherited_provider_env_posture(state: &ProviderRuntimeState) -> Vec<String> {
     let driver = ClaudeCodeDriver;
     // 启动期 posture 无具体 spawn agent 的映射上下文（映射在 spawn 装配点
     // 才可知）：按「无映射」检测——无映射时模型键确实一个都不出，继承的
     // 模型变量会如实进入子进程，点名它们是真话。
-    let (extra_env, _args) = resolve_spawn_overrides(&driver, state, router_cfg, None);
+    let (extra_env, _args) = resolve_spawn_overrides(&driver, state, None);
     if extra_env.iter().any(|(k, _)| k == SEBAS_PROVIDER_ERROR_ENV) {
         return Vec::new();
     }
@@ -638,50 +488,15 @@ pub fn inherited_provider_env_posture(
 /// 模式全覆盖时完全静默。只报告不篡改——env 的实际传递行为归 claude-env-cover
 /// 管，这里只补可观测性（design D1）。
 ///
-/// **只在 core 进程调用**（run.rs，state store 初始化之后——provider 解析
-/// 走库权威）。webui 侧用 [`warn_inherited_provider_env_via_channel`]：无引擎
-/// 进程走 [`provider_state::load`](sebas_dispatch::provider_state::load) 会在
-/// 每次启动打出误导性的「state store engine 未初始化」告警（state_store spec：
-/// unavailability is reported, not hidden——报告给真正读库的读者）。
-pub fn warn_inherited_provider_env(router_cfg: Option<&RouterConfig>) {
+/// **只在工作台进程调用**（run.rs，state store 初始化之后——provider 解析
+/// 走库权威）。
+pub fn warn_inherited_provider_env() {
     let state = sebas_dispatch::provider_state::load();
-    report_env_posture(router_cfg, &state);
+    report_env_posture(&state);
 }
 
-/// webui 侧的同一份 posture 报告：本进程无状态库（引擎归 core），provider
-/// 真相经核心状态通道的 `providers` 域快照读取（有界重试覆盖 core 的启动
-/// 窗口）；通道不可达时按空状态呈现——继承变量照常点名，不冒充库权威，
-/// 也绝不触发「state store engine 未初始化」的本地降级告警。
-pub async fn warn_inherited_provider_env_via_channel(
-    router_cfg: Option<&RouterConfig>,
-    path: &std::path::Path,
-    secret: &crate::core_channel::secret::ChannelSecret,
-) {
-    let state = match crate::core_channel::client::snapshot_domain_with_retry(
-        path,
-        secret,
-        "providers",
-        10,
-        std::time::Duration::from_millis(400),
-    )
-    .await
-    {
-        Some(v) if !v.is_null() => {
-            match serde_json::from_value::<sebas_dispatch::state_store::PersistedState>(v) {
-                Ok(persisted) => ProviderRuntimeState::from(&persisted),
-                Err(e) => {
-                    tracing::warn!(error = %e, "providers 域快照解析失败；env posture 按空状态呈现");
-                    ProviderRuntimeState::default()
-                }
-            }
-        }
-        _ => ProviderRuntimeState::default(),
-    };
-    report_env_posture(router_cfg, &state);
-}
-
-fn report_env_posture(router_cfg: Option<&RouterConfig>, state: &ProviderRuntimeState) {
-    let uncovered = inherited_provider_env_posture(state, router_cfg);
+fn report_env_posture(state: &ProviderRuntimeState) {
+    let uncovered = inherited_provider_env_posture(state);
     if uncovered.is_empty() {
         return;
     }
@@ -689,7 +504,7 @@ fn report_env_posture(router_cfg: Option<&RouterConfig>, state: &ProviderRuntime
     tracing::warn!(
         vars = %list,
         "env posture：以下变量继承自 shell 且当前 provider 解析不会覆盖，将在 Claude 子进程生效：{list}\
-         （如非本意请 unset 这些变量，或在 provider 设置里改用 Direct/Router 模式覆盖）"
+         （如非本意请 unset 这些变量，或在 provider 设置里改用 Direct 模式覆盖）"
     );
 }
 
@@ -708,10 +523,9 @@ fn report_env_posture(router_cfg: Option<&RouterConfig>, state: &ProviderRuntime
 pub fn resolve_spawn_overrides(
     driver: &ClaudeCodeDriver,
     state: &ProviderRuntimeState,
-    router_cfg: Option<&RouterConfig>,
     mapping: Option<&ModelSlotMapping>,
 ) -> (Vec<(String, String)>, Vec<String>) {
-    let resolution = compute_provider_resolution(state, router_cfg);
+    let resolution = compute_provider_resolution(state);
     if let ProviderResolution::Error { reason } = &resolution {
         tracing::warn!(
             reason = %reason,
@@ -733,8 +547,7 @@ mod tests {
     use sebas_dispatch::provider_state::{ProviderMode, ProviderRuntimeState};
     use sebas_dispatch::state_store::DefaultSelection;
     use sebas_models::agent::ModelSlot;
-    use sebas_router::config::RouterConfig;
-    // 串行化所有 env 访问（`SEBAS_ROUTER_LISTEN` 等全局变量跨测试并发跑会撞）。
+        // 串行化所有 env 访问（`SEBAS_ROUTER_LISTEN` 等全局变量跨测试并发跑会撞）。
     // 必须并入 crate 级 `home_env_test_lock`：`SEBAS_HOME` 被多个模块的用例
     // 改（config / upgrade / watchdog / core_channel），各持模块私锁时仍会与
     // 本模块并发踩踏——桥文件会写进别人的 home，读回本 home 即 NotFound。
@@ -759,29 +572,6 @@ mod tests {
             },
             default_selection: Some(DefaultSelection::new(name)),
         }
-    }
-
-    fn router_state() -> ProviderRuntimeState {
-        ProviderRuntimeState {
-            mode: ProviderMode::Router,
-            default_selection: None,
-        }
-    }
-
-    /// Build a minimal `RouterConfig` for tests — RouterConfig has no
-    /// `Default` impl (out of scope for this task), so we set the fields
-    /// the spawn-env resolver actually touches (`listen`, `auth_token`,
-    /// `providers`) and leave the rest at their defaults via `parse`.
-    fn test_router(listen: &str, auth_token: Vec<String>) -> RouterConfig {
-        let raw = format!(
-            r#"
-[router]
-listen = "{listen}"
-auth_token = {auth_token:?}
-[provider.anthropic]
-"#
-        );
-        RouterConfig::parse(&raw).expect("test router config parses")
     }
 
     /// 装一个以 `body`（旧 overlay 的 JSON 形状）为初值的内存状态引擎，
@@ -826,9 +616,9 @@ auth_token = {auth_token:?}
         let _g = env_lock();
         clear_overlay_env();
         let state = off_state();
-        let resolution = compute_provider_resolution(&state, None);
+        let resolution = compute_provider_resolution(&state);
         assert!(matches!(resolution, ProviderResolution::Off));
-        let (env, args) = resolve_spawn_overrides(&driver(), &state, None, None);
+        let (env, args) = resolve_spawn_overrides(&driver(), &state, None);
         assert!(env.is_empty());
         assert!(args.is_empty());
     }
@@ -856,7 +646,7 @@ auth_token = {auth_token:?}
             std::env::set_var("DEEPSEEK_API_KEY", "sk-ds-test");
         }
         let state = direct_state("deepseek");
-        let resolution = compute_provider_resolution(&state, None);
+        let resolution = compute_provider_resolution(&state);
         match resolution {
             ProviderResolution::Direct {
                 proto,
@@ -895,7 +685,7 @@ auth_token = {auth_token:?}
             std::env::set_var("DASHSCOPE_API_KEY", "sk-dash");
         }
         let state = direct_state("dashscope");
-        let resolution = compute_provider_resolution(&state, None);
+        let resolution = compute_provider_resolution(&state);
         match resolution {
             ProviderResolution::Direct {
                 proto,
@@ -940,7 +730,7 @@ auth_token = {auth_token:?}
             std::env::set_var("DEEPSEEK_API_KEY", "sk-ds");
         }
         let state = direct_state("deepseek");
-        let (env, args) = resolve_spawn_overrides(&driver(), &state, None, None);
+        let (env, args) = resolve_spawn_overrides(&driver(), &state, None);
         assert!(
             args.is_empty(),
             "provider default_model 不再派生 --model：{args:?}"
@@ -977,7 +767,7 @@ auth_token = {auth_token:?}
         }
         let mut state = direct_state("deepseek");
         state.default_selection = Some(DefaultSelection::with_model("deepseek", "deepseek-chat"));
-        let (env, args) = resolve_spawn_overrides(&driver(), &state, None, None);
+        let (env, args) = resolve_spawn_overrides(&driver(), &state, None);
         assert!(
             args.is_empty(),
             "default_selection.model 不再派生 --model：{args:?}"
@@ -1016,7 +806,7 @@ auth_token = {auth_token:?}
             mode: ProviderMode::Off,                                    // 显式 Off
             default_selection: Some(DefaultSelection::new("deepseek")), // 但有默认
         };
-        let resolution = compute_provider_resolution(&state, None);
+        let resolution = compute_provider_resolution(&state);
         match resolution {
             ProviderResolution::Direct {
                 proto,
@@ -1060,7 +850,7 @@ auth_token = {auth_token:?}
             mode: ProviderMode::Off,
             default_selection: Some(DefaultSelection::with_model("deepseek", "deepseek-chat")),
         };
-        let (env, args) = resolve_spawn_overrides(&driver(), &state, None, None);
+        let (env, args) = resolve_spawn_overrides(&driver(), &state, None);
         assert!(args.is_empty(), "隐式 Direct 不再派生 --model：{args:?}");
         assert!(env.iter().any(|(k, _)| k == "ANTHROPIC_BASE_URL"));
         // SAFETY: env_lock held.
@@ -1104,7 +894,7 @@ auth_token = {auth_token:?}
             },
             default_selection: Some(DefaultSelection::with_model("deepseek", "deepseek-chat")),
         };
-        let resolution = compute_provider_resolution(&state, None);
+        let resolution = compute_provider_resolution(&state);
         match resolution {
             ProviderResolution::Direct { base_url, .. } => {
                 assert_eq!(base_url, "https://api.anthropic.com");
@@ -1138,7 +928,7 @@ auth_token = {auth_token:?}
             }"#,
         );
         let state = direct_state("anthropic");
-        let resolution = compute_provider_resolution(&state, None);
+        let resolution = compute_provider_resolution(&state);
         match resolution {
             ProviderResolution::Direct { auth_token, .. } => {
                 assert_eq!(auth_token, "sk-anthropic-plain", "api_key 明文应优先");
@@ -1156,7 +946,7 @@ auth_token = {auth_token:?}
             r#"{ "providers": { "deepseek": { "preset": "deepseek" } } }"#,
         );
         let state = direct_state("nonexistent");
-        let resolution = compute_provider_resolution(&state, None);
+        let resolution = compute_provider_resolution(&state);
         // 幽灵 / 拼错的 provider：overlay 与 router 都没有 → 兜底 Off + warn，
         // 不拒绝启动（持久化层约定的 backoff）。
         assert!(
@@ -1177,7 +967,7 @@ auth_token = {auth_token:?}
             }"#,
         );
         let state = direct_state("openai");
-        let resolution = compute_provider_resolution(&state, None);
+        let resolution = compute_provider_resolution(&state);
         // 已 tombstone 的 provider 视同「找不到」→ 兜底 Off + warn。
         assert!(
             matches!(resolution, ProviderResolution::Off),
@@ -1205,7 +995,7 @@ auth_token = {auth_token:?}
             std::env::remove_var("THIS_KEY_IS_NOT_SET_63F8");
         }
         let state = direct_state("deepseek");
-        let resolution = compute_provider_resolution(&state, None);
+        let resolution = compute_provider_resolution(&state);
         match &resolution {
             ProviderResolution::Error { reason } => {
                 assert!(
@@ -1238,7 +1028,7 @@ auth_token = {auth_token:?}
             }"#,
         );
         let state = direct_state("weird");
-        let resolution = compute_provider_resolution(&state, None);
+        let resolution = compute_provider_resolution(&state);
         match &resolution {
             ProviderResolution::Error { reason } => {
                 assert!(
@@ -1272,7 +1062,7 @@ auth_token = {auth_token:?}
             }"#,
         );
         let state = direct_state("deepseek");
-        let resolution = compute_provider_resolution(&state, None);
+        let resolution = compute_provider_resolution(&state);
         match &resolution {
             ProviderResolution::Error { reason } => {
                 assert!(
@@ -1288,111 +1078,20 @@ auth_token = {auth_token:?}
         }
     }
 
-    // ---- Direct: router_cfg fallback (no overlay entry) ----
-
-    #[test]
-    fn direct_falls_back_to_router_cfg_when_overlay_missing() {
-        let _g = env_lock();
-        let dir = tempfile::tempdir().unwrap();
-        let _store = write_overlay(dir.path(), r#"{ "providers": {} }"#);
-        // SAFETY: env_lock held.
-        unsafe {
-            std::env::set_var("ANTHROPIC_API_KEY", "sk-anth-gw");
-        }
-        // 显式构造一份带 `anthropic` provider 的 router config，让
-        // 「overlay 没找到 → router_cfg 兜底」分支被命中。
-        let raw = r#"
-[router]
-listen = "127.0.0.1:8787"
-auth_token = "x"
-[provider.anthropic]
-api_key_env = "ANTHROPIC_API_KEY"
-"#;
-        let cfg = RouterConfig::parse(raw).expect("test router parses");
-        let state = direct_state("anthropic");
-        let resolution = compute_provider_resolution(&state, Some(&cfg));
-        match resolution {
-            ProviderResolution::Direct {
-                proto,
-                base_url,
-                auth_token,
-            } => {
-                assert_eq!(proto, AgentProtocol::Anthropic);
-                assert_eq!(base_url, "https://api.anthropic.com");
-                assert_eq!(auth_token, "sk-anth-gw");
-            }
-            other => panic!("expected Direct via router_cfg, got {other:?}"),
-        }
-        // SAFETY: env_lock held.
-        unsafe {
-            std::env::remove_var("ANTHROPIC_API_KEY");
-        }
-    }
-
-    // ---- Router ----
-
-    #[test]
-    fn router_mode_uses_http_listen_url_and_first_auth_token() {
-        let _g = env_lock();
-        let cfg = test_router("127.0.0.1:8787", vec!["sk-gw".to_string()]);
-        let state = router_state();
-        let resolution = compute_provider_resolution(&state, Some(&cfg));
-        match resolution {
-            ProviderResolution::Router { url, auth_token } => {
-                assert_eq!(url, "http://127.0.0.1:8787");
-                assert_eq!(auth_token, "sk-gw");
-            }
-            other => panic!("expected Router, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn router_mode_without_cfg_falls_back_to_off() {
-        let _g = env_lock();
-        let state = router_state();
-        let resolution = compute_provider_resolution(&state, None);
-        // mode=router 但没有任何可用 router → 兜底 Off，不拒绝启动（与
-        // Phantom Direct provider 同理：runtime 状态与可解析配置脱节时，
-        // 让 claude 走自己的配置，而不是整 bot 卡在 refusing to launch）。
-        assert!(
-            matches!(resolution, ProviderResolution::Off),
-            "Router mode without cfg must fall back to Off, got {resolution:?}"
-        );
-    }
-
-    #[test]
-    fn router_mode_empty_listen_returns_error() {
-        let _g = env_lock();
-        // parse 走一遍拿到合法 cfg，再把 listen 改成空——这样我们精确覆盖
-        // `router_mode_uses_http_listen_url_and_first_auth_token` 的反向分支。
-        let mut cfg = test_router("127.0.0.1:8787", vec!["sk-gw".to_string()]);
-        cfg.listen = "".to_string();
-        let state = router_state();
-        let resolution = compute_provider_resolution(&state, Some(&cfg));
-        match &resolution {
-            ProviderResolution::Error { reason } => {
-                assert!(
-                    reason.contains("listen"),
-                    "reason must mention listen field; got: {reason}"
-                );
-            }
-            other => panic!("Router mode with empty listen must yield Error, got {other:?}"),
-        }
-    }
-
     /// openspec/specs/provider-management/spec.md：Error 变体经过 driver 翻译后，
     /// `resolve_spawn_overrides` 必须把 `SEBAS_PROVIDER_ERROR=<reason>`
     /// 放进 `extra_env`，spawn wrapper 据此 abort + exit(1)。
     #[test]
     fn resolve_spawn_overrides_error_emits_sebas_provider_error_env() {
         let _g = env_lock();
-        clear_overlay_env();
-        // 触发 Error：用 router_state() 配 listen="" 的 RouterConfig。
-        // 注：2e5ba41 之后 router_state()+None 改为回退 Off（旧路径不再
-        // 产生 Error），所以这里走 empty-listen 分支拿 Error 变体。
-        let state = router_state();
-        let cfg = test_router("", vec!["sk-gw".to_string()]);
-        let (env, args) = resolve_spawn_overrides(&driver(), &state, Some(&cfg), None);
+        // 触发 Error：Direct 指向一个注册了但缺凭据的 provider。
+        let dir = tempfile::tempdir().unwrap();
+        let _store = write_overlay(
+            dir.path(),
+            r#"{"providers": {"broken": {"base_url_anthropic": "https://example.invalid/anthropic"}}}"#,
+        );
+        let state = direct_state("broken");
+        let (env, args) = resolve_spawn_overrides(&driver(), &state, None);
         assert!(
             env.iter().any(|(k, _)| k == "SEBAS_PROVIDER_ERROR"),
             "Error variant must inject SEBAS_PROVIDER_ERROR; got env = {env:?}"
@@ -1419,23 +1118,6 @@ api_key_env = "ANTHROPIC_API_KEY"
         );
     }
 
-    #[test]
-    fn router_mode_emits_anthropic_env_via_driver() {
-        let _g = env_lock();
-        let cfg = test_router("127.0.0.1:8787", vec!["sk-gw".to_string()]);
-        let state = router_state();
-        let (env, args) = resolve_spawn_overrides(&driver(), &state, Some(&cfg), None);
-        assert!(
-            env.iter()
-                .any(|(k, v)| k == "ANTHROPIC_BASE_URL" && v == "http://127.0.0.1:8787")
-        );
-        assert!(
-            env.iter()
-                .any(|(k, v)| k == "ANTHROPIC_AUTH_TOKEN" && v == "sk-gw")
-        );
-        assert!(args.is_empty());
-    }
-
     // ---- resolve_spawn_overrides integration ----
 
     #[test]
@@ -1443,7 +1125,7 @@ api_key_env = "ANTHROPIC_API_KEY"
         let _g = env_lock();
         clear_overlay_env();
         let state = off_state();
-        let (env, args) = resolve_spawn_overrides(&driver(), &state, None, None);
+        let (env, args) = resolve_spawn_overrides(&driver(), &state, None);
         assert!(env.is_empty());
         assert!(args.is_empty());
     }
@@ -1468,7 +1150,7 @@ api_key_env = "ANTHROPIC_API_KEY"
             std::env::set_var("DEEPSEEK_API_KEY", "sk-ds");
         }
         let state = direct_state("deepseek");
-        let (env, args) = resolve_spawn_overrides(&driver(), &state, None, None);
+        let (env, args) = resolve_spawn_overrides(&driver(), &state, None);
         assert!(args.is_empty(), "no default_model → no --model arg");
         assert!(env.iter().any(|(k, _)| k == "ANTHROPIC_BASE_URL"));
         assert!(env.iter().any(|(k, _)| k == "ANTHROPIC_AUTH_TOKEN"));
@@ -1525,9 +1207,9 @@ api_key_env = "ANTHROPIC_API_KEY"
             .unwrap(),
         );
         let st = sebas_dispatch::provider_state::load();
-        let (env, args) = resolve_spawn_overrides(&driver(), &st, None, None);
+        let (env, args) = resolve_spawn_overrides(&driver(), &st, None);
         assert!(matches!(
-            compute_provider_resolution(&st, None),
+            compute_provider_resolution(&st),
             ProviderResolution::Off
         ));
         assert!(env.is_empty(), "Off 不应给 driver 任何 env");
@@ -1544,8 +1226,8 @@ api_key_env = "ANTHROPIC_API_KEY"
             .unwrap(),
         );
         let st = sebas_dispatch::provider_state::load();
-        let (env, args) = resolve_spawn_overrides(&driver(), &st, None, None);
-        match compute_provider_resolution(&st, None) {
+        let (env, args) = resolve_spawn_overrides(&driver(), &st, None);
+        match compute_provider_resolution(&st) {
             ProviderResolution::Direct {
                 proto,
                 base_url,
@@ -1569,27 +1251,7 @@ api_key_env = "ANTHROPIC_API_KEY"
         );
         assert!(args.is_empty(), "no default_model → no --model args");
 
-        // --- Scenario C: Router → Router ---
-        let (_e, _store) = sebas_dispatch::test_engine::install_fresh_with(
-            serde_json::from_value(seed(
-                serde_json::json!({"kind": "router"}),
-                serde_json::json!({}),
-                vec![],
-                Value::Null,
-            ))
-            .unwrap(),
-        );
-        let st = sebas_dispatch::provider_state::load();
-        let cfg = test_router("127.0.0.1:8888", vec!["sk-gw-test".to_string()]);
-        match compute_provider_resolution(&st, Some(&cfg)) {
-            ProviderResolution::Router { url, auth_token } => {
-                assert_eq!(url, "http://127.0.0.1:8888");
-                assert_eq!(auth_token, "sk-gw-test");
-            }
-            other => panic!("expected Router, got {other:?}"),
-        }
-
-        // --- Scenario D: Direct + 不存在的 provider → 兜底 Off（持久化层约定
+        // --- Scenario C: Direct + 不存在的 provider → 兜底 Off（持久化层约定
         //     「找不到就回退 Off + warn」，契约见 openspec/specs/provider-management/spec.md）。此前这里返回
         //     `ProviderResolution::Error` → spawn wrapper `exit(1)`，用户因一个
         //     幽灵 provider 名（如泄漏的测试字面量 env-override）连 claude 都
@@ -1604,8 +1266,8 @@ api_key_env = "ANTHROPIC_API_KEY"
             .unwrap(),
         );
         let st = sebas_dispatch::provider_state::load();
-        let (env, args) = resolve_spawn_overrides(&driver(), &st, None, None);
-        match compute_provider_resolution(&st, None) {
+        let (env, args) = resolve_spawn_overrides(&driver(), &st, None);
+        match compute_provider_resolution(&st) {
             ProviderResolution::Off => {}
             other => {
                 panic!(
@@ -1648,7 +1310,7 @@ api_key_env = "ANTHROPIC_API_KEY"
             }"#,
         );
         let state = direct_state("dual");
-        let resolution = compute_provider_resolution(&state, None);
+        let resolution = compute_provider_resolution(&state);
         match resolution {
             ProviderResolution::Direct {
                 proto, base_url, ..
@@ -1685,7 +1347,7 @@ api_key_env = "ANTHROPIC_API_KEY"
             }"#,
         );
         let state = direct_state("dual");
-        let resolution = compute_provider_resolution(&state, None);
+        let resolution = compute_provider_resolution(&state);
         match resolution {
             ProviderResolution::Direct {
                 proto, base_url, ..
@@ -1722,7 +1384,7 @@ api_key_env = "ANTHROPIC_API_KEY"
             }"#,
         );
         let state = direct_state("oai-only");
-        let resolution = compute_provider_resolution(&state, None);
+        let resolution = compute_provider_resolution(&state);
         match &resolution {
             ProviderResolution::Error { reason } => {
                 assert!(
@@ -1764,7 +1426,7 @@ api_key_env = "ANTHROPIC_API_KEY"
             }"#,
         );
         let state = direct_state("anth-only");
-        let resolution = compute_provider_resolution(&state, None);
+        let resolution = compute_provider_resolution(&state);
         match &resolution {
             ProviderResolution::Error { reason } => {
                 assert!(
@@ -1807,7 +1469,7 @@ api_key_env = "ANTHROPIC_API_KEY"
             }"#,
         );
         let state = direct_state("dual");
-        let resolution = compute_provider_resolution(&state, None);
+        let resolution = compute_provider_resolution(&state);
         match resolution {
             ProviderResolution::Direct {
                 proto, base_url, ..
@@ -1816,38 +1478,6 @@ api_key_env = "ANTHROPIC_API_KEY"
                 assert_eq!(base_url, "https://example.com/anthropic");
             }
             other => panic!("expected Direct, got {other:?}"),
-        }
-    }
-
-    /// Router 模式 + router config 里有 listen 但 auth_token 是空数组：
-    /// 不应 panic / 不应拒绝；URL 仍构造，auth_token 是空字符串（agent 会
-    /// 在没 Bearer 的情况下调 router，router 自己拒）。这是用户故意不配
-    /// auth 的合法状态。
-    #[tokio::test(flavor = "multi_thread")]
-    async fn router_with_empty_auth_token_still_constructs_url() {
-        let _g = env_lock();
-        let raw = r#"
-[router]
-listen = "127.0.0.1:8787"
-auth_token = []
-[provider.anth-mock]
-base_url_anthropic = "https://api.anthropic.com"
-"#;
-        let cfg = RouterConfig::parse(raw).expect("test router parses");
-        let state = ProviderRuntimeState {
-            mode: ProviderMode::Router,
-            default_selection: None,
-        };
-        let resolution = compute_provider_resolution(&state, Some(&cfg));
-        match resolution {
-            ProviderResolution::Router { url, auth_token } => {
-                assert_eq!(url, "http://127.0.0.1:8787");
-                assert_eq!(
-                    auth_token, "",
-                    "空 auth_token 数组 → 空字符串（agent 调 router 不带 Bearer）"
-                );
-            }
-            other => panic!("expected Router, got {other:?}"),
         }
     }
 
@@ -1923,17 +1553,20 @@ base_url_anthropic = "https://api.anthropic.com"
         );
     }
 
-    /// 无映射零模型键（任意 provider 模式一致）。
+    /// 无映射零模型键（任何 provider 状态一致）。
     #[test]
     fn resolve_spawn_overrides_no_mapping_injects_no_model_keys() {
         let _g = env_lock();
-        clear_overlay_env();
         // Off：无 env。
-        let (env, _args) = resolve_spawn_overrides(&driver(), &off_state(), None, None);
+        let (env, _args) = resolve_spawn_overrides(&driver(), &off_state(), None);
         assert!(env.is_empty(), "裸 Off 无映射零键：{env:?}");
-        // Router：只有凭据键，无模型键。
-        let cfg = test_router("127.0.0.1:8787", vec!["sk-gw".to_string()]);
-        let (env, _args) = resolve_spawn_overrides(&driver(), &router_state(), Some(&cfg), None);
+        // Direct：只有凭据键，无模型键。
+        let dir = tempfile::tempdir().unwrap();
+        let _store = write_overlay(
+            dir.path(),
+            r#"{"providers": {"deepseek": {"base_url_anthropic": "https://api.deepseek.com/anthropic", "api_key": "sk-ds"}}}"#,
+        );
+        let (env, _args) = resolve_spawn_overrides(&driver(), &direct_state("deepseek"), None);
         assert!(env.iter().any(|(k, _)| k == "ANTHROPIC_BASE_URL"));
         assert!(
             !env.iter().any(|(k, _)| k.starts_with("ANTHROPIC_MODEL")
@@ -1943,22 +1576,25 @@ base_url_anthropic = "https://api.anthropic.com"
         );
     }
 
-    /// 映射注入与 provider 模式正交：Direct 与 Router 拿到同一组模型键
-    /// （Router 就是普通 provider）。
+    /// 映射注入与凭据解析正交：Direct 与裸 Off 拿到同一组模型键。
     #[test]
-    fn slot_mapping_applies_identically_in_router_and_direct() {
+    fn slot_mapping_is_injected_regardless_of_provider_credentials() {
         let _g = env_lock();
         clear_overlay_env();
         let m = slot_mapping(
             &[(ModelSlot::Opus, "o"), (ModelSlot::Sonnet, "s")],
             ModelSlot::Sonnet,
         );
-        // Router 模式。
-        let cfg = test_router("127.0.0.1:8787", vec!["sk-gw".to_string()]);
-        let (router_env, _) =
-            resolve_spawn_overrides(&driver(), &router_state(), Some(&cfg), Some(&m));
+        // Direct + 映射。
+        let dir = tempfile::tempdir().unwrap();
+        let _store = write_overlay(
+            dir.path(),
+            r#"{"providers": {"deepseek": {"base_url_anthropic": "https://api.deepseek.com/anthropic", "api_key": "sk-ds"}}}"#,
+        );
+        let (direct_env, _) =
+            resolve_spawn_overrides(&driver(), &direct_state("deepseek"), Some(&m));
         // 无 provider 的裸 Off 模式：凭据半边为空，但模型键照旧注入。
-        let (off_env, _) = resolve_spawn_overrides(&driver(), &off_state(), None, Some(&m));
+        let (off_env, _) = resolve_spawn_overrides(&driver(), &off_state(), Some(&m));
         let model_keys = |env: &[(String, String)]| -> Vec<(String, String)> {
             let mut v: Vec<(String, String)> = env
                 .iter()
@@ -1973,11 +1609,11 @@ base_url_anthropic = "https://api.anthropic.com"
             v
         };
         assert_eq!(
-            model_keys(&router_env),
+            model_keys(&direct_env),
             model_keys(&off_env),
-            "映射注入与 provider 模式正交"
+            "映射注入与 provider 凭据正交"
         );
-        assert_eq!(model_keys(&router_env).len(), 4, "2 档 + MODEL + SUBAGENT");
+        assert_eq!(model_keys(&direct_env).len(), 4, "2 档 + MODEL + SUBAGENT");
     }
 
     /// 端到端：Direct + 有映射 → 模型键 + 凭据键同现；无 `--model` argv。
@@ -2002,7 +1638,7 @@ base_url_anthropic = "https://api.anthropic.com"
         }
         let m = slot_mapping(&[(ModelSlot::Sonnet, "sonnet-z")], ModelSlot::Sonnet);
         let state = direct_state("deepseek");
-        let (env, args) = resolve_spawn_overrides(&driver(), &state, None, Some(&m));
+        let (env, args) = resolve_spawn_overrides(&driver(), &state, Some(&m));
         unsafe {
             std::env::remove_var("DEEPSEEK_API_KEY");
         }
@@ -2134,10 +1770,10 @@ base_url_anthropic = "https://api.anthropic.com"
             std::env::set_var("ANTHROPIC_BASE_URL", "https://corp-gw.internal");
         }
         let state = off_state();
-        let before = resolve_spawn_overrides(&driver(), &state, None, None);
-        let first = inherited_provider_env_posture(&state, None);
-        let second = inherited_provider_env_posture(&state, None);
-        let after = resolve_spawn_overrides(&driver(), &state, None, None);
+        let before = resolve_spawn_overrides(&driver(), &state, None);
+        let first = inherited_provider_env_posture(&state);
+        let second = inherited_provider_env_posture(&state);
+        let after = resolve_spawn_overrides(&driver(), &state, None);
         assert_eq!(first, second, "检测必须幂等：两次结果一致");
         assert_eq!(before, after, "检测不得改变 spawn env/args 产物");
         assert_eq!(
@@ -2198,7 +1834,7 @@ base_url_anthropic = "https://api.anthropic.com"
             std::env::set_var("ANTHROPIC_DEFAULT_HAIKU_MODEL", "stale-haiku");
         }
         let state = sebas_dispatch::provider_state::load();
-        let listed = inherited_provider_env_posture(&state, None);
+        let listed = inherited_provider_env_posture(&state);
         // 凭据键（BASE_URL / AUTH_TOKEN）被 Direct 解析覆盖，不入列；模型键
         // 无 provider 派生来源，如实入列。
         assert!(
@@ -2251,7 +1887,7 @@ base_url_anthropic = "https://api.anthropic.com"
         );
         let state = direct_state("deepseek");
         let (entries, diags) =
-            pi_bridge_entries(&state, &sebas_dispatch::state_store::load(), None);
+            pi_bridge_entries(&state, &sebas_dispatch::state_store::load());
         assert!(diags.is_empty(), "单 provider 无跳过: {diags:?}");
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].provider, "anthropic");
@@ -2295,7 +1931,7 @@ base_url_anthropic = "https://api.anthropic.com"
         }
         let state = direct_state("dashscope");
         let (entries, _diags) =
-            pi_bridge_entries(&state, &sebas_dispatch::state_store::load(), None);
+            pi_bridge_entries(&state, &sebas_dispatch::state_store::load());
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].provider, "openai");
         assert!(
@@ -2324,7 +1960,7 @@ base_url_anthropic = "https://api.anthropic.com"
         );
         let state = direct_state("weird");
         let (entries, diags) =
-            pi_bridge_entries(&state, &sebas_dispatch::state_store::load(), None);
+            pi_bridge_entries(&state, &sebas_dispatch::state_store::load());
         assert!(
             entries.is_empty(),
             "无 base_url 的 provider 不进桥: {entries:?}"
@@ -2358,7 +1994,7 @@ base_url_anthropic = "https://api.anthropic.com"
         // 默认 = beta（default_selection）；beta 应占 anthropic 块。
         let state = direct_state("beta");
         let (entries, diags) =
-            pi_bridge_entries(&state, &sebas_dispatch::state_store::load(), None);
+            pi_bridge_entries(&state, &sebas_dispatch::state_store::load());
         assert_eq!(entries.len(), 1, "同族只留一条: {entries:?}");
         assert_eq!(entries[0].source_provider, "beta");
         assert!(entries[0].base_url.contains("beta"));
@@ -2372,20 +2008,6 @@ base_url_anthropic = "https://api.anthropic.com"
     }
 
     /// 1.2 Router 模式：pi 经 router 走 anthropic 协议（base_url = listen）。
-    #[test]
-    fn pi_router_mode_emits_router_bridge_entry() {
-        let _g = env_lock();
-        let cfg = test_router("127.0.0.1:8787", vec!["sk-gw-pi".to_string()]);
-        let state = router_state();
-        let (entries, diags) =
-            pi_bridge_entries(&state, &sebas_dispatch::state_store::load(), Some(&cfg));
-        assert!(diags.is_empty(), "{diags:?}");
-        assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0].provider, "anthropic");
-        assert_eq!(entries[0].base_url, "http://127.0.0.1:8787");
-        assert_eq!(entries[0].key_value, "sk-gw-pi");
-    }
-
     /// 1.2 Off + 空注册表（无默认）→ 空条目；仍记「无默认」诊断。
     #[test]
     fn pi_off_empty_registry_emits_no_bridge_entry() {
@@ -2394,7 +2016,7 @@ base_url_anthropic = "https://api.anthropic.com"
         let _store = write_overlay(dir.path(), r#"{"providers":{}}"#);
         let state = off_state();
         let persisted = sebas_dispatch::state_store::load();
-        let (entries, diags) = pi_bridge_entries(&state, &persisted, None);
+        let (entries, diags) = pi_bridge_entries(&state, &persisted);
         assert!(entries.is_empty());
         assert!(
             diags.iter().any(|d| d.contains("无默认")),
@@ -2433,7 +2055,7 @@ base_url_anthropic = "https://api.anthropic.com"
 
         let persisted = sebas_dispatch::state_store::load();
         let state = ProviderRuntimeState::from(&persisted);
-        let (entries, diags) = pi_bridge_entries(&state, &persisted, None);
+        let (entries, diags) = pi_bridge_entries(&state, &persisted);
         assert_eq!(entries.len(), 1, "同族只留一条: {entries:?}");
         assert_eq!(
             entries[0].source_provider, "alpha",
@@ -2444,7 +2066,7 @@ base_url_anthropic = "https://api.anthropic.com"
             "降级顺序要进诊断: {diags:?}"
         );
 
-        let (ok, cause) = pi_provider_ready_with(&persisted, None);
+        let (ok, cause) = pi_provider_ready_with(&persisted);
         assert!(ok, "注册表有可解析 provider → 可达: {cause:?}");
         assert!(cause.is_none());
     }
@@ -2470,14 +2092,10 @@ base_url_anthropic = "https://api.anthropic.com"
         .expect("off without default");
 
         let persisted = sebas_dispatch::state_store::load();
-        let (entries, _diags) = pi_bridge_entries(
-            &ProviderRuntimeState::from(&persisted),
-            &persisted,
-            None,
-        );
+        let (entries, _diags) = pi_bridge_entries(&ProviderRuntimeState::from(&persisted), &persisted);
         assert!(entries.is_empty(), "无 key 的条目不能进桥: {entries:?}");
 
-        let (ok, cause) = pi_provider_ready_with(&persisted, None);
+        let (ok, cause) = pi_provider_ready_with(&persisted);
         assert!(!ok, "无 key → 不可达");
         assert_eq!(cause.as_deref(), Some(PI_NO_PROVIDER_CAUSE));
     }
@@ -2485,6 +2103,8 @@ base_url_anthropic = "https://api.anthropic.com"
     /// 4.5：内置 PI 槽位可用性 = 注册表里至少一个可解析 endpoint+key 的
     /// provider；空注册表 → 不可达 + 指向 Settings → Models 的 cause。
     #[tokio::test(flavor = "multi_thread")]
+    // env 锁同时序列化全局 provider 状态与 env，必须跨 await 持有；测试串行本就靠它。
+    #[allow(clippy::await_holding_lock)]
     async fn pi_provider_ready_follows_registry() {
         let _g = env_lock();
         let dir = tempfile::tempdir().unwrap();
@@ -2494,7 +2114,7 @@ base_url_anthropic = "https://api.anthropic.com"
             rs.default_selection = None;
         })
         .expect("reset provider state");
-        let (ok, cause) = pi_provider_ready(None).await;
+        let (ok, cause) = pi_provider_ready().await;
         assert!(!ok, "空注册表 → 不可达");
         assert_eq!(cause.as_deref(), Some(PI_NO_PROVIDER_CAUSE));
         drop(empty);
@@ -2517,7 +2137,7 @@ base_url_anthropic = "https://api.anthropic.com"
             rs.default_selection = Some(DefaultSelection::new("deepseek"));
         })
         .expect("install direct provider state");
-        let (ok, cause) = pi_provider_ready(None).await;
+        let (ok, cause) = pi_provider_ready().await;
         assert!(ok, "有可解析 provider → 可达: {cause:?}");
         assert!(cause.is_none());
         drop(with_provider);
@@ -2525,6 +2145,8 @@ base_url_anthropic = "https://api.anthropic.com"
 
     /// 4.1：装配期凭据来自注册表真值；桥只写 baseUrl，密钥只进内存。
     #[tokio::test(flavor = "multi_thread")]
+    // env 锁同时序列化全局 provider 状态与 env，必须跨 await 持有；测试串行本就靠它。
+    #[allow(clippy::await_holding_lock)]
     async fn resolve_pi_credentials_returns_memory_keys_and_writes_base_url_only() {
         let _g = env_lock();
         let home = tempfile::tempdir().unwrap();
@@ -2551,7 +2173,7 @@ base_url_anthropic = "https://api.anthropic.com"
         })
         .expect("install direct provider state");
 
-        let creds = resolve_pi_credentials(None).await;
+        let creds = resolve_pi_credentials().await;
         assert_eq!(creds.len(), 1);
         assert_eq!(creds[0].provider, "anthropic");
         assert_eq!(creds[0].api_key, "sk-ds-mem");
@@ -2564,7 +2186,7 @@ base_url_anthropic = "https://api.anthropic.com"
         // 注册表清空 → 无凭据，且陈旧桥必须被清掉（write_bridge 空条目即删）。
         drop(store);
         let empty = write_overlay(home.path(), r#"{"providers":{}}"#);
-        let creds = resolve_pi_credentials(None).await;
+        let creds = resolve_pi_credentials().await;
         assert!(creds.is_empty(), "空注册表 → 无内存凭据: {creds:?}");
         assert!(
             !bridge.exists(),
@@ -2589,10 +2211,14 @@ base_url_anthropic = "https://api.anthropic.com"
         unsafe {
             std::env::set_var("ANTHROPIC_BASE_URL", "https://corp-gw.internal");
         }
-        // listen 为空的 RouterConfig → resolution Error（显式失败语义）。
-        let cfg = test_router("", vec!["sk-gw".to_string()]);
-        let state = router_state();
-        let listed = inherited_provider_env_posture(&state, Some(&cfg));
+        // Direct 指向注册了但缺凭据的 provider → resolution Error（显式失败语义）。
+        let dir = tempfile::tempdir().unwrap();
+        let _store = write_overlay(
+            dir.path(),
+            r#"{"providers": {"broken": {"base_url_anthropic": "https://example.invalid/anthropic"}}}"#,
+        );
+        let state = direct_state("broken");
+        let listed = inherited_provider_env_posture(&state);
         assert!(
             listed.is_empty(),
             "Error 解析下 env posture 必须让位于配置错误；got {listed:?}"

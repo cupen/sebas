@@ -3,9 +3,9 @@ import path from 'node:path'
 import { defineConfig, devices } from '@playwright/test'
 import { REPO_ROOT } from './playwright.config'
 
-// 单进程死亡形态（GUI 验收 2026-09-22 收口的易错点）：harness 以普通
-// 两进程形态（core --webui + 独立 router）拉起沙箱，用例把 core 进程
-// SIGKILL 后断言 SPA 的诚实降级。core 死亡在主套件是致命的（harness
+// 单进程死亡形态（GUI 验收 2026-09-22 收口的易错点）：harness 以单进程形态
+// （`sebas -c <config> --host --port`，web UI 进程内）拉起沙箱，用例把这唯一
+// 进程 SIGKILL 后断言 SPA 的诚实降级。进程死亡在主套件是致命的（harness
 // 因子进程死亡清场、同 config 其余用例全部失联），因此独占一份 config：
 // TESTSUITE_ALLOW_CORE_DEATH=1 让 harness 只认停机信号，本 config 只有
 // 这一个 spec，且不做重试——服务已死，重试只会得到第二个死法。
@@ -35,7 +35,7 @@ export default defineConfig({
     {
       // env 经 Playwright 注入而非 shell 前缀——`TESTSUITE_…=… cmd` 的前缀
       // 形式在 Windows cmd 上不是合法命令。端口必须显式传递：harness 的
-      // 端口是模式推导的（9899/9898/9896/9897），dead-core 形态没有专属
+      // 端口是模式推导的（9899 / 9894 / 9893），dead-core 形态没有专属
       // 推导，缺了就会绑去 9899 而 Playwright 在等 9895。
       command: 'invoke testsuite-webui-server',
       env: {

@@ -8,7 +8,7 @@ import {
   type PointerEvent as ReactPointerEvent,
   type ReactNode,
 } from 'react'
-import { Button, Drawer, Dropdown, Modal, Tag } from 'antd'
+import { Button, Drawer, Modal, Tag } from 'antd'
 import { api, type Role, type SessionRow } from '../../api/client.js'
 import { sharedWs } from '../../api/shared-ws.js'
 import { notify, setFatal, setWsDown } from '../../notify.js'
@@ -18,7 +18,6 @@ import {
   readAnchorCount,
 } from '../../views/unread-cursor.js'
 import { observeTurnFrame, setFocusedSession } from '../../views/turn-notify.js'
-import type { AuthStore } from '../state/auth-store.js'
 import type { SessionStore } from '../state/session-store.js'
 import { useStore } from '../state/use-store.js'
 import { useRoute, navigate } from '../boundary/use-route.js'
@@ -37,8 +36,8 @@ import { statusLabel } from './labels.js'
 import styles from './shell.module.css'
 
 export interface ShellProps {
-  auth: AuthStore
   sessions: SessionStore
+  /** 本阶段无登录：null = 不按角色裁剪入口（保留给后续角色化界面）。 */
   role: Role | null
   username: string | null
 }
@@ -87,7 +86,7 @@ export function resolveSessionKey(raw: string, rows: readonly SessionRow[]): str
   return hit?.encoded_key ?? raw
 }
 
-export function Shell({ auth, sessions, role, username }: ShellProps) {
+export function Shell({ sessions, role, username }: ShellProps) {
   const { pathname, route } = useRoute()
   const summary = useStore(sessions.store, (state) => state.summary)
   const list = useStore(sessions.store, (state) => state.list)
@@ -411,12 +410,6 @@ export function Shell({ auth, sessions, role, username }: ShellProps) {
     document.title = project ? `${project.name} · sebas` : 'sebas 工作台'
   }, [project])
 
-  async function logout(): Promise<void> {
-    await auth.logout()
-    sharedWs.setAuthGated(true)
-    navigate('/')
-  }
-
   const railBody = (
     <div
       className={styles.railInner}
@@ -507,21 +500,11 @@ export function Shell({ auth, sessions, role, username }: ShellProps) {
           <span className={styles.navIcon} data-icon="⚙" aria-hidden="true" />
           <span className={styles.navLabel}>设置</span>
         </Button>
-        <Dropdown
-          trigger={['click']}
-          menu={{
-            items: [{ key: 'logout', label: '退出登录', danger: true }],
-            onClick: ({ key }) => {
-              if (key === 'logout') void logout()
-            },
-          }}
-        >
-          <Button className={styles.user} aria-label="用户菜单">
-            <span className={styles.navIcon} data-icon="◍" aria-hidden="true" />
-            <span className={styles.userName}>{username ?? '未登录'}</span>
-            <span className={styles.role}>{role ? ROLE_LABEL[role] : '免登录'}</span>
-          </Button>
-        </Dropdown>
+        <span className={styles.user} aria-label="本机工作台">
+          <span className={styles.navIcon} data-icon="◍" aria-hidden="true" />
+          <span className={styles.userName}>{username ?? '本机'}</span>
+          <span className={styles.role}>{role ? ROLE_LABEL[role] : '免登录'}</span>
+        </span>
       </div>
     </div>
   )

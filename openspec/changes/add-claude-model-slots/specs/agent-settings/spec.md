@@ -29,6 +29,11 @@ The Settings modal SHALL expose an `Agents` section as a single unified catalog 
 - **WHEN** the operator deletes an agent that has an active session
 - **THEN** the active session keeps working to the end of its lifecycle, and the agent disappears from the catalog and the create-session dialog
 
+#### Scenario: create a pi agent from the form
+
+- **WHEN** the operator adds a `pi` agent via the form（driver 形态选 pi，填二进制路径与 sessions 目录）并保存
+- **THEN** the stored row carries driver tag `pi`, and a session created with it spawns via the Pi driver without restart
+
 ### Requirement: Agent form covers spawn-critical fields
 
 agent 新建/编辑表单 SHALL 覆盖 spawn 所需字段：sessions 目录、work 目录与启动参数（键值形态），校验口径与 config 种子条目一致；用表单建出的 agent SHALL 能直接 spawn 可用会话，无需手改 config。编辑表单 SHALL 以存储值预填全部字段，包括 display name。表单 SHALL 按形态渲染差异化配置段：`claude` 形态展示模型档位映射段（见「Model slot mapping is a claude agent setting」），`opencode`/`pi`/custom 形态 SHALL NOT 渲染任何模型配置段。
@@ -47,6 +52,16 @@ agent 新建/编辑表单 SHALL 覆盖 spawn 所需字段：sessions 目录、wo
 
 - **WHEN** 操作员分别以 `claude` 形态与 `opencode` 形态打开表单
 - **THEN** `claude` 形态显示模型档位映射段，`opencode` 形态不显示任何模型配置段
+
+#### Scenario: 保存读取表单实况值
+
+- **WHEN** the operator opens the create-agent form, types a valid unique agent id plus a binary path, and clicks save
+- **THEN** the agent is created (appears in the directory list, spawnable without restart) and no "agent id 必填" error is shown while the id field displays a value
+
+#### Scenario: 表单可重复打开
+
+- **WHEN** the operator closes the create-agent form (cancel or save) and clicks ＋新建 agent again in the same settings session
+- **THEN** a fresh empty form opens with its input fields rendered and writable
 
 ## ADDED Requirements
 

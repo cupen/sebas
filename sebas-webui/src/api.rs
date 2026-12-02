@@ -7,21 +7,18 @@
 //! handlers never know whether the session authority is in-process
 //! (`core --webui`) or across the core session channel (standalone webui).
 
-use crate::auth::Identity;
 use crate::events::{WebUiEvent, notification_frame};
-use crate::models::{CardConfigInfo, ConversationEntryView, SessionStatus};
+use crate::models::{ConversationEntryView, SessionStatus};
 use crate::routes::{
     build_session_rows, decode_session_key, encode_channel_key, encode_session_key,
     format_relative_time, format_uptime, session_summary,
 };
 use crate::server::WebUiState;
 use crate::session_backend::{Reachability, SessionRejection};
-use crate::user_store::StoreError;
 use crate::ws_rpc::{Frame, JsonCodec, ResponseFrame, WsCodec};
-use axum::Extension;
 use axum::Json;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{ConnectInfo, Path, Query, State};
+use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use futures_util::future::BoxFuture;
@@ -322,99 +319,6 @@ pub async fn session_detail(
     if info.turn_engaged {
         data["turn_engaged"] = serde_json::Value::Bool(true);
     }
-    Json(data).into_response()
-}
-
-/// GET /api/settings — card config and basic router info. 状态库可用时（
-/// add-state-store 5.2）card config 从 backend 实时读取；否则回退启动快照。
-pub async fn settings(State(state): State<WebUiState>) -> Response {
-    // 尝试从后端状态库读最新 settings（CardConfig 形状）。
-    let card_config_info = match state.backend.state_snapshot("settings").await {
-        Some(v) => {
-            // v 是 CardConfig 的形状；转成 CardConfigInfo。
-            let theme_color = v
-                .get("theme_color")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or(&state.card_config.theme_color)
-                .to_string();
-            let fold_long_output = v
-                .get("fold_long_output")
-                .and_then(serde_json::Value::as_bool)
-                .unwrap_or(state.card_config.fold_long_output);
-            let thinking = v
-                .get("thinking")
-                .and_then(serde_json::Value::as_str)
-                .map(str::to_string)
-                .unwrap_or_else(|| format!("{:?}", state.card_config.thinking));
-            let max_user_text_chars = v
-                .get("max_user_text_chars")
-                .and_then(serde_json::Value::as_u64)
-                .map(|n| n as usize)
-                .unwrap_or(state.card_config.max_user_text_chars);
-            let max_tool_output_chars = v
-                .get("max_tool_output_chars")
-                .and_then(serde_json::Value::as_u64)
-                .map(|n| n as usize)
-                .unwrap_or(state.card_config.max_tool_output_chars);
-            CardConfigInfo {
-                theme_color,
-                fold_long_output,
-                thinking_display: thinking,
-                max_user_text_chars,
-                max_tool_output_chars,
-            }
-        }
-        None => CardConfigInfo {
-            theme_color: state.card_config.theme_color.clone(),
-            fold_long_output: state.card_config.fold_long_output,
-            thinking_display: format!("{:?}", state.card_config.thinking),
-            max_user_text_chars: state.card_config.max_user_text_chars,
-            max_tool_output_chars: state.card_config.max_tool_output_chars,
-        },
-    };
-
-    // fix-webui-detached-status：provider 列表取状态库真源（两种部署形态
-    // 同源，运行期经 admin API 的增删改免重启可见）；真源不可达时如实标注
-    // `providers_available: false`，不把空集冒充"未配置"。
-    let (providers_value, providers_available) =
-        match state.backend.state_snapshot("providers").await {
-            Some(v) if v.get("error").is_none() => {
-                let list: Vec<serde_json::Value> = v
-                    .get("providers")
-                    .and_then(serde_json::Value::as_object)
-                    .map(|cards| {
-                        cards
-                        .iter()
-                        .map(|(id, card)| {
-                            json!({
-                                "name": id,
-                                "preset": card.get("preset"),
-                                "base_url_anthropic": card.get("base_url_anthropic"),
-                                "base_url_openai_chat": card.get("base_url_openai_chat"),
-                                "base_url_openai_responses": card.get("base_url_openai_responses"),
-                            })
-                        })
-                        .collect()
-                    })
-                    .unwrap_or_default();
-                (serde_json::Value::Array(list), true)
-            }
-            _ => (json!([]), false),
-        };
-    let mut router = serde_json::to_value(&state.router).unwrap_or_else(|_| json!({}));
-    if let Some(obj) = router.as_object_mut() {
-        obj.insert("providers".into(), providers_value.clone());
-        obj.insert(
-            "provider_count".into(),
-            json!(providers_value.as_array().map(|a| a.len()).unwrap_or(0)),
-        );
-        obj.insert("providers_available".into(), json!(providers_available));
-    }
-
-    let data = json!({
-        "card_config": card_config_info,
-        "router": router,
-    });
     Json(data).into_response()
 }
 
@@ -916,408 +820,6 @@ pub(crate) fn enrich_agent_catalog_rows(
             v
         })
         .collect()
-}
-
-// ---- Auth endpoints（webui 登录鉴权，见 `auth` 模块） ----
-
-/// GET /api/auth/me — 探明鉴权状态。始终 200：
-/// - `enabled`：服务端鉴权开关是否打开；
-/// - `authenticated`：当前请求是否携带解析得出有效身份的会话（会话绑定
-///   用户，用户被删/禁用时按未认证处理）；
-/// - `needs_setup`：鉴权开启且用户库零用户——前端渲染首启设置页而非登录
-///   页（spec「首启 root 引导」）；
-/// - `username` / `role`：仅在已认证时给出（spec「me 返回身份与角色」）。
-///
-/// 前端据此决定渲染首启设置页、登录页还是工作台。
-pub async fn auth_me(State(state): State<WebUiState>, headers: axum::http::HeaderMap) -> Response {
-    if !state.auth.enabled() {
-        return Json(json!({
-            "enabled": false,
-            "authenticated": false,
-            "username": null,
-            "needs_setup": false,
-        }))
-        .into_response();
-    }
-    let identity = match crate::server::extract_webui_session_cookie(&headers) {
-        Some(sid) => state.auth.identity_for_session(&sid).await,
-        None => None,
-    };
-    Json(json!({
-        "enabled": true,
-        "authenticated": identity.is_some(),
-        "username": identity.as_ref().map(|i| i.username.clone()),
-        "role": identity.as_ref().map(|i| i.role),
-        "needs_setup": state.auth.needs_setup(),
-    }))
-    .into_response()
-}
-
-/// POST /api/auth/login — 仅 `{ username, password }`（add-webui-multiuser-
-/// rbac D5：缺字段 → 400）。限速按来源 IP
-/// （SessionStore），失败统一 401（不区分用户名错/密码错/账户禁用）。
-#[derive(Deserialize)]
-pub struct AuthLoginForm {
-    #[serde(default)]
-    pub username: Option<String>,
-    #[serde(default)]
-    pub password: Option<String>,
-}
-
-pub async fn auth_login(
-    State(state): State<WebUiState>,
-    ConnectInfo(addr): ConnectInfo<std::net::SocketAddr>,
-    Json(form): Json<AuthLoginForm>,
-) -> Response {
-    let (Some(username), Some(password)) = (form.username, form.password) else {
-        return api_error(
-            StatusCode::BAD_REQUEST,
-            "login requires {\"username\", \"password\"}.",
-        );
-    };
-    let client_ip = addr.ip().to_string();
-    match state.auth.login(&client_ip, &username, &password).await {
-        Ok(session_id) => {
-            let cookie = format!(
-                "{}={}; Path=/; HttpOnly; SameSite=Lax; Max-Age=86400",
-                crate::auth::SESSION_COOKIE_NAME,
-                session_id
-            );
-            (
-                StatusCode::OK,
-                [(axum::http::header::SET_COOKIE, cookie)],
-                Json(json!({ "status": "ok", "username": username })),
-            )
-                .into_response()
-        }
-        Err(crate::auth::LoginError::RateLimited) => api_error(
-            StatusCode::TOO_MANY_REQUESTS,
-            "Too many login attempts. Try again later.",
-        ),
-        // Invalid / AccountDisabled 同文案（spec：禁用用户的登录与凭据错误
-        // 同样 401，不向攻击者区分）。
-        Err(_) => api_error(StatusCode::UNAUTHORIZED, "Invalid username or password."),
-    }
-}
-
-/// POST /api/auth/logout — 结束当前会话并清 cookie。
-pub async fn auth_logout(
-    State(state): State<WebUiState>,
-    headers: axum::http::HeaderMap,
-) -> Response {
-    if let Some(session_id) = crate::server::extract_webui_session_cookie(&headers) {
-        state.auth.logout(&session_id).await;
-    }
-    let cookie = format!(
-        "{}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0",
-        crate::auth::SESSION_COOKIE_NAME
-    );
-    (
-        StatusCode::OK,
-        [(axum::http::header::SET_COOKIE, cookie)],
-        Json(json!({ "status": "ok" })),
-    )
-        .into_response()
-}
-
-/// POST /api/auth/setup — 首启建 root（add-webui-multiuser-rbac 3.2，
-/// design D4：零用户专属，spec「首启 root 引导」路径 1）。挂在鉴权豁免
-/// 名单上（零用户时无会话可用），但与其它受保护 API 一样受非安全方法
-/// 同源校验（server.rs auth_guard）。成功即建会话并下发 cookie——前端
-/// 据此直接进入工作台。
-///
-/// 错误语义：非零用户 409；密码 < 8 位 400；鉴权开关关闭（设置页形态
-/// 不存在，spec：开关关闭时完全放行且不触发引导）400；用户名非法 400；
-/// 用户库不可用 503。
-#[derive(Deserialize)]
-pub struct AuthSetupForm {
-    #[serde(default)]
-    pub username: Option<String>,
-    #[serde(default)]
-    pub password: Option<String>,
-}
-
-pub async fn auth_setup(
-    State(state): State<WebUiState>,
-    Json(form): Json<AuthSetupForm>,
-) -> Response {
-    let (Some(username), Some(password)) = (form.username, form.password) else {
-        return api_error(
-            StatusCode::BAD_REQUEST,
-            "setup requires {\"username\", \"password\"}.",
-        );
-    };
-    let username = username.trim();
-    match state.auth.setup_root(username, &password).await {
-        Ok(session_id) => {
-            let cookie = format!(
-                "{}={}; Path=/; HttpOnly; SameSite=Lax; Max-Age=86400",
-                crate::auth::SESSION_COOKIE_NAME,
-                session_id
-            );
-            (
-                StatusCode::OK,
-                [(axum::http::header::SET_COOKIE, cookie)],
-                Json(json!({ "status": "ok", "username": username, "role": "root" })),
-            )
-                .into_response()
-        }
-        Err(crate::auth::SetupError::AlreadySetup) => {
-            api_error(StatusCode::CONFLICT, "用户库已有用户，无法再次初始化 root")
-        }
-        Err(crate::auth::SetupError::WeakPassword) => api_error(
-            StatusCode::BAD_REQUEST,
-            format!("密码过短：至少 {} 位", crate::auth::MIN_PASSWORD_LEN),
-        ),
-        Err(crate::auth::SetupError::Disabled) => api_error(
-            StatusCode::BAD_REQUEST,
-            "WebUI 鉴权已关闭（[service.webui] auth = false），无需首启设置",
-        ),
-        Err(crate::auth::SetupError::Unavailable) => api_error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "用户库不可用（auth.db 打开失败）",
-        ),
-        Err(crate::auth::SetupError::Store(StoreError::UsernameTaken)) => {
-            api_error(StatusCode::CONFLICT, "用户名已存在（大小写不敏感）")
-        }
-        Err(crate::auth::SetupError::Store(StoreError::InvalidUsername)) => {
-            api_error(StatusCode::BAD_REQUEST, "用户名不能为空")
-        }
-        Err(crate::auth::SetupError::Store(e)) => {
-            api_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
-        }
-    }
-}
-
-// ---- 用户管理端点（add-webui-multiuser-rbac 3.2，design D6） ----
-//
-// 整个面仅限 root：users.manage 的角色执法在 server.rs 的 required_permission
-// 中央表完成（非 root 已认证请求在中间件层 403，到不了 handler）。「不能删
-// 自己」需要请求者身份，从 extensions 里的 Identity 读取（auth_guard 塞入；
-// 鉴权关闭时缺席）。最后启用的 root 的删/禁/降级保护在 UserStore 内判定。
-
-/// 用户库句柄缺失（鉴权关闭的 disabled 态 / auth.db 打开失败的降级态）的
-/// 统一文案。开关关闭时路由门放行，但没有可操作的用户库——如实 503。
-const USERS_STORE_UNAVAILABLE: &str = "用户库不可用（鉴权关闭或 auth.db 打开失败）";
-
-/// 用户库语义错误 → HTTP：目标不存在 404；最后 root / 用户名非法 400；
-/// 用户名撞车 409；其余（库损坏等）500。
-fn store_error_response(e: StoreError) -> Response {
-    let status = match &e {
-        StoreError::NotFound => StatusCode::NOT_FOUND,
-        StoreError::LastRoot | StoreError::InvalidUsername => StatusCode::BAD_REQUEST,
-        StoreError::UsernameTaken => StatusCode::CONFLICT,
-        _ => StatusCode::INTERNAL_SERVER_ERROR,
-    };
-    api_error(status, e.to_string())
-}
-
-/// GET /api/users — 用户列表（无哈希字段，[`crate::user_store::UserInfo`]
-/// 形状）。
-pub async fn users_list(State(state): State<WebUiState>) -> Response {
-    let Some(store) = state.auth.user_store() else {
-        return api_error(StatusCode::SERVICE_UNAVAILABLE, USERS_STORE_UNAVAILABLE);
-    };
-    match store.list() {
-        Ok(users) => Json(json!({ "users": users })).into_response(),
-        Err(e) => api_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
-    }
-}
-
-/// POST /api/users 的请求体。角色词表 root/admin/member/viewer 必填
-/// （spec「创建用户 SHALL 指定角色与初始密码」）。
-#[derive(Deserialize)]
-pub struct CreateUserForm {
-    #[serde(default)]
-    pub username: Option<String>,
-    #[serde(default)]
-    pub password: Option<String>,
-    #[serde(default)]
-    pub role: Option<String>,
-}
-
-/// POST /api/users — 创建用户（201 + `{"user": …}`，无哈希字段）。
-/// 用户名撞车 409（大小写不敏感）、角色词表外 400。
-pub async fn users_create(
-    State(state): State<WebUiState>,
-    Json(form): Json<CreateUserForm>,
-) -> Response {
-    let Some(store) = state.auth.user_store() else {
-        return api_error(StatusCode::SERVICE_UNAVAILABLE, USERS_STORE_UNAVAILABLE);
-    };
-    let (Some(username), Some(password)) = (form.username, form.password) else {
-        return api_error(
-            StatusCode::BAD_REQUEST,
-            "创建用户需要 {\"username\", \"password\", \"role\"} 字段",
-        );
-    };
-    if password.is_empty() {
-        return api_error(StatusCode::BAD_REQUEST, "密码不能为空");
-    }
-    let Some(role_word) = form
-        .role
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    else {
-        return api_error(
-            StatusCode::BAD_REQUEST,
-            "role 必填（root/admin/member/viewer）",
-        );
-    };
-    let role = match role_word.parse::<crate::rbac::Role>() {
-        Ok(r) => r,
-        Err(e) => return api_error(StatusCode::BAD_REQUEST, e.to_string()),
-    };
-    match store.create(username.trim(), &password, role) {
-        Ok(info) => (StatusCode::CREATED, Json(json!({ "user": info }))).into_response(),
-        Err(e) => store_error_response(e),
-    }
-}
-
-/// POST /api/users/{id}/password 的请求体。
-#[derive(Deserialize)]
-pub struct SetUserPasswordForm {
-    #[serde(default)]
-    pub password: Option<String>,
-}
-
-/// POST /api/users/{id}/password — 重置密码，并立即踢掉该用户全部会话
-/// （spec「重置密码踢会话」：旧 cookie 立即失效，后续 API 401）。
-pub async fn users_set_password(
-    State(state): State<WebUiState>,
-    Path(id): Path<i64>,
-    Json(form): Json<SetUserPasswordForm>,
-) -> Response {
-    let Some(store) = state.auth.user_store() else {
-        return api_error(StatusCode::SERVICE_UNAVAILABLE, USERS_STORE_UNAVAILABLE);
-    };
-    let Some(password) = form.password else {
-        return api_error(StatusCode::BAD_REQUEST, "password 字段必填");
-    };
-    if password.is_empty() {
-        return api_error(StatusCode::BAD_REQUEST, "密码不能为空");
-    }
-    if let Err(e) = store.set_password(id, &password) {
-        return store_error_response(e);
-    }
-    state.auth.session_store.remove_all_for_user(id).await;
-    (StatusCode::OK, Json(json!({ "status": "ok" }))).into_response()
-}
-
-/// POST /api/users/{id}/role 的请求体。
-#[derive(Deserialize)]
-pub struct SetUserRoleForm {
-    #[serde(default)]
-    pub role: Option<String>,
-}
-
-/// POST /api/users/{id}/role — 修改角色。角色每请求实时解析（design D5），
-/// 在线用户的下一个请求即按新角色执法，无需重新登录。降级最后一个启用的
-/// root 在存储层被拒（400）。
-/// （fix-webui-qa-findings OB2）root 对**自己**的降权 SHALL 被显式拒绝
-/// （400）：自降权让「最后一个启用的 root」防护形同虚设（自己仍是启用
-/// root，绕过存储层检查），是自锁入口。
-pub async fn users_set_role(
-    State(state): State<WebUiState>,
-    identity: Option<Extension<Identity>>,
-    Path(id): Path<i64>,
-    Json(form): Json<SetUserRoleForm>,
-) -> Response {
-    let Some(store) = state.auth.user_store() else {
-        return api_error(StatusCode::SERVICE_UNAVAILABLE, USERS_STORE_UNAVAILABLE);
-    };
-    if let Some(Extension(identity)) = identity
-        && identity.user_id == id
-    {
-        return api_error(
-            StatusCode::BAD_REQUEST,
-            "不能修改自己的角色——root 对自己行的降权被拒绝（自锁防护）",
-        );
-    }
-    let Some(role_word) = form
-        .role
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    else {
-        return api_error(
-            StatusCode::BAD_REQUEST,
-            "role 字段必填（root/admin/member/viewer）",
-        );
-    };
-    let role = match role_word.parse::<crate::rbac::Role>() {
-        Ok(r) => r,
-        Err(e) => return api_error(StatusCode::BAD_REQUEST, e.to_string()),
-    };
-    if let Err(e) = store.set_role(id, role) {
-        return store_error_response(e);
-    }
-    (StatusCode::OK, Json(json!({ "status": "ok" }))).into_response()
-}
-
-/// POST /api/users/{id}/enabled 的请求体。
-#[derive(Deserialize)]
-pub struct SetUserEnabledForm {
-    #[serde(default)]
-    pub enabled: Option<bool>,
-}
-
-/// POST /api/users/{id}/enabled — 启用/禁用。禁用立即踢掉该用户全部会话
-/// （spec「禁用用户即刻失效」）；启用不影响会话。禁用最后一个启用的 root
-/// 在存储层被拒（400）。
-/// （fix-webui-qa-findings OB2）root 禁用**自己**同样被显式拒绝（400）——
-/// 最后一个 root 自禁是自锁；多个 root 时自禁也易失手，服务端一律挡下
-/// （自助改密路径不受影响）。
-pub async fn users_set_enabled(
-    State(state): State<WebUiState>,
-    identity: Option<Extension<Identity>>,
-    Path(id): Path<i64>,
-    Json(form): Json<SetUserEnabledForm>,
-) -> Response {
-    let Some(store) = state.auth.user_store() else {
-        return api_error(StatusCode::SERVICE_UNAVAILABLE, USERS_STORE_UNAVAILABLE);
-    };
-    if let Some(Extension(identity)) = identity
-        && identity.user_id == id
-    {
-        return api_error(
-            StatusCode::BAD_REQUEST,
-            "不能禁用当前登录的用户自己（自锁防护）",
-        );
-    }
-    let Some(enabled) = form.enabled else {
-        return api_error(StatusCode::BAD_REQUEST, "enabled 字段必填（布尔）");
-    };
-    if let Err(e) = store.set_enabled(id, enabled) {
-        return store_error_response(e);
-    }
-    if !enabled {
-        state.auth.session_store.remove_all_for_user(id).await;
-    }
-    (StatusCode::OK, Json(json!({ "status": "ok" }))).into_response()
-}
-
-/// DELETE /api/users/{id} — 删除用户并清除其全部会话。不能删除当前登录的
-/// 自己（400，spec）；删除最后一个启用的 root 在存储层被拒（400）。
-pub async fn users_delete(
-    State(state): State<WebUiState>,
-    identity: Option<Extension<Identity>>,
-    Path(id): Path<i64>,
-) -> Response {
-    let Some(store) = state.auth.user_store() else {
-        return api_error(StatusCode::SERVICE_UNAVAILABLE, USERS_STORE_UNAVAILABLE);
-    };
-    if let Some(Extension(identity)) = identity
-        && identity.user_id == id
-    {
-        return api_error(StatusCode::BAD_REQUEST, "不能删除当前登录的用户自己");
-    }
-    if let Err(e) = store.delete(id) {
-        return store_error_response(e);
-    }
-    state.auth.session_store.remove_all_for_user(id).await;
-    (StatusCode::OK, Json(json!({ "status": "removed" }))).into_response()
 }
 
 // ---- Mutation endpoints ----
@@ -2279,45 +1781,6 @@ fn remote_project_name(path: &str) -> String {
         .map(|n| n.to_string_lossy().to_string())
         .filter(|n| !n.is_empty())
         .unwrap_or_else(|| "unnamed".to_string())
-}
-
-/// GET /api/nodes — 执行节点可用性（add-remote-execution-node 8.2）。
-///
-/// 本机节点**永远在列且在线**：它在回答这个请求，这就是它可达的证据。远端
-/// 节点来自 core 的注册表（`NodeLinkOp::ListNodes`）——`remote_available` 明确
-/// 区分「注册表可达但没节点」与「注册表不可得」，前端不许把后者说成前者。
-pub async fn nodes(State(state): State<WebUiState>) -> Response {
-    let mut nodes = vec![json!({
-        "id": crate::projects::LOCAL_NODE_ID,
-        "status": "online",
-        "created_unix": 0,
-        "local": true,
-    })];
-    let (remote_available, cause) = match state.backend.nodes().await {
-        Ok(list) => {
-            for n in list {
-                if n.id == crate::projects::LOCAL_NODE_ID {
-                    continue;
-                }
-                // add-domain-layer 4.1：共享 NodeView 只在 `local = true` 时上
-                // wire（core 通道形状）；HTTP 行形状保持逐字节不变——远端行
-                // 显式补回 `local: false`（旧 `NodeInfo` 的序列化形状）。
-                let mut row = serde_json::to_value(&n).unwrap_or_default();
-                if row.get("local").is_none() {
-                    row["local"] = serde_json::Value::Bool(false);
-                }
-                nodes.push(row);
-            }
-            (true, serde_json::Value::Null)
-        }
-        Err(cause) => (false, json!(cause)),
-    };
-    Json(json!({
-        "nodes": nodes,
-        "remote_available": remote_available,
-        "cause": cause,
-    }))
-    .into_response()
 }
 
 /// POST /api/projects/{id}/remove — unregister a project（状态库优先）。
@@ -3324,29 +2787,22 @@ mod env_endpoint_tests {
     //! 把锁），`EnvVar` drop 时还原进入前的值，不污染同进程其他测试。
 
     use super::*;
-    use crate::auth::AuthHandle;
     use crate::models::RouterInfo;
-    use crate::server::build_router_with_auth;
+    use crate::server::build_router;
     use crate::session_backend::FakeBackend;
     use crate::test_env::EnvVar;
     use axum::body::Body;
-    use axum::extract::ConnectInfo;
     use axum::http::Request;
     use http_body_util::BodyExt;
-    use sebas_feishu::cards::CardConfig;
-    use std::net::{IpAddr, SocketAddr};
+    use sebas_dispatch::CardConfig;
     use std::sync::Arc;
     use tower::ServiceExt;
 
     fn app() -> axum::Router {
-        build_router_with_auth(
+        build_router(
             Arc::new(FakeBackend::new()),
             RouterInfo::default(),
             CardConfig::default(),
-            None,
-            Arc::new(crate::agent_kinds::ConfigAgentKindProvider::new(Vec::new())),
-            30,
-            Arc::new(AuthHandle::disabled()),
         )
     }
 
@@ -3356,6 +2812,7 @@ mod env_endpoint_tests {
             .oneshot(
                 Request::builder()
                     .uri("/api/env")
+                    .header("host", "127.0.0.1:12345")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -3513,77 +2970,6 @@ mod env_endpoint_tests {
             ],
             "策划清单被改动：须同步核对 spec delta 与描述文案"
         );
-    }
-
-    fn test_addr() -> SocketAddr {
-        SocketAddr::new(IpAddr::from([127, 0, 0, 1]), 12345)
-    }
-
-    /// 跟随 server.rs auth_guard_tests 的模式：临时 auth.db 句柄（小迭代数
-    /// 提速），先 setup root 再登录。
-    #[tokio::test]
-    async fn auth_enabled_rejects_anonymous_and_admits_session() {
-        let dir = tempfile::tempdir().unwrap();
-        let auth = Arc::new(AuthHandle::open_with_iterations(
-            dir.path().join("auth.db"),
-            1000,
-        ));
-        auth.setup_root("alice", "password8").await.unwrap();
-        let app = build_router_with_auth(
-            Arc::new(FakeBackend::new()),
-            RouterInfo::default(),
-            CardConfig::default(),
-            None,
-            Arc::new(crate::agent_kinds::ConfigAgentKindProvider::new(Vec::new())),
-            30,
-            auth,
-        );
-
-        // 鉴权开启 + 未登录 → 401（与其他 /api 一致，不在豁免名单里）。
-        let resp = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .uri("/api/env")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
-
-        // 登录换会话 cookie → 200（端点确实挂在鉴权之后，而非被豁免）。
-        let login = Request::builder()
-            .method("POST")
-            .uri("/api/auth/login")
-            .header("content-type", "application/json")
-            .header("host", "127.0.0.1:12345")
-            .extension(ConnectInfo(test_addr()))
-            .body(Body::from(r#"{"username":"alice","password":"password8"}"#))
-            .unwrap();
-        let resp = app.clone().oneshot(login).await.unwrap();
-        assert_eq!(resp.status(), StatusCode::OK);
-        let cookie = resp
-            .headers()
-            .get("set-cookie")
-            .and_then(|v| v.to_str().ok())
-            .unwrap()
-            .split(';')
-            .next()
-            .unwrap()
-            .trim()
-            .to_string();
-        let resp = app
-            .oneshot(
-                Request::builder()
-                    .uri("/api/env")
-                    .header("cookie", cookie)
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), StatusCode::OK);
     }
 }
 
@@ -3840,19 +3226,17 @@ mod approvals_label_route_tests {
     //!   未知会话 404（FakeBackend 注入读模型）；
     //! - POST /api/sessions/{key}/label：设置/清空直达 seam、未知会话 404。
     //!
-    //! 鉴权关闭（AuthHandle::disabled）——语义归鉴权套件，这里只测路由面。
 
     use super::*;
-    use crate::auth::AuthHandle;
     use crate::models::RouterInfo;
-    use crate::server::build_router_with_auth;
+    use crate::server::build_router;
     use crate::session_backend::FakeBackend;
     use axum::body::Body;
     use axum::extract::ConnectInfo;
     use axum::http::Request;
     use http_body_util::BodyExt;
     use sebas_dispatch::PendingApproval;
-    use sebas_feishu::cards::CardConfig;
+    use sebas_dispatch::CardConfig;
     use std::net::{IpAddr, SocketAddr};
     use std::sync::Arc;
     use tower::ServiceExt;
@@ -3862,15 +3246,7 @@ mod approvals_label_route_tests {
     }
 
     fn app(backend: Arc<FakeBackend>) -> axum::Router {
-        build_router_with_auth(
-            backend,
-            RouterInfo::default(),
-            CardConfig::default(),
-            None,
-            Arc::new(crate::agent_kinds::ConfigAgentKindProvider::new(Vec::new())),
-            30,
-            Arc::new(AuthHandle::disabled()),
-        )
+        build_router(backend, RouterInfo::default(), CardConfig::default())
     }
 
     async fn json_of(resp: axum::response::Response) -> serde_json::Value {
@@ -3881,7 +3257,13 @@ mod approvals_label_route_tests {
     async fn get(app: &axum::Router, uri: &str) -> (StatusCode, serde_json::Value) {
         let resp = app
             .clone()
-            .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+            .oneshot(
+                Request::builder()
+                    .uri(uri)
+                    .header("host", "127.0.0.1:12345")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
             .await
             .unwrap();
         (resp.status(), json_of(resp).await)
@@ -4171,7 +3553,6 @@ mod about_build_info_tests {
     //!   缺失时如实呈现 unknown」——字段在场且为 `"unknown"`，不缺字段。
 
     use super::*;
-    use crate::auth::AuthHandle;
     use crate::models::RouterInfo;
     use crate::server::{BuildInfo, build_router};
     use crate::session_backend::FakeBackend;
@@ -4179,7 +3560,7 @@ mod about_build_info_tests {
     use axum::body::Body;
     use axum::http::Request;
     use http_body_util::BodyExt;
-    use sebas_feishu::cards::CardConfig;
+    use sebas_dispatch::CardConfig;
     use std::time::Instant;
     use tower::ServiceExt;
 
@@ -4193,7 +3574,6 @@ mod about_build_info_tests {
             card_config: CardConfig::default(),
             agent_kinds: Arc::new(crate::agent_kinds::ConfigAgentKindProvider::new(Vec::new())),
             archive_retention_days: 30,
-            auth: Arc::new(AuthHandle::disabled()),
             workspace_root: std::env::current_dir().unwrap_or_else(|_| ".".into()),
             skills: Arc::new(UnwiredSkills),
             build,
@@ -4236,6 +3616,7 @@ mod about_build_info_tests {
             .oneshot(
                 Request::builder()
                     .uri("/api/about")
+                    .header("host", "127.0.0.1:12345")
                     .body(Body::empty())
                     .unwrap(),
             )

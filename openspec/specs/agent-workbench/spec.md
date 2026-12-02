@@ -8,91 +8,83 @@ several projects' agents are driven concurrently.
 
 ### Requirement: Project as the organizing unit
 
-A project SHALL be a directory path on a named execution node, normally a git
-repository root; the host running the workbench is itself one such node. The
-workbench SHALL present projects as the top-level unit, SHALL name the node each
-project lives on, and every agent session SHALL be reachable through exactly one
-project grouping. Whether a path is usable SHALL be judged by the node the
-project names, not by the workbench host.
+A project SHALL be a directory path on the machine the workbench runs on,
+normally a git repository root. The workbench SHALL present projects as the
+top-level unit, and every agent session SHALL be reachable through exactly one
+project grouping. Whether a path is usable SHALL be judged by the workbench
+host.
 
 #### Scenario: register a project
 
-- **WHEN** the operator supplies a directory path for a named node and the path
-  is an existing directory on that node
-- **THEN** it is registered as a project, appears in the project list naming its
-  node, and survives a WebUI restart
+- **WHEN** the operator supplies a directory path and the path is an existing
+  directory on the workbench host
+- **THEN** it is registered as a project, appears in the project list, and
+  survives a workbench restart
 
 #### Scenario: path does not exist
 
-- **WHEN** the operator supplies a path that is not an existing directory on the
-  named node
-- **THEN** registration is rejected with a message naming the node, the path and
-  what is wrong with it, and no project is created
+- **WHEN** the operator supplies a path that is not an existing directory
+- **THEN** registration is rejected with a message naming the path and what is
+  wrong with it, and no project is created
 
 #### Scenario: duplicate registration
 
-- **WHEN** the operator registers a path that is already a project on the same
-  node
+- **WHEN** the operator registers a path that is already a project
 - **THEN** no second project is created and the existing one is surfaced
 
 #### Scenario: the same path on two nodes is two projects
 
-- **WHEN** the operator registers the same path against two different nodes
-- **THEN** two distinct project entries exist, each naming its node, and neither
-  is treated as the other
+- **WHEN** the operator registers a path that is already a project
+- **THEN** exactly one project entry exists — remote nodes no longer exist in this
+  phase, so one path can never become two projects
 
 #### Scenario: local registration stays implicit
 
-- **WHEN** the operator registers a path without naming a node
-- **THEN** it is registered against the local node, preserving the behavior of
-  existing registrations
+- **WHEN** the operator registers a path
+- **THEN** it is registered against the workbench host — the only machine in this
+  phase — with no node naming step
 
 ### Requirement: Project registry persistence is WebUI-owned
 
-The project registry SHALL persist to its own file, separate from the router's
-state file. The WebUI SHALL NOT write the router state file, because that file
-is rewritten atomically in full by the core on every mutation and concurrent
-writers would discard each other's changes.
+The project registry SHALL persist across restarts of the workbench process,
+in persistence owned by the web UI. The web UI SHALL NOT write any other
+subsystem's persistence, and no other subsystem SHALL rewrite the registry.
 
 #### Scenario: registry survives restart
 
-- **WHEN** the WebUI process is restarted after projects were registered
+- **WHEN** the workbench process is restarted after projects were registered
 - **THEN** the same projects are listed
 
 #### Scenario: core state untouched
 
 - **WHEN** a project is registered, renamed, or removed
-- **THEN** the router state file is not modified
+- **THEN** the session core's own persisted state (session mappings, transcripts)
+  is not modified by that mutation
 
 #### Scenario: unreadable registry
 
-- **WHEN** the registry file is absent or cannot be parsed
+- **WHEN** the registry is absent or cannot be parsed
 - **THEN** the workbench starts with an empty project list and reports that the
   registry could not be read, rather than failing to start
 
 ### Requirement: Session attribution
 
-A session SHALL record the node and project directory it runs in, and SHALL
-group under the project entry that matches both. A session with no recorded
-project directory — which is every Feishu-originated session, the only source
-of project-less sessions since webui creation always binds a project — SHALL
-stay out of the project rail entirely (no Inbox group exists; see「History
-group is the archive」in project-session-actions): its conversation is
-presented by its originating surface, and it SHALL be placed on the configured
-default execution node.
+A session SHALL record the project directory it runs in, and SHALL group under
+the project entry that matches it. Every session is created from the workbench
+and binds a project, so a session SHALL NOT be attributed to any origin
+outside the workbench.
 
 #### Scenario: workbench-started session attributed
 
 - **WHEN** the operator starts a session from a project
-- **THEN** that session records the project's node and directory and appears
-  under that project
+- **THEN** that session records the project's directory and appears under that
+  project
 
 #### Scenario: Feishu session stays on its originating surface
 
-- **WHEN** a session originates in Feishu and has no project directory
-- **THEN** it appears in no rail grouping and is not attributed to any
-  registered project; its conversation remains on the Feishu surface
-- **AND** it runs on the default execution node
+- **WHEN** the operator looks for a session attributed to a chat channel
+- **THEN** no such session exists in this phase — every session originates in the
+  workbench and is attributed to its project directory
 
 #### Scenario: removing a project does not close its sessions
 
@@ -170,62 +162,83 @@ page was hidden, or while the operator was scrolled away from the live edge.
 
 ### Requirement: Composer promises only what the process can do
 
-The composer SHALL deliver every accepted submission to the core over the session channel, in every process configuration, and SHALL NOT accept a message it cannot deliver. When the channel reports the core unreachable, the composer SHALL render disabled with that cause stated, and SHALL become enabled again on reconnection without a manual reload.
+The composer SHALL deliver every accepted submission to the session core, and
+SHALL NOT accept a message it cannot deliver. When the browser's connection to
+the workbench process is down, the composer SHALL render disabled with that
+cause stated, and SHALL become enabled again on reconnection without a manual
+reload.
 
-The composer SHALL always be in follow-up mode targeting the webui-side focused-session pointer; it SHALL NOT offer session creation — creation lives in the rail's creation dialog. Focusing a session — via the `/api/sessions/{key}/switch` endpoint, the rail creation dialog, or by visiting the session's deep-link page — SHALL update the pointer so that a composer submission follows the focused session. When no session is focused, the workbench SHALL present the no-focus empty state, the composer SHALL render no creation controls, and an explicit hint SHALL direct the operator to the rail's creation entry.
+The composer SHALL always be in follow-up mode targeting the workbench-side
+focused-session pointer; it SHALL NOT offer session creation — creation lives
+in the rail's creation dialog. Focusing a session — via the
+`/api/sessions/{key}/switch` endpoint, the rail creation dialog, or by visiting
+the session's deep-link page — SHALL update the pointer so that a composer
+submission follows the focused session. When no session is focused, the
+workbench SHALL present the no-focus empty state, the composer SHALL render no
+creation controls, and an explicit hint SHALL direct the operator to the rail's
+creation entry.
 
 #### Scenario: composer drives in either configuration
 
-- **WHEN** the workbench runs detached or in-process and the core is reachable
-- **THEN** the composer is enabled and a sent message reaches the agent in both
+- **WHEN** the workbench runs (its single in-process configuration) and the
+  operator submits from the composer
+- **THEN** the composer is enabled and the sent message reaches the agent
 
 #### Scenario: core unreachable disables with a cause
 
-- **WHEN** the session channel reports the core unreachable
-- **THEN** the composer is disabled and states that the core is not connected, rather than presenting an enabled control
+- **WHEN** the browser's connection to the workbench process is down
+- **THEN** the composer is disabled and states that the workbench is
+  unreachable, rather than presenting an enabled control
 
 #### Scenario: no silent discard
 
-- **WHEN** the core is unreachable
+- **WHEN** the workbench is unreachable from the browser
 - **THEN** no code path accepts a composer submission and reports success
 
 #### Scenario: recovery needs no reload
 
-- **WHEN** the core returns after being unreachable while the page stays open
+- **WHEN** the connection returns after being down while the page stays open
 - **THEN** the composer becomes enabled again without the operator reloading
 
 #### Scenario: focus follows switch and deep-link
 
-- **WHEN** the operator switches to a session (switch endpoint or deep-link page) and then submits the composer
+- **WHEN** the operator switches to a session (switch endpoint or deep-link
+  page) and then submits the composer
 - **THEN** the submission is delivered to that focused session
 
 #### Scenario: no focus means creation mode
 
-- **WHEN** no session is focused (fresh workbench, or the focused session was just closed)
-- **THEN** the workbench presents the no-focus empty state, the composer renders no creation controls and no agent selector, and an explicit hint directs the operator to the rail's creation entry instead of offering in-composer creation
+- **WHEN** no session is focused (fresh workbench, or the focused session was
+  just closed)
+- **THEN** the workbench presents the no-focus empty state, the composer
+  renders no creation controls and no agent selector, and an explicit hint
+  directs the operator to the rail's creation entry instead of offering
+  in-composer creation
 
 #### Scenario: creation mode requires an explicit agent
 
-- **WHEN** the rail creation dialog is open and the operator has not chosen an agent
-- **THEN** the dialog's confirm control is disabled until an agent is chosen from the `/api/agents` list — the composer itself renders no agent choice
+- **WHEN** the rail creation dialog is open and the operator has not chosen an
+  agent
+- **THEN** the dialog's confirm control is disabled until an agent is chosen
+  from the `/api/agents` list — the composer itself renders no agent choice
 
 #### Scenario: no creation chip in the composer
 
 - **WHEN** a session is focused and the operator looks at the composer toolbar
-- **THEN** no "new session" control is rendered — a new session can only be started from the rail's creation dialog
+- **THEN** no "new session" control is rendered — a new session can only be
+  started from the rail's creation dialog
 
 ### Requirement: Session origin is visible
 
-Each session SHALL show whether it originated in Feishu or in the workbench, so
-the operator can tell which surface a conversation started on. **Deferred**：
-origin 标签尚未在任何视图渲染（会话行携带 `channel` 字段，UI 未消费）——当前
-仅能经会话键形状间接推断；落一个 origin 徽标属小改动。
+Each session SHALL state the surface it originated on, so the operator can
+tell where a conversation started. In this phase every session originates in
+the workbench: chat-channel origins no longer exist, and a session SHALL NOT
+be presented as chat-originated.
 
 #### Scenario: origin shown per session
 
 - **WHEN** a session is displayed
-- **THEN** its origin is stated as Feishu or workbench（deferred：当前渲染缺位，
-  见上）
+- **THEN** its origin is stated as the workbench
 
 ### Requirement: Project view states real working-copy context
 
@@ -246,38 +259,65 @@ showing a placeholder.
 
 ### Requirement: Session execution over the native agent kernel
 
-The system SHALL support routing a session's execution to the native agent kernel (`sebas-agent`) instead of the Claude Code ACP bridge. A session SHALL carry an execution-body hint: `native` (native kernel) or `acp` (ACP bridge, the default). On `native`, the kernel SHALL own the session — session spawning, the turn loop, the tool set (bash / read / write / edit / glob / grep), agent configuration injection (`AGENTS.md` / `CLAUDE.md`), and cancellation/budget semantics. On `acp`, execution proceeds through the ACP child as today.
+The built-in agent slot (wire id `native`, displayed as `PI`) SHALL execute sessions
+through the pi coding agent. The slot SHALL always be present and non-deletable, and
+SHALL resolve its launch configuration from the pi agent's configured definition (the
+`[acp.agents.pi]` seed or the agents-store row) with pi driver defaults as fallback.
+Session creation, the turn loop, the tool set, model switching, and cancellation for
+this slot SHALL run in the `pi --mode rpc` child process via the pi driver, under pi's
+own semantics: no permission requests or approval cards (pi has no permission system),
+pi's tool set and usage reporting, and pi's session persistence. The slot's
+availability SHALL be stated from its launch prerequisites — the pi binary and the
+providers configured in the workbench that it rides for model access — not from any
+routing layer. The sebas-agent in-process kernel SHALL remain in the codebase solely
+for legacy `agent-*` sessions (resume and archive read paths); newly created `native`
+sessions SHALL NOT run on the kernel.
 
 #### Scenario: WebUI session on the native kernel
 
-- **WHEN** a WebUI create-session request carries `backend = "native"`
-- **THEN** the session is created under an `agent-*` session key and its turns/tools run inside the native kernel
-- **AND** the session appears in the WebUI snapshot with project_dir honored and zero turns until the first prompt
+- **WHEN** a workbench create-session request carries `agent = "native"`
+- **THEN** the session runs in a pi child process (`pi --mode rpc`) instead of the
+  in-process kernel, appears in the workbench snapshot with project_dir honored and
+  zero turns until the first prompt
 
 #### Scenario: Feishu session on the native kernel
 
-- **WHEN** feishu is enabled and a feishu inbound message routes to a `native`-executed session
-- **THEN** the session exists in the same shared snapshot visible to the WebUI
-- **AND** its tool traces and completion text are readable via the WebUI turn-content API
+- **WHEN** a session is created on the built-in slot in this phase
+- **THEN** it executes on the pi driver and exists in the same snapshot visible to
+  the workbench, with its tool traces and completion text readable via the
+  turn-content API — chat-channel-originated sessions no longer exist
 
 #### Scenario: Default execution body stays ACP
 
-- **WHEN** no execution-body hint is present (feishu or WebUI default)
+- **WHEN** no execution-body hint is present (the workbench default)
 - **THEN** the session executes on the ACP bridge as today, preserving behavior
+
+#### Scenario: built-in slot follows the pi agent definition
+
+- **WHEN** the operator customizes `[acp.agents.pi]` (args, sessions_dir) and creates
+  a session on the built-in slot
+- **THEN** the pi child spawns with that definition, without any process restart
+
+#### Scenario: legacy native sessions keep the kernel resume path
+
+- **WHEN** a previously created kernel session (native key) is reopened or restored
+  from archive
+- **THEN** it routes to the retained kernel path and its recorded history remains
+  readable, while newly created native sessions do not reach that path
 
 ### Requirement: Gated call approval on the native kernel
 
-The native kernel SHALL surface gated tool calls (bash / write / edit / apply_patch in Ask mode) as approval requests rather than executing them. When the WebUI is present, the approval SHALL be presented through the WebUI review-card channel; the operator's decision (allow-once / allow-session / deny with reason) SHALL round-trip to the kernel's approver. Failure to answer SHALL fail closed (the call is not executed).
+The native kernel SHALL surface gated tool calls (bash / write / edit / apply_patch in Ask mode) as approval requests rather than executing them. When a browser is connected to the workbench, the approval SHALL be presented as an approval card in the web UI; the operator's decision (allow-once / allow-session / deny with reason) SHALL round-trip to the kernel's approver. Failure to answer SHALL fail closed (the call is not executed).
 
 #### Scenario: WebUI answers a native gated call
 
-- **WHEN** a native session requests approval for a gated tool call
-- **THEN** the WebUI review card presents it with decision options
+- **WHEN** a native session requests approval for a gated tool call while a browser is connected
+- **THEN** the workbench presents it as an approval card with decision options
 - **AND** an allow-once decision lets only that call through, a deny rejects it, and no answer leaves it unexecuted
 
 #### Scenario: No WebUI attached to a native gated call
 
-- **WHEN** a native session requests approval but no WebUI consumer is attached
+- **WHEN** a native session requests approval but no browser is connected
 - **THEN** the request is denied (fail-closed) and the tool call is not executed
 
 ### Requirement: Add project via directory browser
@@ -359,7 +399,7 @@ The rail session row's overflow menu SHALL be the ONLY operator-facing archive e
 
 ### Requirement: History group is the archive
 
-The History group SHALL contain only archived sessions, listed newest-first by archive time. The rail SHALL render one group per registered project and SHALL NOT render an Inbox group: every session the webui presents belongs to a project, and the only project-less sessions are Feishu-originated ones, which remain out of the rail entirely and are presented by their originating surface. The History group SHALL show the total count of archived sessions and be collapsible.
+The History group SHALL contain only archived sessions, listed newest-first by archive time. Each archived entry SHALL present the operator label that was current at archive time（改名后归档的会话 SHALL 显示新名，不得回退到更早的自动标题）. The rail SHALL render one group per registered project and SHALL NOT render an Inbox group: every session the workbench presents belongs to a project. The History group SHALL show the total count of archived sessions and be collapsible.
 
 #### Scenario: History holds only archived sessions
 
@@ -371,10 +411,22 @@ The History group SHALL contain only archived sessions, listed newest-first by a
 - **WHEN** sessions are archived at different times
 - **THEN** the History group lists them in descending order of archive time
 
+#### Scenario: History shows the current label at archive time
+
+- **WHEN** a session is renamed and then archived
+- **THEN** the History entry shows the renamed label, not an earlier auto title
+
+#### Scenario: restore keeps the label
+
+- **WHEN** a renamed session is restored from History
+- **THEN** it returns to the rail with the same renamed label
+
 #### Scenario: Inbox for unbound sessions
 
 - **WHEN** a session has no project directory
-- **THEN** the only such sessions are Feishu-originated ones: it appears in no rail group — the Inbox group does not exist — and History does not list it either; every webui-created session belongs to a project and is listed under it
+- **THEN** no such session exists in this phase — every session belongs to a
+  project, the Inbox group does not exist, and History lists only archived
+  sessions
 
 ### Requirement: Archive expiry
 
@@ -392,38 +444,40 @@ The system SHALL permanently delete archived sessions whose `archived_at` timest
 
 ### Requirement: Execution-body availability is stated, not discovered
 
-The composer's execution-body selector SHALL reflect, for each execution body,
-whether it can serve new sessions in the current process configuration. An
-execution body that cannot serve new sessions — for example the native kernel
-running without provider credentials — SHALL be presented as unavailable with
-its cause stated, and SHALL NOT be selectable such that the operator only
-discovers the failure on submission. Availability SHALL be derived from the
-session backend's own report of both execution bodies, not from the ACP side
-alone.
+The composer's execution-body selector and the creation dialog's agent list SHALL
+reflect, for each execution body, whether it can serve new sessions in the current
+process configuration. An execution body that cannot serve new sessions — for
+example the built-in pi slot when no provider can be resolved — SHALL be presented
+as unavailable with its cause stated, and SHALL NOT be selectable such that the
+operator only discovers the failure on submission. Availability SHALL be derived
+from the session backend's own report of both execution bodies, not from the ACP
+side alone. The built-in slot's availability SHALL NOT depend on any external
+binary or runtime being installed; its only precondition is a resolvable provider.
 
 The cause SHALL be stated in operator-facing language: it SHALL name the
 remediation surface (for example "未配置模型凭据 — 到 Settings → Models 配置
 provider"), and SHALL NOT expose internal environment variable names or other
 implementation identifiers in the default-visible copy; such identifiers MAY
-appear in a tooltip or help link only.
+appear in a tooltip or help link only. The cause SHALL NOT direct the operator
+to install any agent binary.
 
 #### Scenario: native kernel without credentials shown as unavailable
 
-- **WHEN** the native kernel has no provider credentials and the composer is
-  rendered
+- **WHEN** the built-in pi slot has no resolvable provider and the composer is rendered
 - **THEN** the `native` option is shown as unavailable with the cause stated,
   and submitting a native spawn is prevented at the composer rather than
   failing at the core
 
 #### Scenario: unavailable cause speaks operator language
 
-- **WHEN** the native kernel is unavailable for lack of provider credentials
+- **WHEN** the native slot is unavailable for lack of a provider
 - **THEN** the visible cause names the remediation surface and contains no
-  environment variable identifier such as `SEBAS_AGENT_PROVIDER_API_KEY`
+  environment variable identifier such as `SEBAS_AGENT_PROVIDER_API_KEY`, and
+  no installation instruction
 
 #### Scenario: both bodies available
 
-- **WHEN** both the ACP bridge and the native kernel can serve new sessions
+- **WHEN** both the ACP bridge and the built-in pi slot can serve new sessions
 - **THEN** the selector offers both without degradation notices
 
 #### Scenario: availability recovers without reload
@@ -434,29 +488,40 @@ appear in a tooltip or help link only.
 
 ### Requirement: Model selection covers the native kernel
 
-The composer SHALL offer model selection for native-kernel sessions drawn from
-the models the native execution body exposes, and a model chosen for a native
-session SHALL apply to that session's subsequent turns. A native session with
-no model selected SHALL use the kernel's default. Sessions on other execution
-bodies keep their existing model-selection behavior unchanged.
+The composer SHALL offer model selection for built-in-slot (native/PI) sessions drawn
+from the models the pi child advertises (`get_available_models`, `provider/id`
+vocabulary — no hardcoded model table), and a model chosen for such a session SHALL
+apply to its subsequent turns via the `set_model` round-trip, with the session's
+current model visible afterwards. A native session created with no model chosen — or
+with a catalog model that does not map into pi's vocabulary — SHALL run on pi's own
+default model, and the composer SHALL NOT show a false "selected" state for it. A
+`set_model` failure (for example a model whose provider lacks injected credentials)
+SHALL surface as a non-terminal error with the session remaining usable. Sessions on
+other execution bodies keep their existing model-selection behavior unchanged.
 
 #### Scenario: native session model dropdown is populated
 
-- **WHEN** the operator opens the model dropdown for a native-kernel session
-- **THEN** it lists the models the native execution body exposes rather than
-  being empty
+- **WHEN** the operator opens the model dropdown for a built-in-slot session
+- **THEN** it lists the models the pi child advertises rather than being empty
 
 #### Scenario: chosen model applies to subsequent turns
 
-- **WHEN** the operator selects a model on a native session and sends a message
-- **THEN** the turn runs with the selected model, and the session's current
-  model is visible afterwards
+- **WHEN** the operator selects a model on a built-in-slot session and sends a message
+- **THEN** the turn runs with the selected model (`set_model` → `ModelChanged`), and
+  the session's current model is visible afterwards
 
 #### Scenario: unselected falls back to default
 
-- **WHEN** a native session is created with no model chosen
-- **THEN** its turns run with the native kernel's default model and the
-  composer shows no false "selected" state
+- **WHEN** a built-in-slot session is created with no model chosen
+- **THEN** its turns run with pi's own default model and the composer shows no false
+  "selected" state
+
+#### Scenario: unmapped catalog model fails honestly and session survives
+
+- **WHEN** a model is applied whose provider has no injected credentials in the pi
+  child, and pi rejects it
+- **THEN** the failure surfaces as a non-terminal error naming the cause, and the
+  session remains usable
 
 ### Requirement: Model selector offers the backend catalog before any session
 
@@ -719,8 +784,11 @@ order into alternating text runs and process runs: every run of contiguous
 thinking/tool entries SHALL become ONE collapsed-by-default process fold
 positioned between the text segments at the run's actual position in the
 turn (replacing the former single turn-wide fold); each fold SHALL contain
-second-level folds — one per thinking segment and one per tool invocation —
-each collapsed by default, titled per the structured-title rule. Process
+sub-folds — one per thinking segment and one per tool call — each collapsed
+by default, titled per the structured-title rule. A tool call's invocation and
+its result SHALL render as ONE sub-fold inside the process fold (see
+"Tool call blocks merge invocation and result"); there SHALL be no
+top-level tool-result block rendered outside the process fold. Process
 folds SHALL stay collapsed while their entries stream in, and the fold's
 summary row SHALL update live during streaming (the running tool's title and
 the entry count); when the operator has expanded a fold, newly streamed
@@ -739,13 +807,15 @@ the turn's terminal phase before any of it appears. This live rendering SHALL
 be observable in the browser DOM of the focused conversation, not merely in
 the server-side transcript.
 
-The collapsed affordance of every process fold and second-level fold SHALL be
+The collapsed affordance of every process fold and sub-fold SHALL be
 a lightweight inline text control — a link-style toggle carrying the fold's
 summary (label and count) — and SHALL NOT be rendered as a large button,
 bordered block, or card chrome. Clicking the affordance SHALL expand that fold
-in place; clicking it again SHALL collapse it.
+in place; clicking it again SHALL collapse it. Toggling a sub-fold SHALL NOT
+collapse, or otherwise alter the open state of, the process fold that contains
+it — no nesting level may make another level's content unreachable.
 
-When the operator expands a second-level entry whose content exceeds the
+When the operator expands a sub-fold whose content exceeds the
 presentation's truncation threshold, the body SHALL render the truncated
 portion together with an explicit truncation notice stating how much was
 omitted, plus a "view all" control. The "view all" control SHALL open the
@@ -786,11 +856,16 @@ the conversation's scroll surface gains no lasting nodes.
 #### Scenario: tool invocations are not mistaken for prose
 
 - **WHEN** an agent turn invokes tools
-- **THEN** those invocations are rendered as second-level folds inside their process fold and are distinguishable from the turn's prose
+- **THEN** those invocations are rendered as sub-folds inside their process fold and are distinguishable from the turn's prose
+
+#### Scenario: no tool result renders outside the process fold
+
+- **WHEN** an agent turn completes a tool call whose result entry has landed
+- **THEN** the result is reachable inside that call's sub-fold within the process fold, and no separate top-level result block is rendered alongside the process fold
 
 #### Scenario: fold affordance is a lightweight link
 
-- **WHEN** a process fold or a second-level fold renders in its collapsed state
+- **WHEN** a process fold or a sub-fold renders in its collapsed state
 - **THEN** its affordance is a single inline text control carrying the fold's summary, with no large button, border, or card chrome around it
 
 #### Scenario: clicking the affordance toggles the fold
@@ -800,9 +875,14 @@ the conversation's scroll surface gains no lasting nodes.
 - **WHEN** the operator clicks the same affordance again
 - **THEN** the fold returns to its collapsed summary
 
+#### Scenario: toggling a sub-fold leaves its parent open
+
+- **WHEN** the operator expands a process fold and then expands and collapses a sub-fold inside it
+- **THEN** the process fold stays expanded throughout, and the sub-fold's own body is reachable without re-expanding any ancestor
+
 #### Scenario: long entry expands truncated with a view-all escape
 
-- **WHEN** the operator expands a second-level entry whose content exceeds the truncation threshold
+- **WHEN** the operator expands a sub-fold whose content exceeds the truncation threshold
 - **THEN** the body shows the truncated portion with a notice stating how much was omitted, and a "view all" control
 
 #### Scenario: view-all overlay is isolated from the conversation scroll
@@ -829,6 +909,21 @@ the conversation's scroll surface gains no lasting nodes.
 
 - **WHEN** an expanded process fold contains a denied tool result
 - **THEN** the denied entry's detail is prefixed with a denied marker consistent with its collapsed title, not an approved marker
+
+#### Scenario: text never wears a process chip
+
+- **WHEN** an agent turn renders its text segments (含 thinking 与正文交错的回合：thinking 前置、正文在后)
+- **THEN** 正文段不携带任何「PROCESS …」类过程芯片或折叠提示；过程芯片只出现在过程折叠的收起行与第二级折叠上
+
+#### Scenario: thinking fold is titled and distinguishable
+
+- **WHEN** 一个含 thinking 段的回合按缺省（收起）形态呈现
+- **THEN** thinking 段在过程折叠内以标明 thinking 的第二级折叠存在，其收起行与正文段落形态可区分（操作者不展开即可识别此处有 thinking）
+
+#### Scenario: thinking 折叠组展开显示实际内容
+
+- **WHEN** a turn produces thinking entries (element_type `thinking` with non-empty content) and the operator views the process fold in the workbench
+- **THEN** the fold shows the thinking text (e.g. the entry content) rather than a generic placeholder, matching the session detail API for the same entries
 
 ### Requirement: Workbench is the single conversation surface
 
@@ -869,33 +964,11 @@ the focus pointer.
 - **WHEN** the operator focuses a session whose child is running
 - **THEN** close, archive and that session's gated-call review cards are reachable from the workbench
 
-### Requirement: Execution node availability is stated, not discovered
-
-The workbench SHALL show, for each project and session, the node it belongs to
-and whether that node is currently online. A node that is offline SHALL be
-presented as offline with its cause stated, and the composer SHALL prevent
-starting a session against a project whose node is offline rather than failing
-on submission. Availability SHALL recover without the operator reloading the
-page.
-
-#### Scenario: offline node is visible before submission
-
-- **WHEN** a project's node is offline and the operator opens that project
-- **THEN** the project is marked with its node offline and the cause, and
-  starting a session from it is prevented at the composer
-
-#### Scenario: availability recovers without reload
-
-- **WHEN** the node comes back online while the page stays open
-- **THEN** the project is offered again and starting a session becomes possible
-  without a reload
-
 ### Requirement: Desired and effective session mode are both visible
 
-The workbench SHALL show a remote session's desired mode alongside the mode
-actually enforced by its execution body, and SHALL state plainly when the two
-differ because the execution body cannot enforce the desired mode. A session
-whose mode is `auto` SHALL be visually distinguishable from a gated session.
+A session's desired permission mode and its effective mode SHALL both be visible in the workbench, and the composer mode control SHALL offer the session mode set (ask / edit / allow / auto) with the current desired mode selected.
+
+When two offered mode values map to the same effective behavior on the session's backend (allow and auto both resolving to the agent's bypass level), the mode control SHALL state that equivalence in its option labeling or helper text, so the operator can distinguish the choices without reading the docs. The labeling SHALL NOT change which mode value is sent or how it gates approvals.
 
 #### Scenario: unenforceable mode is shown as such
 
@@ -909,18 +982,23 @@ whose mode is `auto` SHALL be visually distinguishable from a gated session.
 - **THEN** the workbench marks it as ungated so an operator can tell it apart
   from a session that asks for decisions
 
+#### Scenario: 等价模式有标注
+
+- **WHEN** the operator opens the composer mode menu on a claude-driver session (where allow and auto both resolve to bypassPermissions)
+- **THEN** the allow and auto options (or their helper text) state that both take effect identically on this backend
+
 ### Requirement: Parked remote approvals surface in the workbench
 
-Permission requests that stayed parked while the control plane was away SHALL be surfaced to the operator on return, grouped so that a session waiting on a decision is distinguishable from one that is working. A session waiting on a parked decision SHALL be presented as waiting, not as running. The workbench SHALL rebuild the permission review surface from the read model when a waiting session is opened or reloaded, merging it with realtime push by `request_id` so no request is rendered twice and no push for an already-decided request resurrects a card.
+Permission requests that stayed parked while no browser was connected to the workbench SHALL be surfaced to the operator on return, grouped so that a session waiting on a decision is distinguishable from one that is working. A session waiting on a parked decision SHALL be presented as waiting, not as running. The workbench SHALL rebuild the permission review surface from the read model when a waiting session is opened or reloaded, merging it with realtime push by `request_id` so no request is rendered twice and no push for an already-decided request resurrects a card.
 
 #### Scenario: returning operator sees what is waiting
 
-- **WHEN** the operator returns to a control plane that was away while requests were parked
+- **WHEN** the operator reopens the workbench after it ran with no browser connected while requests were parked
 - **THEN** every session waiting on a decision is presented as waiting, with its parked requests reachable
 
 #### Scenario: waiting is not reported as working
 
-- **WHEN** a remote session is blocked on an unanswered permission request
+- **WHEN** a session is blocked on an unanswered permission request
 - **THEN** the workbench does not present it as actively working
 
 #### Scenario: 刷新后审批面从读模型重建
@@ -995,7 +1073,7 @@ The composer's submit control SHALL reflect the state of the input and the focus
 - the focused session's child is starting (spawn requested or in flight, no live turn yet) with the input non-empty: the control SHALL render a starting affordance that is visually distinct from the queued affordance — the submission is staged for the starting child, and the workbench SHALL NOT present it as queued behind a running turn;
 - when the turn ends (or the cancel completes), the control SHALL return to the send affordance.
 
-"Turn in flight" SHALL mean the core-side truth that a turn occupies the session — a working phase OR a spawn window OR a turn parked on a pending permission request OR the accepted-receipt phase (the operator's submission has been accepted and recorded as the newest transcript entry while no agent output entry has landed yet) — and SHALL NOT be derived from a display-only status slug that renames those states (e.g. waiting). While the turn is in flight only because the session awaits the operator's permission decision, the control SHALL additionally indicate that the session is waiting on the operator, so submitting reads as queueing behind an answerable prompt rather than disappearing into an unexplained queue.
+"Turn in flight" SHALL mean the workbench's own truth that a turn occupies the session — a working phase OR a spawn window OR a turn parked on a pending permission request OR the accepted-receipt phase (the operator's submission has been accepted and recorded as the newest transcript entry while no agent output entry has landed yet) — and SHALL NOT be derived from a display-only status slug that renames those states (e.g. waiting). While the turn is in flight only because the session awaits the operator's permission decision, the control SHALL additionally indicate that the session is waiting on the operator, so submitting reads as queueing behind an answerable prompt rather than disappearing into an unexplained queue.
 
 #### Scenario: empty input is disabled
 
@@ -1130,8 +1208,11 @@ it SHALL NOT change turn ordering or persistence semantics.
 Tool entries SHALL carry an optional structured `title` on the wire
 （`TurnEntry` 增可选字段，缺省 None，旧持久化条目无需迁移）, built by the
 backend as the tool name plus its key argument (e.g. the path a `read` call
-reads). Each second-level fold's collapsed title SHALL show the entry's
-`title` when present; thinking folds show a generic stable label. Titles
+reads). Tool entries SHALL likewise carry an optional `tool_use_id` on the
+wire, taken from the upstream tool-call identifier, so that a tool call's
+invocation and result entries can be paired without positional guessing.
+Each sub-fold's collapsed title SHALL show the entry's `title` when present;
+thinking folds show a generic stable label. Titles
 longer than the title area SHALL be middle-truncated（保留首尾、中部省略号）.
 Entries without a title SHALL fall back to a generic label.
 
@@ -1139,7 +1220,7 @@ Entries without a title SHALL fall back to a generic label.
 
 - **WHEN** a `read` tool call entry with title `read · src/main.rs` renders
   inside the process fold
-- **THEN** its second-level fold's collapsed title shows the tool name and
+- **THEN** its sub-fold's collapsed title shows the tool name and
   the path
 
 #### Scenario: long title is middle-truncated
@@ -1153,6 +1234,11 @@ Entries without a title SHALL fall back to a generic label.
 - **WHEN** a persisted tool entry predates the `title` field (absent/None)
 - **THEN** its fold falls back to a generic label (e.g. the tool count-free
   form) without errors
+
+#### Scenario: tool call entries carry their upstream call id
+
+- **WHEN** a tool invocation is projected into the transcript
+- **THEN** its entry carries the upstream `tool_use_id`, and the paired result entry carries the same id
 
 ### Requirement: Conversation incremental sync
 
@@ -1344,7 +1430,7 @@ Session-lived status SHALL be presented exactly once, on the rail: each session 
 #### Scenario: project header has no session-count or status-badge copies
 
 - **WHEN** the operator views the workbench with sessions in any state
-- **THEN** the project header renders the project name, execution node chip, and branch pill, and SHALL NOT render a `X sessions` count, an `active`/`idle` pill, or a `<sebas-status-badge>` inside the focused-session link
+- **THEN** the project header renders the project name and branch pill, and SHALL NOT render a `X sessions` count, an `active`/`idle` pill, or a `<sebas-status-badge>` inside the focused-session link
 
 #### Scenario: queued messages do not leak into session chrome
 
@@ -1367,7 +1453,7 @@ The workbench's floating surfaces SHALL be separated by the compact spacing toke
 
 ### Requirement: Sessions belong to a project
 
-Every session presented by the webui SHALL belong to a registered project. Creating a session SHALL require a target project: `POST /api/sessions` without a usable `project_id` (omitted, `null`, blank, or unknown) SHALL be rejected with a typed 400 naming `project_id` — no project-less session SHALL ever come into existence through any path, and no Inbox group SHALL be reintroduced. A session's project ownership SHALL be part of its identity: a spawn failure SHALL NOT detach the session from its project or from the agent that was asked to serve it. The one exception is Feishu-originated sessions, which have no project directory by nature and are presented by their originating surface (see the `feishu-option` capability).
+Every session presented by the workbench SHALL belong to a registered project. Creating a session SHALL require a target project: `POST /api/sessions` without a usable `project_id` (omitted, `null`, blank, or unknown) SHALL be rejected with a typed 400 naming `project_id` — no project-less session SHALL ever come into existence through any path, and no Inbox group SHALL be reintroduced. A session's project ownership SHALL be part of its identity: a spawn failure SHALL NOT detach the session from its project or from the agent that was asked to serve it.
 
 #### Scenario: Creation without a project is rejected
 
@@ -1378,7 +1464,7 @@ Every session presented by the webui SHALL belong to a registered project. Creat
 #### Scenario: Creation with a project binds every layer
 
 - **WHEN** a create-session request names a registered project
-- **THEN** the session's working directory and execution node are resolved server-side from that project's registration
+- **THEN** the session's working directory is resolved server-side from that project's registration
 - **AND** the created session appears under that project in the workbench rail
 
 #### Scenario: A failed spawn keeps the session's ownership
@@ -1390,7 +1476,7 @@ Every session presented by the webui SHALL belong to a registered project. Creat
 
 #### Scenario: Project-less persisted sessions are dropped
 
-- **WHEN** the session state is restored or dumped and an entry carries no project directory on a non-Feishu channel
+- **WHEN** the session state is restored and an entry carries no project directory
 - **THEN** that entry is dropped with a warning rather than loaded or persisted
 - **AND** internal archive records (`closed-*`, acp-session-mapping) are exempt and keep their original mapping's project identity
 
@@ -1471,3 +1557,584 @@ repeated clicks.
 - **THEN** the first click clears the badge by advancing the stored read
   anchor to the row's current message count
 - **AND** the repeated same-session click leaves the badge cleared
+
+### Requirement: Rail project order is operator-controlled
+
+项目栏 SHALL 提供重排序入口（每个项目条目的菜单或拖拽任选其一），操作员调整的顺序 SHALL 经既有项目重排序端点持久化，刷新后保持。未手动排序时维持既有缺省序。重排序只影响呈现顺序，不改变任何会话路由或焦点指针。
+
+#### Scenario: reorder entry exists
+
+- **WHEN** 操作者打开项目条目的上下文菜单（或拖拽条目）
+- **THEN** 存在可用的重排序操作（上移/下移或拖拽），操作后条目顺序即时更新
+
+#### Scenario: reorder persists across reload
+
+- **WHEN** 操作者调整项目顺序后刷新页面
+- **THEN** 项目栏保持调整后的顺序
+
+#### Scenario: reorder is presentation-only
+
+- **WHEN** 任一项目被移动
+- **THEN** 该项目的会话、焦点指针与消息路由均不受影响
+
+### Requirement: core 连接状态常驻指示
+
+主界面 SHALL 提供一个常驻的 core 连接状态指示（徽标/圆点），数据源为既有 `core.reachability` 订阅与主动查询：可达时以低调的常态呈现（不抢注意力），不可达时转为醒目呈现并与既有断线横幅联动（同一事实两种强度，不互相矛盾），恢复可达时自动翻回常态。指示的 kind/cause 细节 SHALL 可经悬停等轻交互获知。
+
+#### Scenario: 健康时低调呈现
+
+- **WHEN** core 可达（reachability.ok = true）
+- **THEN** 常驻指示显示正常态，不附加告警文案
+
+#### Scenario: 断连时醒目且联动
+
+- **WHEN** core 断连（ok = false，kind = disconnected 等）
+- **THEN** 指示转为醒目异常态，悬停可见 cause
+- **AND** 页面既有断线横幅同时存在，两者状态一致
+
+#### Scenario: 恢复自动翻转
+
+- **WHEN** core 恢复可达
+- **THEN** 指示自动翻回正常态，断线横幅消失，无需刷新页面
+
+### Requirement: Dialog entrance never swallows the opening click
+
+Dialog-opening interactions in the workbench (create-session, add-project, settings sections, new-agent form) SHALL tolerate a click that lands during the dialog's entrance: the click that opens a dialog SHALL NOT be re-interpreted as a backdrop dismissal, and the dialog's own controls SHALL accept clicks as soon as they are visible. A dialog that closes itself because the opening interaction's coordinates were still animating is a violation. An operator who clicks a visible section button inside an open dialog SHALL see that section activate; the dialog SHALL NOT silently ignore the click nor dismiss itself.
+
+#### Scenario: 快速点击不误关对话框
+
+- **WHEN** the operator clicks a settings entry (e.g. ＋新建 agent) and immediately clicks a visible control inside the opened dialog
+- **THEN** the dialog stays open and the clicked control takes effect
+
+#### Scenario: 分区按钮点击即生效
+
+- **WHEN** the settings modal is open and the operator clicks a visible section button (e.g. 模型)
+- **THEN** that section becomes active on the first click, without retrying
+
+### Requirement: 转录任意内容不破坏布局
+
+会话转录区 SHALL 在任意合法输入（含无空格超长 token、GFM 表格、长作者名/长 receipt 文本）下保持布局完整：转录滚动容器的横向 scrollWidth SHALL NOT 超出其视口宽度，用户消息与 agent 回复 SHALL 始终落在可视区内，且侧栏与主面板的相对位置 SHALL 不因单条内容而漂移。该约束 SHALL 在主题切换等重渲染后依然成立。
+
+正文换行 SHALL 采用参与固有宽度收缩的折行策略（`overflow-wrap: anywhere` 级别），而非仅依赖不参与 min-content 计算的 `break-word`；markdown 管线产出的 `<table>` SHALL 以块级横向滚动呈现（不撑破父容器）；meta 行中的作者名等弹性文本 SHALL 具备收缩守卫（min-width:0 + 省略）。
+
+#### Scenario: 无空格超长文本不撑破面板
+
+- **WHEN** 操作者发送一条 2000+ 字符的无空格消息（如连续 `x`）
+- **THEN** 转录滚动容器的 scrollWidth 与视口宽度同量级，用户气泡完整可见
+- **AND** 切换主题或离开再回到该会话后，布局仍不横向溢出，横向滚动位置不漂移
+
+#### Scenario: GFM 表格横向滚动
+
+- **WHEN** agent 回复包含一张宽于容器的 markdown 表格
+- **THEN** 表格以块级横向滚动呈现，转录容器本体不产生横向溢出
+
+#### Scenario: 长作者名不挤占时间戳
+
+- **WHEN** 消息 meta 行的作者名过长（或 receipt 文本过长）
+- **THEN** 作者名收缩并省略，时间戳与回执芯片保持原位不被推出
+
+### Requirement: 转录为操作者提交渲染用户气泡（不分执行体）
+
+工作台转录区 SHALL 为操作者提交的每条用户消息渲染用户侧气泡，无论会话由 ACP 驱动还是 native 内核执行；native 面不得出现「只见回复不见提问」的转录。
+
+#### Scenario: native 会话发出消息
+- **WHEN** 操作者在 native 内核会话中提交一条消息并等待回合完成
+- **THEN** 转录区在该回合回复之前出现这条消息的用户气泡，内容与提交原文一致
+
+### Requirement: 排队提交在 native 会话可见
+
+会话存在尚未开始执行的排队提交时，工作台 SHALL 呈现待执行栈（条目、顺序调整、移除），且该呈现不因执行体不同而缺失；native 内核会话的排队提交同样可见。
+
+#### Scenario: native 回合进行中追加提交
+- **WHEN** native 会话回合进行中操作者再提交一条消息
+- **THEN** 待执行栈出现该提交的条目，可将其移除；回合结束后队列按序执行
+
+### Requirement: 转录滚动跟随与跳到最新
+
+转录区 SHALL 在未处于贴底跟随状态且有新内容到达时呈现「跳到最新」浮标；点击浮标 SHALL 滚动到底部并恢复自动跟随；打开带未读缝的会话定位后 SHALL 保持脱离跟随（由浮标承接回底），仅操作者主动上滚/回底后才重新建立或脱离跟随；打开已全部读过的会话 SHALL 保持自动跟随。
+
+#### Scenario: 未读缝在场时新条目到达
+- **WHEN** 打开带未读缝的会话（定位停在中部）且会话随后产生新条目
+- **THEN** 「跳到最新」浮标出现，新内容不要求操作者手动滚动即可一键到达
+
+#### Scenario: 点击浮标恢复跟随
+- **WHEN** 操作者点击「跳到最新」浮标
+- **THEN** 转录滚动到底部、浮标消失，此后新条目自动跟随滚动
+
+#### Scenario: 打开已全读的会话
+- **WHEN** 操作者打开一个没有未读内容的会话
+- **THEN** 转录贴底自动跟随，新条目到达即自动滚动
+
+### Requirement: 全局连接徽标不遮挡工作台功能
+
+全局核心连接徽标 SHALL NOT 遮挡或拦截工作台头部右侧元素与归档只读视图的操作按钮的点击。
+
+#### Scenario: 工作台首页点击聚焦链接
+- **WHEN** 存在聚焦会话且工作台处于首页
+- **THEN** 头部右侧的聚焦链接完整可见且可点击
+
+#### Scenario: 归档只读视图点击恢复
+- **WHEN** 操作者打开归档会话的只读视图
+- **THEN** 「恢复到原项目」按钮完整可见且可点击
+
+### Requirement: 项目菜单移动动作后关闭
+
+项目行的上移/下移动作执行后，行菜单 SHALL 立即关闭，且不得重锚到其它项目行上。
+
+#### Scenario: 两项目时执行上移
+- **WHEN** 操作者在第二个项目行的菜单中点击「上移」
+- **THEN** 顺序更新且菜单关闭，不残留悬浮菜单
+
+### Requirement: 全部会话页有固定入口
+
+工作台 SHALL 提供到达 `/sessions` 总览页的可见入口（历史分组组头链接或等价常驻入口），不再只能手输 URL。
+
+#### Scenario: 点击历史分组组头
+- **WHEN** 操作者点击项目树中「历史」分组的组头链接区
+- **THEN** 导航到全部会话总览页
+
+### Requirement: 会话内模型切换留痕
+
+会话进行中切换模型成功后，转录 SHALL 追加一条系统条目记录新旧模型；该留痕在 ACP 与 native 两条执行体上行为一致。
+
+#### Scenario: 中程切换模型
+- **WHEN** 操作者通过模型芯片把会话模型从 A 切到 B 且切换成功
+- **THEN** 转录出现一条包含新旧模型名的系统条目，后续回合正常执行
+
+### Requirement: 编码会话标识展示友好化
+
+面向操作者的界面文案（审批面板、聚焦链接等）展示会话标识时 SHALL 使用友好形式（渠道名 + 本地标识段），SHALL NOT 直接呈现含 `%00` 的 URL 编码串。
+
+#### Scenario: 审批面板展示会话标识
+- **WHEN** 审批面板或聚焦链接需要展示会话标识
+- **THEN** 呈现的是可读的渠道 + 本地标识形式，而非含 NUL 编码的原始串
+
+### Requirement: 未闭合围栏不吞并后续转录
+
+转录区的 markdown 渲染 SHALL 对未闭合代码围栏容错：围栏效果只作用于该条目自身，不得影响后续条目的渲染。
+
+#### Scenario: 消息含未闭合代码围栏
+- **WHEN** 某条目内容含未闭合的 ``` 围栏
+- **THEN** 该条目之后的转录条目按正常形态渲染，不被卷入代码块
+
+### Requirement: 操作者取消中性呈现
+
+操作者主动停止回合时，转录 SHALL 以中性「已取消」形态收尾，SHALL NOT 使用错误语义色或错误文案呈现主动取消。
+
+#### Scenario: 流式回合中点击停止
+- **WHEN** 操作者在回合进行中点击停止并成功取消
+- **THEN** 转录出现中性取消条目，不出现红色错误卡
+
+### Requirement: 思考过程增量聚合呈现
+
+同一回合内的相邻思考过程增量 SHALL 聚合为连续段落呈现，SHALL NOT 按帧拆成大量碎片行。
+
+#### Scenario: thinking 场景回合结束
+- **WHEN** 含 thinking 增量的回合完成
+- **THEN** 展开思考过程后呈现的是少量连续段落，而非逐帧碎片
+
+### Requirement: Rail history badge reflects live session counts
+
+The rail's history (archive) entry SHALL display the same session statistic the sessions view uses, and SHALL update when sessions are created, closed, or archived — it MUST NOT remain a static zero while the sessions view reports non-zero totals.
+
+#### Scenario: Badge tracks session creation
+
+- **WHEN** the operator creates a session while the history badge shows a count
+- **THEN** the rail statistic that counts sessions reflects the new session without a full reload
+
+### Requirement: Live transcript never blank-paints
+
+During a running turn, the transcript panel SHALL keep rendering its entries: a streaming or follow-up turn after an oversized (wide-table) turn MUST NOT leave the transcript visually blank while the underlying entries exist. If entries are present in the document, they SHALL be visible without a reload.
+
+#### Scenario: Streaming turn after a wide-table turn
+
+- **WHEN** a session contains a turn with an oversized wide table, and the operator submits another prompt that streams output
+- **THEN** the transcript shows the streaming content as it arrives (screenshot-verifiable), with no full-panel blank state
+- **AND** the page requires no reload to make the entries visible
+
+### Requirement: Oversized content stays inside the transcript container
+
+The transcript container SHALL NOT be stretched by oversized content (wide tables, long code lines): the conversation surface keeps its layout width regardless of entry content. Horizontally scrollable regions inside entries (wide tables, code blocks) SHALL present a visible scrollbar affordance.
+
+#### Scenario: Wide table does not stretch the conversation
+
+- **WHEN** an assistant turn renders a GFM table wider than the transcript panel
+- **THEN** the transcript container width stays at its layout width (no hidden thousands-of-pixels overflow)
+- **AND** the table scrolls horizontally inside its own region with a visible scrollbar
+
+### Requirement: Turn model badge is frozen at observation time
+
+A transcript entry's model badge SHALL render the model observed for that turn (the value carried by the turn's frames), and SHALL NOT be rewritten when the session's current model changes later. Historical entries keep the model they ran under.
+
+#### Scenario: Switching models does not rewrite history
+
+- **WHEN** earlier turns ran under model A and the operator then switches the session to model B
+- **THEN** the earlier entries still display model A and only new turns display model B
+
+### Requirement: 停滞收尾通知如实描述时序
+
+停滞看门狗的强制收尾通知 SHALL 如实描述机制口径：写明判定阈值（配置的 `turn_stall_timeout`）与「最迟约两个扫描周期内收尾」的检测迟滞，而不是把阈值宣称成收尾时刻。
+
+#### Scenario: 通知文案与机制一致
+
+- **WHEN** 看门狗以 15 秒阈值强制收尾一个停滞回合
+- **THEN** 通知说明「静默超过 15 秒即判定停滞，最迟约 30 秒内强制收尾」一类与机制一致的口径，不出现「15 秒已强制收尾」式的阈值即时刻误述
+
+### Requirement: 回合帧呈现生效模型
+
+回合帧（转录中的助手回合块）SHALL 呈现该回合的生效模型名（帧观察值或会话当前模型），与会话头部的模型标识一致；模型不可知时如实缺省，不伪造。
+
+#### Scenario: 回合帧带模型名
+
+- **WHEN** 一个会话完成回复回合
+- **THEN** 该回合块呈现模型名，与 API 报告的 current_model 一致
+
+### Requirement: 设置弹窗可访问语义
+
+设置弹窗 SHALL 具备对话框可访问语义（`role="dialog"` 与 `aria-modal`，可访问名），其内容 SHALL 进入可访问性树，读屏与 ARIA 快照可见各分区。
+
+#### Scenario: 快照可见设置分区
+
+- **WHEN** 操作者打开设置弹窗
+- **THEN** 弹窗以 dialog 语义呈现，分区内容出现在可访问性树中
+
+### Requirement: 会话重命名弹窗 Enter 提交
+
+会话重命名弹窗在输入框聚焦时 SHALL 响应 Enter 提交（与确认按钮等效）；空名提交按既有校验拒绝。
+
+#### Scenario: Enter 提交重命名
+
+- **WHEN** 操作者在重命名弹窗输入新名后按 Enter
+- **THEN** 提交生效、弹窗关闭、rail 行即时更新
+
+### Requirement: 重启后工作台状态恢复
+
+core 重启后重新打开工作台 SHALL 恢复操作员上次的工作台形态：会话树的项目分组展开态与聚焦会话恢复如前（聚焦会话存在时）；无上次形态（首次使用）按现行默认。
+
+#### Scenario: 重启后回到原聚焦会话
+
+- **WHEN** 操作员正聚焦某会话时 core 重启，操作者随后重新打开工作台
+- **THEN** 该会话仍处于聚焦态、其项目分组保持展开，不折叠回全收起
+
+### Requirement: Message bubbles preserve submitted line breaks
+
+Multi-line submissions SHALL be rendered with their line breaks preserved in
+the conversation: user bubbles and agent entries derived from them SHALL
+render each submitted line on its own line (pre-wrap semantics). The wire
+format already carries the newlines; the transcript renderer MUST NOT collapse
+them into spaces. Long single-token lines keep the existing overflow handling.
+
+#### Scenario: three-line message renders as three lines
+
+- **WHEN** the operator submits a message containing three lines (two `\n`)
+- **THEN** the user bubble renders the text as three visual lines
+- **AND** an agent entry echoing the same text also renders three lines
+
+#### Scenario: reload keeps the line structure
+
+- **WHEN** the page is reloaded after a multi-line exchange
+- **THEN** the restored transcript still renders the submitted line breaks
+
+### Requirement: Closed-session deep link settles without polling
+
+When the focused session cannot be loaded because it does not exist or has
+been closed, the workbench SHALL present the existing clear unavailable state
+and SHALL NOT loop: each fetcher that probes the unavailable session (detail,
+activate, parked approvals, periodic sync) SHALL fire at most once per
+navigation, and background refreshes that re-enter the unavailable session
+SHALL skip it instead of repeating the failing request. The presentation
+(centered notice, error entry, disabled composer) SHALL NOT change.
+
+#### Scenario: deep link to a closed session stops after one miss
+
+- **WHEN** the operator opens the deep link of a closed session and stays on the page
+- **THEN** the unavailable state is presented after the initial failing loads
+- **AND** no fetcher retries the unavailable session in a loop (request count per fetcher is bounded at one per navigation, with no periodic re-entry)
+
+#### Scenario: reload of an unavailable deep link behaves the same
+
+- **WHEN** the page is reloaded while focused on the unavailable session
+- **THEN** the same bounded single-miss behavior applies, with no polling loop
+
+### Requirement: Session usage accumulation survives agent restarts
+
+The session head's cumulative token usage (total input / output) SHALL be owned
+by the session's persisted record, not by the agent child's in-memory counter.
+When the agent child restarts (for example after a crash is recovered), the
+displayed and persisted cumulative values SHALL NOT regress to a lower count:
+reports arriving from a freshly restarted child SHALL be merged monotonically
+(never below the persisted value), and subsequent completed turns SHALL
+continue accumulating on top of the preserved value. A crashed turn itself
+SHALL NOT erase or distort the contributions of previously completed turns.
+
+#### Scenario: crash does not roll back the accumulator
+
+- **WHEN** a session has completed turns accumulating to a nonzero usage total
+- **AND** the agent crashes (`crash` trigger) and the session recovers with further turns
+- **THEN** the session head's cumulative usage never shows a value below the pre-crash total
+- **AND** the value after recovery equals or exceeds the pre-crash total and grows with each completed turn
+
+#### Scenario: reload keeps the preserved total
+
+- **WHEN** the page is reloaded after a crash-and-recover sequence
+- **THEN** the session head shows the preserved cumulative total, not the restarted child's fresh count
+
+### Requirement: Model-switch receipts are operator-driven and uniform
+
+A successful operator-initiated model switch SHALL append exactly one system
+receipt entry to the conversation transcript naming the previous and the new
+model, and this SHALL hold identically for every agent kind (Claude driver,
+generic ACP agents, native kernel). Model information reported by the agent
+child on its own initiative — including the startup default after a crash
+recovery and any re-report on child restart — SHALL NOT produce a switch
+receipt. A rejected switch keeps the existing typed rejection presentation and
+SHALL NOT produce a success receipt.
+
+#### Scenario: switch receipt appears for every agent kind
+
+- **WHEN** the operator switches the model of a session, for each agent kind (claude, generic ACP, native)
+- **THEN** exactly one system receipt naming the old and new model appears in the transcript
+- **AND** the next turn runs under the chosen model
+
+#### Scenario: child restart does not fake a switch receipt
+
+- **WHEN** the agent child crashes and the session recovers
+- **AND** subsequent turns run on the child's restart default model
+- **THEN** no「模型已切换」receipt appears for the restart-implied model
+- **AND** a later operator-initiated switch still produces exactly one receipt naming the actual previous and new model
+
+### Requirement: History group expanded state persists
+
+The History group's expanded/collapsed state SHALL persist locally in the
+browser alongside the persisted pane dimensions and SHALL be restored on the
+next load without server round-trips, so a deliberately expanded history does
+not snap back to collapsed on reload.
+
+#### Scenario: expanded history survives a reload
+
+- **WHEN** the operator expands the History group and reloads the page
+- **THEN** the History group renders expanded with its persisted count
+
+#### Scenario: collapsed history survives a reload
+
+- **WHEN** the operator collapses the History group and reloads the page
+- **THEN** the History group renders collapsed
+
+### Requirement: Rail rows surface lifecycle state
+
+Each session row in the project rail SHALL present the session's lifecycle
+state as projected by the session update frame's `status_slug`
+(`starting | queued | working | done | failed | waiting | dormant`), so the
+operator can tell an in-flight session from a dormant or failed one at a
+glance without opening it. The presentation SHALL update in real time as
+`session.updated` frames arrive, including the force-settle flip emitted by
+the stall watchdog, and SHALL NOT keep showing a stale state word or pending
+count after the frame that ended it.
+
+#### Scenario: working session is distinguishable from a dormant one
+
+- **WHEN** a session's turn is running while a sibling session sits dormant
+- **THEN** the rail rows present different lifecycle states for the two
+  sessions (e.g. 进行中 vs 休眠), driven by their latest frames
+
+#### Scenario: force-settle clears the waiting presentation
+
+- **WHEN** a turn parked on approvals is force-settled by the stall watchdog
+- **THEN** the row's waiting presentation (state word and pending count) is
+  replaced by the settled state carried by the corresponding
+  `session.updated` frame, with no stale 等待 marker remaining
+
+### Requirement: Creation dialog accepts an optional session title
+
+The rail's creation dialog SHALL accept an optional session title field.
+When provided, the placeholder session SHALL be created under that title and
+the rail SHALL show it immediately; when left empty, the current naming
+behavior applies unchanged. The title SHALL be editable afterwards exactly
+like any renamed session.
+
+#### Scenario: titled creation
+
+- **WHEN** the operator types a title into the creation dialog and creates
+  the session
+- **THEN** the placeholder appears in the rail under that title without a
+  separate rename step
+
+#### Scenario: untitled creation keeps current behavior
+
+- **WHEN** the operator leaves the title empty and creates the session
+- **THEN** the session is named exactly as before this requirement existed
+
+### Requirement: Tool call blocks merge invocation and result
+
+A tool invocation and its result SHALL be presented as ONE collapsed-by-default
+tool call block (a sub-fold of the process fold), not as two independent
+blocks. The two transcript entries SHALL be paired by their `tool_use_id`;
+pairing SHALL NOT rely on arrival position or tool name, so that concurrent
+calls — including repeated calls to the same tool — pair correctly. The
+block's collapsed title SHALL show the tool name plus its key argument
+(`Read · src/main.rs`, `Grep · TODO`, `Bash · cargo test`) and SHALL carry the
+call's outcome marker (已执行 / 已拒绝) so the outcome is readable without
+expanding. Expanding the block SHALL reveal both the invocation's arguments
+and the result content, each subject to the truncation and view-all rules.
+
+An invocation whose result never arrived — the turn was interrupted, the call
+failed, or the transcript was truncated — SHALL still render as its own
+collapsed tool call block carrying the invocation-state title (no outcome
+marker), so that no invocation and no argument detail is dropped.
+
+#### Scenario: invocation and result render as one block
+
+- **WHEN** a tool call's invocation entry and its result entry both exist in the transcript
+- **THEN** the turn renders one collapsed tool call block for that call, not two blocks
+
+#### Scenario: collapsed title carries the key argument
+
+- **WHEN** a tool call block is collapsed
+- **THEN** its title shows the tool name and its key argument, so the operator can tell what the call targeted without expanding it
+
+#### Scenario: expanding reveals arguments and result
+
+- **WHEN** the operator expands a tool call block
+- **THEN** both the invocation's arguments and the result content are rendered in the block's body
+
+#### Scenario: concurrent calls to the same tool pair correctly
+
+- **WHEN** one turn issues two concurrent calls to the same tool with different arguments
+- **THEN** each result is paired with its own invocation by `tool_use_id`, so each block shows the arguments belonging to its own call
+
+#### Scenario: an unpaired invocation still renders
+
+- **WHEN** an invocation has no result entry in the transcript
+- **THEN** it still renders as its own collapsed tool call block with the invocation-state title and its arguments available on expansion
+
+#### Scenario: outcome marker is visible while collapsed
+
+- **WHEN** a tool call block whose call was denied renders collapsed
+- **THEN** its title carries the denied marker without requiring expansion
+
+### Requirement: 工作台以当前任务为中心重组信息层级
+
+桌面工作台 SHALL 提供可收起及调整宽度的项目导航和单一主工作区；项目导航 SHALL 统一呈现项目、活动会话与历史归档，主工作区 SHALL 呈现当前会话的对话和输入区。全局通知、连接状态、用量与设置入口 SHALL 有稳定且可发现的位置，但不得与当前消息、审批和错误争夺同等视觉优先级。窄屏 SHALL 将项目导航转为可关闭的抽屉，返回后恢复当前会话与输入状态。
+
+#### Scenario: 桌面完成项目与会话切换
+
+- **WHEN** 用户在项目导航选择项目或活动会话
+- **THEN** 主工作区就地显示对应上下文，其他项目中的运行会话不被中断
+
+#### Scenario: 窄屏切换会话后回到对话
+
+- **WHEN** 用户在窄屏打开导航抽屉并选择会话
+- **THEN** 抽屉关闭并显示目标对话，未发送输入按既有浏览器语义保留
+
+### Requirement: 会话深链与操作入口在新信息架构中保持一致
+
+`/sessions/{key}` SHALL 继续通过 SPA fallback 在工作台内聚焦对应会话，`/sessions` SHALL 继续提供跨项目会话概览；退休路径 SHALL 保持既有重定向，未知路径 SHALL 保持既有回退。会话创建 SHALL 保留在项目上下文中并要求明确选择 agent，归档 SHALL 保留在会话行操作并具备包含待提交数量的确认，归档会话 SHALL 保持只读且可恢复。
+
+#### Scenario: 深链不是另一套详情页
+
+- **WHEN** 用户直接打开或连续切换会话深链
+- **THEN** 同一工作台正确聚焦目标会话，模型、待办及输入不会串到另一会话
+
+#### Scenario: 归档保持安全语义
+
+- **WHEN** 用户归档带未开始提交的会话或打开已归档会话
+- **THEN** 前者确认中说明将丢弃的数量，后者不能发送消息且可以恢复
+
+### Requirement: 会话内待办优先且不打断阅读
+
+当前会话的审批请求、排队提交、运行状态和错误 SHALL 在统一待办区域按优先级呈现，操作结果 SHALL 就地反馈并同步到转录。审批 SHALL 保留单次允许、会话级允许与拒绝语义；并行请求 SHALL 各自独立。待办呈现不得遮罩当前转录或改变已读位置，fatal core 不可达 SHALL 继续锁定工作区，恢复后无需刷新解锁。
+
+#### Scenario: 并行审批逐一完成
+
+- **WHEN** 当前会话出现两个独立审批请求
+- **THEN** 两项可分别决策且显示对应工具与结果，不会因一项完成而误完成另一项
+
+#### Scenario: 核心连接翻转
+
+- **WHEN** 核心从不可达恢复为可达
+- **THEN** 工作区锁定与通知状态自动更新，排队及审批真值从服务端恢复
+
+### Requirement: 设置按任务域组织且不产生虚假路由
+
+设置 SHALL 以浮于工作台之上的独立窗口呈现（不内嵌占用工作区，也不产生独立路由），窗口内具有分区导航与独立内容区，覆盖服务、用户、模型、别名、agent、skills、环境和外观。分区入口 SHALL 依据 RBAC 隐藏无权限操作，读取、校验、写入中、失败与成功状态 SHALL 清晰且保留用户输入。设置窗口 SHALL 不新增或复活 `/settings` 等退休路由，关闭后 SHALL 返回此前会话上下文。主题与外观切换 SHALL 只存在于设置窗口的外观分区，导航轨 SHALL NOT 另设主题快捷开关。
+
+#### Scenario: 设置中往返不丢工作上下文
+
+- **WHEN** 用户从聚焦会话进入设置，浏览或修改后返回
+- **THEN** 原聚焦会话及未发送输入仍在，地址栏不产生退休设置路由
+
+#### Scenario: 写入失败可恢复
+
+- **WHEN** 设置写入失败或用户切换分区
+- **THEN** 失败原因就地呈现且未提交输入不丢失，不会展示虚假的成功状态
+
+### Requirement: 视觉语言服务开发工具的密度与状态辨识
+
+新视觉方向 SHALL 以中性色应用画布、清晰层级和单一主强调色为基线，使用紧凑但可读的间距、系统字体与一致的矢量图标。状态色 SHALL 区分机器运行状态与需要用户操作的信号，且配合文字或形状表达；不得使用装饰性渐变、营销式 hero、圆形头像对话或表情符号充当结构性图标。具体色值、密度及动效以评审蓝图为准。
+
+#### Scenario: 状态视觉不混淆
+
+- **WHEN** 会话同时具有运行状态、待审批请求与未读内容
+- **THEN** 三类信息通过不同且一致的视觉及文字线索表达，不仅依赖颜色
+
+#### Scenario: 长转录阅读与输入
+
+- **WHEN** 用户阅读长转录并编辑多行输入
+- **THEN** 正文保持可读宽度、代码与长内容可控溢出，输入区不会遮挡转录或关键操作
+
+### Requirement: Stage area gains a "Tasks" tab alongside "Conversation"
+
+The workbench stage SHALL offer two view tabs when a project is selected: `Conversation` (the existing session-focused view) and `Tasks` (the new task board). The rail SHALL be unchanged: it continues to list projects and their sessions; tasks SHALL NOT appear in the rail. Switching between `Conversation` and `Tasks` SHALL NOT close, interrupt, or re-route any session, and SHALL NOT change the focused-session pointer. The tab state SHALL be per-project: switching projects preserves each project's last-active tab.
+
+#### Scenario: Tabs are visible when a project is selected
+
+- **WHEN** an operator selects a project in the rail
+- **THEN** the stage header shows `Conversation` and `Tasks` tabs, with the project's last-active tab selected
+
+#### Scenario: Switching tabs does not affect sessions
+
+- **WHEN** an operator switches from `Conversation` to `Tasks` while a session is actively streaming
+- **THEN** the session continues uninterrupted, no focus change occurs, and switching back to `Conversation` shows the session exactly as it was
+
+#### Scenario: Tab state is per-project
+
+- **WHEN** project A is on the `Tasks` tab and project B is on `Conversation`, and the operator switches between them
+- **THEN** each project renders its own last-active tab
+
+### Requirement: Task detail offers "Start a session for this task"
+
+The task detail page SHALL expose a button that opens the existing session-creation dialog (agent selector, model selector, permission-mode selector), retitled to "Advance task bd-XX: <task title>". The dialog's behavior SHALL be unchanged except that confirming SHALL call `POST /api/sessions` with the additional `task_id` field. On success, the stage SHALL switch to the `Conversation` tab focused on the newly created session, and the new session row SHALL appear in the rail under the same project.
+
+#### Scenario: Dialog opens with the task context
+
+- **WHEN** an operator clicks "Start a session for this task" on task bd-42
+- **THEN** the existing creation dialog opens with title "Advance task bd-42: <task title>" and the agent/model/mode selectors behave exactly as in the rail creation flow
+
+#### Scenario: Confirming creates a linked session
+
+- **WHEN** the operator confirms the dialog
+- **THEN** the create-session request carries `task_id = "bd-42"`, the new session is created and focused, and the stage switches to `Conversation`
+
+#### Scenario: Cancel creates nothing
+
+- **WHEN** the operator cancels the dialog
+- **THEN** no session is created, the task detail page remains visible, and no focus change occurs
+
+### Requirement: Session rows show the linked task as a back-link
+
+When a session has a non-empty `task_id`, the session detail view SHALL render a back-link "Task bd-XX" near the session header. Clicking the link SHALL switch the stage to the `Tasks` tab and open that task's detail page. The rail session row itself SHALL NOT display the task link (rail density is preserved).
+
+#### Scenario: Back-link appears on linked sessions
+
+- **WHEN** an operator opens a session whose `task_id` is set
+- **THEN** the session header area shows a "Task bd-XX" link
+
+#### Scenario: Clicking the back-link opens the task
+
+- **WHEN** an operator clicks the "Task bd-XX" link
+- **THEN** the stage switches to the `Tasks` tab and renders task bd-XX's detail page
+
+#### Scenario: Unlinked sessions have no back-link
+
+- **WHEN** an operator opens a session with no `task_id`
+- **THEN** no "Task …" link is rendered in the session header
