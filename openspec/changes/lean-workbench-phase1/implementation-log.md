@@ -193,6 +193,8 @@
 - `sebas-hp9` 第二个通道适配器（mock/terminal）可插拔性验证
 
 **设计遗留问题（需在后续 change 里裁决）**
+- `.ansible/roles/sebas`：部署 role 仍调用已退休的 `sebas service --install/--uninstall`（现为隐藏拒绝桩），在单进程产品上不可用。二选一：改写为直接落 systemd unit（README 已给单进程 unit 样例），或随二期部署编排一起移出。
+- router 旁路代码：`sebas-acp::ProviderResolution::Router` 变体与 `NativeAgentBackend` 的 `SEBAS_AGENT_ROUTER_URL` 分支仍在编译面（后者仅在显式注入 env 时可达，产品路径不会设置）。建议后续 change 删除，连带清理 `sebas-agent` 的 `AnthropicMessagesClient::router` 与 usage 面板的 `source=all/router` 口径（router 退场后只剩 local）。
 - `reachability`：单进程下 `/api/summary.reachability.ok` 恒为 true（i.e. 进程存活即可达），当前保留是给 composer 门控与前端降级用的既有契约（任务 3.3 的验收要求）。后续可评估整体删除该字段与前端门控，需改 `webui` / `agent-workbench` / `session-lifecycle` 三份规格。
 - `sebas-webui/src/sse.rs`：一期后已无 IM 消费方，但仍被编译；是删除还是保留给未来的推送面，留给后续 change 决定（若删除需同步 `webui-ws-rpc` 的传输表述）。
 

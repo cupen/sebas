@@ -102,8 +102,9 @@ files.
 throwaway single-process workbench on port **9879** (sandbox-local
 `SEBAS_HOME`/`HOME`, no login — the product has no auth surface any more).
 `--native` selects the native assembly; Ctrl-C stops it and deletes the
-sandbox dir. The same assembly serves Playwright
-(`invoke testsuite-webui-server`, ports 9899/9898); both live in tasks.py.
+sandbox dir. The same harness serves Playwright (`invoke
+testsuite-webui-server`, main suite 9899 / native 9894 / react 9893 /
+dead-core 9895); all of it lives in tasks.py.
 
 1. Keep every sandbox path under one throwaway dir (e.g. `/tmp/sebas-itest/`)
    and override **all** defaults that would fall back to the real `~/.sebas`:
