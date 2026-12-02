@@ -145,3 +145,42 @@
   - 任务 4.4 的 dispatch 侧「channel card modules」未删除：`sebas-dispatch` 的 `cards.rs`/`cards_ui.rs`/`card_events.rs`/`card_state.rs` 仍被 `engine/inbound.rs`、出站 `Out` 变体引用，D7 要求事件模型不重构、仅保持不可达；已删除的是根侧 `ws_loop.rs`/`record.rs`/`replay.rs` 与 `SEBAS_TEST_SPAWN_SESSION` 钩子（随 `ws_loop` 消失）。`sebas-webui` golden wire 夹具未改动。
   - `tests/support/mod.rs` 仍保留 router/core/webui 双进程与 node harness（`spawn_core`/`spawn_router`/`spawn_node`/`enable_node_link`），`tests/testsuite_acceptance_test.rs` 的 `remote_node_*` 旅程为 `#[ignore]`；5.1/5.2/5.3 需按单进程重写并在 git 历史中取回本 leg 删除的 phase-1 断言。
   - `UsageQueryOutcome::RouterError` 公开变体保留但不再构造；历史 `source=all/router` 词表塌缩为本地账本（无 router 不可达态）。
+
+## 5.7 二期跟进清单（交操作员裁决）
+
+本期删除的子系统在 `bd` 里仍有未关闭事项；它们不阻塞一期，但需要随二期恢复时一并处理。以下为 `bd list --status open` 中触及 router / watchdog / node / auth / feishu 的条目（2026-12-02 快照）：
+
+**router / 网关**
+- `sebas-lva` [epic] Provider Router (gateway)：Anthropic/OpenAI 双协议面按模型名路由
+- `sebas-1t4u` usage local 源错误被归类为 RouterUnreachable 误导（词汇已随 router 删除塌缩，恢复 router 时需重新定义）
+- `sebas-iho` / `sebas-d4a` `ROUTER_SUBCOMMAND` 死常量与 Spawner argv 字面量
+- `sebas-380n` 3 个 router 测试模板仍写已退休 `provider_overlay` 键
+- `sebas-vm9p` `sebas-router rate_limit_test` 直连真实上游导致 5s 超时假失败
+- `sebas-93ye` router 测试硬编码共享 `/tmp` SQLite 路径的并行锁冲突
+- `sebas-cgix` router 独立进程的 channel secret 发现只认 env
+
+**watchdog / 服务生命周期**
+- `sebas-0mb` webui 默认启动、core(飞书)/gateway 默认停用，改由 WebUI 服务页控制（服务页已随一期删除，恢复时按新拓扑重做）
+- `sebas-3gh` `enable-core-by-default` 规格同步未入库（feishu-option/watchdog/webui 三文件）
+
+**远程节点**
+- `sebas-bm42` `testsuite-e2e` 隐含前提 `sebas-node` 二进制未构建（一期已删除该二进制与相关旅程，此条应随二期重建旅程时关闭或重写）
+- `sebas-l8gf` 节点侧 claude 不吃 `[acp.*]` models 覆盖
+- `sebas-5x1` / `sebas-c2v` / `sebas-ilf` / `sebas-isf` / `sebas-jdu` / `sebas-wmq` 远程执行节点的落点表、多主控、原生内核承载、跨节点等价、升级编排、配对 UX（均为 add-remote-execution-node 遗留）
+
+**多用户 / 鉴权**
+- 一期删除 `auth-cli`、`webui-user-management`、`router-auth-rate-limit` 规格与全部代码；`openspec/drafts/specs/` 保留原文。相关 open issue 在本次快照中无独立条目（RBAC 闭环问题已随 `qa-round14-rbac` 用例删除）；恢复时先重建规格再立项。
+
+**飞书 / IM**
+- `sebas-033` 真实飞书端到端复测（权限/帮助/provider 卡按钮）
+- `sebas-vw5.4` 动态 smoke test（真实飞书）
+- `sebas-rw9w` / `sebas-2fx` permission 卡快照键序与元素顺序不稳定
+- `sebas-ypni` 帮助卡 tab/命令按钮无功能却带按钮
+- `sebas-0ht` / `sebas-7do` / `sebas-h0t` feishu-transport broker 化
+- `sebas-hp9` 第二个通道适配器（mock/terminal）可插拔性验证
+
+**设计遗留问题（需在后续 change 里裁决）**
+- `reachability`：单进程下 `/api/summary.reachability.ok` 恒为 true（i.e. 进程存活即可达），当前保留是给 composer 门控与前端降级用的既有契约（任务 3.3 的验收要求）。后续可评估整体删除该字段与前端门控，需改 `webui` / `agent-workbench` / `session-lifecycle` 三份规格。
+- `sebas-webui/src/sse.rs`：一期后已无 IM 消费方，但仍被编译；是删除还是保留给未来的推送面，留给后续 change 决定（若删除需同步 `webui-ws-rpc` 的传输表述）。
+
+**其余一期外但仍 open 的邻近条目**（不属二期子系统，随各自 change 处理）：`sebas-i44y` WebUI 默认 provider/model 入口、`sebas-avph` AGENTS.md 沙箱菜谱过时键、`sebas-laz2` skills 断言硬编码 agent 清单、`sebas-a4t8` / `sebas-bnig` / `sebas-il7s` 浏览器套件既有 flaky。
