@@ -34,12 +34,6 @@ export class AppShell {
   get nav(): Locator {
     return this.app.getByRole('navigation', { name: '主导航' })
   }
-
-  async logout(username: string): Promise<void> {
-    await this.app.getByRole('button', { name: '用户菜单' }).click()
-    await expect(this.page.getByRole('menuitem', { name: /退出登录/ })).toContainText(username)
-    await this.page.getByRole('menuitem', { name: /退出登录/ }).click()
-  }
 }
 
 /** The workbench main area (home or focused session). */

@@ -2,7 +2,7 @@
  * native 转录补全与影子队列的浏览器级复测（fix-webui-qa-round8 2.3/5.2）。
  *
  * 装配：`playwright.native.config.ts`（端口 9894，TESTSUITE_NATIVE=1）——
- * harness 把 native 内核指向沙箱内已在跑的 debug router，默认模型
+ * harness 把 native 内核指向沙箱内的 fake-provider 上游，默认模型
  * `test/text`、可用模型 = 九场景 + bare `test`。默认沙箱没有这组 env，
  * 本文件只在 native 装配下运行（native config 的 testMatch 同名单）。
  *

@@ -3,7 +3,7 @@
  * spec agent-workbench「Tool call blocks merge invocation and result」）。
  *
  * 装配：playwright.native.config.ts（端口 9894，TESTSUITE_NATIVE=1）——native
- * 内核指向沙箱内已在跑的 debug router，场景模型 `test/tool-use` /
+ * 内核指向沙箱内的 fake-provider 上游，场景模型 `test/tool-use` /
  * `test/tools-parallel` 提供确定性工具环（tool_use id 形态 `toolu_test_1` /
  * `toolu_test_p<i>`，**互异**——design「Open Questions」经读场景模型确认）。
  *

@@ -1,7 +1,7 @@
 /**
  * Journey — fix-webui-qa-round14 的浏览器半边（webui / agent-workbench 增量）。
- * Runs in the MAIN (auth-off) suite, port 9899. 单测已有的组件半边之外，这里
- * 以真实后端 + 真渲染钉四件只有浏览器能证明的事：
+ * Runs in the MAIN suite (single-process sandbox, port 9899). 单测已有的组件
+ * 半边之外，这里以真实后端 + 真渲染钉三件只有浏览器能证明的事：
  *
  *  1. 「Session creation rejections are surfaced」：创建提交被类型化拒绝
  *     （容量满文案形状）→ notice 层 toast + 对话框内联错误就地呈现，浏览器
@@ -9,28 +9,17 @@
  *     Playwright route 拦截返回后端 `rejection_response` 的真实错误形状
  *     （{"error": SessionRejection Display}）——GUI 黑盒只关心呈现半边，
  *     拒绝文案本身是后端单测钉过的字面量。
- *  2. 「Model aliases are first-class in model selection surfaces」：API 播种
- *     provider + 别名 `opus`（与 fake-claude 会话模型同名——选中即以别名串
- *     为模型值，走既有 set_model 路径到真驱动，不必桩认识新名字）：
- *     - composer 模型菜单：别名组置顶 + 来源徽标，点击别名 → 真实切换；
- *     - 创建弹窗模型下拉：别名选项（「别名 · 名」）在列；
- *     - 别名编辑器目标 provider 下拉：store 行 + config.toml 种子行
- *       （「anthropic（config 种子）」标注，沙箱 config 自带该种子）。
- *  3. 「History group expanded state persists」：展开 → reload 仍展开；
+ *  2. 「History group expanded state persists」：展开 → reload 仍展开；
  *     收起 → reload 仍收起（缺省收起，真 localStorage + 真刷新）。
- *  4. 「Creation dialog accepts an optional session title」：带 title 创建 →
+ *  3. 「Creation dialog accepts an optional session title」：带 title 创建 →
  *     rail 行即显该名（创建后立即重命名兜底链，免单独改名步骤）。
  */
 import { expect, test } from '@playwright/test'
 import {
-  createSession,
   ensureSceneProject,
   ErrorCollector,
-  getSession,
-  pickSelectOption,
   ProjectRail,
   resetState,
-  waitStatus,
 } from './helpers/index'
 
 let collector: ErrorCollector
@@ -85,121 +74,6 @@ test.describe('创建失败的类型化拒绝呈现（round14 2.1，webui delta�
     expect(new URL(page.url()).pathname).toBe('/')
 
     await page.unroute('**/api/sessions')
-  })
-})
-
-test.describe('模型别名的一等消费面（round14 3.1/3.2/3.3，webui delta）', () => {
-  const PROVIDER = 'r14-alias-provider'
-  const ALIAS = 'opus' // 与 fake-claude 会话模型同名：选中即真切换（桩认识 opus）。
-
-  test.beforeEach(async ({ request }) => {
-    // 幂等播种：store provider 行 + 别名（与 provider-gate 同纪律）。
-    await request.delete(`/api/providers/${PROVIDER}`)
-    await request.delete(`/api/model-aliases/${ALIAS}`)
-    const provider = await request.post('/api/providers', {
-      data: { name: PROVIDER, api_key: 'sk-r14-alias-dummy' },
-    })
-    expect([200, 201], `seed provider: ${provider.status()}`).toContain(provider.status())
-    const alias = await request.post('/api/model-aliases', {
-      data: { alias: ALIAS, provider: PROVIDER },
-    })
-    expect([200, 201], `seed alias: ${alias.status()}`).toContain(alias.status())
-  })
-
-  test.afterEach(async ({ request }) => {
-    await request.delete(`/api/model-aliases/${ALIAS}`)
-    await request.delete(`/api/providers/${PROVIDER}`)
-  })
-
-  test('composer 模型菜单：别名组置顶带来源徽标，点击别名以别名为模型值真实切换', async ({
-    page,
-    request,
-  }) => {
-    await resetState(request)
-    const key = await createSession(request, { prompt: 'alias-composer' })
-    await waitStatus(request, key, ['done'])
-
-    await page.goto(`/sessions/${key}`)
-    const chip = page
-      .getByTestId('composer')
-      .getByRole('combobox', { name: '会话模型' })
-    await expect(chip).toBeVisible({ timeout: 15_000 })
-
-    // React 把别名与目录模型合并进同一个 Select；别名选项文案带「别名 /」。
-    await chip.click()
-    const dropdown = page.locator('.ant-select-dropdown:not(.ant-select-dropdown-hidden)')
-    const aliasItem = dropdown
-      .locator('.ant-select-item-option')
-      .filter({ hasText: '别名 / opus' })
-    await expect(aliasItem).toHaveCount(1, { timeout: 10_000 })
-    // 同一模型名（opus）被别名条目取代，只出现一次。
-    await expect(
-      dropdown.locator('.ant-select-item-option').filter({ hasText: /^opus$/ }),
-    ).toHaveCount(0)
-
-    // 选中别名：以别名串为模型值走既有 set_model 路径（fake-claude 认识
-    // opus）——current_model 跟随、选择器呈现。
-    await aliasItem.click()
-    await expect
-      .poll(async () => (await getSession(request, key)).detail?.current_model, {
-        timeout: 15_000,
-        intervals: [250],
-      })
-      .toBe('opus')
-    // AntD 6 的选中标签是 .ant-select-content 的文本（combobox input 恒空）。
-    await expect(chip.locator('xpath=..')).toContainText('opus', { timeout: 15_000 })
-  })
-
-  test('创建弹窗模型下拉：别名短名与目录模型并排（来源标注）', async ({ page, request }) => {
-    await resetState(request)
-    await page.goto('/')
-    const rail = new ProjectRail(page)
-    const { name: projectName } = await ensureSceneProject(request)
-    await rail.ensureProjectExpanded(projectName)
-    await rail.openNewSessionDialog(projectName)
-
-    // 目录模型为空但别名在场：不再落「尚未配置」引导，模型下拉可用且含
-    // 别名条目（选项文案点名「别名」）。.ant-select-item-option 在收起的下拉弹层里读作
-    // hidden——断言「在 DOM」与文本/属性，而不是可见性。
-    const modelSelect = rail
-      .newSessionDialog()
-      .getByRole('combobox', { name: '模型' })
-    await expect(modelSelect).toBeEnabled()
-    await modelSelect.click()
-    const aliasOption = page
-      .locator('.ant-select-dropdown:not(.ant-select-dropdown-hidden)')
-      .locator('.ant-select-item-option')
-      .filter({ hasText: `别名 / ${ALIAS}` })
-    await expect(aliasOption).toHaveCount(1, { timeout: 10_000 })
-  })
-
-  test('别名编辑器目标 provider 下拉：store 行 + config 种子行（标注来源）', async ({
-    page,
-  }) => {
-    await page.goto('/')
-    const settings = page.getByRole('region', { name: '设置' })
-    await page
-      .getByRole('complementary', { name: '项目导航' })
-      .getByRole('button', { name: /设\s*置/ })
-      .click()
-    await expect(settings).toBeVisible()
-    await settings.getByRole('button', { name: '别名', exact: true }).click()
-
-    const targetSelect = settings.getByRole('combobox', { name: '别名 provider' })
-    await expect(targetSelect).toBeVisible({ timeout: 10_000 })
-    await targetSelect.click()
-    const dropdown = page.locator('.ant-select-dropdown:not(.ant-select-dropdown-hidden)')
-    const storeOption = dropdown
-      .locator('.ant-select-item-option')
-      .filter({ hasText: new RegExp(`^${PROVIDER}$`) })
-    await expect(storeOption).toHaveCount(1, { timeout: 10_000 })
-    // config.toml 种子行（沙箱 config 自带 [provider.anthropic]）也应出现在
-    // 目标 provider 下拉，并标注来源（D-4-2）。
-    const seedOption = dropdown
-      .locator('.ant-select-item-option')
-      .filter({ hasText: /^anthropic/ })
-    await expect(seedOption).toHaveCount(1)
-    await expect(seedOption).toContainText('config 种子')
   })
 })
 

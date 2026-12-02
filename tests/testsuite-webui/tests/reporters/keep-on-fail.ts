@@ -17,7 +17,7 @@ import type { FullResult, Reporter } from '@playwright/test/reporter'
  * `globalTeardown` is a no-op fallback; this reporter is authoritative.
  */
 const sceneFileDefault = () =>
-  path.join(os.tmpdir(), process.env.TESTSUITE_SCENE_FILE?.endsWith('-9898') ? 'sebas-testsuite-webui-scene-9898' : 'sebas-testsuite-webui-scene-9899')
+  path.join(os.tmpdir(), 'sebas-testsuite-webui-scene-9899')
 
 class KeepOnFail implements Reporter {
   onEnd(result: FullResult): void {

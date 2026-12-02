@@ -112,16 +112,6 @@ export interface Summary {
   execution_bodies?: { name: string; ok: boolean; cause?: string | null }[]
 }
 
-export interface AuthInfo {
-  enabled: boolean
-  authenticated: boolean
-  username: string | null
-  /** add-webui-multiuser-rbac：仅认证后给出。 */
-  role?: string | null
-  /** 鉴权开启且零用户——首启设置页形态（前端渲染 setup 而非 login）。 */
-  needs_setup?: boolean
-}
-
 /** Session detail path — the encoded key is already URL-safe, use verbatim. */
 export function sessionPath(encodedKey: string): string {
   return `/api/sessions/${encodedKey}`
@@ -301,13 +291,6 @@ export async function archiveSession(
   if (!resp.ok()) throw new Error(`archiveSession failed: HTTP ${resp.status()}`)
 }
 
-export interface RouterInfo {
-  listen: string | null
-  provider_count: number
-  debug: boolean
-  has_auth: boolean
-}
-
 export interface AboutInfo {
   version: string
   uptime: string
@@ -322,38 +305,9 @@ export interface AboutInfo {
   git_hash: string
 }
 
-/** Router gateway card backing the settings Models section (listen/debug/auth). */
-export async function getRouterInfo(request: APIRequestContext): Promise<RouterInfo> {
-  const d = (await (await request.get('/api/router')).json()) as { router: RouterInfo }
-  return d.router
-}
-
 /** Build metadata backing the settings About section. */
 export async function getAbout(request: APIRequestContext): Promise<AboutInfo> {
-  return (await request.get('/api/about')).json() as Promise<AboutInfo>
-}
-
-export interface AdminServiceRow {
-  name: string
-  status: string
-  desired: string
-  uptime_secs: number | null
-}
-
-export interface AdminServicesTruth {
-  adapter_ok: boolean
-  services: AdminServiceRow[]
-}
-
-/**
- * Watchdog managed-service surface backing the settings Services section
- * (fix-settings-menu-and-services-semantics §1: response is the truth source —
- * the sandbox assembly is a variable, never enumerate concrete services).
- */
-export async function getAdminServices(
-  request: APIRequestContext,
-): Promise<AdminServicesTruth> {
-  return (await request.get('/api/admin/services')).json() as Promise<AdminServicesTruth>
+  return (await (await request.get('/api/about')).json()) as Promise<AboutInfo>
 }
 
 /** Raw provider-admin list (sandbox: read-only works, mutations 503). */
@@ -364,19 +318,6 @@ export async function listRouterProviders(request: APIRequestContext): Promise<s
   return (d.providers ?? []).map((p) => p.name)
 }
 
-export async function authMe(request: APIRequestContext): Promise<AuthInfo> {
-  return (await request.get('/api/auth/me')).json() as Promise<AuthInfo>
-}
-
-/** POST /api/auth/login（用户名+密码双字段）；返回状态码供断言。 */
-export async function authLogin(
-  request: APIRequestContext,
-  username: string,
-  password: string,
-): Promise<number> {
-  const resp = await request.post('/api/auth/login', { data: { username, password } })
-  return resp.status()
-}
 
 /**
  * Poll the session detail until `predicate` holds (or timeout). Returns the

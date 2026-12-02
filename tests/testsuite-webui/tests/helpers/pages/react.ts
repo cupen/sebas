@@ -41,7 +41,7 @@ export async function pickSelectOption(
   await target.first().click()
 }
 
-/** The app shell: nav rail/drawer, theme, user menu, settings entry. */
+/** The app shell: nav rail/drawer, theme, settings entry. */
 export class ReactShell {
   readonly page: Page
 
@@ -79,10 +79,6 @@ export class ReactShell {
     return this.page.getByRole('dialog', { name: '设置' })
   }
 
-  get userMenu(): Locator {
-    return this.rail.getByRole('button', { name: '用户菜单' })
-  }
-
   get narrowMenuToggle(): Locator {
     return this.page.getByRole('button', { name: /菜\s*单/ })
   }
@@ -104,11 +100,6 @@ export class ReactShell {
 
   get settings(): Locator {
     return this.page.getByRole('region', { name: '设置' })
-  }
-
-  async logout(): Promise<void> {
-    await this.userMenu.click()
-    await this.page.getByRole('menuitem', { name: '退出登录' }).click()
   }
 
   /** Root theme mode resolved by the provider (html[data-theme]). */
@@ -440,15 +431,6 @@ export class ReactSettings {
     await this.closeButton.click()
     await expect(this.region).toBeHidden()
   }
-
-  /** Settings → Aliases inline draft fields (kept across section switches). */
-  get aliasInput(): Locator {
-    return this.region.getByLabel('别名', { exact: true })
-  }
-
-  get aliasUpstreamInput(): Locator {
-    return this.region.getByLabel('上游模型')
-  }
 }
 
 /** `/sessions` overview page. */
@@ -498,81 +480,6 @@ export class ReactUsagePage {
 
   get dimensionGroup(): Locator {
     return this.page.getByRole('radiogroup', { name: '维度' })
-  }
-}
-
-/** Login gate (auth-on form). */
-export class ReactLogin {
-  readonly page: Page
-
-  constructor(page: Page) {
-    this.page = page
-  }
-
-  get heading(): Locator {
-    return this.page.getByRole('heading', { name: '登录以继续' })
-  }
-
-  get username(): Locator {
-    return this.page.getByRole('textbox', { name: '用户名' })
-  }
-
-  get password(): Locator {
-    return this.page.getByRole('textbox', { name: /^密码/ })
-  }
-
-  get submit(): Locator {
-    return this.page.getByRole('button', { name: /登\s*录/ })
-  }
-
-  get error(): Locator {
-    return this.page.getByRole('alert')
-  }
-
-  async signIn(username: string, password: string): Promise<void> {
-    await this.username.fill(username)
-    await this.password.fill(password)
-    await this.submit.click()
-  }
-}
-
-/** First-run root setup gate (auth on, zero users). */
-export class ReactSetup {
-  readonly page: Page
-
-  constructor(page: Page) {
-    this.page = page
-  }
-
-  get heading(): Locator {
-    return this.page.getByRole('heading', { name: '创建管理员账户' })
-  }
-
-  get username(): Locator {
-    return this.page.getByRole('textbox', { name: '用户名' })
-  }
-
-  get password(): Locator {
-    return this.page.getByLabel(/^密码（至少/)
-  }
-
-  get confirm(): Locator {
-    return this.page.getByLabel('确认密码')
-  }
-
-  get submit(): Locator {
-    return this.page.getByRole('button', { name: '创建并进入' })
-  }
-
-  get error(): Locator {
-    return this.page.getByRole('alert')
-  }
-
-  async createRoot(username: string, password: string): Promise<void> {
-    await this.username.fill(username)
-    await this.password.fill(password)
-    await this.confirm.fill(password)
-    await this.submit.click()
   }
 }
 

@@ -333,13 +333,10 @@ export class SettingsModal {
   async openSection(
     label:
       | '通用'
+      | '外观'
       | '模型'
-      | '别名'
       | 'Agent'
       | '技能'
-      | '服务'
-      | '用户'
-      | '外观'
       | '关于'
       | '环境变量',
   ): Promise<void> {

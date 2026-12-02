@@ -8,5 +8,11 @@
     "noEmit": true,
     "types": ["node"]
   },
-  "include": ["tests", "playwright.config.ts", "playwright.auth.config.ts"]
+  "include": [
+    "tests",
+    "playwright.config.ts",
+    "playwright.native.config.ts",
+    "playwright.react.config.ts",
+    "playwright.dead-core.config.ts"
+  ]
 }

@@ -10,7 +10,7 @@
  * request_id，卡片据此各自独立渲染（独立卡片、独立工具名/参数，不合并）。
  *
  * 与 test-model-scenarios.spec.ts 的「test/tools-parallel」是**有意双载体**：
- * 那条走 native 内核 × router test 模型（事件生产者是 router 内答），本用例走
+ * 那条走 native 内核 × fake-provider 场景模型（事件生产者是上游应答），本用例走
  * ACP 子进程 × hook 泊车（生产者是桩）。浏览器呈现层虽同，从生产者到 UI 的链路
  * 不同，任一通路的回归都不能被另一条发现（分工见
  * openspec/changes/add-acp-stream-approval-journeys/specs/testsuite-webui-browser

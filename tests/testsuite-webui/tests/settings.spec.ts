@@ -1,49 +1,24 @@
 /**
- * Journey S.x — settings surface (phase-3 tasks S1–S6; rewritten across
- * fix-settings-menu-and-services-semantics, redesign-provider-models-settings,
- * and revamp-settings-nav-and-models-editor).
+ * Journey S.x — settings surface (phase-3 tasks S2–S5b).
  *
  * 功能：设置面 / 子功能：只读呈现、provider 管理旅程（core store 承载）
  *
- * Since revamp-settings-nav-and-models-editor the sections are Generic →
- * Appearance → Services → Models → About: the former Settings overview shell
- * is gone (the read-only items moved into About's INSTANCE segment — since
- * preselect-last-used-model WITHOUT the default provider/model row, whose
- * data source retired to 404; creation preselect is last-used-first now,
- * above BUILD = /api/about; its restart-all / reset maintenance actions are
- * retired — per-service restart lives only in Services). Since
- * split-env-vars-settings-section the former Env table lives in its own
- * read-only「Env Vars」section in the bottom group (above About, pushed to
- * the bottom by the tail separator). Since add-about-build-info the BUILD
- * segment also carries the build-time row (UTC labelled) and a standalone git
- * row (branch@shorthash), reconciled to /api/about truth; missing build info
- * degrades to 'unknown' with the rows kept. Services reads the watchdog managed-service
- * surface (/api/admin/services, response-driven — the sandbox assembly is a
- * variable, never enumerate concrete services). Since
- * redesign-provider-models-settings the Models section carries provider
- * management ONLY (no /api/router gateway card); router runtime state lives
- * in Services. Read-only sections are reconciled against their JSON API truth
- * with contains-assertions (never literals: listen addrs and uptime move with
- * the sandbox). Since make-core-own-provider-data the provider management
- * cluster (/api/providers*) is fulfilled by the webui backend from
- * the core-owned provider store: in this sandbox the core is live, so
- * create/edit/delete persist for real (S5a/S5b). The minimal preset/custom
- * forms follow redesign-provider-models-settings: preset create needs only
- * the preset + key (instance name defaults to the preset name); custom create
- * needs name + one base URL + protocol. The probe/fetch entry lives inside the
- * provider editor (covered in models.spec.ts); S5b pins the honest no-entry
- * rendering for a provider without any base URL (the router proxy stays
- * retired). The sandbox is bare core (no watchdog adapter), so
- * /api/admin/services answers `{adapter_ok: false, services: []}` — S1 pins
- * the response-driven reconciliation (empty-truth branch) and S6 pins the
- * no-adapter banner plus the retirement of the maintenance actions.
+ * 单进程形态下的分区：通用 → 外观 → 模型 → Agent → 技能 → 环境变量 → 关于。
+ * About 的 INSTANCE 段来自 /api/about（默认 agent / provider 数 / router 行在
+ * 单进程下如实显示「未监听」/ 版本 / 运行时长），BUILD 段来自编译期注入；缺失
+ * 构建信息时如实降级为 'unknown'，行不隐藏。Env Vars 是服务端策划的只读清单
+ * （敏感项只显示是否已设置，不泄漏值）。Models 段承载 provider 管理
+ * （/api/providers* 由 core 状态库提供）：沙箱里 store 真实可写，
+ * create/edit/delete 持久化（S5a/S5b）。最小 preset 新建只要 preset + key
+ * （实例名默认取 preset 名）；自定义新建要 name + 一个 base URL + protocol。
+ * 抓取入口住在 provider 编辑器内（models.spec.ts 覆盖）；S5b 钉无 base URL
+ * 的诚实无入口形态（不再有 router 代理面）。
  */
 import { expect, test } from '@playwright/test'
 import {
   cjk,
   ErrorCollector,
   getAbout,
-  getAdminServices,
   listRouterProviders,
   pickSelectOption,
   resetState,
@@ -58,39 +33,6 @@ test.describe('设置面', () => {
   })
 
   test.describe('只读呈现', () => {
-    test('S1 services rows match /api/admin/services truth (response-driven)', async ({
-      page,
-    }) => {
-      const settings = new SettingsModal(page)
-
-      await resetState(page.request)
-      const truth = await getAdminServices(page.request)
-      await page.goto('/')
-      await settings.openViaSidebar()
-      await settings.openSection('服务')
-
-      if (!truth.adapter_ok) {
-        // Bare-core sandbox: honest degradation — banner, zero rows.
-        await expect(settings.panel.getByText(/无 watchdog 控制面/)).toBeVisible({
-          timeout: 10_000,
-        })
-        await expect(settings.panel.locator('strong')).toHaveCount(0)
-      } else {
-        // Watchdog assembly: two-way reconciliation — every rendered row
-        // name is inside the response set, every response row is rendered.
-        const rows = settings.panel.locator('strong')
-        await expect(rows.first()).toBeVisible({ timeout: 10_000 })
-        expect(await rows.count()).toBe(truth.services.length)
-        const names = new Set(truth.services.map((s) => s.name))
-        for (const name of await rows.allTextContents()) {
-          expect(names.has(name.trim())).toBe(true)
-        }
-      }
-      await settings.close()
-
-      expect(collector.clean()).toEqual([])
-    })
-
     test('S2 about section shows INSTANCE segment above BUILD, both reconciled to API truth', async ({
       page,
     }) => {
@@ -135,49 +77,10 @@ test.describe('设置面', () => {
       await expect(table).toBeVisible({ timeout: 10_000 })
       const row = table.locator('tr', { hasText: 'SEBAS_WEBUI_PASSWORD' })
       await expect(row).toBeVisible()
-      // Placeholder semantics (add-webui-multiuser-rbac 后该条目是服务端策划
-      // 的 set_unset 敏感项): presence is documented, values are not leaked —
-      // 沙箱未设置该变量 → 如实呈现「未设置」，绝不展示/编造值。
+      // Placeholder semantics（该条目是服务端策划的 set_unset 敏感项）：
+      // presence is documented, values are not leaked — 沙箱未设置该变量 →
+      // 如实呈现「未设置」，绝不展示/编造值。
       await expect(row.locator('td').nth(2)).toHaveText('未设置')
-      await settings.close()
-
-      expect(collector.clean()).toEqual([])
-    })
-
-    test('S6 bare core degrades: no-adapter banner, no rows, no actions — and the retired maintenance actions stay gone', async ({
-      page,
-    }) => {
-      const settings = new SettingsModal(page)
-
-      await resetState(page.request)
-      // Pin the precondition: the suite sandbox is bare core (no watchdog).
-      const truth = await getAdminServices(page.request)
-      expect(truth.adapter_ok).toBe(false)
-      await page.goto('/')
-      await settings.openViaSidebar()
-
-      // Services: banner, zero rows, zero row actions.
-      await settings.openSection('服务')
-      await expect(settings.panel.getByText(/无 watchdog 控制面/)).toBeVisible({
-        timeout: 10_000,
-      })
-      await expect(settings.panel.locator('strong')).toHaveCount(0)
-      await expect(
-        settings.panel.getByRole('button', { name: /停用|启用|重启/ }),
-      ).toHaveCount(0)
-
-      // revamp-settings-nav-and-models-editor: the former Settings overview's
-      // maintenance actions are retired everywhere — no restart-all, no reset,
-      // in any section (per-service restart lives only in Services).
-      for (const section of ['通用', '外观', '模型', '关于'] as const) {
-        await settings.openSection(section)
-        await expect(
-          settings.panel.locator('button', { hasText: '全部进程重启' }),
-        ).toHaveCount(0)
-        await expect(
-          settings.panel.locator('button', { hasText: '重置 Settings' }),
-        ).toHaveCount(0)
-      }
       await settings.close()
 
       expect(collector.clean()).toEqual([])
@@ -185,7 +88,7 @@ test.describe('设置面', () => {
   })
 
   test.describe('分区导航 IA', () => {
-    test('nav order Generic→Appearance→Services→Models→Aliases→Agents→Env Vars→About(pinned), default focus, memory, stale-value fallback', async ({
+    test('nav order Generic→Appearance→Models→Agents→Skills→Env Vars→About(pinned), default focus, memory, stale-value fallback', async ({
       page,
     }) => {
       const settings = new SettingsModal(page)
@@ -200,9 +103,8 @@ test.describe('设置面', () => {
         timeout: 10_000,
       })
 
-      // 分区顺序即规约（SETTINGS_SECTIONS）：通用 → 外观 → 服务 → 模型 →
-      // 别名 → Agent → 技能 → 环境变量 → 关于。免登录沙箱（role = null）
-      // 下 Users 分区按角色裁剪隐藏。React 导航列表没有组间分隔线元素。
+      // 分区顺序即规约（SETTINGS_SECTIONS）：通用 → 外观 → 模型 → Agent →
+      // 技能 → 环境变量 → 关于。React 导航列表没有组间分隔线元素。
       const signature = await settings.panel
         .getByRole('complementary', { name: '设置分区' })
         .locator('nav button')
@@ -210,15 +112,12 @@ test.describe('设置面', () => {
       expect(signature).toEqual([
         '通用',
         '外观',
-        '服务',
         '模型',
-        '别名',
         'Agent',
         '技能',
         '环境变量',
         '关于',
       ])
-      await expect(navItem('用户')).toHaveCount(0)
 
       // 历史记忆：切到 Models 后关闭再打开，缺省直接回到 Models（无点击）。
       await settings.openSection('模型')

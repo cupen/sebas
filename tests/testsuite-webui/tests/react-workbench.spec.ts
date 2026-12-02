@@ -303,18 +303,14 @@ test.describe('React 工作台旅程', () => {
       // No resurrected /settings route.
       await expect(page).toHaveURL(new RegExp(`/sessions/${key.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`))
       await expect(settings.nav.getByRole('button', { name: '通用' })).toBeVisible()
-      // RBAC (auth-off = role null): user administration stays hidden.
-      await expect(settings.nav.getByRole('button', { name: '用户' })).toHaveCount(0)
 
+      // Section switches keep the window mounted over the workbench; the
+      // unsent composer draft underneath survives every switch.
       await settings.openSection('外观')
-      await settings.openSection('别名')
-      // Unsubmitted input survives section switches (no false success/failure).
-      await settings.aliasInput.fill('draft-alias')
-      await settings.aliasUpstreamInput.fill('draft-upstream')
+      await settings.openSection('模型')
+      await expect(workbench.composerTextarea).toHaveValue('unsent draft')
       await settings.openSection('通用')
-      await settings.openSection('别名')
-      await expect(settings.aliasInput).toHaveValue('draft-alias')
-      await expect(settings.aliasUpstreamInput).toHaveValue('draft-upstream')
+      await expect(workbench.composerTextarea).toHaveValue('unsent draft')
 
       await page.keyboard.press('Escape')
       await expect(settings.region).toBeHidden()
@@ -350,10 +346,6 @@ test.describe('React 工作台旅程', () => {
       await expect(about.getByText('默认 agent', { exact: true })).toBeVisible()
       // The panel reports the server truth, not a placeholder error.
       await expect(about.getByText(/加载失败|请求失败/)).toHaveCount(0)
-
-      // Services stays reachable in the auth-off single-machine shape.
-      await settings.openSection('服务')
-      await expect(about.getByRole('heading', { name: '服务' })).toBeVisible()
       expect(collector.clean()).toEqual([])
     })
 

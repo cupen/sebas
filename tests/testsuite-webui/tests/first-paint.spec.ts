@@ -3,13 +3,13 @@
  *
  * 功能：工作台首屏 / 子功能：首屏结构与 reachability
  *
- * Opens the root path in the auth-off sandbox and asserts the workbench
+ * Opens the root path in the single-process sandbox and asserts the workbench
  * renders its structural surface (project rail, composer, project header)
- * and that reachability shows the sandbox's REAL execution state: the core
- * is connected (no "core not connected" banner), acp is available, and the
- * built-in slot (native/PI) is honestly disabled with its cause — the
- * sandbox has no pi binary installed, and the UI must point at the pi
- * install surface rather than pretend otherwise.
+ * and that reachability shows the sandbox's REAL execution state: the sole
+ * workbench process is connected (no "core not connected" banner), acp is
+ * available, and the built-in slot (native/PI) availability follows the
+ * provider registry — when unreachable its cause points at the configuration
+ * surface (Settings → Models), never at installation or env var names.
  */
 import { expect, test } from '@playwright/test'
 import {
@@ -105,7 +105,6 @@ test.describe('工作台首屏', () => {
         await expect(nativeOption).not.toContainText('安装')
         await expect(nativeOption).not.toContainText('设置 → Agent')
         await expect(nativeOption).not.toContainText('SEBAS_AGENT_PROVIDER_API_KEY')
-        await expect(nativeOption).not.toContainText('SEBAS_AGENT_ROUTER_URL')
       } else {
         // 可达即不置灰（置灰就是说谎），也不携带不可达 cause 文案。
         await expect(nativeOption).not.toHaveClass(/ant-select-item-option-disabled/)
