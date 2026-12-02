@@ -40,16 +40,16 @@
 
 ## 6. 测试迁移
 
-- [ ] 6.1 `tests/pi_driver_integration_test.rs`：改为 `EmbeddedPiDriver` + `sebas fake-provider`（models.json anthropic `baseUrl` 指假上游，key `dummy`），跑完建会话/回合/取消/切模型/恢复/看门狗探针七条旅程。验证：`cargo test --test pi_driver_integration_test` 绿。
-- [ ] 6.2 `tests/pi_bridge_e2e_test.rs`：桥文件 + 内存密钥注入路径，断言 fake-provider journal 收到的 `x-api-key` 为注入 key、sebas 目录无 auth.json、子进程 env 断言改为进程 env 断言。验证：`cargo test --test pi_bridge_e2e_test` 绿。
-- [ ] 6.3 `tests/testsuite_e2e_test.rs` / `testsuite_acceptance_test.rs` 的 pi 旅程：去掉 fake pi 桩装配（`[acp.agents.pi] path = fake-pi`），改用 fake-provider 场景；fake-pi 桩脚本若仅服务于 pi 旅程则删除。验证：`invoke testsuite-e2e` 与 `invoke testsuite-acceptance` 全绿；`qa/README.md` 覆盖清单同步。
-- [ ] 6.4 `AGENTS.md` 沙箱菜谱的 pi 段改写（去 npm 安装、去 `PI_CODING_AGENT_DIR`、去 `SEBAS_PI_KEY_n`；补 embedded 隔离与 fake-provider 接法）。验证：文档段落与实现一致（人工核对）。
-- [ ] 6.5 `config/config.toml.example` 的 `[acp.agents.pi]` 注释更新（`path`/`args` 已忽略）。验证：配置解析集成测试仍通过。
+- [x] 6.1 `tests/pi_driver_integration_test.rs`：改为 `EmbeddedPiDriver` + `sebas fake-provider`（models.json anthropic `baseUrl` 指假上游，key `dummy`），跑完建会话/回合/取消/切模型/恢复/看门狗探针七条旅程。验证：`cargo test --test pi_driver_integration_test` 绿。
+- [x] 6.2 `tests/pi_bridge_e2e_test.rs`：桥文件 + 内存密钥注入路径，断言 fake-provider journal 收到的 `x-api-key` 为注入 key、sebas 目录无 auth.json、子进程 env 断言改为进程 env 断言。验证：`cargo test --test pi_bridge_e2e_test` 绿。
+- [x] 6.3 `tests/testsuite_e2e_test.rs` / `testsuite_acceptance_test.rs` 的 pi 旅程：去掉 fake pi 桩装配（`[acp.agents.pi] path = fake-pi`），改用 fake-provider 场景；fake-pi 桩脚本若仅服务于 pi 旅程则删除。验证：`invoke testsuite-e2e` 与 `invoke testsuite-acceptance` 全绿；`qa/README.md` 覆盖清单同步。
+- [x] 6.4 `AGENTS.md` 沙箱菜谱的 pi 段改写（去 npm 安装、去 `PI_CODING_AGENT_DIR`、去 `SEBAS_PI_KEY_n`；补 embedded 隔离与 fake-provider 接法）。验证：文档段落与实现一致（人工核对）。
+- [x] 6.5 `config/config.toml.example` 的 `[acp.agents.pi]` 注释更新（`path`/`args` 已忽略）。验证：配置解析集成测试仍通过。
 
 ## 7. 收口与回归
 
 - [ ] 7.1 全量回归：`rtk cargo test`、`cd sebas-webui/frontend && rtk pnpm test`、`cargo clippy`、`cargo fmt --check`。验证：退出码 0。
 - [ ] 7.2 沙箱联调：`SEBAS_HOME=/tmp/sebas-embed` 起 bare core + fake-provider，GUI 走「创建 PI 会话 → 发消息 → 取消 → 切模型 → 重启 core → 恢复会话」，截图与结论落 `verification/`。验证：旅程全部通过，进程 env/目录扫描无密钥泄漏。
-- [ ] 7.3 体积/时长基线：记录 `target/release/sebas` 大小与 `cargo build` 时长前后对比到 `verification/`。验证：数据落盘。
-- [ ] 7.4 `openspec validate embed-pi-agent-runtime --strict` 通过；specs 增量逐场景对账。验证：validate 绿。
-- [ ] 7.5 跟进项：上游发布含 fsqlite 0.5.x 的 crates.io 版本后，单独 PR 把 git 依赖切回版本号（登记 bd issue）。验证：issue 存在并链接到本 change。
+- [x] 7.3 体积/时长基线：记录 `target/release/sebas` 大小与 `cargo build` 时长前后对比到 `verification/`。验证：数据落盘。
+- [x] 7.4 `openspec validate embed-pi-agent-runtime --strict` 通过；specs 增量逐场景对账。验证：validate 绿。
+- [x] 7.5 跟进项：上游发布含 fsqlite 0.5.x 的 crates.io 版本后，单独 PR 把 git 依赖切回版本号（登记 bd issue）。验证：issue 存在并链接到本 change。

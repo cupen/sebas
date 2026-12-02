@@ -6,7 +6,7 @@ app_secret = ""
 
 # Agent 接入（[acp.agents.<name>]）：
 #   driver = "claude"  → Claude Code CLI（stream-json + control protocol）
-#   driver = "pi"      → pi coding agent（自有 headless RPC：`pi --mode rpc`）
+#   driver = "pi"      → pi coding agent（进程内 embedded，无子进程、无需安装）
 #   driver = "acp"     → 任意支持 Agent Client Protocol v1 的 CLI（opencode/gemini…）
 #
 # 本段只是**种子源**（add-agent-settings-and-session-titles）：core 启动时把
@@ -15,16 +15,19 @@ app_secret = ""
 # 进行（免重启生效），不写回本文件。
 #
 # 默认 agent（add-pi-driver）：显式 `default` 永远优先；只配一个 agent 时它
-# 即隐式默认；一个都没配时按 `pi` → `claude` 顺序探测二进制。把默认换回
-# claude 只需改下面这一行（或删掉它、只留 claude 段）。
+# 即隐式默认；一个都没配时回退内置 pi（进程内执行体，不探测二进制）。把默认
+# 换回 claude 只需改下面这一行（或删掉它、只留 claude 段）。
 [acp]
 default = "pi"
 
 [acp.agents.pi]
 driver = "pi"
-# path 缺省 = "pi"（PATH 查找）；sessions_dir 缺省 = "~/.pi/agent/sessions"。
-# 附加 CLI 参数同 claude：必须键值形式（位置参数在解析期报错）。
-# args = ["--provider", "anthropic"]
+# pi 在 core 进程内运行（embed-pi-agent-runtime）：不再 spawn 子进程，
+# `path` / `args` 仅为向后兼容保留、**已忽略**（配置了也只在启动时告警）。
+# sessions_dir 缺省 = "~/.pi/agent/sessions"；provider 端点与密钥来自
+# Settings → Models 的 provider 注册表（内存注入，不落盘、不进 env）。
+# path = "/custom/pi"                  # 已忽略
+# args = ["--provider", "anthropic"]   # 已忽略
 
 [acp.agents.claude]
 driver = "claude"
