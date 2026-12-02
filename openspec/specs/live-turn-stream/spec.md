@@ -1,7 +1,7 @@
 # live-turn-stream Specification
 
 ## Purpose
-定义回合内容从 core 经 webui 到浏览器的实时流式契约：哪些增量、如何合并、按什么顺序与容错规则到达浏览器，以及流式到达与已读锚（session-unread-badge）如何保持一致。
+定义回合内容从工作台进程到浏览器的实时流式契约：哪些增量、如何合并、按什么顺序与容错规则到达浏览器，以及流式到达与已读锚（session-unread-badge）如何保持一致。本阶段为单进程，不存在独立 core 或通道跃点。
 
 ## Requirements
 

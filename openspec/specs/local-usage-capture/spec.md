@@ -1,7 +1,7 @@
 # local-usage-capture Specification
 
 ## Purpose
-不经 router 的 agent 回合用量落账：ACP 会话的回合 usage 持久化、native 内核解析上游 usage、双算规避、本地库归属与保留期。本地账本由 core 独占写入，与 router 的 usage.db 平行且同构，供双源统计查询。
+本地用量落账：ACP 与 native 回合的 usage 持久化、请求计数、本地库归属与保留期。本地账本是工作台唯一的数据源（本阶段无 router），由工作台进程独占写入。
 
 ## Requirements
 
