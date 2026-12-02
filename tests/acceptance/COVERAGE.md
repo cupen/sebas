@@ -188,7 +188,7 @@ router/node/login/feishu 能力已随二期移入 `openspec/drafts/specs/`，不
 | | 「上次使用」预选标注（fix-webui-qa-round6 5.2：创建对话框预选 agent 标注锚定打开时快照，改选不漂移）| ✅ | 前端 `new-session-dialog.test.ts`（the preselected agent option carries the last-used tag——预选项带标注、他项不带、改选不移动）|
 | | 粘滞 toast 自动消失（fix-webui-qa-round6 5.3：WA toast rAF 倒计时后台标签页停摆的 store 侧 setTimeout 兜底）| ✅ | 前端 `notice-layer.test.ts`（a transient toast auto-dismisses via the fallback timer past its duration——假时钟推进过 duration 即回写清空）|
 | | 转录任意内容不破坏布局（fix-webui-qa-round7 新增：.body 挂 overflow-wrap:anywhere 参与 min-content 收缩，break-word 逐标签规则退役；GFM table 块级横滚 + 表内 normal 守卫——anywhere 继承会把文字表格压死、横滚不可达；.meta .author 收缩守卫；时间戳两侧统一「紧随作者名」）| ✅ | 前端 `transcript-view.test.ts` layout contract 5 例（anywhere 在场/break-word 退役/table 横滚+normal/author 收缩/时间戳单约定）；browser `qa-round7-transcript-layout.spec.ts`（2100+ 无空格字符 scrollWidth 不超视口 + 明暗两态 + 离开重进不回漂；160 列表格横滚、pre 滚动不回退、CJK 长句折行不撑破）|
-| | core 连接状态常驻指示（add-webui-round7-gaps 新增：app-shell header 常驻徽标，三态 ok 低调/down 醒目+cause 悬停/unknown 中性；与 fatal 横幅同一入账点 applyCoreReachability；markAuthReady 就绪即补 get（fresh load 即真实态）；WS 断连徽标回中性不与横幅矛盾）| ✅ | 前端 `app-shell.test.ts`（未知/健康/断连联动/恢复翻回/kind-less 退化 + 就绪即补发两例）；browser `core-link-badge.spec.ts`（detached 双进程：停核翻红且横幅一致 cause 悬停 ~0.3s、重启恢复自动翻回 ~1s、fresh load 即 ok）|
+| | core 连接状态常驻指示（add-webui-round7-gaps 新增：app-shell header 常驻徽标，三态 ok 低调/down 醒目+cause 悬停/unknown 中性；与 fatal 横幅同一入账点 applyCoreReachability；markAuthReady 就绪即补 get（fresh load 即真实态）；WS 断连徽标回中性不与横幅矛盾）| ✅ | 前端 `app-shell.test.ts`（未知/健康/断连联动/恢复翻回/kind-less 退化 + 就绪即补发两例）；browser 半边（原 detached `core-link-badge.spec.ts`）随双进程拓扑移出，单进程下的断连呈现由 `singleprocess-dead-core.spec.ts` 承载（唯一进程死亡 → ws-down 横幅 + rail 不可达）|
 | | 停滞收尾通知如实描述时序（fix-webui-qa-round9 新增：判定阈值 + 扫描迟滞如实——「静默超过 N 秒即判定停滞，最迟约 N+间隔 秒内强制收尾」，不把阈值宣称成收尾时刻）| ✅ | `turn_stall_test.rs`（600s 阈值 → 「静默超过 600 秒即判定停滞」+「最迟约 615 秒内强制收尾」断言 + 阈值即时刻误述反断言）|
 | | 回合帧呈现生效模型（fix-webui-qa-round9 新增：agent 回合块 model 芯片与会话头同源；模型不可知如实缺省）| ✅ | 前端 `transcript-view.test.ts` 2 例（有模型出芯片、不可知不伪造）；dashboard 同源下传（`current_model` 双源回退与 composer 一致）|
 | | 设置弹窗可访问语义（fix-webui-qa-round9 新增：role="dialog" + aria-modal + 可访问名，分区在可访问性树内）| ✅ | 前端 `settings-modal.test.ts`（panel dialog 语义三件套 + nav aria-label + content 在树内）|
@@ -304,14 +304,14 @@ requirement），子功能 = 二层 `test.describe`，一行 = 一条用例；�
 全绿，无 `test.fail()` 残留）。日志 `/tmp/sebas-react-antd-review3/`。实现偏差与
 收敛记录见 `journey-migration-matrix.md` §6。
 
-**账本已知滞后（如实登记，不是本轮缩面）**：本表仍缺 20 个基线 spec 的树形
-行——`agents-gate`、`agents-slots`、`core-freeze-pending-ack`、`empty-turn-notice`、
-`parallel-approval-routing`、`project-focus-reconcile`、`qa-round14-rbac`、
+**账本已知滞后（如实登记，不是本轮缩面）**：本表仍缺 16 个基线 spec 的树形
+行——`agents-slots`、`core-freeze-pending-ack`、`empty-turn-notice`、
+`parallel-approval-routing`、`project-focus-reconcile`、
 `qa-round14`、`qa-round6-row-name`、`qa-round8-native`、`qa-round8-transcript-scroll`、
-`qa-round8`、`services`、`singleprocess-dead-core`、`skills`、`slash-commands`、
-`tool-call-fold`、`unread-seam`、`usage`、`users-admin`。这些 spec 仍在旧装配中
-运行；把全部 71 条旧旅程重指到 React 入口并回填本表，是 5.3 删除旧栈断言
-前的未完成项（矩阵 §4/§7 同源记录）。
+`qa-round8`、`singleprocess-dead-core`、`skills`、`slash-commands`、
+`tool-call-fold`、`unread-seam`、`usage`。这些 spec 在单进程装配下运行；把剩余
+旅程逐条回填本表，是后续账本维护的未完成项（矩阵 §4/§7 同源记录；
+auth/RBAC/agents-gate/provider-gate/services 等二期用例已随 5.3 删除）。
 
 | 大功能 | 子功能 | 用例名 | spec 文件 | 锚点 |
 |---|---|---|---|---|
