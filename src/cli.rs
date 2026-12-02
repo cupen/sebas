@@ -1,10 +1,28 @@
 use clap::{Args, Parser, Subcommand};
 
+/// `sebas` 顶层入口（lean-workbench-phase1 D1/2.1）。
+///
+/// 不带子命令 = 单进程工作台（原 `core --webui` 的进程内形态）；`--webui` /
+/// `--no-webui` 随 `core` 子命令一起消失（webui 恒开）。`-c/--config` 在
+/// 二进制名之后、子命令之前接受；保留子命令各自也接受 `-c`。
 #[derive(Parser)]
 #[command(version)]
 pub struct Cli {
+    /// Path to the sebas config.toml（缺省 `<SEBAS_HOME>/config.toml`）。
+    #[arg(short = 'c', long)]
+    pub config: Option<String>,
+
+    /// 工作台 WebUI 的绑定地址。缺省回退 `[service.webui] host`，再回退
+    /// `127.0.0.1`（D1：与旧 `--webui-host` 同值）。
+    #[arg(long)]
+    pub host: Option<String>,
+
+    /// 工作台 WebUI 的端口。缺省回退 `[service.webui] port`，再回退 `9797`。
+    #[arg(long)]
+    pub port: Option<u16>,
+
     #[command(subcommand)]
-    pub cmd: Cmd,
+    pub cmd: Option<Cmd>,
 }
 
 /// `-c` 缺省解析（unify-sebas-home D3）：显式值优先（原样保留，含相对路径
@@ -24,101 +42,126 @@ pub fn resolve_config(config: &Option<String>) -> String {
     }
 }
 
+/// 单进程入口的 bind 地址裁决（lean-workbench-phase1 D1 / single-process-workbench
+/// 「Retained keys keep their effect」）：显式 `--host`/`--port` 优先，缺省
+/// 回退配置 `[service.webui] host/port`，再回退内置 `127.0.0.1:9797`。
+///
+/// 为什么是 `Option` 而不是 clap `default_value`：配置里的
+/// `[service.webui] host/port` 是保留键，必须仍能生效（spec 场景「Retained
+/// keys keep their effect」）；一旦给旗标塞静态缺省，就无法再区分「没给」
+/// 与「显式给成缺省值」。
+pub fn resolve_bind_address(
+    cli_host: Option<&str>,
+    cli_port: Option<u16>,
+    webui: &sebas::config::ServiceWebUiConfig,
+) -> (String, u16) {
+    let host = cli_host
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| webui.host.clone());
+    let port = cli_port.unwrap_or(webui.port);
+    (host, port)
+}
+
 #[derive(Subcommand)]
 pub enum Cmd {
-    /// Run the long-lived sebas core service (sessions, adapters, channels).
-    Core(CoreArgs),
-    /// Install or uninstall the systemd system unit for sebas (requires root).
-    Service(ServiceArgs),
-    /// Replay captured inbound events from a directory of `.json` files.
-    Replay(ReplayArgs),
-    /// Record an ACP agent's stdio traffic as a fixture file
-    /// （见 openspec/specs/replay-debug/spec.md）.
-    /// Type/paste JSON-RPC lines on stdin; responses print to stdout; both
-    /// directions are appended to --output as {"dir","msg"} journal lines.
-    Record(RecordArgs),
-    /// Run the LLM provider router (Anthropic/OpenAI dual-protocol
-    /// transparent proxy). See openspec/specs/router-core/spec.md.
-    Router(RouterArgs),
     /// 本地 Anthropic 线协议假上游（测试与演示用，零 token、确定性应答）。
     /// 只实现 `/v1/messages`；auth header 不校验；`--journal` 落请求留痕。
     /// 仅供 dummy key 的测试上游使用，绝不可指向生产。
     /// See openspec/specs/fake-provider-upstream/spec.md.
     #[command(name = "fake-provider")]
     FakeProvider(FakeProviderArgs),
-    /// Start the standalone WebUI dashboard server.
-    /// Spawned by the watchdog when `[service.webui] enabled = true`.
-    #[command(name = "webui")]
-    WebUi(WebUiArgs),
-    /// WebUI 账户管理组命令（add / passwd / list；语义按动词拆分，见
-    /// openspec/specs/auth-cli/spec.md）。用户库路径取 `SEBAS_WEBUI_AUTH_DB`
-    /// env（缺省 ~/.sebas/auth.db），与运行中 webui 同源；不读 config.toml。
-    Auth(AuthArgs),
-    /// Run the watchdog daemon: supervise core/webui/router children and
-    /// self-upgrade.
-    Run(RunArgs),
-    /// Start the standalone IM service (Feishu bot host). Spawned by the
-    /// watchdog when `[watchdog.im] enabled = true`（extract-im-service）。
-    #[command(name = "im")]
-    Im(ImArgs),
-    /// 节点链路管理：签发配对 token / 列出节点 / 吊销（经 core 会话通道）。
-    #[command(name = "node-link")]
-    NodeLink(NodeLinkArgs),
-    /// One-shot update implementation used by watchdog.
-    Update(UpdateArgs),
-    /// Send a command to the watchdog control plane.
-    Control(ControlArgs),
-    /// Shorthand for `sebas control status` (control-plane status snapshot).
-    Status(ControlStatusArgs),
-    /// Shorthand for `sebas control services` (managed-service status snapshot).
-    Services(ControlStatusArgs),
-    /// Alias for `sebas control` (watchdog control plane).
-    Ctl(ControlArgs),
     /// Report reachability of the configured third-party agents.
     #[command(name = "agent-kinds")]
     AgentKinds(AgentKindsArgs),
     /// Run the sebas-agent capability benchmark (agent-bench spec).
     #[command(name = "agent-bench")]
     AgentBench(AgentBenchArgs),
-    /// 会话外直连飞书的一次性命令：发文本/图片给指定会话（通知/运维）。
-    /// 直接使用 `[feishu]` 凭据，不经过任何运行中的 sebas 实例。
-    Feishu(FeishuArgs),
     /// 操作者级 skill 仓（agentskills 格式，add-agent-skills 4.1–4.4）：
     /// list / add / remove / sync。add 是社区流程的薄封装（本地目录 /
     /// git URL / npx skills add 三形态分派）；sync 把仓投影到 configured
     /// backends（claude/codex），无落点的 backend 如实报告 no placement。
     Skills(SkillsArgs),
+
+    // ── 已移出二期的子命令（隐藏拒绝桩，lean-workbench-phase1 D2/2.2）──────
+    //
+    // 不补全、不解析参数（`RemovedArgs` 尾随全收），处理函数只打印一行指引
+    // 后 `exit(1)`。名字与规格逐字对应：supervisor/control（run, ctl,
+    // control, status, services, update, service）、独立进程（core, webui,
+    // router, im）、远程节点（node-link）、账户管理（auth）、聊天通道工具
+    // （feishu, record, replay）。
+    #[command(name = "run", hide = true, disable_help_flag = true)]
+    Run(RemovedArgs),
+    #[command(name = "ctl", hide = true, disable_help_flag = true)]
+    Ctl(RemovedArgs),
+    #[command(name = "control", hide = true, disable_help_flag = true)]
+    Control(RemovedArgs),
+    #[command(name = "status", hide = true, disable_help_flag = true)]
+    Status(RemovedArgs),
+    #[command(name = "services", hide = true, disable_help_flag = true)]
+    Services(RemovedArgs),
+    #[command(name = "update", hide = true, disable_help_flag = true)]
+    Update(RemovedArgs),
+    #[command(name = "service", hide = true, disable_help_flag = true)]
+    Service(RemovedArgs),
+    #[command(name = "core", hide = true, disable_help_flag = true)]
+    Core(RemovedArgs),
+    #[command(name = "webui", hide = true, disable_help_flag = true)]
+    WebUi(RemovedArgs),
+    #[command(name = "router", hide = true, disable_help_flag = true)]
+    Router(RemovedArgs),
+    #[command(name = "im", hide = true, disable_help_flag = true)]
+    Im(RemovedArgs),
+    #[command(name = "node-link", hide = true, disable_help_flag = true)]
+    NodeLink(RemovedArgs),
+    #[command(name = "auth", hide = true, disable_help_flag = true)]
+    Auth(RemovedArgs),
+    #[command(name = "feishu", hide = true, disable_help_flag = true)]
+    Feishu(RemovedArgs),
+    #[command(name = "record", hide = true, disable_help_flag = true)]
+    Record(RemovedArgs),
+    #[command(name = "replay", hide = true, disable_help_flag = true)]
+    Replay(RemovedArgs),
 }
 
-/// `sebas feishu` — 会话外飞书交互（通知用户、投递图片等）。
-#[derive(Parser)]
-pub struct FeishuArgs {
-    /// Path to the sebas config.toml（提供 [feishu] 凭据）。缺省
-    /// `<SEBAS_HOME>/config.toml`（unify-sebas-home D3）。
-    #[arg(short = 'c', long)]
-    pub config: Option<String>,
-
-    /// 目标会话 chat_id（`oc_` 开头；p2p 会话 id 见日志里的 open_chat_id）。
-    #[arg(long, global = true)]
-    pub chat: Option<String>,
-
-    #[command(subcommand)]
-    pub cmd: FeishuCmd,
+impl Cmd {
+    /// 本变体的 CLI 名（逐字回显到拒绝桩的指引行，也让测试能按名断言）。
+    /// 保留子命令与已移出二期的桩共用本方法——main 先匹配保留子命令，
+    /// 兜底分支只会拿到桩。
+    pub fn cli_name(&self) -> &'static str {
+        match self {
+            Cmd::FakeProvider(_) => "fake-provider",
+            Cmd::AgentKinds(_) => "agent-kinds",
+            Cmd::AgentBench(_) => "agent-bench",
+            Cmd::Skills(_) => "skills",
+            Cmd::Run(_) => "run",
+            Cmd::Ctl(_) => "ctl",
+            Cmd::Control(_) => "control",
+            Cmd::Status(_) => "status",
+            Cmd::Services(_) => "services",
+            Cmd::Update(_) => "update",
+            Cmd::Service(_) => "service",
+            Cmd::Core(_) => "core",
+            Cmd::WebUi(_) => "webui",
+            Cmd::Router(_) => "router",
+            Cmd::Im(_) => "im",
+            Cmd::NodeLink(_) => "node-link",
+            Cmd::Auth(_) => "auth",
+            Cmd::Feishu(_) => "feishu",
+            Cmd::Record(_) => "record",
+            Cmd::Replay(_) => "replay",
+        }
+    }
 }
 
-#[derive(Subcommand)]
-pub enum FeishuCmd {
-    /// 发文本消息。
-    Text {
-        /// 消息内容（多个词会以空格拼接）。
-        #[arg(trailing_var_arg = true)]
-        message: Vec<String>,
-    },
-    /// 发本地图片（先上传换取 image_key，再发图片消息）。
-    Image {
-        /// 图片文件路径（png/jpg 等飞书支持的格式）。
-        path: String,
-    },
+/// 已移出二期的子命令参数（隐藏拒绝桩）：不解释任何参数，`trailing_var_arg`
+/// + `allow_hyphen_values` 保证 `sebas run --foo` 也落到指引行，而不是 clap
+/// 的 unknown-argument 报错（D2 备选方案否决的理由）。
+#[derive(Args, Debug, Clone, Default)]
+pub struct RemovedArgs {
+    #[arg(trailing_var_arg = true, allow_hyphen_values = true, hide = true)]
+    pub rest: Vec<String>,
 }
 
 /// `sebas skills` 的参数（src/skills_cmd.rs；core 逻辑全在 sebas::skills，
@@ -180,105 +223,6 @@ pub struct AgentBenchArgs {
     pub tasks: Vec<String>,
 }
 
-/// Core mode — the long-lived sebas core service.
-#[derive(Parser)]
-pub struct CoreArgs {
-    #[arg(short = 'c', long)]
-    pub config: Option<String>,
-
-    // unify-router-process-shape 1.1：内嵌 router 退役，`--router`/`--debug`
-    // 旗标已删除（传入即 unknown-argument 报错）。需要 router 就跑独立进程：
-    // `sebas router --config <path> [--debug]`（手工/watchdog 子进程同一入口）。
-    /// Start the WebUI dashboard server.
-    #[arg(long, conflicts_with = "no_webui")]
-    pub webui: bool,
-
-    /// Port for the WebUI server (default: 9797).
-    #[arg(long, default_value = "9797")]
-    pub webui_port: u16,
-
-    /// Bind address for the WebUI server (default: 127.0.0.1).
-    /// Docker/容器形态传 0.0.0.0，否则发布的端口不可达。
-    #[arg(long, default_value = "127.0.0.1")]
-    pub webui_host: String,
-
-    /// Explicitly disable the WebUI dashboard server (symmetry with watchdog
-    /// default, no-op in bare run mode).
-    #[arg(long, conflicts_with = "webui")]
-    pub no_webui: bool,
-}
-
-#[derive(Parser)]
-pub struct ServiceArgs {
-    /// Install the sebas system unit (/etc/systemd/system/sebas.service).
-    #[arg(long, conflicts_with = "uninstall", required = true)]
-    pub install: bool,
-
-    /// Uninstall the sebas system unit.
-    #[arg(long, conflicts_with = "install")]
-    pub uninstall: bool,
-
-    /// OS account the service runs as (User=/Group=). Must not be root.
-    /// Required for --install (enforced at runtime); ignored by --uninstall.
-    #[arg(long, default_value = "")]
-    pub user: String,
-
-    /// After installing, also `systemctl enable --now` the unit.
-    #[arg(long)]
-    pub auto_start: bool,
-
-    /// Overwrite an existing unit file.
-    #[arg(long)]
-    pub force: bool,
-
-    /// Path to the sebas config.toml to bake into ExecStart. Must be absolute.
-    /// Default: `<SEBAS_HOME>/config.toml` (unify-sebas-home).
-    #[arg(short = 'c', long)]
-    pub config: Option<String>,
-
-    /// Bake a specific RUST_LOG value into the unit. When omitted, the installing
-    /// environment's RUST_LOG is inherited (falling back to info). Install-only.
-    #[arg(long)]
-    pub log_level: Option<String>,
-}
-
-#[derive(Parser)]
-pub struct ReplayArgs {
-    /// Directory containing `.json` files to replay (one neutral channel event per file).
-    /// Files are processed in lexical filename order so timestamp-prefixed
-    /// dumps preserve capture order.
-    #[arg(long)]
-    pub dir: String,
-}
-
-#[derive(Parser)]
-pub struct RecordArgs {
-    /// Fixture file to write (JSONL, one {"dir","msg"} object per line).
-    #[arg(long)]
-    pub output: String,
-
-    /// Config supplying acp.claude.path/args for the agent to record.
-    #[arg(short = 'c', long)]
-    pub config: Option<String>,
-
-    /// Extra args for the agent binary, after `--`
-    /// (appended to the configured acp.claude.args).
-    #[arg(last = true)]
-    pub agent_args: Vec<String>,
-}
-
-/// `sebas router` — run the LLM provider router.
-#[derive(Parser)]
-pub struct RouterArgs {
-    #[arg(short = 'c', long)]
-    pub config: Option<String>,
-
-    /// 启用 debug 模式：增加内置 `test` 模型，router 自身应答
-    /// （固定文字 + 回显输入），不转发外部上游。
-    #[arg(long)]
-    pub debug: bool,
-}
-
 /// `sebas fake-provider` — 本地 Anthropic 线协议假上游（fake-provider-upstream）。
 #[derive(Parser)]
 pub struct FakeProviderArgs {
@@ -297,234 +241,6 @@ pub struct FakeProviderArgs {
     /// 明文含 header——只应指向 dummy key 的测试上游。
     #[arg(long)]
     pub journal: Option<String>,
-}
-
-/// `sebas webui` — start the standalone WebUI dashboard server.
-/// Spawned by the watchdog when `[service.webui] enabled = true`.
-#[derive(Parser)]
-pub struct WebUiArgs {
-    /// Path to the sebas config.toml. Default: `<SEBAS_HOME>/config.toml`.
-    #[arg(short = 'c', long)]
-    pub config: Option<String>,
-}
-
-/// `sebas auth` 的参数（add-auth-subcommand；子命令语义见 auth-cli spec，
-/// 核心在 src/auth_cmd.rs）。
-#[derive(Parser)]
-pub struct AuthArgs {
-    #[command(subcommand)]
-    pub cmd: AuthCmd,
-}
-
-/// `sebas auth` 子命令：add / passwd / list，语义按动词拆分——`add` 只建户、
-/// `passwd` 只改密，无 create-or-update 一体形态（auth-cli spec「auth 组命令
-/// 形态」）。
-#[derive(Subcommand)]
-pub enum AuthCmd {
-    /// 建户：同名（大小写不敏感）已存在则报错并提示用 `auth passwd`。
-    /// 缺省角色：库零用户 → root，否则 member（`--role` 显式覆盖）。
-    Add {
-        /// 账户用户名（位置参数）。
-        username: String,
-        /// 角色（root/admin/member/viewer），显式给出时覆盖缺省规则。
-        #[arg(long)]
-        role: Option<String>,
-        /// 新密码（明文；<8 字符仅告警不拦截——测试环境统一 admin/admin）。
-        /// 优先用 --password-stdin，避免密码进入 shell history。
-        #[arg(long)]
-        password: Option<String>,
-        /// 从 stdin 读一行作为密码
-        /// （`printf '%s' 'pw' | sebas auth add <name> --password-stdin`）。
-        #[arg(long, conflicts_with = "password")]
-        password_stdin: bool,
-    },
-    /// 改密（新盐新哈希）：用户不存在则报错并提示用 `auth add`。不携带
-    /// `--role`——角色调整归 WebUI root 管理面。
-    Passwd {
-        /// 账户用户名（位置参数）。
-        username: String,
-        /// 新密码（明文；<8 字符仅告警不拦截）。优先用 --password-stdin。
-        #[arg(long)]
-        password: Option<String>,
-        /// 从 stdin 读一行作为密码
-        /// （`printf '%s' 'pw' | sebas auth passwd <name> --password-stdin`）。
-        #[arg(long, conflicts_with = "password")]
-        password_stdin: bool,
-    },
-    /// 只读列出用户库账户：用户名 / 角色 / 启用 / 时间戳（不含哈希）。
-    List,
-}
-
-/// `sebas run` — start the watchdog daemon.
-/// Manages the sebas child processes and handles self-upgrade.
-#[derive(Parser)]
-pub struct RunArgs {
-    /// Path to the sebas config.toml. Default: `<SEBAS_HOME>/config.toml`.
-    #[arg(short = 'c', long)]
-    pub config: Option<String>,
-
-    /// 同时在固定端口上以 debug 模式额外启动一个独立 router HTTP 服务
-    /// （内置 `test` 模型自应答、不转发上游），便于本地 curl 调试。
-    #[arg(long)]
-    pub debug: bool,
-
-    /// 日志过滤，RUST_LOG 语法：级别（error/warn/info/debug/trace）或
-    /// 完整过滤式（如 `info,openlark=debug`）。覆盖 config `[log] level`，
-    /// 并注入 core/webui/im 全部子进程——把与飞书的交互（收到的点击/
-    /// 消息、路由决策、发送动作）打全用 `--log-level debug`。
-    #[arg(long)]
-    pub log_level: Option<String>,
-}
-
-/// `sebas update` — one-shot update implementation used by watchdog.
-#[derive(Parser)]
-pub struct UpdateArgs {
-    /// Path to the sebas config.toml. Default: `<SEBAS_HOME>/config.toml`.
-    #[arg(short = 'c', long)]
-    pub config: Option<String>,
-
-    /// Build from a local checkout instead of downloading a release.
-    #[arg(long)]
-    pub dev: bool,
-
-    /// Only print the planned operation.
-    #[arg(long)]
-    pub dry_run: bool,
-
-    /// Roll back to the previous installed version.
-    #[arg(long, conflicts_with = "dev")]
-    pub rollback: bool,
-
-    /// Project directory for --dev builds. Defaults to the current directory.
-    #[arg(long)]
-    pub project_dir: Option<String>,
-}
-
-/// `sebas control` — send a request to the watchdog control plane.
-#[derive(Parser)]
-pub struct ControlArgs {
-    /// Path to the watchdog control socket.
-    /// Precedence: --socket > $SEBAS_CONTROL_SOCKET > <SEBAS_HOME>/run/control.sock
-    /// (unify-sebas-home: no XDG_RUNTIME_DIR lookup any more).
-    #[arg(long)]
-    pub socket: Option<String>,
-
-    /// Control RPC secret for authentication.
-    /// Precedence: --secret > $SEBAS_CONTROL_SECRET > error.
-    #[arg(long)]
-    pub secret: Option<String>,
-
-    /// Output format. `human` is one-line/key-value text; `json` is the raw
-    /// `RpcControlResponse` envelope, stable across releases.
-    #[arg(long, value_enum, default_value_t = OutputFormat::Human, global = true)]
-    pub format: OutputFormat,
-
-    #[command(subcommand)]
-    pub cmd: ControlCmd,
-}
-
-/// 顶层 `sebas status` / `sebas services` 的轻量参数（无子命令）。
-/// 复用 ControlArgs 的 socket/secret/format 解析，只是没有 `cmd`。
-#[derive(Parser)]
-pub struct ControlStatusArgs {
-    /// Path to the watchdog control socket.
-    /// Precedence: --socket > $SEBAS_CONTROL_SOCKET > <SEBAS_HOME>/run/control.sock
-    /// (unify-sebas-home: no XDG_RUNTIME_DIR lookup any more).
-    #[arg(long)]
-    pub socket: Option<String>,
-
-    /// Control RPC secret for authentication.
-    /// Precedence: --secret > $SEBAS_CONTROL_SECRET > error.
-    #[arg(long)]
-    pub secret: Option<String>,
-
-    /// Output format. `human` is one-line/key-value text; `json` is the raw
-    /// `RpcControlResponse` envelope, stable across releases.
-    #[arg(long, value_enum, default_value_t = OutputFormat::Human)]
-    pub format: OutputFormat,
-}
-
-#[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
-pub enum OutputFormat {
-    Human,
-    Json,
-}
-
-/// `sebas node-link` 的参数。
-#[derive(Args, Debug, Clone)]
-pub struct NodeLinkArgs {
-    /// 主控配置文件（用于发现 core socket 与 secret）。
-    #[arg(short = 'c', long)]
-    pub config: Option<String>,
-    /// 管理操作。
-    #[command(subcommand)]
-    pub cmd: NodeLinkCmd,
-}
-
-/// 节点链路管理操作。
-#[derive(Subcommand, Debug, Clone)]
-pub enum NodeLinkCmd {
-    /// 签发一个一次性配对 token（只显示这一次；节点用它换取长期凭据）。
-    Token {
-        /// 有效期（秒）。缺省由 core 决定（900）。
-        #[arg(long)]
-        ttl: Option<u64>,
-    },
-    /// 列出已注册节点及其在线态。
-    List,
-    /// 吊销节点凭据：此后不可接入，也不能靠重新配对绕过。
-    Revoke {
-        /// 节点标识。
-        node_id: String,
-    },
-}
-
-/// `sebas im` 的参数。
-#[derive(Args, Debug, Clone)]
-pub struct ImArgs {
-    #[arg(short = 'c', long)]
-    pub config: Option<String>,
-    /// Optional startup test message (sent to this receive_id as chat_id).
-    #[arg(long)]
-    pub test_msg: Option<String>,
-    /// Dump inbound WS payloads to this directory (debug affordance).
-    #[arg(long)]
-    pub dump_inbound: Option<String>,
-    /// 日志过滤（RUST_LOG 语法）。缺省读 RUST_LOG 环境变量，再退 `info`。
-    #[arg(long)]
-    pub log_level: Option<String>,
-}
-
-/// Watchdog control-plane subcommands. Phase 6 (sebas-npc) freezes this surface
-/// so that WebUI/Feishu/CLI adapters all share the same normalized request.
-#[derive(Subcommand)]
-pub enum ControlCmd {
-    /// Ask the watchdog for a control-plane status operation.
-    Status,
-    /// Print control events after this sequence number.
-    Events {
-        #[arg(long, default_value_t = 0)]
-        since: u64,
-    },
-    /// Admit an update operation in the watchdog control plane.
-    Update {
-        /// Build from the configured/local dev target instead of release.
-        #[arg(long)]
-        dev: bool,
-        /// Only plan the update.
-        #[arg(long)]
-        dry_run: bool,
-    },
-    /// Admit a rollback operation in the watchdog control plane.
-    Rollback {
-        /// Only plan the rollback.
-        #[arg(long)]
-        dry_run: bool,
-    },
-    /// Restart the sebas core child under the watchdog.
-    RestartCore,
-    /// Print the watchdog's managed-service status snapshot.
-    Services,
 }
 
 /// `sebas agent-kinds` — reachability reporting for configured third-party
@@ -550,4 +266,179 @@ pub struct AgentKindsListArgs {
     /// Output the raw `AgentKindInfo` list as JSON instead of the table.
     #[arg(long)]
     pub json: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 单进程入口（lean-workbench-phase1 2.1）：不带子命令 = 工作台，`cmd`
+    /// 为 `None`（main 走 `run_workbench`）。
+    #[test]
+    fn bare_invocation_has_no_subcommand() {
+        let cli = Cli::try_parse_from(["sebas"]).expect("bare `sebas` must parse");
+        assert!(cli.cmd.is_none(), "无子命令必须落到工作台");
+        assert!(cli.config.is_none());
+        assert!(cli.host.is_none());
+        assert!(cli.port.is_none());
+    }
+
+    /// 顶层 `-c/--config` 在二进制名之后、无子命令时接受（D1）。
+    #[test]
+    fn top_level_config_flag_parses_before_no_subcommand() {
+        let cli = Cli::try_parse_from(["sebas", "-c", "x.toml"]).expect("-c must parse");
+        assert!(cli.cmd.is_none());
+        assert_eq!(cli.config.as_deref(), Some("x.toml"));
+
+        let cli =
+            Cli::try_parse_from(["sebas", "--config", "y.toml"]).expect("--config must parse");
+        assert_eq!(cli.config.as_deref(), Some("y.toml"));
+    }
+
+    /// 顶层 `--host` / `--port` 解析（缺省由 `resolve_bind_address` 回退）。
+    #[test]
+    fn top_level_host_port_flags_parse() {
+        let cli = Cli::try_parse_from([
+            "sebas", "-c", "x.toml", "--host", "0.0.0.0", "--port", "9877",
+        ])
+        .expect("--host/--port must parse");
+        assert_eq!(cli.host.as_deref(), Some("0.0.0.0"));
+        assert_eq!(cli.port, Some(9877));
+    }
+
+    /// 缺省 bind 地址 = `127.0.0.1:9797`（D1；与旧 `--webui-host/--webui-port` 同值）。
+    #[test]
+    fn default_bind_address_is_loopback_9797() {
+        let webui = sebas::config::ServiceWebUiConfig::default();
+        assert_eq!(
+            resolve_bind_address(None, None, &webui),
+            ("127.0.0.1".to_string(), 9797)
+        );
+    }
+
+    /// 显式旗标赢过配置；配置赢过内置缺省（spec「retained keys keep their
+    /// effect」——`[service.webui] host/port` 仍是保留键）。
+    #[test]
+    fn bind_address_precedence_flag_over_config_over_default() {
+        let mut webui = sebas::config::ServiceWebUiConfig::default();
+        webui.host = "10.0.0.5".into();
+        webui.port = 8123;
+
+        assert_eq!(
+            resolve_bind_address(None, None, &webui),
+            ("10.0.0.5".to_string(), 8123),
+            "缺省旗标回退配置"
+        );
+        assert_eq!(
+            resolve_bind_address(Some("0.0.0.0"), Some(9877), &webui),
+            ("0.0.0.0".to_string(), 9877),
+            "显式旗标赢过配置"
+        );
+        // 空白 host 视同未配置（与全仓空值语义一致）。
+        assert_eq!(
+            resolve_bind_address(Some("   "), None, &webui).0,
+            "10.0.0.5".to_string()
+        );
+    }
+
+    /// 显式 `-c` 原样保留（spec「explicit flag wins」；home 缺省由
+    /// `resolve_config` 的 env 分支承担，不在单测里改进程 env）。
+    #[test]
+    fn explicit_config_flag_is_preserved_verbatim() {
+        let cli = Cli::try_parse_from(["sebas", "-c", "./config.toml"]).expect("must parse");
+        assert!(cli.cmd.is_none());
+        assert_eq!(resolve_config(&cli.config), "./config.toml");
+    }
+
+    /// 保留子命令照常解析（fake-provider / agent-kinds / agent-bench / skills）。
+    #[test]
+    fn retained_subcommands_still_parse() {
+        let cli = Cli::try_parse_from([
+            "sebas",
+            "fake-provider",
+            "--listen",
+            "127.0.0.1:9999",
+            "--scenario",
+            "/tmp/s.json",
+            "--journal",
+            "/tmp/j.jsonl",
+        ])
+        .expect("`sebas fake-provider …` must parse");
+        let Some(Cmd::FakeProvider(args)) = cli.cmd else {
+            panic!("expected FakeProvider subcommand");
+        };
+        assert_eq!(args.listen, "127.0.0.1:9999");
+        assert_eq!(args.scenario.as_deref(), Some("/tmp/s.json"));
+        assert_eq!(args.journal.as_deref(), Some("/tmp/j.jsonl"));
+
+        let cli = Cli::try_parse_from(["sebas", "agent-kinds", "list", "-c", "x.toml"])
+            .expect("`sebas agent-kinds list` must parse");
+        let Some(Cmd::AgentKinds(args)) = cli.cmd else {
+            panic!("expected AgentKinds subcommand");
+        };
+        let AgentKindsCmd::List(list) = args.cmd;
+        assert_eq!(list.config.as_deref(), Some("x.toml"));
+        assert!(!list.json);
+
+        let cli = Cli::try_parse_from(["sebas", "agent-bench", "--smoke"]).expect("must parse");
+        let Some(Cmd::AgentBench(args)) = cli.cmd else {
+            panic!("expected AgentBench subcommand");
+        };
+        assert!(args.smoke);
+
+        let cli = Cli::try_parse_from(["sebas", "skills", "list"]).expect("must parse");
+        let Some(Cmd::Skills(args)) = cli.cmd else {
+            panic!("expected Skills subcommand");
+        };
+        assert!(matches!(args.cmd, SkillsCmd::List));
+    }
+
+    /// 16 个已删子命令全部解析为隐藏桩（`cli_name` 逐字点名），且尾随参数
+    /// （含 `--flag`）被 `RemovedArgs` 全收——不会落到 clap 的 unknown-argument。
+    #[test]
+    fn removed_subcommands_parse_as_hidden_stubs() {
+        const REMOVED: [&str; 16] = [
+            "run",
+            "ctl",
+            "control",
+            "status",
+            "services",
+            "update",
+            "service",
+            "core",
+            "webui",
+            "router",
+            "im",
+            "node-link",
+            "auth",
+            "feishu",
+            "record",
+            "replay",
+        ];
+        for name in REMOVED {
+            let cli = Cli::try_parse_from(["sebas", name])
+                .unwrap_or_else(|e| panic!("`sebas {name}` must parse as a stub: {e}"));
+            let cmd = cli.cmd.expect("stub subcommand present");
+            assert_eq!(cmd.cli_name(), name, "stub must name `{name}`");
+        }
+
+        // 尾随参数（含形似 flag 的）全收：`sebas run --foo bar`。
+        let cli = Cli::try_parse_from(["sebas", "run", "--foo", "bar"])
+            .expect("`sebas run --foo bar` must parse");
+        let Some(Cmd::Run(args)) = cli.cmd else {
+            panic!("expected Run stub");
+        };
+        assert_eq!(args.rest, vec!["--foo".to_string(), "bar".to_string()]);
+
+        // 旧形态的参数也全收：`sebas core --config x.toml`。
+        let cli = Cli::try_parse_from(["sebas", "core", "--config", "x.toml"])
+            .expect("`sebas core --config` must parse as a stub");
+        let Some(Cmd::Core(args)) = cli.cmd else {
+            panic!("expected Core stub");
+        };
+        assert_eq!(
+            args.rest,
+            vec!["--config".to_string(), "x.toml".to_string()]
+        );
+    }
 }

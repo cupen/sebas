@@ -290,11 +290,11 @@ pub struct FeishuConfig {
     #[serde(default)]
     pub bot_name: String,
     /// 飞书**新**会话的默认执行体开关（make-feishu-optional-webui-primary）。
-///
-/// **退休（make-pi-the-builtin-agent 1.3，design D5）**：内置 `native` 槽位已
-/// 改指 pi driver（ACP 侧），飞书新会话不再进进程内内核——本键保留仅为配置
-/// 兼容（旧 config 不因未知键报错），但不再影响路由。内核仅服务 legacy
-/// `agent-*` 会话（既有会话的 resume/续聊读路径）。
+    ///
+    /// **退休（make-pi-the-builtin-agent 1.3，design D5）**：内置 `native` 槽位已
+    /// 改指 pi driver（ACP 侧），飞书新会话不再进进程内内核——本键保留仅为配置
+    /// 兼容（旧 config 不因未知键报错），但不再影响路由。内核仅服务 legacy
+    /// `agent-*` 会话（既有会话的 resume/续聊读路径）。
     #[serde(default)]
     pub native_default: bool,
 }
@@ -996,66 +996,79 @@ impl WatchdogUpgradeConfig {
     }
 }
 
-/// 已废弃且无消费者的 `[watchdog.upgrade]` 键。解析时扫描原始 TOML，
-/// 命中则 warn 一行提示（不报错，旧配置照常启动）。
-const DEPRECATED_WATCHDOG_UPGRADE_KEYS: &[&str] =
-    &["check_on_start", "max_retries", "retry_delay_secs"];
-
-/// 扫描原始 TOML，返回 `[watchdog.upgrade]` 段中出现的废弃键。
-fn deprecated_watchdog_upgrade_hits(raw: &str) -> Vec<&'static str> {
+/// 二期移出的能力在配置里留下的段/键（lean-workbench-phase1 D11 /
+/// single-process-workbench「Retired configuration is tolerated」）。
+///
+/// router 网关、watchdog、飞书、节点链路、独立 core 会话通道（通道路径与
+/// 握手密钥）、webui 登录——这些能力整体搬到二期，配置里残留的段/键不再
+/// 被产品消费。本 change 的收尾阶段会把这些字段从 typed 结构里删除；在那
+/// 之前，本扫描是「写了但没人读」的唯一可见性来源：命中即由
+/// [`warn_retired_config_keys`] 打**一条**警告点名全部被忽略的键。
+///
+/// 解析本身不受影响（旧配置必须照常启动是规格要求）。保留段照旧走
+/// `deny_unknown_fields`——本扫描只处理**退休键**，不替保留段兜底打错的键。
+fn retired_config_keys(raw: &str) -> Vec<String> {
     let Ok(value) = raw.parse::<toml::Table>() else {
-        return Vec::new();
+        return Vec::new(); // 语法错误由主 parse 报错，这里不抢戏
     };
-    let Some(watchdog) = value.get("watchdog").and_then(|v| v.as_table()) else {
-        return Vec::new();
-    };
-    let Some(upgrade) = watchdog.get("upgrade").and_then(|v| v.as_table()) else {
-        return Vec::new();
-    };
-    DEPRECATED_WATCHDOG_UPGRADE_KEYS
-        .iter()
-        .copied()
-        .filter(|k| upgrade.contains_key(*k))
-        .collect()
+    let mut hits: Vec<String> = Vec::new();
+
+    // 顶层整节退休：router / feishu / node_link。
+    for section in ["router", "feishu", "node_link"] {
+        if value.contains_key(section) {
+            hits.push(section.to_string());
+        }
+    }
+
+    // `[watchdog]` 整节退休（含 upgrade / storage / im / core / webui / router
+    // 各子表与裸 `max_spawn_failures`）：点名段本身 + 每个在场的子键。
+    if let Some(watchdog) = value.get("watchdog").and_then(|v| v.as_table()) {
+        hits.push("watchdog".to_string());
+        for key in watchdog.keys() {
+            hits.push(format!("watchdog.{key}"));
+        }
+    }
+
+    if let Some(service) = value.get("service").and_then(|v| v.as_table()) {
+        // `[service.router]` 整节退休（独立 router 进程随二期移出）。
+        if service.contains_key("router") {
+            hits.push("service.router".to_string());
+        }
+        // `[service.core]` 只剩「通道路径 + 握手密钥」两键，随 core 会话通道
+        // 一起退休（单进程没有进程间通道）。
+        if let Some(core) = service.get("core").and_then(|v| v.as_table()) {
+            for key in ["channel_path", "secret_file"] {
+                if core.contains_key(key) {
+                    hits.push(format!("service.core.{key}"));
+                }
+            }
+        }
+        // `[service.webui] auth` 退休（本阶段无登录）。
+        if let Some(webui) = service.get("webui").and_then(|v| v.as_table())
+            && webui.contains_key("auth")
+        {
+            hits.push("service.webui.auth".to_string());
+        }
+    }
+
+    hits.sort();
+    hits.dedup();
+    hits
 }
 
-/// simplify-service-config：`[watchdog.{core,webui,router}]` 三节已更名
-/// `[service.*]`。返回命中的旧节名（原始 TOML 扫描；serde 侧这些表已不在
-/// `WatchdogConfig`，未知子表被静默忽略——可见性全靠本扫描）。
-fn deprecated_watchdog_service_tables(raw: &str) -> Vec<&'static str> {
-    let Ok(value) = raw.parse::<toml::Table>() else {
-        return Vec::new();
-    };
-    let Some(watchdog) = value.get("watchdog").and_then(|v| v.as_table()) else {
-        return Vec::new();
-    };
-    ["core", "webui", "router"]
-        .iter()
-        .copied()
-        .filter(|k| watchdog.contains_key(*k))
-        .collect()
-}
-
-fn warn_deprecated_watchdog_keys(raw: &str) {
-    let hit = deprecated_watchdog_upgrade_hits(raw);
-    if !hit.is_empty() {
-        tracing::warn!(
-            "config [watchdog.upgrade] has deprecated fields ({}): they no longer work, remove them from the config",
-            hit.join(", ")
-        );
+fn warn_retired_config_keys(raw: &str) {
+    let hits = retired_config_keys(raw);
+    if hits.is_empty() {
+        return;
     }
-    let renamed = deprecated_watchdog_service_tables(raw);
-    if !renamed.is_empty() {
-        // parse 发生在 tracing 初始化之前（watchdog 在 parse 后才 init），
-        // tracing::warn 会被静默丢弃——deprecation 提示同时走 stderr，确保可见。
-        let msg = format!(
-            "config deprecated section(s) [watchdog.{}] ignored: renamed to [service.{}] - move the section",
-            renamed.join(", "),
-            renamed.join(", ")
-        );
-        tracing::warn!("{msg}");
-        eprintln!("warning: {msg}");
-    }
+    // 同 warn_unknown_webui_keys：parse 可能早于 tracing 初始化，stderr 兜底，
+    // 确保「配置写了但没人读」当场可见。
+    let msg = format!(
+        "config 含已移出二期的配置段/键（本阶段忽略；删除后不再告警）：{}",
+        hits.join(", ")
+    );
+    tracing::warn!("{msg}");
+    eprintln!("warning: {msg}");
 }
 
 /// [service.webui] 未知键点名（webui auth e2e 复盘）：该节承载 auth 开关，
@@ -1139,7 +1152,7 @@ impl Config {
     /// `~` paths. Priority per openspec/specs/cli-service/spec.md: CLI flags > env vars > TOML >
     /// defaults (CLI flags are applied by the caller before/after this).
     pub fn parse(s: &str) -> Result<Self> {
-        warn_deprecated_watchdog_keys(s);
+        warn_retired_config_keys(s);
         warn_unknown_webui_keys(s);
         let mut cfg: Config =
             toml::from_str(s).map_err(|e| SebasError::Config(format!("toml parse: {e}")))?;
@@ -1711,21 +1724,130 @@ args = [\"verbose\"]
     }
 
     #[test]
-    fn deprecated_watchdog_service_tables_are_warned_and_ignored() {
-        // enable-core-by-default + simplify-service-config：`[watchdog.core]`
-        // 整节废弃（先 enabled 键、后整节更名），警告忽略、serde 静默跳过。
-        let cfg =
-            Config::parse("[watchdog.core]\nenabled = false\n").expect("旧节应被忽略而非报错");
-        assert_eq!(
-            deprecated_watchdog_service_tables("[watchdog.core]\nenabled = false\n"),
-            vec!["core"]
+    fn retired_config_keys_are_named_and_parse_succeeds() {
+        // lean-workbench-phase1 2.5 / single-process-workbench「Retired
+        // configuration is tolerated」：带**全部**退休段/键的配置必须照常
+        // 解析（旧配置可加载），且退休扫描把每个被忽略的键点名（一条警告
+        // 的键集合）；保留键仍按原语义生效。
+        let raw = r#"
+[router]
+listen = "127.0.0.1:8787"
+
+[watchdog.upgrade]
+updater_timeout_secs = 5
+
+[watchdog.storage]
+data_dir = "/tmp/x"
+
+[feishu]
+enabled = false
+
+[service.router]
+enabled = true
+
+[service.core]
+channel_path = "/tmp/core.sock"
+secret_file = "/tmp/core.secret"
+
+[node_link]
+enabled = true
+
+[service.webui]
+auth = false
+port = 9877
+
+[media]
+download_dir = "/tmp/downloads"
+
+[workspace]
+root = "/tmp/work"
+
+[skills]
+dir = "/tmp/skills"
+
+[log]
+level = "debug"
+
+[usage_local]
+retention_days = 7
+"#;
+        let cfg = Config::parse(raw).expect("含全部退休键的配置必须能解析");
+
+        let hits = retired_config_keys(raw);
+        for expected in [
+            "router",
+            "watchdog",
+            "watchdog.upgrade",
+            "watchdog.storage",
+            "feishu",
+            "service.router",
+            "service.core.channel_path",
+            "service.core.secret_file",
+            "node_link",
+            "service.webui.auth",
+        ] {
+            assert!(
+                hits.iter().any(|h| h == expected),
+                "warning must name {expected}: {hits:?}"
+            );
+        }
+
+        // 保留键照常生效。
+        assert_eq!(cfg.service.webui.host, "127.0.0.1");
+        assert_eq!(cfg.service.webui.port, 9877);
+        assert_eq!(cfg.media.download_dir, "/tmp/downloads");
+        assert_eq!(cfg.workspace.root.as_deref(), Some("/tmp/work"));
+        assert_eq!(cfg.skills.dir.as_deref(), Some("/tmp/skills"));
+        assert_eq!(cfg.log.level, "debug");
+        assert_eq!(cfg.usage_local.retention_days, 7);
+    }
+
+    #[test]
+    fn clean_config_has_no_retired_keys() {
+        // 保留段/键零误报：退休扫描只点名退休能力，不把现行键当退休。
+        let raw = r#"
+[service.webui]
+host = "127.0.0.1"
+port = 9797
+
+[media]
+download_dir = "/tmp/downloads"
+
+[workspace]
+root = "/tmp/work"
+
+[skills]
+dir = "/tmp/skills"
+
+[log]
+level = "info"
+
+[usage_local]
+retention_days = 30
+"#;
+        assert!(
+            retired_config_keys(raw).is_empty(),
+            "retained keys must not be flagged: {:?}",
+            retired_config_keys(raw)
+        );
+    }
+
+    #[test]
+    fn unknown_key_in_retained_section_still_fails() {
+        // 保留段仍走 `deny_unknown_fields`：打错/未声明的键不能被退休扫描
+        // 静默吞掉（退休容忍只管退休键，不放松保留段的严格性）。
+        assert!(
+            Config::parse("[dispatch]\nbogus_key = 1\n").is_err(),
+            "[dispatch] 未知键必须仍报错"
         );
         assert!(
-            deprecated_watchdog_service_tables("[service.core]\nchannel_path = \"/x\"\n")
-                .is_empty()
+            Config::parse("[usage_local]\nbogus_key = 1\n").is_err(),
+            "[usage_local] 未知键必须仍报错"
         );
-        // 旧键不再能关掉 core：结构里没有 enabled 字段可读，恒启动由 watchdog 保证。
-        let _ = cfg;
+        assert!(
+            Config::parse("[acp]\nbogus_key = 1\n").is_err(),
+            "[acp] 未知键必须仍报错"
+        );
     }
 
     #[test]
@@ -2014,44 +2136,6 @@ auth = false
         let clean = "[service.webui]\nenabled = true\nhost = \"127.0.0.1\"\nport = 9797\nauth = false\narchive_retention_days = 30\n";
         assert!(unknown_webui_keys(clean).is_empty());
         assert!(unknown_webui_keys("[feishu]\nenabled = false\n").is_empty());
-    }
-
-    #[test]
-    fn deprecated_watchdog_upgrade_fields_parse_but_are_flagged() {
-        let raw = r#"
-[feishu]
-app_id = "a"
-app_secret = "b"
-
-[watchdog.upgrade]
-check_on_start = true
-max_retries = 5
-retry_delay_secs = 2
-updater_timeout_secs = 123
-"#;
-        // 旧配置不报错：parse 成功，有效字段照常读取。
-        let cfg = Config::parse(raw).expect("含废弃字段的配置必须能解析");
-        assert_eq!(cfg.watchdog.upgrade.updater_timeout_secs, 123);
-        // 废弃键被全部识别（parse 内部会对它们 warn 一行）。
-        let mut hits = deprecated_watchdog_upgrade_hits(raw);
-        hits.sort_unstable();
-        assert_eq!(
-            hits,
-            vec!["check_on_start", "max_retries", "retry_delay_secs"]
-        );
-    }
-
-    #[test]
-    fn clean_config_has_no_deprecated_hits() {
-        let raw = r#"
-[feishu]
-app_id = "a"
-app_secret = "b"
-
-[watchdog.upgrade]
-updater_timeout_secs = 42
-"#;
-        assert!(deprecated_watchdog_upgrade_hits(raw).is_empty());
     }
 
     #[test]
