@@ -38,15 +38,14 @@ async fn spawn_server() -> (
 /// add-workspace-root：本机项目注册必须落在 workspace root 内，本文件的
 /// 临时项目都在系统临时目录下，故把根钉到那里。
 async fn spawn_app(backend: Arc<dyn sebas_webui::SessionBackend>) -> String {
-    let app = sebas_webui::server::build_router_with_workspace_root(
+    let app = sebas_webui::build_router_with(
         backend,
         RouterInfo::default(),
         CardConfig::default(),
-        Arc::new(sebas_webui::agent_kinds::ConfigAgentKindProvider::new(
-            Vec::new(),
-        )),
-        Arc::new(sebas_webui::auth::AuthHandle::disabled()),
-        std::env::temp_dir(),
+        sebas_webui::WebUiOptions {
+            workspace_root: std::env::temp_dir(),
+            ..Default::default()
+        },
     );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();

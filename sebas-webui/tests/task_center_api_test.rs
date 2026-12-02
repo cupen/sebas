@@ -20,7 +20,6 @@
 //!   head（不再重放陈旧事件）、journal 截断时用错误自带的 `head` 恢复（P2-2）、
 //!   远端项目如实 400。
 
-use axum::Extension;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -180,7 +179,6 @@ async fn spawn_app_with(
     bd: &FakeBd,
     agent_kinds: &[&str],
     store_agents: &[&str],
-    identity: Option<sebas_webui::auth::Identity>,
     node_id: &str,
 ) -> App {
     // 必须在构造 WebUiState（`BeadsClient::new()` 读 env）之前落地。
@@ -210,18 +208,16 @@ async fn spawn_app_with(
             .collect(),
     ));
 
-    let mut app = sebas_webui::server::build_router_with_workspace_root(
+    let app = sebas_webui::build_router_with(
         backend,
         sebas_webui::models::RouterInfo::default(),
         sebas_feishu::cards::CardConfig::default(),
-        kinds,
-        Arc::new(sebas_webui::auth::AuthHandle::disabled()),
-        root.path().to_path_buf(),
+        sebas_webui::WebUiOptions {
+            agent_kinds: kinds,
+            workspace_root: root.path().to_path_buf(),
+            ..Default::default()
+        },
     );
-    if let Some(identity) = identity {
-        // 鉴权关闭时没有身份解析中间件；测试直接注入调用者身份。
-        app = app.layer(Extension(identity));
-    }
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -237,27 +233,8 @@ async fn spawn_app_with(
     }
 }
 
-async fn spawn_app(
-    bd: &FakeBd,
-    agent_kinds: &[&str],
-    identity: Option<sebas_webui::auth::Identity>,
-) -> App {
-    spawn_app_with(
-        bd,
-        agent_kinds,
-        &[],
-        identity,
-        sebas_webui::projects::LOCAL_NODE_ID,
-    )
-    .await
-}
-
-fn identity(username: &str) -> sebas_webui::auth::Identity {
-    sebas_webui::auth::Identity {
-        user_id: 1,
-        username: username.to_string(),
-        role: sebas_webui::rbac::Role::Member,
-    }
+async fn spawn_app(bd: &FakeBd, agent_kinds: &[&str]) -> App {
+    spawn_app_with(bd, agent_kinds, &[], sebas_webui::projects::LOCAL_NODE_ID).await
 }
 
 impl App {
@@ -371,7 +348,7 @@ async fn claim_race_returns_409_naming_the_current_holder() {
         "claim.err",
         "Error updating tsk-1: issue already claimed: already assigned to \"claude\" — coordinate\n",
     );
-    let app = spawn_app(&bd, &["claude"], Some(identity("admin"))).await;
+    let app = spawn_app(&bd, &["claude"]).await;
 
     let (status, body) = http_json(
         &app.http,
@@ -393,7 +370,7 @@ async fn claim_is_idempotent_for_the_same_actor() {
         "claim.json",
         r#"[{"id":"tsk-1","title":"T","status":"in_progress","assignee":"admin"}]"#,
     );
-    let app = spawn_app(&bd, &["claude"], Some(identity("admin"))).await;
+    let app = spawn_app(&bd, &["claude"]).await;
 
     let (status, body) = http_json(
         &app.http,
@@ -405,11 +382,10 @@ async fn claim_is_idempotent_for_the_same_actor() {
     assert_eq!(status, reqwest::StatusCode::OK, "{body}");
     assert_eq!(body["status"], "in_progress", "{body}");
     assert_eq!(body["assignee"], "admin", "{body}");
-    assert!(
-        app_bd_log(&bd).contains("--actor admin update tsk-1 --claim"),
-        "认领必须以调用者为 bd actor: {}",
-        app_bd_log(&bd)
-    );
+    // lean-workbench-phase1：无登录 → 没有可信调用者，bd 不带 `--actor`。
+    let log = app_bd_log(&bd);
+    assert!(log.contains("update tsk-1 --claim"), "{log}");
+    assert!(!log.contains("--actor"), "无身份阶段不得伪造 actor: {log}");
 }
 
 #[tokio::test]
@@ -420,7 +396,7 @@ async fn release_returns_the_task_to_the_public_queue() {
         "unclaim.json",
         r#"[{"id":"tsk-1","title":"T","status":"open"}]"#,
     );
-    let app = spawn_app(&bd, &["claude"], Some(identity("admin"))).await;
+    let app = spawn_app(&bd, &["claude"]).await;
 
     let (status, body) = http_json(
         &app.http,
@@ -452,7 +428,7 @@ async fn assign_and_release_conflicts_surface_as_409_naming_the_holder() {
         "unclaim.err",
         "issue claimed by a different actor: tsk-1 is held by claude; reclaim or use --force\n",
     );
-    let app = spawn_app(&bd, &["claude"], Some(identity("admin"))).await;
+    let app = spawn_app(&bd, &["claude"]).await;
 
     let (status, body) = http_json(
         &app.http,
@@ -483,7 +459,7 @@ async fn assign_and_release_conflicts_surface_as_409_naming_the_holder() {
 async fn unknown_assignee_is_rejected_without_invoking_bd() {
     let _guard = env_guard();
     let bd = FakeBd::new();
-    let app = spawn_app(&bd, &["claude"], Some(identity("admin"))).await;
+    let app = spawn_app(&bd, &["claude"]).await;
 
     let (status, body) = http_json(
         &app.http,
@@ -514,7 +490,7 @@ async fn configured_agent_kind_is_a_valid_assignee() {
         "assign.json",
         r#"{"id":"tsk-1","title":"T","status":"open","assignee":"claude"}"#,
     );
-    let app = spawn_app(&bd, &["claude"], Some(identity("admin"))).await;
+    let app = spawn_app(&bd, &["claude"]).await;
 
     let (status, body) = http_json(
         &app.http,
@@ -546,7 +522,6 @@ async fn store_agent_row_is_a_valid_assignee() {
         &bd,
         &["claude"],
         &["codex"],
-        Some(identity("admin")),
         sebas_webui::projects::LOCAL_NODE_ID,
     )
     .await;
@@ -563,104 +538,11 @@ async fn store_agent_row_is_a_valid_assignee() {
 }
 
 // ---------------------------------------------------------------------------
-// Close is gated to humans and the designated reviewer
+// Close records the reason and succeeds
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn non_reviewer_agent_is_refused_and_bd_close_never_runs() {
-    let _guard = env_guard();
-    let bd = FakeBd::new();
-    bd.seed(
-        "show.json",
-        &issue("in_progress", Some("claude"), Some("claude")),
-    );
-    let app = spawn_app(&bd, &["claude", "codex"], Some(identity("codex"))).await;
-
-    let (status, body) = http_json(
-        &app.http,
-        reqwest::Method::POST,
-        format!("{}/tsk-1/close", app.tasks_url()),
-        Some(json!({ "reason": "reviewed" })),
-    )
-    .await;
-    assert_eq!(status, reqwest::StatusCode::FORBIDDEN, "{body}");
-    assert!(
-        !app_bd_log(&bd).lines().any(|line| line.contains(" close ")),
-        "403 必须发生在 bd close 之前: {}",
-        app_bd_log(&bd)
-    );
-}
-
-/// P2-1：**只**在 Settings store 里出现的 agent kind 也必须走闸门——曾只查
-/// config 种子，store 行被当成人类、可关任意任务。
-#[tokio::test]
-async fn store_only_agent_kind_is_gated_like_a_configured_one() {
-    let _guard = env_guard();
-    let bd = FakeBd::new();
-    bd.seed(
-        "show.json",
-        &issue("in_progress", Some("claude"), Some("claude")),
-    );
-    let app = spawn_app_with(
-        &bd,
-        &["claude"],
-        &["codex"],
-        Some(identity("codex")),
-        sebas_webui::projects::LOCAL_NODE_ID,
-    )
-    .await;
-
-    let (status, body) = http_json(
-        &app.http,
-        reqwest::Method::POST,
-        format!("{}/tsk-1/close", app.tasks_url()),
-        Some(json!({ "reason": "reviewed" })),
-    )
-    .await;
-    assert_eq!(
-        status,
-        reqwest::StatusCode::FORBIDDEN,
-        "store 行 agent 不是 reviewer 时必须 403: {body}"
-    );
-    assert!(
-        !app_bd_log(&bd).lines().any(|line| line.contains(" close ")),
-        "403 必须发生在 bd close 之前: {}",
-        app_bd_log(&bd)
-    );
-}
-
-#[tokio::test]
-async fn reviewer_agent_may_close() {
-    let _guard = env_guard();
-    let bd = FakeBd::new();
-    bd.seed(
-        "show.json",
-        &issue("in_progress", Some("claude"), Some("claude")),
-    );
-    bd.seed(
-        "close.json",
-        r#"[{"id":"tsk-1","title":"T","status":"closed","close_reason":"reviewed"}]"#,
-    );
-    let app = spawn_app(&bd, &["claude", "codex"], Some(identity("claude"))).await;
-
-    let (status, body) = http_json(
-        &app.http,
-        reqwest::Method::POST,
-        format!("{}/tsk-1/close", app.tasks_url()),
-        Some(json!({ "reason": "reviewed" })),
-    )
-    .await;
-    assert_eq!(status, reqwest::StatusCode::OK, "{body}");
-    assert_eq!(body["status"], "closed", "{body}");
-    assert!(
-        app_bd_log(&bd).contains("close tsk-1 --reason reviewed"),
-        "{:?}",
-        app_bd_log(&bd)
-    );
-}
-
-#[tokio::test]
-async fn human_operator_always_may_close() {
+async fn close_records_the_reason_and_succeeds() {
     let _guard = env_guard();
     let bd = FakeBd::new();
     bd.seed(
@@ -671,8 +553,8 @@ async fn human_operator_always_may_close() {
         "close.json",
         r#"[{"id":"tsk-1","title":"T","status":"closed","close_reason":"cancelled"}]"#,
     );
-    // alice 不在 agent 目录里 = 人类：绕过 reviewer 限制。
-    let app = spawn_app(&bd, &["claude", "codex"], Some(identity("alice"))).await;
+    // lean-workbench-phase1：无登录 → 没有评审闸门，任何调用者按操作者放行。
+    let app = spawn_app(&bd, &["claude", "codex"]).await;
 
     let (status, body) = http_json(
         &app.http,
@@ -697,7 +579,7 @@ async fn first_visit_initializes_and_later_visits_reuse_the_cache() {
     let _guard = env_guard();
     let bd = FakeBd::new();
     bd.seed("list.json", "[]");
-    let app = spawn_app(&bd, &["claude"], Some(identity("admin"))).await;
+    let app = spawn_app(&bd, &["claude"]).await;
 
     let (status, body) = http_json(&app.http, reqwest::Method::GET, app.tasks_url(), None).await;
     assert_eq!(status, reqwest::StatusCode::OK, "{body}");
@@ -737,7 +619,7 @@ async fn existing_beads_repository_is_preserved() {
     let _guard = env_guard();
     let bd = FakeBd::new();
     bd.seed("list.json", "[]");
-    let app = spawn_app(&bd, &["claude"], Some(identity("admin"))).await;
+    let app = spawn_app(&bd, &["claude"]).await;
     std::fs::create_dir_all(app.project_dir.join(".beads")).unwrap();
 
     let (status, _) = http_json(&app.http, reqwest::Method::GET, app.tasks_url(), None).await;
@@ -764,7 +646,7 @@ async fn init_failure_surfaces_inline_as_503_with_stderr() {
         "init.err",
         "bd: cannot initialize repository: permission denied\n",
     );
-    let app = spawn_app(&bd, &["claude"], Some(identity("admin"))).await;
+    let app = spawn_app(&bd, &["claude"]).await;
 
     let (status, body) = http_json(&app.http, reqwest::Method::GET, app.tasks_url(), None).await;
     assert_eq!(status, reqwest::StatusCode::SERVICE_UNAVAILABLE, "{body}");
@@ -796,7 +678,7 @@ async fn task_events_fan_out_to_every_subscribed_client() {
     let _guard = env_guard();
     let bd = FakeBd::new();
     bd.seed("list.json", "[]");
-    let app = spawn_app(&bd, &["claude"], Some(identity("admin"))).await;
+    let app = spawn_app(&bd, &["claude"]).await;
 
     let mut first = watch(&app.base, &app.project_id, 1).await;
     let ack = next_frame(&mut first).await;
@@ -841,7 +723,7 @@ async fn refresh_rebaselines_the_cursor_without_stale_replay() {
         r#"[{"id":"tsk-1","title":"T","status":"open"}]"#,
     );
     bd.seed_events(&[event_line(1), event_line(2)]);
-    let app = spawn_app(&bd, &["claude"], Some(identity("admin"))).await;
+    let app = spawn_app(&bd, &["claude"]).await;
 
     let mut ws = watch(&app.base, &app.project_id, 1).await;
     let ack = next_frame(&mut ws).await;
@@ -890,7 +772,7 @@ async fn refresh_recovers_from_a_truncated_journal_using_head() {
         r#"{"error":"events_journal_truncated","since":0,"floor":7,"head":20,"code":"events_journal_truncated"}
 "#,
     );
-    let app = spawn_app(&bd, &["claude"], Some(identity("admin"))).await;
+    let app = spawn_app(&bd, &["claude"]).await;
 
     let mut ws = watch(&app.base, &app.project_id, 1).await;
     let ack = next_frame(&mut ws).await;
@@ -940,7 +822,7 @@ async fn refresh_recovers_from_a_truncated_journal_using_head() {
 async fn remote_project_is_rejected_as_out_of_scope() {
     let _guard = env_guard();
     let bd = FakeBd::new();
-    let app = spawn_app_with(&bd, &["claude"], &[], None, "remote-node-1").await;
+    let app = spawn_app_with(&bd, &["claude"], &[], "remote-node-1").await;
 
     let (status, body) = http_json(&app.http, reqwest::Method::GET, app.tasks_url(), None).await;
     assert_eq!(status, reqwest::StatusCode::BAD_REQUEST, "{body}");

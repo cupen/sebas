@@ -765,6 +765,7 @@ exit 0
                 axum::http::Request::builder()
                     .method("POST")
                     .uri("/api/agents/install")
+                    .header("host", "127.0.0.1:9877")
                     .header("origin", "http://127.0.0.1:9877")
                     .header("content-type", "application/json")
                     .body(axum::body::Body::from(body.to_string()))

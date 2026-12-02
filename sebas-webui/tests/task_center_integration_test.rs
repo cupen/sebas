@@ -115,20 +115,22 @@ async fn full_task_lifecycle_over_http_and_ws() {
     let backend: Arc<dyn sebas_webui::SessionBackend> = Arc::new(
         sebas_webui::session_backend::InProcessBackend::new(dispatch.clone()),
     );
-    let app = sebas_webui::server::build_router_with_workspace_root(
+    let app = sebas_webui::build_router_with(
         backend,
         RouterInfo::default(),
         CardConfig::default(),
-        Arc::new(sebas_webui::agent_kinds::ConfigAgentKindProvider::new(
-            vec![sebas_webui::agent_kinds::AgentKindSource {
-                slug: "claude".into(),
-                command: vec!["claude".into()],
-                driver: "claude".into(),
-                display: None,
-            }],
-        )),
-        Arc::new(sebas_webui::auth::AuthHandle::disabled()),
-        root.path().to_path_buf(),
+        sebas_webui::WebUiOptions {
+            agent_kinds: Arc::new(sebas_webui::agent_kinds::ConfigAgentKindProvider::new(
+                vec![sebas_webui::agent_kinds::AgentKindSource {
+                    slug: "claude".into(),
+                    command: vec!["claude".into()],
+                    driver: "claude".into(),
+                    display: None,
+                }],
+            )),
+            workspace_root: root.path().to_path_buf(),
+            ..Default::default()
+        },
     );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();

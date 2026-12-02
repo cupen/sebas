@@ -20,7 +20,7 @@ use axum::http::{Request, StatusCode};
 use http_body_util::BodyExt;
 use sebas_feishu::cards::CardConfig;
 use sebas_webui::agent_kinds::{AgentKindInfo, AgentKindProvider};
-use sebas_webui::build_router_with_agent_kind_provider;
+use sebas_webui::{WebUiOptions, build_router_with};
 use sebas_webui::models::RouterInfo;
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -58,11 +58,14 @@ fn app_with_engine() -> (sebas_dispatch::test_engine::EngineGuard, axum::Router)
     let backend: Arc<dyn sebas_webui::SessionBackend> = Arc::new(
         sebas_webui::session_backend::InProcessBackend::new(router),
     );
-    let app = build_router_with_agent_kind_provider(
+    let app = build_router_with(
         backend,
         RouterInfo::default(),
         CardConfig::default(),
-        Arc::new(EmptyProvider),
+        WebUiOptions {
+            agent_kinds: Arc::new(EmptyProvider),
+            ..Default::default()
+        },
     );
     (guard, app)
 }
@@ -73,7 +76,7 @@ async fn request_json(
     uri: &str,
     body: Option<Value>,
 ) -> (StatusCode, Value) {
-    let mut builder = Request::builder().method(method).uri(uri);
+    let mut builder = Request::builder().header("host", "127.0.0.1:9797").method(method).uri(uri);
     let body = match body {
         Some(v) => {
             builder = builder.header("content-type", "application/json");

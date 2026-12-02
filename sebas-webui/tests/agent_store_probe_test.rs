@@ -17,7 +17,7 @@ use axum::http::{Request, StatusCode};
 use http_body_util::BodyExt;
 use sebas_feishu::cards::CardConfig;
 use sebas_webui::agent_kinds::{AgentKindInfo, AgentKindProvider};
-use sebas_webui::build_router_with_agent_kind_provider;
+use sebas_webui::{WebUiOptions, build_router_with};
 use sebas_webui::models::RouterInfo;
 use serde_json::Value;
 use std::sync::Arc;
@@ -50,7 +50,7 @@ fn existing_executable() -> std::path::PathBuf {
 async fn get_json(app: &axum::Router, uri: &str) -> (StatusCode, Value) {
     let resp = app
         .clone()
-        .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+        .oneshot(Request::builder().header("host", "127.0.0.1:9797").uri(uri).body(Body::empty()).unwrap())
         .await
         .unwrap();
     let status = resp.status();
@@ -76,11 +76,14 @@ async fn app_after_gui_create(agent_payload: serde_json::Value) -> axum::Router 
     let snapshot = sebas_models::agent::AgentRow::snapshot_value(&rows);
     let fake = sebas_webui::session_backend::FakeBackend::new();
     fake.set_state_domain("agents", Some(snapshot));
-    build_router_with_agent_kind_provider(
+    build_router_with(
         Arc::new(fake),
         RouterInfo::default(),
         CardConfig::default(),
-        Arc::new(EmptyProvider),
+        WebUiOptions {
+            agent_kinds: Arc::new(EmptyProvider),
+            ..Default::default()
+        },
     )
 }
 

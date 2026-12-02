@@ -35,8 +35,9 @@ fn iso_from_unix(secs: i64) -> String {
 
 /// router 停止保护的拒绝码（unify-router-process-shape 2.2；wire 合同，
 /// webui adapter / 前端按此判别）。拒绝响应同时携带 `count` = 活跃会话数。
-/// 单一定义在 `sebas_webui::admin`（依赖图下游），此处 re-export 防漂移。
-pub use sebas_webui::admin::ACTIVE_ROUTED_SESSIONS_CODE;
+/// webui 管理面已退役（lean-workbench-phase1 3.1），常量落回 watchdog 自身；
+/// 看门狗整体在 leg 2 删除。
+pub const ACTIVE_ROUTED_SESSIONS_CODE: &str = "active_routed_sessions";
 
 /// 活跃 routed 会话探针（unify-router-process-shape 2.2，design D2）：
 /// executor 停 router 前经 core session channel 查询事实。

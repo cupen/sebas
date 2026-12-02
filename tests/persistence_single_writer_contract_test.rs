@@ -14,17 +14,13 @@
 //!   对 `sebas-models` 的 ActiveRecord 行做 save/find/all/delete 全往返——
 //!   单元测试用的是中性夹具表，这里补真域形状（projects 行走 projects 库
 //!   写者，single-state-dir 分层）；
-//! - R1「A second database does not re-implement the recipe」的行为面：auth.db
-//!   （第二个库）在**多连接并发写**下靠共享配方的 busy_timeout=5s + WAL +
-//!   Immediate 事务入口全部成功——pragma 读数断言（user_store 单测）之外的
-//!   竞争级证明。
+//! lean-workbench-phase1 移除了登录面（auth.db / user_store），R1 的第二库
+//! 竞争级证明随之退役；单写 actor 的契约仍由本文件的其它用例覆盖。
 //!
 //! 全部用例只走进程内 SQLite，不起任何网络/浏览器设施。
 
 use sebas::sebas_state::writer::StateWriter;
 use sebas_models::project::ProjectRow;
-use sebas_webui::rbac::Role;
-use sebas_webui::user_store::{StoreError, UserStore};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use tempfile::tempdir;
@@ -119,8 +115,10 @@ async fn reader_never_observes_a_torn_multi_statement_unit() {
         async move {
             for generation in 2..=30i64 {
                 h.exec_void(move |conn| {
-                    sebas_db::record::save(conn, &row("/gen/a", generation)).map_err(|e| e.to_string())?;
-                    sebas_db::record::save(conn, &row("/gen/b", generation)).map_err(|e| e.to_string())?;
+                    sebas_db::record::save(conn, &row("/gen/a", generation))
+                        .map_err(|e| e.to_string())?;
+                    sebas_db::record::save(conn, &row("/gen/b", generation))
+                        .map_err(|e| e.to_string())?;
                     Ok(())
                 })
                 .await
@@ -139,7 +137,9 @@ async fn reader_never_observes_a_torn_multi_statement_unit() {
             for _ in 0..40 {
                 let rows = h.all::<ProjectRow>().await.unwrap();
                 if rows.len() != 2 {
-                    torn.lock().unwrap().push(format!("行数 {} != 2", rows.len()));
+                    torn.lock()
+                        .unwrap()
+                        .push(format!("行数 {} != 2", rows.len()));
                     continue;
                 }
                 let ga = rows[0].branch_at;
@@ -221,65 +221,17 @@ async fn typed_facade_round_trips_domain_rows_through_domain_wiring() {
     );
 
     // delete：首删命中、再删空。
-    assert!(handle.delete::<ProjectRow, _>("/facade/p".to_string()).await.unwrap());
-    assert!(!handle.delete::<ProjectRow, _>("/facade/p".to_string()).await.unwrap());
-    assert!(handle.all::<ProjectRow>().await.unwrap().is_empty());
-}
-
-// ---- R1：第二库（auth.db）靠共享配方吸收跨连接写竞争 ----
-
-/// 四个独立连接（各自 `Mutex` 串行、跨连接无锁）在同一 auth.db 上并发建
-/// 40 个不同用户：全部成功 = 共享配方的 busy_timeout=5s + WAL + 经共享入口
-/// 的 `transaction_immediate` 在真实写竞争下成立。若哪天有人把配方改回本地
-/// 拼装（比如丢了 busy_timeout），跨连接写锁竞争会以 `DatabaseBusy` 在这里
-/// 显形。随后跨连接重名创建被拒且不留半行。
-#[test]
-fn second_database_absorbs_concurrent_writers_via_shared_recipe() {
-    let dir = tempdir().unwrap();
-    let path = dir.path().join("busy-auth.db");
-
-    // 主线程串行打开四个连接（建库/建 schema 不是本测的竞争点）。
-    let stores: Vec<UserStore> = (0..4)
-        .map(|_| UserStore::open_with_iterations(&path, 1000).expect("open store"))
-        .collect();
-
-    let outcomes: Vec<Vec<Result<(), StoreError>>> = std::thread::scope(|scope| {
-        let handles: Vec<_> = stores
-            .iter()
-            .enumerate()
-            .map(|(si, store)| {
-                scope.spawn(move || {
-                    (0..10)
-                        .map(|u| {
-                            store
-                                .create(&format!("user-{si}-{u}"), "password8", Role::Member)
-                                .map(|_| ())
-                        })
-                        .collect::<Vec<_>>()
-                })
-            })
-            .collect();
-        handles.into_iter().map(|h| h.join().unwrap()).collect()
-    });
-
-    let failures: Vec<&StoreError> = outcomes
-        .iter()
-        .flatten()
-        .filter_map(|r| r.as_ref().err())
-        .collect();
     assert!(
-        failures.is_empty(),
-        "共享配方下跨连接并发建户必须全部成功，实际失败: {failures:?}"
+        handle
+            .delete::<ProjectRow, _>("/facade/p".to_string())
+            .await
+            .unwrap()
     );
-
-    let check = UserStore::open_with_iterations(&path, 1000).unwrap();
-    assert_eq!(check.count().unwrap(), 40, "40 个用户一个不少");
-    assert_eq!(check.list().unwrap().len(), 40);
-
-    // 跨连接重名（大小写不敏感）仍被唯一约束拒绝，且失败侧不留半行。
-    assert!(matches!(
-        stores[1].create("USER-0-0", "password8", Role::Viewer),
-        Err(StoreError::UsernameTaken)
-    ));
-    assert_eq!(check.count().unwrap(), 40, "失败创建不得改行数");
+    assert!(
+        !handle
+            .delete::<ProjectRow, _>("/facade/p".to_string())
+            .await
+            .unwrap()
+    );
+    assert!(handle.all::<ProjectRow>().await.unwrap().is_empty());
 }

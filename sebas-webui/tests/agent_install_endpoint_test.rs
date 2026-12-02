@@ -235,11 +235,14 @@ fn test_app(
     let (router, rx) = DispatchHandle::new(SessionMap::new());
     let backend: Arc<dyn sebas_webui::SessionBackend> =
         Arc::new(sebas_webui::session_backend::InProcessBackend::new(router));
-    let app = sebas_webui::build_router_with_agent_kind_provider(
+    let app = sebas_webui::build_router_with(
         backend,
         RouterInfo::default(),
         CardConfig::default(),
-        provider,
+        sebas_webui::WebUiOptions {
+            agent_kinds: provider,
+            ..Default::default()
+        },
     );
     (app, rx)
 }
@@ -248,7 +251,7 @@ async fn post_install(app: &axum::Router, body: Value) -> (StatusCode, Value) {
     let resp = app
         .clone()
         .oneshot(
-            Request::builder()
+            Request::builder().header("host", "127.0.0.1:9797")
                 .method("POST")
                 .uri("/api/agents/install")
                 .header("content-type", "application/json")
@@ -268,7 +271,7 @@ async fn post_install(app: &axum::Router, body: Value) -> (StatusCode, Value) {
 async fn get_json(app: &axum::Router, uri: &str) -> (StatusCode, Value) {
     let resp = app
         .clone()
-        .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+        .oneshot(Request::builder().header("host", "127.0.0.1:9797").uri(uri).body(Body::empty()).unwrap())
         .await
         .unwrap();
     let status = resp.status();
@@ -624,7 +627,7 @@ async fn non_loopback_origin_is_rejected_with_403() {
     let resp = app
         .clone()
         .oneshot(
-            Request::builder()
+            Request::builder().header("host", "127.0.0.1:9797")
                 .method("POST")
                 .uri("/api/agents/install")
                 .header("content-type", "application/json")
@@ -642,125 +645,4 @@ async fn non_loopback_origin_is_rejected_with_403() {
     // 守卫在任何落盘 / 子进程之前拒绝。
     assert!(!f.argv_log().exists(), "the guard runs before npm");
     assert!(stored_ids().await.is_empty());
-}
-
-// ── spec 场景「agent install endpoint runs the recipe installer」的角色半边：
-//    SettingsManage 权限（root/admin 放行，member/viewer 403 且不 spawn）──────
-
-/// 带鉴权 + 真实状态引擎的 app（登录走 cookie；install 端点在 RBAC 中央表
-/// 挂 SettingsManage 档）。返回 (app, auth-db tempdir, auth handle)。
-fn auth_app() -> (
-    axum::Router,
-    tempfile::TempDir,
-    Arc<sebas_webui::auth::AuthHandle>,
-) {
-    let dir = tempfile::tempdir().unwrap();
-    let auth = Arc::new(sebas_webui::auth::AuthHandle::open_with_iterations(
-        dir.path().join("auth.db"),
-        1000,
-    ));
-    let (router, _rx) = DispatchHandle::new(SessionMap::new());
-    let backend: Arc<dyn sebas_webui::SessionBackend> =
-        Arc::new(sebas_webui::session_backend::InProcessBackend::new(router));
-    let app = sebas_webui::build_router_with_auth(
-        backend,
-        RouterInfo::default(),
-        CardConfig::default(),
-        None,
-        empty_provider(),
-        30,
-        auth.clone(),
-    );
-    (app, dir, auth)
-}
-
-fn test_addr() -> std::net::SocketAddr {
-    std::net::SocketAddr::new(std::net::IpAddr::from([127, 0, 0, 1]), 12345)
-}
-
-async fn login_cookie(app: &axum::Router, user: &str, pass: &str) -> String {
-    let resp = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/api/auth/login")
-                .header("host", "127.0.0.1:12345")
-                .header("content-type", "application/json")
-                .extension(axum::extract::ConnectInfo(test_addr()))
-                .body(Body::from(format!(
-                    r#"{{"username":"{user}","password":"{pass}"}}"#
-                )))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK, "login {user}");
-    resp.headers()
-        .get("set-cookie")
-        .and_then(|v| v.to_str().ok())
-        .unwrap()
-        .split(';')
-        .next()
-        .unwrap()
-        .trim()
-        .to_string()
-}
-
-#[tokio::test]
-async fn install_requires_settings_manage_role() {
-    let f = Fixture::new(true);
-    let (app, _dir, auth) = auth_app();
-    auth.setup_root("root", "password8").await.unwrap();
-    let store = auth.user_store().unwrap();
-    store
-        .create("member", "password8", sebas_webui::rbac::Role::Member)
-        .unwrap();
-    store
-        .create("viewer", "password8", sebas_webui::rbac::Role::Viewer)
-        .unwrap();
-
-    // member：认证通过但角色不足 → 403，且不触 npm、不落行。
-    let member = login_cookie(&app, "member", "password8").await;
-    let resp = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/api/agents/install")
-                .header("host", "127.0.0.1:12345")
-                .header("content-type", "application/json")
-                .header("cookie", &member)
-                .extension(axum::extract::ConnectInfo(test_addr()))
-                .body(Body::from(r#"{"recipe":"claude"}"#))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::FORBIDDEN, "member is role-gated");
-    assert!(!f.argv_log().exists(), "role gate runs before npm");
-    assert!(stored_ids().await.is_empty());
-
-    // root：有 SettingsManage → 放行，安装成功。
-    let root = login_cookie(&app, "root", "password8").await;
-    let resp = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/api/agents/install")
-                .header("host", "127.0.0.1:12345")
-                .header("content-type", "application/json")
-                .header("cookie", &root)
-                .extension(axum::extract::ConnectInfo(test_addr()))
-                .body(Body::from(r#"{"recipe":"claude"}"#))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK, "root is allowed");
-    assert!(
-        stored_ids().await.contains(&"claude".to_string()),
-        "root's install created the row"
-    );
 }

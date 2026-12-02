@@ -34,9 +34,6 @@ pub mod agent_kinds;
 pub mod agent_store;
 /// 会话自动标题的触发编排（add-agent-settings-and-session-titles 6.2）。
 pub mod auto_title;
-/// `sebas auth` 命令行面（add-auth-subcommand；建户/改密/列表核心在本模块，
-/// 存储层在 `sebas_webui::user_store`）。
-pub mod auth_cmd;
 pub mod config;
 pub mod core_channel;
 mod dispatch;

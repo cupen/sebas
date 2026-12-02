@@ -581,28 +581,9 @@ pub async fn run(
         }
         // add-system-dir-denylist 3.1：root 落在系统目录上只警示不阻断。
         crate::config::warn_if_workspace_root_is_system_dir(&webui_workspace_root);
-        // 登录鉴权与独立 webui 进程同一套（add-webui-multiuser-rbac 3.4，
-        // design D4）：开关关闭 → disabled 态全路由免登录；打开 → 建库 +
-        // env 引导 root，零用户留给首启设置页。装配提到 bind 之前，让非
-        // loopback 安全门先于 bind 完成裁决。
-        let webui_auth = if cfg.service.webui.auth {
-            crate::webui_cmd::bootstrap_auth()
-        } else {
-            tracing::warn!(
-                "webui auth disabled via [service.webui] auth = false: all routes are public"
-            );
-            std::sync::Arc::new(sebas_webui::auth::AuthHandle::disabled())
-        };
-        // 非 loopback 安全门与独立 webui 进程同一裁决（webui_cmd::
-        // ensure_non_loopback_bind_allowed）：`--webui-host` 可传 0.0.0.0 等
-        // 公网地址，开关关闭 / 用户库无启用用户时在 bind 前硬失败——不给
-        // 公网留裸奔端口或抢注 root 的窗口。默认 127.0.0.1 时门不触发。
-        if !webui_host_is_loopback(&webui_host) {
-            crate::webui_cmd::ensure_non_loopback_bind_allowed(
-                cfg.service.webui.auth,
-                &webui_auth,
-            )?;
-        }
+        // 本阶段无登录（lean-workbench-phase1 D3）：非 loopback 绑定由
+        // `sebas_webui::server::run` 在就绪日志处打一条「无访问控制」警告，
+        // 不再有开关/用户库前置门。
         let listener = tokio::net::TcpListener::bind(format!("{webui_host}:{webui_port}"))
             .await
             .map_err(|e| crate::error::SebasError::Router(format!("绑定 webui 端口失败: {e}")))?;
@@ -630,22 +611,16 @@ pub async fn run(
             git_branch: crate::upgrade::git_branch().to_string(),
             git_hash: crate::upgrade::git_hash().to_string(),
         };
+        let options = sebas_webui::WebUiOptions {
+            agent_kinds: agent_kinds_provider,
+            archive_retention_days: cfg.service.webui.archive_retention_days,
+            workspace_root: webui_workspace_root,
+            skills,
+            build: build_info,
+            task_center_enabled: cfg.service.webui.task_center_enabled,
+        };
         tokio::spawn(async move {
-            sebas_webui::run_with_admin_adapter_and_auth(
-                backend,
-                router_info,
-                webui_card_cfg,
-                agent_kinds_provider,
-                listener,
-                None,
-                webui_auth,
-                webui_workspace_root,
-                cfg.service.webui.archive_retention_days,
-                skills,
-                build_info,
-                cfg.service.webui.task_center_enabled,
-            )
-            .await;
+            sebas_webui::run(backend, router_info, webui_card_cfg, options, listener).await;
         });
         info!("webui dashboard starting on http://{webui_host}:{webui_port}");
     }
@@ -853,18 +828,9 @@ fn init_tracing(cfg: &Config) {
     subscriber.init();
 }
 
-/// CLI `--webui-host` 的 loopback 判定。与 watchdog `WebUiEndpoint::is_loopback`
-/// 同语义：只认 IP 字面量（127.0.0.1/::1 = loopback）；域名（含 `localhost`）
-/// 一律按非 loopback 走安全门——两条启动路径的判定必须一致。
-fn webui_host_is_loopback(host: &str) -> bool {
-    host.parse::<std::net::IpAddr>()
-        .map(|ip| ip.is_loopback())
-        .unwrap_or(false)
-}
-
 /// Build a RouterInfo from the config-declared provider seeds for the WebUI.
-/// fix-webui-detached-status：pub(crate) 供 standalone webui（`sebas webui`）
-/// 复用同一装配——detached 形态不再以 `RouterInfo::default()` 占位。
+/// fix-webui-detached-status：与 detached 形态共用同一装配——不再以
+/// `RouterInfo::default()` 占位。
 ///
 /// lean-workbench-phase1 D5：root 不再持有 router 运行配置（`listen` /
 /// `auth_token` / `debug` 随 `router` 模式退役），这里只投影 TOML 声明的
