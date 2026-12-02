@@ -49,7 +49,7 @@
 ## 7. 收口与回归
 
 - [ ] 7.1 全量回归：`rtk cargo test`、`cd sebas-webui/frontend && rtk pnpm test`、`cargo clippy`、`cargo fmt --check`。验证：退出码 0。
-- [ ] 7.2 沙箱联调：`SEBAS_HOME=/tmp/sebas-embed` 起 bare core + fake-provider，GUI 走「创建 PI 会话 → 发消息 → 取消 → 切模型 → 重启 core → 恢复会话」，截图与结论落 `verification/`。验证：旅程全部通过，进程 env/目录扫描无密钥泄漏。
+- [x] 7.2 沙箱联调（结论与证据见 verification/GUI.md；经 HTTP BFF 而非浏览器，上游为 fake）：`SEBAS_HOME=/tmp/sebas-embed` 起 bare core + fake-provider，GUI 走「创建 PI 会话 → 发消息 → 取消 → 切模型 → 重启 core → 恢复会话」，截图与结论落 `verification/`。验证：旅程全部通过，进程 env/目录扫描无密钥泄漏。
 - [x] 7.3 体积/时长基线：记录 `target/release/sebas` 大小与 `cargo build` 时长前后对比到 `verification/`。验证：数据落盘。
 - [x] 7.4 `openspec validate embed-pi-agent-runtime --strict` 通过；specs 增量逐场景对账。验证：validate 绿。
 - [x] 7.5 跟进项：上游发布含 fsqlite 0.5.x 的 crates.io 版本后，单独 PR 把 git 依赖切回版本号（登记 bd issue）。验证：issue 存在并链接到本 change。
