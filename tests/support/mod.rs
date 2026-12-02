@@ -113,13 +113,16 @@ fn unique_stamp() -> u128 {
 // ---------------------------------------------------------------------------
 // Process-level e2e sandbox (testsuite-process-e2e).
 //
-// Each `Sandbox` is a fully isolated throwaway instance: config file + every
-// default-overriding env var live inside the sandbox dir, the webui binds a
-// probed free port (never 9797), and nothing touches the operator's real
-// `~/.sebas`. Mirrors the proven manual recipe in AGENTS.md, automated.
+// lean-workbench-phase1 D1/D8/D10：产品只剩**一个** `sebas` 进程（无子命令的
+// 工作台形态：进程内 webui + 会话引擎 + agent 子进程）。沙箱因此只起一个
+// `sebas -c <config> --host … --port …`，等 `/health`，收尾 kill 进程组。
+// 每个沙箱仍完全隔离：配置、状态库、日志、媒体缓存与 skills 目录全在一次性
+// 目录里，端口用 probed 空闲端口（绝不用 9797），不读写操作员真实
+// `~/.sebas`。`sebas fake-provider` 是按需另起的独立上游进程（场景模型），
+// 不是工作台的一部分。
 //
 // Keep-on-failure: on a panicking test thread `Drop` sees
-// `std::thread::panicking()` and leaves the dir (with core/webui logs) in
+// `std::thread::panicking()` and leaves the dir (with the workbench log) in
 // place for postmortem; `cargo clean` is the hammer of last resort.
 // ---------------------------------------------------------------------------
 
@@ -130,83 +133,31 @@ use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 pub struct SandboxDir {
-    /// Path the test uses for every sandbox file and env var. Normally the
-    /// real directory; on a deep checkout it is a short symlink to it (see
-    /// `shorten_socket_host`) so that unix socket paths stay under
-    /// `sun_path`'s 108-byte ceiling.
+    /// Real directory (`target/tests/...`), where logs and state stay for
+    /// postmortem inspection.
     path: PathBuf,
-    /// The real directory (`target/tests/...`), where logs and state stay
-    /// for postmortem inspection regardless of which path is in use.
-    real_path: PathBuf,
-    /// The short symlink to remove on drop, when one was created.
-    short_link: Option<PathBuf>,
     keep: AtomicBool,
     /// PIDs spawned as their own process-group leaders (unix). Teardown
-    /// killpg's each group so test-spawned routers and watchdog-respawned
-    /// cores die with the test even though `kill_on_drop` only reaps the
-    /// direct child (sebas-gc7 leak).
+    /// killpg's each group so test-spawned children (workbench, fake upstream,
+    /// agent stubs) die with the test even though `kill_on_drop` only reaps
+    /// the direct child.
     group_leaders: Mutex<Vec<u32>>,
-}
-
-/// `sun_path` 上限（108 字节，含结尾 NUL）下的可用字符数。
-#[cfg(unix)]
-const SUN_PATH_MAX_CHARS: usize = 107;
-
-/// 沙箱路径长到 socket 放不下时，改为经由一个短符号链接使用沙箱。
-///
-/// 为什么需要：`target/tests/sebas/<test>/<stamp>-<sub>/core-channel.sock`
-/// 在深 checkout（如 `/data/workbench/repos-ai/<repo>`）下会超过
-/// `sun_path` 的 108 字节上限，core 的 channel bind 与测试侧的 connect 都
-/// 会以 "local socket name length exceeds capacity of sun_path" 失败。
-/// 内核检查的是**传入字符串**的长度，符号链接的解析发生在检查之后，所以
-/// 让测试用短链接路径即可，真实目录（含日志）仍留在 `target/tests/` 下便于
-/// 事后诊断。
-///
-/// 非 unix 平台（named pipe 无此上限）以及链接创建失败时，原样返回真实
-/// 路径——最坏情况与今日行为一致，不会更糟。
-#[cfg(unix)]
-fn shorten_socket_host(real: PathBuf, stamp: u128) -> (PathBuf, Option<PathBuf>) {
-    const SOCK_NAME: &str = "core-channel.sock";
-    if real.join(SOCK_NAME).as_os_str().as_encoded_bytes().len() <= SUN_PATH_MAX_CHARS {
-        return (real, None);
-    }
-    let link = std::env::temp_dir().join(format!("sebas-sb-{stamp:x}"));
-    let _ = std::fs::remove_file(&link);
-    match std::os::unix::fs::symlink(&real, &link) {
-        Ok(()) => (link.clone(), Some(link)),
-        Err(e) => {
-            eprintln!(
-                "[sandbox] could not shorten sandbox path via {}: {e}; \
-                 unix socket paths may exceed sun_path and fail",
-                link.display()
-            );
-            (real, None)
-        }
-    }
-}
-
-#[cfg(not(unix))]
-fn shorten_socket_host(real: PathBuf, _stamp: u128) -> (PathBuf, Option<PathBuf>) {
-    (real, None)
 }
 
 impl SandboxDir {
     fn new(test_name: &str, sub: &str) -> Arc<Self> {
         let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
         let stamp = unique_stamp();
-        let real_path = manifest
+        let path = manifest
             .join("target")
             .join("tests")
             .join("sebas")
             .join(test_name)
             .join(format!("{stamp}-{sub}"));
-        std::fs::create_dir_all(&real_path)
-            .unwrap_or_else(|e| panic!("create sandbox dir {}: {e}", real_path.display()));
-        let (path, short_link) = shorten_socket_host(real_path.clone(), stamp);
+        std::fs::create_dir_all(&path)
+            .unwrap_or_else(|e| panic!("create sandbox dir {}: {e}", path.display()));
         Arc::new(Self {
             path,
-            real_path,
-            short_link,
             keep: AtomicBool::new(false),
             group_leaders: Mutex::new(Vec::new()),
         })
@@ -233,13 +184,15 @@ impl SandboxDir {
 /// so one `killpg` SIGKILL reaches every descendant (ESRCH on a fully-dead
 /// group is fine). windows: `kill_on_drop` only reaps the direct child, so
 /// `taskkill /T /F` tears down the tree instead — an already-exited target
-/// reports failure, which is success for teardown (zero new deps, zero
-/// unsafe; the Job-Object upgrade path stays recorded in the change design).
+/// reports failure, which is success for teardown.
 #[cfg(unix)]
 pub fn kill_tree(pid: u32) {
-    unsafe {
-        libc::killpg(pid as libc::pid_t, libc::SIGKILL);
-    }
+    // `kill -KILL -<pgid>`：负号 pid 即进程组；组已全死时非零退出可忽略。
+    let _ = std::process::Command::new("kill")
+        .args(["-KILL", &format!("-{pid}")])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
 }
 
 #[cfg(windows)]
@@ -268,21 +221,16 @@ impl Drop for SandboxDir {
         if self.keep.load(Ordering::Relaxed) || std::thread::panicking() {
             eprintln!(
                 "[sandbox] kept for diagnosis (logs inside): {}",
-                self.real_path.display()
+                self.path.display()
             );
             return;
         }
         // Children may still be releasing file handles; retry a few times.
-        // Remove the real directory (never the link, which `remove_dir_all`
-        // would refuse to follow) and then the link itself.
         for _ in 0..3 {
-            if std::fs::remove_dir_all(&self.real_path).is_ok() {
+            if std::fs::remove_dir_all(&self.path).is_ok() {
                 break;
             }
             std::thread::sleep(Duration::from_millis(200));
-        }
-        if let Some(link) = &self.short_link {
-            let _ = std::fs::remove_file(link);
         }
     }
 }
@@ -291,46 +239,17 @@ pub fn forward_slash(p: &Path) -> String {
     p.to_string_lossy().replace('\\', "/")
 }
 
-/// `sebas-node` 可执行文件：与 `sebas` 同一个 target 目录的兄弟文件。
+/// 单进程工作台沙箱（lean-workbench-phase1 D10）。
 ///
-/// `CARGO_BIN_EXE_<name>` 只对**同一个包**的 bin 有效，而 `sebas-node` 是另一个包；
-/// 因此按 `sebas` 的位置推。缺文件时给出一条能照做的错误，而不是一句
-/// "No such file"。
-pub fn sebas_node_bin() -> PathBuf {
-    let sebas = PathBuf::from(env!("CARGO_BIN_EXE_sebas"));
-    let name = if cfg!(windows) {
-        "sebas-node.exe"
-    } else {
-        "sebas-node"
-    };
-    let node = sebas.with_file_name(name);
-    assert!(
-        node.exists(),
-        "找不到 {}：先构建它——cargo build -p sebas-node --bin sebas-node",
-        node.display()
-    );
-    node
-}
-
+/// 一个 `sebas` 进程承载一切：HTTP/WS 面、会话引擎、agent 子进程。方法面只
+/// 保留单进程需要的部分——没有独立 webui / router / 节点 / 通道密钥助手。
 pub struct Sandbox {
     pub path: PathBuf,
     pub config_path: PathBuf,
     pub webui_port: u16,
-    /// Absolute path of the channel socket for test-side fs assertions.
-    /// The CONFIG carries the relative name `core-channel.sock` — every
-    /// sandbox child runs with cwd = sandbox dir, so the socket path is
-    /// independent of the checkout depth (sun_path caps unix socket paths
-    /// at 108 bytes; deep `target/tests/…` trees overflow it).
-    pub channel_path: PathBuf,
+    /// 工作台进程日志（stdout+stderr 合流）。名字沿用 `core_log`：既有旅程
+    /// 按它断言启动日志（例如 env posture 告警），改名只会制造无谓差异。
     pub core_log: PathBuf,
-    pub webui_log: PathBuf,
-    /// Router 子进程日志（独立进程形态：`sebas router --config … --debug`）。
-    pub router_log: PathBuf,
-    /// 沙箱配置里钉住的 router 监听端口（probed free port）——默认 8787 是
-    /// 固定值，并行的 e2e/验收用例会互踩。
-    pub router_port: u16,
-    /// The one fake secret shared by core and (matching) webui processes.
-    pub core_secret: String,
     /// 5.3 别名兼容旅程旗标：env 钉法从正名 `SEBAS_HOME` 换成旧名
     /// `SEBAS_STATE_DIR`（默认 false）。见 [`Self::pin_home_via_legacy_alias`]。
     pin_home_via_alias: bool,
@@ -342,21 +261,6 @@ impl Sandbox {
     /// Fresh sandbox with a written config: every path inside the sandbox,
     /// webui on a probed free port, fake-claude from the workspace build.
     pub fn new(test_name: &str, sub: &str) -> Self {
-        Self::build(test_name, sub, false)
-    }
-
-    /// unify-sebas-home 5.2 home-journey 变体：config 特意**不写**三个键——
-    /// `[service.core] channel_path`（→ 派生 `<home>/run/core.sock`）、
-    /// `[media] download_dir`（→ 派生 `<home>/cache/downloads`，core 启动的
-    /// config 可写性校验会建出）、`[router] usage_db`（→ 派生
-    /// `<home>/usage.db`）。[`Self::channel_path`] 指向派生 socket 供 fs
-    /// 断言。其余边界（workspace/skills/acp 目录、webui 端口）照旧显式钉：
-    /// 它们不是派生族的成员。
-    pub fn new_derived_home(test_name: &str, sub: &str) -> Self {
-        Self::build(test_name, sub, true)
-    }
-
-    fn build(test_name: &str, sub: &str, derived_home: bool) -> Self {
         let dir = SandboxDir::new(test_name, sub);
         let path = dir.path.clone();
         let mkdir = |d: &Path| {
@@ -364,80 +268,26 @@ impl Sandbox {
         };
         mkdir(&path.join("work"));
         mkdir(&path.join("claude-sessions"));
-        if !derived_home {
-            // 派生形态不预建 downloads：`<home>/cache/downloads` 必须由 core
-            // 的 config 可写性校验自己建出来（旅程断言的证据面）。
-            mkdir(&path.join("downloads"));
-        }
+        mkdir(&path.join("downloads"));
 
         let webui_port = free_port();
-        let router_port = free_port();
         let config_path = path.join("config.toml");
-        let channel_path = if derived_home {
-            // 派生缺省 socket（home 的 run/ 目录），供 SIGTERM 后的移除断言。
-            path.join("run/core.sock")
-        } else {
-            path.join("core-channel.sock")
-        };
         let core_log = path.join("core.log");
-        let webui_log = path.join("webui.log");
-        let router_log = path.join("router.log");
-        // persist-router-usage：用量落 router 自有的 SQLite 库（不再是 jsonl）。
-        let usage = path.join("usage.db");
         let fake_claude = forward_slash(Path::new(env!("CARGO_BIN_EXE_fake-claude")));
 
         // TOML basic strings reject bare backslashes — normalize to `/`
         // (Windows accepts forward slashes everywhere we touch files).
-        // channel_path used to be RELATIVE (children run with cwd = sandbox
-        // dir), but `resolve_channel_path` joins it with
-        // `std::env::current_dir()` — and getcwd() RESOLVES the
-        // `shorten_socket_host` symlink back to the deep physical checkout,
-        // overflowing sun_path's 108-byte cap anyway (seen on
-        // /data/workbench/repos-ai/... checkouts). Write the ABSOLUTE
-        // sandbox-side path instead: when a short link is in play this is
-        // the short path, which the kernel checks verbatim (symlink
-        // resolution happens after the length check).
-        // 三个派生族成员的键位：派生形态整段省略（缺省派生生效），常规形态
-        // 显式钉（结果与历史模板逐字节一致）。
-        let media_section = if derived_home {
-            " # unify-sebas-home 4.1：[media] download_dir 不钉——缺省派生\n\
-             # <home>/cache/downloads，core 启动的 config 可写性校验建出它。\n\n"
-                .to_string()
-        } else {
-            format!(
-                "[media]\ndownload_dir = \"{}\"\n\n",
-                forward_slash(&path.join("downloads"))
-            )
-        };
-        let channel_section = if derived_home {
-            " # unify-sebas-home 3.1：[service.core] channel_path 不钉——缺省派生\n\
-             # <home>/run/core.sock（XDG_RUNTIME_DIR 不再参与）。\n\n"
-                .to_string()
-        } else {
-            format!(
-                "[service.core]\nchannel_path = \"{}\"\n\n",
-                forward_slash(&channel_path)
-            )
-        };
-        let usage_db_line = if derived_home {
-            " # unify-sebas-home：usage_db 不钉——缺省派生 <home>/usage.db。\n".to_string()
-        } else {
-            format!(
-                "# persist-router-usage：用量落 router 自有的 SQLite 库（usage.db）。\nusage_db = \"{}\"\n",
-                forward_slash(&usage)
-            )
-        };
         let toml = format!(
-            r#"[feishu]
-enabled = false
-
-[acp.agents.claude]
+            r#"[acp.agents.claude]
 driver = "claude"
 path = "{fake_claude}"
 sessions_dir = "{}"
 work_dir = "{}"
 
-{media_section}# add-workspace-root 4.1：沙箱钉根——项目注册/列表/会话面/browse-dirs 的唯一
+[media]
+download_dir = "{}"
+
+# add-workspace-root 4.1：沙箱钉根——项目注册/列表/会话面/browse-dirs 的唯一
 # 边界收敛在沙箱目录内。不配会回退进程 cwd（= 仓库根）并打启动告警。
 [workspace]
 root = "{}"
@@ -447,27 +297,14 @@ root = "{}"
 [skills]
 dir = "{}"
 
-{channel_section}[service.webui]
+[service.webui]
 enabled = true
 host = "127.0.0.1"
 port = {webui_port}
-# auth 默认 true；API 断言沙箱一律免登录，显式关闭（webui 登录旅程由
-# testsuite-webui 专测）。开启形态的凭据走沙箱内 SEBAS_WEBUI_AUTH_DB +
-# env 引导 / sebas auth add，绝不落真实 ~/.sebas。
-auth = false
-
-# router validate requires >=1 provider with a base_url; the debug `test`
-# provider is injected only after parse. This dummy never dials anything
-# in debug mode.
-[provider.anthropic]
-api_key = "sk-sandbox-dummy"
-
-[router]
-# 默认 listen 是固定 8787——并行用例互踩，每个沙箱钉一个 probed 端口。
-listen = "127.0.0.1:{router_port}"
-{usage_db_line}"#,
+"#,
             forward_slash(&path.join("claude-sessions")),
             forward_slash(&path.join("work")),
+            forward_slash(&path.join("downloads")),
             forward_slash(&path),
             forward_slash(&path.join("agents-skills")),
         );
@@ -478,45 +315,30 @@ listen = "127.0.0.1:{router_port}"
             path,
             config_path,
             webui_port,
-            channel_path,
             core_log,
-            webui_log,
-            router_log,
-            router_port,
-            core_secret: "sandbox-secret".into(),
             pin_home_via_alias: false,
             _dir: dir,
         }
     }
 
     /// Env overrides every default that would otherwise fall back to the
-    /// operator's real `~/.sebas` (AGENTS.md sandbox rule 1). `None` omits
-    /// `SEBAS_CORE_SECRET` entirely — the no-secret assembly journeys
-    /// (auto-arm + secret-file discovery) need a genuinely unset env.
+    /// operator's real `~/.sebas` (AGENTS.md sandbox rule 1).
     ///
-    /// unify-sebas-home：**正名** `SEBAS_HOME` 钉进沙箱——config 缺省、
-    /// `run/` socket、`cache/downloads`、`node/`、`upgrade/` 与四库三 json
-    /// 全部落进沙箱，连 `-c` 都可省（菜谱仍显式传，防 home 误指）。
-    /// single-state-dir 时代的 `SEBAS_STATE_DIR` 已降为兼容别名（仍生效、
-    /// 启动 warn）——这里不再钉它（钉别名会触发每进程一条启动 warn 噪音）。
-    /// retire-legacy-state-json 的 `SEBAS_STATE_FILE` /
-    /// `SEBAS_ROUTER_PROVIDER_OVERLAY` 依旧退休不钉。`HOME` 钉进沙箱
-    /// （skills sync 的落点等仍经 home 解析）。
-    fn envs(&self, secret: Option<&str>) -> Vec<(&'static str, String)> {
-        // sebas home：一个变量钉住全部落点（unify-sebas-home）。派生值与
-        // 映射表取同源（不用新增硬编码）。别名旗标翻开时改钉旧名
-        // `SEBAS_STATE_DIR`——解析等价、启动 warn（5.3 别名兼容旅程的被测
-        // 形态），除此之外与正名钉法逐字节相同。
+    /// `SEBAS_HOME` 钉进沙箱——config 缺省、settings/projects/usage_local 三库、
+    /// skills/媒体缓存与 pi-agent 目录全部落进沙箱，连 `-c` 都可省（菜谱仍显式
+    /// 传，防 home 误指）。`HOME` 钉进沙箱（skills sync 的落点等仍经 home
+    /// 解析）。单进程没有 core 通道，`SEBAS_CORE_SECRET` 等通道变量一概不注入。
+    fn envs(&self) -> Vec<(&'static str, String)> {
         let home_pin = if self.pin_home_via_alias {
             ("SEBAS_STATE_DIR", forward_slash(&self.path))
         } else {
             ("SEBAS_HOME", forward_slash(&self.path))
         };
-        let mut envs = vec![
+        vec![
             home_pin,
             // add-agent-skills：skills sync 的 backend 落点（claude →
             // ~/.claude/skills）经 `skills::resolve_home()` 的 env-first
-            // （HOME > USERPROFILE > Known Folder）解析——钉进沙箱，core/webui
+            // （HOME > USERPROFILE > Known Folder）解析——钉进沙箱，工作台
             // 进程里的 sync 绝不写操作员的真实 ~/.claude/skills。
             ("HOME", forward_slash(&self.path)),
             // add-workspace-root：env 优先于 config 的 `[workspace] root`——
@@ -525,11 +347,7 @@ listen = "127.0.0.1:{router_port}"
             ("SEBAS_WORKSPACE_ROOT", forward_slash(&self.path)),
             // Keep log files plain ASCII so assertions can match them.
             ("NO_COLOR", "1".to_string()),
-        ];
-        if let Some(secret) = secret {
-            envs.push(("SEBAS_CORE_SECRET", secret.to_string()));
-        }
-        envs
+        ]
     }
 
     /// 5.3 别名兼容旅程专用：把 env 钉法从正名 `SEBAS_HOME` 换成旧名
@@ -539,39 +357,10 @@ listen = "127.0.0.1:{router_port}"
         self.pin_home_via_alias = true;
     }
 
-    /// Spawn an arbitrary subcommand with the sandbox env + extra env vars
-    /// (fail-fast-on-startup-errors: startup-failure cases need `run`/`core`
-    /// against a garbage config + SEBAS_STARTUP_ERROR_FILE). stdout+stderr are
-    /// appended to `log` so the caller can assert on the stderr tail.
-    pub fn spawn(
-        &self,
-        args: &[&str],
-        secret: &str,
-        extra: &[(&str, &str)],
-        log: &Path,
-    ) -> tokio::process::Child {
-        self.spawn_opt(args, Some(secret), extra, log)
-    }
-
-    /// Same as [`spawn`](Self::spawn) but without `SEBAS_CORE_SECRET` in the
-    /// environment (harden-core-channel-deployment 5.1/5.2: the core then
-    /// auto-arms from a generated key, clients discover it from the file).
-    pub fn spawn_no_secret(
-        &self,
-        args: &[&str],
-        extra: &[(&str, &str)],
-        log: &Path,
-    ) -> tokio::process::Child {
-        self.spawn_opt(args, None, extra, log)
-    }
-
-    fn spawn_opt(
-        &self,
-        args: &[&str],
-        secret: Option<&str>,
-        extra: &[(&str, &str)],
-        log: &Path,
-    ) -> tokio::process::Child {
+    /// Spawn the single workbench process with the sandbox env + extra env
+    /// vars. stdout+stderr are appended to `log` so the caller can assert on
+    /// the startup log tail. 不加子命令：`sebas -c … --host … --port …`。
+    fn spawn_workbench(&self, extra: &[(&str, &str)], log: &Path) -> tokio::process::Child {
         let log_file = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
@@ -580,51 +369,120 @@ listen = "127.0.0.1:{router_port}"
         let log_err = log_file
             .try_clone()
             .unwrap_or_else(|e| panic!("clone log handle: {e}"));
+        let port = self.webui_port.to_string();
         let mut cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_sebas"));
-        cmd.args(args)
-            .current_dir(&self.path)
-            .envs(self.envs(secret))
-            .envs(extra.iter().copied())
+        cmd.args([
+            "-c",
+            &forward_slash(&self.config_path),
+            "--host",
+            "127.0.0.1",
+            "--port",
+            &port,
+        ])
+        .current_dir(&self.path)
+        .envs(self.envs())
+        .envs(extra.iter().copied())
+        .stdout(Stdio::from(log_file))
+        .stderr(Stdio::from(log_err))
+        .kill_on_drop(true);
+        set_process_group(&mut cmd);
+        let child = cmd.spawn().unwrap_or_else(|e| panic!("spawn sebas: {e}"));
+        self._dir
+            .register_group_leader(child.id().expect("freshly spawned child has a pid"));
+        child
+    }
+
+    /// 起工作台进程：`sebas -c <config> --host 127.0.0.1 --port <probed>`。
+    ///
+    /// 名字沿用 `spawn_core`（历史命名；单进程阶段它就是整个工作台）。调用方
+    /// 之后用 [`Self::start`] 等 `/health`，或自己轮询。
+    pub fn spawn_core(&self) -> tokio::process::Child {
+        self.spawn_core_extra(&[])
+    }
+
+    /// Same as [`Self::spawn_core`] with extra env vars.
+    pub fn spawn_core_extra(&self, extra: &[(&str, &str)]) -> tokio::process::Child {
+        self.spawn_workbench(extra, &self.core_log)
+    }
+
+    /// unify-sebas-home 5.2 home journey：**不带 `-c` / `--host` / `--port`**——
+    /// config 缺省解析 `<SEBAS_HOME>/config.toml`，bind 地址回退配置文件里钉的
+    /// 值。工作台起来并加载了沙箱配置（webui 端口在场上）就是「缺省解析」的
+    /// 进程级证据。
+    pub fn spawn_core_default_config(&self) -> tokio::process::Child {
+        let log_file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.core_log)
+            .unwrap_or_else(|e| panic!("open log {}: {e}", self.core_log.display()));
+        let log_err = log_file
+            .try_clone()
+            .unwrap_or_else(|e| panic!("clone log handle: {e}"));
+        let mut cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_sebas"));
+        cmd.current_dir(&self.path)
+            .envs(self.envs())
             .stdout(Stdio::from(log_file))
             .stderr(Stdio::from(log_err))
             .kill_on_drop(true);
         set_process_group(&mut cmd);
         let child = cmd
             .spawn()
-            .unwrap_or_else(|e| panic!("spawn sebas {args:?}: {e}"));
+            .unwrap_or_else(|e| panic!("spawn sebas (default config): {e}"));
         self._dir
             .register_group_leader(child.id().expect("freshly spawned child has a pid"));
         child
     }
 
-    /// 打开节点链路（add-remote-execution-node 9.3）：在沙箱内追加 `[node_link]`
-    /// 段（监听回环 + 注册表落在沙箱里），返回实际监听端口。
-    ///
-    /// **不改默认配置**：节点链路默认关着，给它加段才开——既有旅程因此完全不受
-    /// 影响（这本身也是「无节点注册时行为与今日一致」的一个旁证）。
-    pub fn enable_node_link(&self) -> u16 {
-        let port = free_port();
-        let registry = forward_slash(&self.path.join("nodes.json"));
-        let mut config = std::fs::read_to_string(&self.config_path)
-            .unwrap_or_else(|e| panic!("read config {}: {e}", self.config_path.display()));
-        config.push_str(&format!(
-            "\n[node_link]\nenabled = true\nlisten = \"127.0.0.1:{port}\"\n\
-             registry_file = \"{registry}\"\nbootstrap_token_ttl_secs = 600\n"
-        ));
-        std::fs::write(&self.config_path, config)
-            .unwrap_or_else(|e| panic!("write config {}: {e}", self.config_path.display()));
-        port
+    /// 兼容名（单进程阶段 webui 恒随进程）——既有旅程经这个入口拿
+    /// (进程, dashboard 端口)。它**不**另起进程。
+    pub fn spawn_core_inprocess_webui(
+        &self,
+        extra: &[(&str, &str)],
+    ) -> (tokio::process::Child, u16) {
+        (self.spawn_core_extra(extra), self.webui_port)
     }
 
-    /// 节点进程的状态目录（与 `spawn_node` 一致）。
-    pub fn node_state_dir(&self) -> PathBuf {
-        self.path.join("node-state")
+    /// 起工作台并等 `/health`（单进程装配的「启动即就绪」证据面）。超时或
+    /// 进程先退出都在超时/退出点失败并指向日志。
+    pub async fn start(&self) -> tokio::process::Child {
+        self.start_extra(&[]).await
+    }
+
+    /// Same as [`Self::start`] with extra env vars.
+    pub async fn start_extra(&self, extra: &[(&str, &str)]) -> tokio::process::Child {
+        let mut child = self.spawn_core_extra(extra);
+        let cli = http_client();
+        let url = format!("{}/health", self.webui_url());
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            if let Ok(Some(status)) = child.try_wait() {
+                panic!(
+                    "workbench exited before serving /health: {status}; log at {}",
+                    self.core_log.display()
+                );
+            }
+            if let Ok(resp) = cli.get(&url).send().await
+                && let Ok(body) = resp.text().await
+                && body.trim() == "ok"
+            {
+                return child;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "workbench never served /health within 30s; log at {}",
+                self.core_log.display()
+            );
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    }
+
+    pub fn webui_url(&self) -> String {
+        format!("http://127.0.0.1:{}", self.webui_port)
     }
 
     /// （session-parallel-liveness-and-unread-polish 1.2）给 fake-claude agent
-    /// 追加 argv（如 `--delay-init-ms 2500` 拉长握手，让两个 spawn 指令的重叠
-    /// 可测量）。在 `spawn_core` 之前调用；按文本把 args 写进既有的
-    /// `[acp.agents.claude]` 段（该段由 `new` 写出且当前不带 args 键）。
+    /// 追加 argv（如 `--delay-init-ms 2500` 拉长握手）。在 spawn 之前调用；
+    /// 按文本把 args 写进既有的 `[acp.agents.claude]` 段。
     pub fn append_acp_args(&self, extra: &[&str]) {
         let config = std::fs::read_to_string(&self.config_path)
             .unwrap_or_else(|e| panic!("read config {}: {e}", self.config_path.display()));
@@ -643,296 +501,16 @@ listen = "127.0.0.1:{router_port}"
             .unwrap_or_else(|e| panic!("write config {}: {e}", self.config_path.display()));
     }
 
-    /// 节点进程的默认工作目录（远端项目的路径；`enable_node_link` 的用例里
-    /// 必须真实存在，因为路径可用性由**节点**判定）。
-    pub fn node_work_dir(&self) -> PathBuf {
-        let dir = self.path.join("node-work");
-        std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("mkdir {}: {e}", dir.display()));
-        dir
-    }
-
-    /// 起一个**真 `sebas-node` 子进程**（9.3：两个进程，不是同一进程里的两张皮）。
-    ///
-    /// `join_token` 为 `None` 时用状态目录里已存的长期凭据（重启路径）。
-    pub fn spawn_node(&self, node_id: &str, join_token: Option<&str>) -> tokio::process::Child {
-        let log = self.path.join("node.log");
-        let log_file = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&log)
-            .unwrap_or_else(|e| panic!("open log {}: {e}", log.display()));
-        let log_err = log_file
-            .try_clone()
-            .unwrap_or_else(|e| panic!("clone log handle: {e}"));
-        let mut args: Vec<String> = vec![
-            "--node-id".into(),
-            node_id.into(),
-            "--control-plane".into(),
-            format!("ws://127.0.0.1:{}", self.node_link_port()),
-            "--state-dir".into(),
-            forward_slash(&self.node_state_dir()),
-        ];
-        if let Some(token) = join_token {
-            args.push("--join-token".into());
-            args.push(token.into());
-        }
-        let mut cmd = tokio::process::Command::new(sebas_node_bin());
-        cmd.args(&args)
-            .current_dir(&self.path)
-            // add-workspace-root 4.1：节点自判项目路径 containment，边界同样
-            // 钉在沙箱目录（env > [node] workspace_root > cwd 回退告警）。
-            .env("SEBAS_WORKSPACE_ROOT", forward_slash(&self.path))
-            .env("NO_COLOR", "1")
-            .stdout(Stdio::from(log_file))
-            .stderr(Stdio::from(log_err))
-            .kill_on_drop(true);
-        set_process_group(&mut cmd);
-        let child = cmd
-            .spawn()
-            .unwrap_or_else(|e| panic!("spawn sebas-node {args:?}: {e}"));
-        self._dir
-            .register_group_leader(child.id().expect("freshly spawned child has a pid"));
-        child
-    }
-
-    /// 节点进程（unify-sebas-home 5.2 home journey 形态）：**不带
-    /// `--state-dir`**、env 钉正名 `SEBAS_HOME`——状态目录落到派生锚
-    /// `<home>/node/`（`--state-dir` > `SEBAS_NODE_DIR` > `[node] state_dir`
-    /// 链上三层全缺席，第四层派生锚正是本用例的证据面）。
-    pub fn spawn_node_home(
-        &self,
-        node_id: &str,
-        join_token: Option<&str>,
-    ) -> tokio::process::Child {
-        let log = self.path.join("node.log");
-        let log_file = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&log)
-            .unwrap_or_else(|e| panic!("open log {}: {e}", log.display()));
-        let log_err = log_file
-            .try_clone()
-            .unwrap_or_else(|e| panic!("clone log handle: {e}"));
-        let mut args: Vec<String> = vec![
-            "--node-id".into(),
-            node_id.into(),
-            "--control-plane".into(),
-            format!("ws://127.0.0.1:{}", self.node_link_port()),
-        ];
-        if let Some(token) = join_token {
-            args.push("--join-token".into());
-            args.push(token.into());
-        }
-        let mut cmd = tokio::process::Command::new(sebas_node_bin());
-        cmd.args(&args)
-            .current_dir(&self.path)
-            // 派生锚解析只读环境变量：正名钉进沙箱（HOME 一并钉——节点状态
-            // 目录不依赖它，但 skills/tilde 类路径仍经 home 解析）。
-            .env("SEBAS_HOME", forward_slash(&self.path))
-            .env("HOME", forward_slash(&self.path))
-            .env("SEBAS_WORKSPACE_ROOT", forward_slash(&self.path))
-            .env("NO_COLOR", "1")
-            .stdout(Stdio::from(log_file))
-            .stderr(Stdio::from(log_err))
-            .kill_on_drop(true);
-        set_process_group(&mut cmd);
-        let child = cmd
-            .spawn()
-            .unwrap_or_else(|e| panic!("spawn sebas-node {args:?}: {e}"));
-        self._dir
-            .register_group_leader(child.id().expect("freshly spawned child has a pid"));
-        child
-    }
-
-    /// 节点链路监听端口（`enable_node_link` 之后才有意义）。
-    ///
-    /// 按 section 作用域解析：config 里 `[router] listen` 也在（两进程形态给
-    /// router 针的 probed 端口），全局找第一个 `listen =` 会错拿 router 的。
-    pub fn node_link_port(&self) -> u16 {
-        let config = std::fs::read_to_string(&self.config_path).unwrap_or_default();
-        let mut in_node_link = false;
-        for line in config.lines() {
-            let trimmed = line.trim();
-            if trimmed.starts_with('[') {
-                in_node_link = trimmed == "[node_link]";
-                continue;
-            }
-            if in_node_link && let Some(rest) = trimmed.strip_prefix("listen = \"127.0.0.1:") {
-                return rest
-                    .trim_end_matches('"')
-                    .parse()
-                    .unwrap_or_else(|e| panic!("解析 [node_link] listen 失败: {e}"));
-            }
-        }
-        panic!("配置里没有 [node_link] listen（先调 enable_node_link）")
-    }
-
-    /// 5.2 home journey 变体：开节点链路但**不钉 `registry_file`**——注册表
-    /// 落派生缺省 `<home>/nodes.json`（`node_link_registry_path` 的缺省臂 =
-    /// `StatePath::NodeRegistry.resolve()`），旅程据此断言三 json 之一的
-    /// nodes.json 落在 home 根。必须在 spawn core 之前调用。
-    pub fn enable_node_link_derived_registry(&self) -> u16 {
-        let port = free_port();
-        let mut config = std::fs::read_to_string(&self.config_path)
-            .unwrap_or_else(|e| panic!("read config {}: {e}", self.config_path.display()));
-        config.push_str(&format!(
-            "\n[node_link]\nenabled = true\nlisten = \"127.0.0.1:{port}\"\n\
-             bootstrap_token_ttl_secs = 600\n"
-        ));
-        std::fs::write(&self.config_path, config)
-            .unwrap_or_else(|e| panic!("write config {}: {e}", self.config_path.display()));
-        port
-    }
-
-    /// Core: `sebas core -c <config>`（bare core，无 router——需要 router 就
-    /// 另行 spawn 独立子进程 [`Self::spawn_router_debug`]；channel socket 因
-    /// SEBAS_CORE_SECRET 已设置而照常出现）。
-    pub fn spawn_core(&self) -> tokio::process::Child {
-        self.spawn_core_extra(&[])
-    }
-
-    /// Same as `spawn_core` with extra env vars (test affordances like
-    /// `SEBAS_TEST_SPAWN_SESSION=1`).
-    pub fn spawn_core_extra(&self, extra: &[(&str, &str)]) -> tokio::process::Child {
-        self.spawn(
-            &["core", "-c", &forward_slash(&self.config_path)],
-            &self.core_secret,
-            extra,
-            &self.core_log,
-        )
-    }
-
-    /// Core with NO `SEBAS_CORE_SECRET`: the auto-arm path generates the
-    /// key, writes the secret file and binds the channel (5.1/5.2).
-    pub fn spawn_core_no_secret(&self) -> tokio::process::Child {
-        self.spawn_no_secret(
-            &["core", "-c", &forward_slash(&self.config_path)],
-            &[],
-            &self.core_log,
-        )
-    }
-
-    /// unify-sebas-home 5.2 home journey：core **不带 `-c`**——config 缺省
-    /// 解析 `<SEBAS_HOME>/config.toml`。core 起来并加载了沙箱配置（webui
-    /// 端口在场上）就是「缺省解析」的进程级证据。
-    pub fn spawn_core_default_config(&self) -> tokio::process::Child {
-        self.spawn(&["core"], &self.core_secret, &[], &self.core_log)
-    }
-
-    /// Same as [`Self::spawn_core_default_config`] with NO
-    /// `SEBAS_CORE_SECRET`: auto-arm writes the generated key next to the
-    /// resolved default config — `<home>/core.secret`（secret 缺省随 config
-    /// 落 home 根的进程级证据）。
-    pub fn spawn_core_default_config_no_secret(&self) -> tokio::process::Child {
-        self.spawn_no_secret(&["core"], &[], &self.core_log)
-    }
-
-    /// Router 子进程（unify-router-process-shape D5 两进程形态）：
-    /// `sebas router -c <config> --debug`（内置 test provider、下游免鉴权）。
-    /// 地址从 [`wait_router_addr`] 读 router.log 获得；进程保活在返回的
-    /// Child（kill_on_drop）里，SandboxDir Drop 再 killpg 兜底。
-    pub fn spawn_router_debug(&self) -> tokio::process::Child {
-        self.spawn(
-            &["router", "-c", &forward_slash(&self.config_path), "--debug"],
-            &self.core_secret,
-            &[],
-            &self.router_log,
-        )
-    }
-
-    /// Router 子进程，不带 `--debug`（下游 auth 强制生效；无内置 test
-    /// provider）。供下游鉴权拒绝类旅程。
-    pub fn spawn_router(&self) -> tokio::process::Child {
-        self.spawn(
-            &["router", "-c", &forward_slash(&self.config_path)],
-            &self.core_secret,
-            &[],
-            &self.router_log,
-        )
-    }
-
-    /// Router 子进程、`--debug` 且**不带** `SEBAS_CORE_SECRET`（5.2 home
-    /// journey 形态）：core 是 auto-arm 时 router 经 secret 文件发现钥匙——
-    /// 发现锚 = `SEBAS_ROUTER_CONFIG` 所指 config 同目录的 core.secret（与
-    /// watchdog RouterSpawner 对 router 子进程的注入一致）；订阅侧无
-    /// `SEBAS_CORE_SOCKET` env → 按映射表派生 `<home>/run/core.sock`。
-    pub fn spawn_router_debug_no_secret(&self) -> tokio::process::Child {
-        let cfg = forward_slash(&self.config_path);
-        self.spawn_no_secret(
-            &["router", "-c", &cfg, "--debug"],
-            &[("SEBAS_ROUTER_CONFIG", &cfg)],
-            &self.router_log,
-        )
-    }
-
-    /// Standalone webui with NO `SEBAS_CORE_SECRET`: the client discovers
-    /// the key from the secret file at connect time (5.1/5.2).
-    pub fn spawn_webui_no_secret(&self) -> tokio::process::Child {
-        self.spawn_no_secret(
-            &["webui", "-c", &forward_slash(&self.config_path)],
-            &[],
-            &self.webui_log,
-        )
-    }
-
-    /// Standalone webui **不带 `-c`** 且无 `SEBAS_CORE_SECRET`（5.2 home
-    /// journey 形态）：config 缺省解析 `<SEBAS_HOME>/config.toml`，钥匙经
-    /// auto-arm 的 secret 文件发现。
-    pub fn spawn_webui_default_config_no_secret(&self) -> tokio::process::Child {
-        self.spawn_no_secret(&["webui"], &[], &self.webui_log)
-    }
-
-    /// Where the core writes the generated channel key (config dir, D1).
-    pub fn secret_file(&self) -> PathBuf {
-        self.path.join("core.secret")
-    }
-
-    /// Watchdog-supervised form affordance (5.3): pins `[storage] data_dir`
-    /// inside the sandbox so upgrade/rollback state never touches the host's
-    /// shared XDG dirs. core needs no config toggle — since
-    /// enable-core-by-default `sebas run` always spawns the core child. Must
-    /// run before spawn.
-    pub fn enable_supervised_core(&self) {
-        let toml = std::fs::read_to_string(&self.config_path).expect("read config");
-        let patched = toml.replace(
-            "[router]",
-            &format!(
-                "[storage]\ndata_dir = \"{}\"\n\n[router]",
-                forward_slash(&self.path.join("storage"))
-            ),
-        );
-        assert!(
-            patched != toml && patched.contains("[storage]"),
-            "[router] section not found in config"
-        );
-        std::fs::write(&self.config_path, patched).expect("write config");
-    }
-
     /// workbench-turn-queue：给 fake-claude 加 `--slow-ms`，让每个 turn 在
     /// 内容帧之后、result 之前停留 `ms` 毫秒——WORKING 窗口因此确定性的长，
     /// 忙中提交必然入队。必须在 spawn 之前调用。
     pub fn slow_fake_agent(&self, ms: u64) {
-        let toml = std::fs::read_to_string(&self.config_path).expect("read config");
-        let needle = "[acp.agents.claude]\n";
-        assert!(
-            toml.contains(needle),
-            "[acp.agents.claude] section not found in config"
-        );
-        let patched = toml.replace(
-            needle,
-            &format!("{needle}args = [\"--slow-ms\", \"{ms}\"]\n"),
-        );
-        assert_ne!(toml, patched, "slow-agent patch did not apply");
-        std::fs::write(&self.config_path, patched).expect("write config");
+        self.append_acp_args(&["--slow-ms", &ms.to_string()]);
     }
 
     /// fix-pending-queue-liveness：把 `[dispatch] turn_stall_timeout`（秒）
     /// 写进沙箱 config——停滞看门狗的短阈值供 e2e 快速周转。必须在 spawn
     /// 之前调用。
-    ///
-    /// persist-session-map 后基础模板不再携带 `[dispatch]` 段（其唯一键
-    /// `state_file` 已退休）——补丁在段缺失时自己长出该段（`turn_stall_timeout`
-    /// 是已知键，`deny_unknown_fields` 不拒绝）。
     pub fn set_turn_stall_timeout(&self, secs: u64) {
         let toml = std::fs::read_to_string(&self.config_path).expect("read config");
         let needle = "[dispatch]\n";
@@ -951,87 +529,29 @@ listen = "127.0.0.1:{router_port}"
     /// 之前调用。
     pub fn journal_fake_agent(&self) -> std::path::PathBuf {
         let journal = self.path.join("fake-claude-journal.jsonl");
-        let toml = std::fs::read_to_string(&self.config_path).expect("read config");
-        let needle = "[acp.agents.claude]\n";
-        assert!(
-            toml.contains(needle),
-            "[acp.agents.claude] section not found in config"
-        );
         // TOML basic strings treat `\` as an escape — the path must go in with
         // forward slashes (same convention as the base config), or Windows
-        // cores/webuis die at startup on a parse error.
-        let arg = format!(
-            "{needle}args = [\"--journal\", \"{}\"]\n",
-            forward_slash(&journal)
-        );
-        let patched = toml.replace(needle, &arg);
-        assert_ne!(toml, patched, "journal patch did not apply");
-        std::fs::write(&self.config_path, patched).expect("write config");
+        // workbenches die at startup on a parse error.
+        self.append_acp_args(&["--journal", &forward_slash(&journal)]);
         journal
     }
 
     /// （session-slash-commands 5.2）给 fake-claude 加 `--advertise-commands`
-    /// （initialize 控制响应带固定命令表 goal/compact——命令物化与 webui
-    /// 载荷的进程级数据源）+ `--journal`（in 帧落盘——断言 slash 提交原样
-    /// 到达 stub 的数据源）。必须在 spawn 之前调用；返回 journal 路径。
+    /// + `--journal`。必须在 spawn 之前调用；返回 journal 路径。
     pub fn advertising_journal_fake_agent(&self) -> std::path::PathBuf {
         let journal = self.path.join("fake-claude-journal.jsonl");
-        let toml = std::fs::read_to_string(&self.config_path).expect("read config");
-        let needle = "[acp.agents.claude]\n";
-        assert!(
-            toml.contains(needle),
-            "[acp.agents.claude] section not found in config"
-        );
-        // TOML basic strings treat `\` as an escape — forward slashes only
-        // (same convention as journal_fake_agent).
-        let arg = format!(
-            "{needle}args = [\"--advertise-commands\", \"--journal\", \"{}\"]\n",
-            forward_slash(&journal)
-        );
-        let patched = toml.replace(needle, &arg);
-        assert_ne!(toml, patched, "advertise+journal patch did not apply");
-        std::fs::write(&self.config_path, patched).expect("write config");
+        self.append_acp_args(&[
+            "--advertise-commands",
+            "--journal",
+            &forward_slash(&journal),
+        ]);
         journal
     }
 
-    /// Standalone webui: `sebas webui -c <config>`; `secret` is what the
-    /// webui presents to the core channel (pass a different one for
-    /// wrong-secret cases).
-    pub fn spawn_webui(&self, secret: &str) -> tokio::process::Child {
-        self.spawn_webui_extra(secret, &[])
-    }
-
-    /// Same as [`Self::spawn_webui`] with extra env vars.
-    pub fn spawn_webui_extra(&self, secret: &str, extra: &[(&str, &str)]) -> tokio::process::Child {
-        self.spawn(
-            &["webui", "-c", &forward_slash(&self.config_path)],
-            secret,
-            extra,
-            &self.webui_log,
-        )
-    }
-
-    pub fn webui_url(&self) -> String {
-        format!("http://127.0.0.1:{}", self.webui_port)
-    }
-
-    /// Require a downstream token on the router proxy surface (`auth_token`
-    /// inserted into the `[router]` section). Must be called before spawn.
-    pub fn set_router_auth_token(&self, token: &str) {
-        let toml = std::fs::read_to_string(&self.config_path).expect("read config");
-        let patched = toml.replace("[router]", &format!("[router]\nauth_token = \"{token}\""));
-        assert_ne!(toml, patched, "[router] section not found in config");
-        std::fs::write(&self.config_path, patched).expect("write config");
-    }
-
-    /// fake-provider-upstream 3.2：给 sandbox config 追加 `[provider.fake]` 段
-    /// （哑 key + `base_url_anthropic` 指向 fake 上游 + models 列表），让 router
-    /// 以**真透传**形态路由到本地假上游（namespace `fake/<model>` 直达）。
-    ///
-    /// **不改默认配置**（同 [`Self::enable_node_link`] 的取舍）：既有旅程的配置
-    /// 逐字不变——尤其 router 的「唯一 provider 隐式默认」语义不被新增 provider
-    /// 打断。必须在 spawn router/core **之前**调用；`base_url` 来自
-    /// [`Self::spawn_fake_provider`]（端口是 probed 随机值）。
+    /// fake-provider-upstream 3.2：给 sandbox config 追加 `[provider.<name>]`
+    /// 段（哑 key + `base_url_anthropic` 指向 fake 上游 + models 列表），让
+    /// provider 直连路径拨到本地假上游。既有段逐字不变——必须在 spawn 之前
+    /// 调用。
     pub fn enable_fake_provider(&self, base_url: &str) {
         let config = std::fs::read_to_string(&self.config_path)
             .unwrap_or_else(|e| panic!("read config {}: {e}", self.config_path.display()));
@@ -1043,21 +563,9 @@ listen = "127.0.0.1:{router_port}"
             "{config}\n# fake-provider-upstream：本地 Anthropic 线协议假上游（可拨，\n\
              # 零外呼）。哑上游 key——journal 会明文记 header，绝不可指向生产。\n\
              [provider.fake]\napi_key = \"sk-fake-upstream-dummy\"\n\
-             base_url_anthropic = \"{base_url}\"\nmodels = [\"fake-model\"]\n"
+             base_url_anthropic = \"{base_url}\"\nmodels = [\"test\", \"test/text\", \"test/tool-use\", \"test/thinking\", \"test/full\", \"test/empty\", \"test/long\", \"test/error\", \"test/tools-parallel\"]\n"
         );
-        assert_ne!(patched, config);
         std::fs::write(&self.config_path, patched).expect("write config");
-    }
-
-    /// fake-provider-upstream 3.4：钉 `[router.rate_limit]`（token bucket）。
-    /// 必须在 spawn router 之前调用。
-    pub fn set_router_rate_limit(&self, capacity: u32, refill_per_sec: f64) {
-        let mut config = std::fs::read_to_string(&self.config_path)
-            .unwrap_or_else(|e| panic!("read config {}: {e}", self.config_path.display()));
-        config.push_str(&format!(
-            "\n[router.rate_limit]\ncapacity = {capacity}\nrefill_per_sec = {refill_per_sec}\n"
-        ));
-        std::fs::write(&self.config_path, config).expect("write config");
     }
 
     /// fake-provider-upstream 3.5：把 `[acp.agents.claude]` 的 `path` 换成
@@ -1092,11 +600,10 @@ listen = "127.0.0.1:{router_port}"
         std::fs::write(&self.config_path, lines.join("\n") + "\n").expect("write config");
     }
 
-    /// （embed-pi-agent-runtime 6.3）把内置 `native`（PI）槽位的会话落点钉进
-    /// 沙箱：`[acp.agents.pi] driver = "pi" sessions_dir = …`。pi 已在 core 进程
-    /// 内运行，`path` / `args` 已忽略——不再写 fake pi 桩路径。必须在 spawn core
-    /// 之前调用。
-    pub fn set_agent_pi_sessions_dir(&self, sessions_dir: &str) {
+    /// （make-pi-the-builtin-agent 6.1）把 `[acp.agents.pi]` 段追加进沙箱 config
+    /// ——内置 `native`（PI）槽位的 launch 配置来源。`path` 指 pi 桩；
+    /// `sessions_dir` 钉进沙箱。必须在 spawn core 之前调用。
+    pub fn set_agent_pi(&self, path: &str, sessions_dir: &str) {
         let toml = std::fs::read_to_string(&self.config_path)
             .unwrap_or_else(|e| panic!("read config {}: {e}", self.config_path.display()));
         let section = format!(
@@ -1110,13 +617,9 @@ listen = "127.0.0.1:{router_port}"
         std::fs::write(&self.config_path, toml + &section).expect("write config");
     }
 
-    /// （add-claude-model-slots 5.1）给沙箱 config 的 `[acp.agents.claude]` 段
-    /// 追加**结构化模型档位映射**（`[acp.agents.claude.models]` 子表）——config
-    /// 种子导入的进程级数据源。`entries` 是 `(档位名, 模型 id)` 对；`default`
-    /// 点名一个启用档。必须在 spawn core 之前调用（种子只在启动时导入一次）。
-    ///
-    /// 旧裸数组形态（`models = [...]`）已被解析器拒绝（add-claude-model-slots
-    /// 1.2），故这里只写新形态。
+    /// （add-claude-model-slots 5.1）给 `[acp.agents.claude]` 追加结构化模型
+    /// 档位映射（`[acp.agents.claude.models]` 子表）。必须在 spawn core 之前
+    /// 调用（种子只在启动时导入一次）。
     pub fn set_agent_claude_models(&self, entries: &[(&str, &str)], default_slot: &str) {
         let toml = std::fs::read_to_string(&self.config_path)
             .unwrap_or_else(|e| panic!("read config {}: {e}", self.config_path.display()));
@@ -1157,7 +660,27 @@ listen = "127.0.0.1:{router_port}"
             args.push("--scenario");
             args.push(s);
         }
-        let child = self.spawn(&args, &self.core_secret, &[], &log);
+        let log_file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&log)
+            .unwrap_or_else(|e| panic!("open log {}: {e}", log.display()));
+        let log_err = log_file
+            .try_clone()
+            .unwrap_or_else(|e| panic!("clone log handle: {e}"));
+        let mut cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_sebas"));
+        cmd.args(&args)
+            .current_dir(&self.path)
+            .envs(self.envs())
+            .stdout(Stdio::from(log_file))
+            .stderr(Stdio::from(log_err))
+            .kill_on_drop(true);
+        set_process_group(&mut cmd);
+        let child = cmd
+            .spawn()
+            .unwrap_or_else(|e| panic!("spawn sebas fake-provider {args:?}: {e}"));
+        self._dir
+            .register_group_leader(child.id().expect("freshly spawned child has a pid"));
         let base_url = wait_fake_provider_addr(&log, &self.path).await;
         let port = base_url
             .rsplit(':')
@@ -1171,47 +694,6 @@ listen = "127.0.0.1:{router_port}"
             journal,
             log,
         }
-    }
-
-    /// In-process webui form: `sebas core -c <config> --webui --webui-port
-    /// <p>`（无 router 旗标——router 只以独立进程运行，见
-    /// [`Self::spawn_router_debug`]）。Returns the child and the dashboard port.
-    pub fn spawn_core_inprocess_webui(
-        &self,
-        extra: &[(&str, &str)],
-    ) -> (tokio::process::Child, u16) {
-        let dashboard_port = free_port();
-        let log_file = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.core_log)
-            .unwrap_or_else(|e| panic!("open log {}: {e}", self.core_log.display()));
-        let log_err = log_file
-            .try_clone()
-            .unwrap_or_else(|e| panic!("clone log handle: {e}"));
-        let mut cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_sebas"));
-        cmd.args([
-            "core",
-            "-c",
-            &forward_slash(&self.config_path),
-            "--webui",
-            "--webui-port",
-            &dashboard_port.to_string(),
-        ])
-        .current_dir(&self.path)
-        .envs(self.envs(Some(&self.core_secret)))
-        .envs(extra.iter().copied())
-        .stdout(Stdio::from(log_file))
-        .stderr(Stdio::from(log_err))
-        .kill_on_drop(true);
-        #[cfg(unix)]
-        cmd.process_group(0);
-        let child = cmd
-            .spawn()
-            .unwrap_or_else(|e| panic!("spawn sebas in-process webui: {e}"));
-        self._dir
-            .register_group_leader(child.id().expect("freshly spawned child has a pid"));
-        (child, dashboard_port)
     }
 }
 
@@ -1310,70 +792,6 @@ pub async fn wait_reachable(cli: &reqwest::Client, sb: &Sandbox) {
     .await;
 }
 
-/// Wait until the webui reports unreachable with a non-empty cause
-/// (wrong secret / dead core).
-pub async fn wait_unreachable_with_cause(cli: &reqwest::Client, sb: &Sandbox) -> String {
-    let cli = cli.clone();
-    let url = format!("{}/api/summary", sb.webui_url());
-    let hint = sb.path.clone();
-    wait_for(
-        "reachability flip to unreachable with cause",
-        Duration::from_secs(20),
-        &hint,
-        move || {
-            let cli = cli.clone();
-            let url = url.clone();
-            Box::pin(async move {
-                let r = get_json(&cli, &url).await?.get("reachability").cloned()?;
-                if r["ok"].as_bool() == Some(false) {
-                    r["cause"]
-                        .as_str()
-                        .filter(|c| !c.is_empty())
-                        .map(String::from)
-                } else {
-                    None
-                }
-            })
-        },
-    )
-    .await
-}
-
-/// Parse the router bind address from the router child's log
-/// (`sebas router listening … addr=127.0.0.1:<port>`；独立进程形态，
-/// 地址不再写进 core.log)。
-pub async fn wait_router_addr(sb: &Sandbox) -> String {
-    let log_path = sb.router_log.clone();
-    let hint = sb.path.clone();
-    wait_for(
-        "router addr in router log",
-        Duration::from_secs(15),
-        &hint,
-        move || {
-            let log_path = log_path.clone();
-            Box::pin(async move {
-                let log = std::fs::read_to_string(&log_path).ok()?;
-                for line in log.lines().rev() {
-                    let line = strip_ansi(line);
-                    if line.contains("router listening")
-                        && let Some(idx) = line.find("addr=")
-                    {
-                        let addr = line[idx + 5..].split_whitespace().next()?;
-                        if addr.parse::<std::net::SocketAddr>().is_ok() {
-                            return Some(format!("http://{addr}"));
-                        }
-                    }
-                }
-                None
-            })
-        },
-    )
-    .await
-}
-
-/// Parse the fake upstream's bind address from its stdout log
-/// (`fake-provider listening addr=127.0.0.1:<port>`；ready 行契约见
-/// `sebas_router::fake_provider::announce`）。返回 `http://…` 基址。
 pub async fn wait_fake_provider_addr(log: &Path, hint: &Path) -> String {
     let log_path = log.to_path_buf();
     let hint = hint.to_path_buf();
@@ -1858,30 +1276,47 @@ mod tests {
     }
 
     #[test]
-    fn enable_fake_provider_and_rate_limit_patch_config() {
+    fn enable_fake_provider_patches_config() {
         // fake-provider-upstream 3.2：模板追加 `[provider.fake]`（哑 key + 指向
-        // fake 的 base_url + models）与 `[router.rate_limit]`；既有段不动。
+        // fake 的 base_url + 场景模型列表）；既有段不动。
         let sb = Sandbox::new("self", "fake-provider-patch");
         let before = std::fs::read_to_string(&sb.config_path).expect("base config");
         sb.enable_fake_provider("http://127.0.0.1:12345");
-        sb.set_router_rate_limit(2, 0.0001);
         let after = std::fs::read_to_string(&sb.config_path).expect("patched config");
 
         assert!(after.starts_with(&before), "既有配置只能追加，不能改写");
         assert!(after.contains("[provider.fake]"));
         assert!(after.contains("api_key = \"sk-fake-upstream-dummy\""));
         assert!(after.contains("base_url_anthropic = \"http://127.0.0.1:12345\""));
-        assert!(after.contains("models = [\"fake-model\"]"));
-        assert!(after.contains("[router.rate_limit]"));
-        assert!(after.contains("capacity = 2"));
-        assert!(after.contains("refill_per_sec = 0.0001"));
-        // TOML 可解析（追加段没有破坏语法）——用 toml crate 通过测试二进制
-        // 的依赖树不可用，故只做结构断言行（段头 + key）。
+        assert!(after.contains("\"test/tool-use\""));
         assert_eq!(
             after.matches("[provider.fake]").count(),
             1,
             "stanza must appear exactly once"
         );
+    }
+
+    #[test]
+    fn base_config_is_single_process_and_isolated() {
+        // lean-workbench-phase1 D10：模板只钉单进程需要的边界——config 里不再
+        // 有 `[service.core]` channel / `[router]` listen、也没有通道密钥。
+        let sb = Sandbox::new("self", "single-process-config");
+        let cfg = std::fs::read_to_string(&sb.config_path).expect("config");
+        for needed in [
+            "[acp.agents.claude]",
+            "[media]",
+            "[workspace]",
+            "[skills]",
+            "[service.webui]",
+        ] {
+            assert!(cfg.contains(needed), "config must carry {needed}: {cfg}");
+        }
+        for retired in ["[service.core]", "[router]", "[node_link]", "[watchdog"] {
+            assert!(
+                !cfg.contains(retired),
+                "single-process config must not carry {retired}: {cfg}"
+            );
+        }
     }
 
     #[test]
