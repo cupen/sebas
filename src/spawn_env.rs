@@ -734,14 +734,15 @@ mod tests {
     use sebas_dispatch::state_store::DefaultSelection;
     use sebas_models::agent::ModelSlot;
     use sebas_router::config::RouterConfig;
-    use std::sync::Mutex;
-
-    // 串行化所有 env 访问（`SEBAS_ROUTER_LISTEN` 等全局变量跨测试并发跑会撞；
-    // 与 `router/src/config.rs::tests` 同惯例）。两个 legacy 状态文件变量
-    // （`SEBAS_STATE_FILE` / `SEBAS_ROUTER_PROVIDER_OVERLAY`）已随
-    // retire-legacy-state-json 3.5 退休，但本锁仍被其它 env 读写点
-    // （ANTHROPIC_* 等）需要。
-    static ENV_LOCK: Mutex<()> = Mutex::new(());
+    // 串行化所有 env 访问（`SEBAS_ROUTER_LISTEN` 等全局变量跨测试并发跑会撞）。
+    // 必须并入 crate 级 `home_env_test_lock`：`SEBAS_HOME` 被多个模块的用例
+    // 改（config / upgrade / watchdog / core_channel），各持模块私锁时仍会与
+    // 本模块并发踩踏——桥文件会写进别人的 home，读回本 home 即 NotFound。
+    fn env_lock() -> std::sync::MutexGuard<'static, ()> {
+        crate::home_env_test_lock()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
 
     fn driver() -> ClaudeCodeDriver {
         ClaudeCodeDriver
@@ -822,7 +823,7 @@ auth_token = {auth_token:?}
 
     #[test]
     fn off_mode_resolves_to_off_with_no_env_no_args() {
-        let _g = ENV_LOCK.lock().unwrap();
+        let _g = env_lock();
         clear_overlay_env();
         let state = off_state();
         let resolution = compute_provider_resolution(&state, None);
@@ -836,7 +837,7 @@ auth_token = {auth_token:?}
 
     #[test]
     fn direct_overlay_picks_anthropic_url_and_resolves_api_key_env() {
-        let _g = ENV_LOCK.lock().unwrap();
+        let _g = env_lock();
         let dir = tempfile::tempdir().unwrap();
         let _store = write_overlay(
             dir.path(),
@@ -850,7 +851,7 @@ auth_token = {auth_token:?}
                 }
             }"#,
         );
-        // SAFETY: ENV_LOCK held.
+        // SAFETY: env_lock held.
         unsafe {
             std::env::set_var("DEEPSEEK_API_KEY", "sk-ds-test");
         }
@@ -868,7 +869,7 @@ auth_token = {auth_token:?}
             }
             other => panic!("expected Direct, got {other:?}"),
         }
-        // SAFETY: ENV_LOCK held.
+        // SAFETY: env_lock held.
         unsafe {
             std::env::remove_var("DEEPSEEK_API_KEY");
         }
@@ -876,7 +877,7 @@ auth_token = {auth_token:?}
 
     #[test]
     fn direct_overlay_falls_back_to_openai_url_when_anthropic_missing() {
-        let _g = ENV_LOCK.lock().unwrap();
+        let _g = env_lock();
         let dir = tempfile::tempdir().unwrap();
         let _store = write_overlay(
             dir.path(),
@@ -889,7 +890,7 @@ auth_token = {auth_token:?}
                 }
             }"#,
         );
-        // SAFETY: ENV_LOCK held.
+        // SAFETY: env_lock held.
         unsafe {
             std::env::set_var("DASHSCOPE_API_KEY", "sk-dash");
         }
@@ -910,7 +911,7 @@ auth_token = {auth_token:?}
             }
             other => panic!("expected Direct(OpenAI), got {other:?}"),
         }
-        // SAFETY: ENV_LOCK held.
+        // SAFETY: env_lock held.
         unsafe {
             std::env::remove_var("DASHSCOPE_API_KEY");
         }
@@ -920,7 +921,7 @@ auth_token = {auth_token:?}
     /// `--model` argv——spawn 模型钉扎只经档位映射的 `ANTHROPIC_MODEL`。
     #[test]
     fn direct_overlay_default_model_no_longer_emits_model_arg() {
-        let _g = ENV_LOCK.lock().unwrap();
+        let _g = env_lock();
         let dir = tempfile::tempdir().unwrap();
         let _store = write_overlay(
             dir.path(),
@@ -934,7 +935,7 @@ auth_token = {auth_token:?}
                 }
             }"#,
         );
-        // SAFETY: ENV_LOCK held.
+        // SAFETY: env_lock held.
         unsafe {
             std::env::set_var("DEEPSEEK_API_KEY", "sk-ds");
         }
@@ -946,7 +947,7 @@ auth_token = {auth_token:?}
         );
         // env 仍包含 ANTHROPIC_BASE_URL / ANTHROPIC_AUTH_TOKEN，证明 driver 也跑了。
         assert!(env.iter().any(|(k, _)| k == "ANTHROPIC_BASE_URL"));
-        // SAFETY: ENV_LOCK held.
+        // SAFETY: env_lock held.
         unsafe {
             std::env::remove_var("DEEPSEEK_API_KEY");
         }
@@ -956,7 +957,7 @@ auth_token = {auth_token:?}
     /// argv——provider 元数据不再钉扎 claude 模型。
     #[test]
     fn direct_default_selection_model_no_longer_emits_model_arg() {
-        let _g = ENV_LOCK.lock().unwrap();
+        let _g = env_lock();
         let dir = tempfile::tempdir().unwrap();
         let _store = write_overlay(
             dir.path(),
@@ -970,7 +971,7 @@ auth_token = {auth_token:?}
                 }
             }"#,
         );
-        // SAFETY: ENV_LOCK held.
+        // SAFETY: env_lock held.
         unsafe {
             std::env::set_var("DEEPSEEK_API_KEY", "sk-ds");
         }
@@ -982,7 +983,7 @@ auth_token = {auth_token:?}
             "default_selection.model 不再派生 --model：{args:?}"
         );
         assert!(env.iter().any(|(k, _)| k == "ANTHROPIC_BASE_URL"));
-        // SAFETY: ENV_LOCK held.
+        // SAFETY: env_lock held.
         unsafe {
             std::env::remove_var("DEEPSEEK_API_KEY");
         }
@@ -994,7 +995,7 @@ auth_token = {auth_token:?}
     /// 应该让默认 provider 生效。
     #[test]
     fn off_with_default_selection_implicit_direct_emits_provider_env() {
-        let _g = ENV_LOCK.lock().unwrap();
+        let _g = env_lock();
         let dir = tempfile::tempdir().unwrap();
         let _store = write_overlay(
             dir.path(),
@@ -1007,7 +1008,7 @@ auth_token = {auth_token:?}
                 }
             }"#,
         );
-        // SAFETY: ENV_LOCK held.
+        // SAFETY: env_lock held.
         unsafe {
             std::env::set_var("DEEPSEEK_API_KEY", "sk-ds");
         }
@@ -1028,7 +1029,7 @@ auth_token = {auth_token:?}
             }
             other => panic!("Off+default 应归一为隐式 Direct；got {other:?}"),
         }
-        // SAFETY: ENV_LOCK held.
+        // SAFETY: env_lock held.
         unsafe {
             std::env::remove_var("DEEPSEEK_API_KEY");
         }
@@ -1038,7 +1039,7 @@ auth_token = {auth_token:?}
     /// Direct 的凭据 env 照旧，但不再派生 `--model` argv。
     #[test]
     fn off_with_default_selection_implicit_direct_no_model_arg() {
-        let _g = ENV_LOCK.lock().unwrap();
+        let _g = env_lock();
         let dir = tempfile::tempdir().unwrap();
         let _store = write_overlay(
             dir.path(),
@@ -1051,7 +1052,7 @@ auth_token = {auth_token:?}
                 }
             }"#,
         );
-        // SAFETY: ENV_LOCK held.
+        // SAFETY: env_lock held.
         unsafe {
             std::env::set_var("DEEPSEEK_API_KEY", "sk-ds");
         }
@@ -1062,7 +1063,7 @@ auth_token = {auth_token:?}
         let (env, args) = resolve_spawn_overrides(&driver(), &state, None, None);
         assert!(args.is_empty(), "隐式 Direct 不再派生 --model：{args:?}");
         assert!(env.iter().any(|(k, _)| k == "ANTHROPIC_BASE_URL"));
-        // SAFETY: ENV_LOCK held.
+        // SAFETY: env_lock held.
         unsafe {
             std::env::remove_var("DEEPSEEK_API_KEY");
         }
@@ -1076,7 +1077,7 @@ auth_token = {auth_token:?}
     /// 偏好不会被错绑到 anthropic。
     #[test]
     fn direct_uses_mode_provider_over_default_selection_provider() {
-        let _g = ENV_LOCK.lock().unwrap();
+        let _g = env_lock();
         let dir = tempfile::tempdir().unwrap();
         let _store = write_overlay(
             dir.path(),
@@ -1093,7 +1094,7 @@ auth_token = {auth_token:?}
                 }
             }"#,
         );
-        // SAFETY: ENV_LOCK held.
+        // SAFETY: env_lock held.
         unsafe {
             std::env::set_var("ANTHROPIC_API_KEY", "sk-anth");
         }
@@ -1115,7 +1116,7 @@ auth_token = {auth_token:?}
         // deepseek 的 model」这种诡异行为）。overlay 没设 default_model →
         // 兜底 None。
         // （add-claude-model-slots 2.1）provider 元数据不再派生模型钉扎通道。
-        // SAFETY: ENV_LOCK held.
+        // SAFETY: env_lock held.
         unsafe {
             std::env::remove_var("ANTHROPIC_API_KEY");
         }
@@ -1123,7 +1124,7 @@ auth_token = {auth_token:?}
 
     #[test]
     fn direct_overlay_plain_api_key_wins_over_env() {
-        let _g = ENV_LOCK.lock().unwrap();
+        let _g = env_lock();
         let dir = tempfile::tempdir().unwrap();
         let _store = write_overlay(
             dir.path(),
@@ -1148,7 +1149,7 @@ auth_token = {auth_token:?}
 
     #[test]
     fn direct_overlay_missing_provider_falls_back_to_off() {
-        let _g = ENV_LOCK.lock().unwrap();
+        let _g = env_lock();
         let dir = tempfile::tempdir().unwrap();
         let _store = write_overlay(
             dir.path(),
@@ -1166,7 +1167,7 @@ auth_token = {auth_token:?}
 
     #[test]
     fn direct_overlay_tombstoned_provider_falls_back_to_off() {
-        let _g = ENV_LOCK.lock().unwrap();
+        let _g = env_lock();
         let dir = tempfile::tempdir().unwrap();
         let _store = write_overlay(
             dir.path(),
@@ -1186,7 +1187,7 @@ auth_token = {auth_token:?}
 
     #[test]
     fn direct_overlay_api_key_env_unset_returns_error() {
-        let _g = ENV_LOCK.lock().unwrap();
+        let _g = env_lock();
         let dir = tempfile::tempdir().unwrap();
         let _store = write_overlay(
             dir.path(),
@@ -1199,7 +1200,7 @@ auth_token = {auth_token:?}
                 }
             }"#,
         );
-        // SAFETY: ENV_LOCK held.
+        // SAFETY: env_lock held.
         unsafe {
             std::env::remove_var("THIS_KEY_IS_NOT_SET_63F8");
         }
@@ -1218,13 +1219,13 @@ auth_token = {auth_token:?}
             }
             other => panic!("unset api_key_env must yield Error, got {other:?}"),
         }
-        // SAFETY: ENV_LOCK held.
+        // SAFETY: env_lock held.
         // (no env var to remove since we never set it)
     }
 
     #[test]
     fn direct_overlay_no_url_returns_error() {
-        let _g = ENV_LOCK.lock().unwrap();
+        let _g = env_lock();
         let dir = tempfile::tempdir().unwrap();
         let _store = write_overlay(
             dir.path(),
@@ -1258,7 +1259,7 @@ auth_token = {auth_token:?}
         // 第 5 个 fallback 用例：overlay 配了 base_url 但完全没配密钥
         // （既没 api_key 也没 api_key_env）。旧行为：静默回退 Off；
         // 新行为：返回 Error，spawn wrapper abort。
-        let _g = ENV_LOCK.lock().unwrap();
+        let _g = env_lock();
         let dir = tempfile::tempdir().unwrap();
         let _store = write_overlay(
             dir.path(),
@@ -1291,10 +1292,10 @@ auth_token = {auth_token:?}
 
     #[test]
     fn direct_falls_back_to_router_cfg_when_overlay_missing() {
-        let _g = ENV_LOCK.lock().unwrap();
+        let _g = env_lock();
         let dir = tempfile::tempdir().unwrap();
         let _store = write_overlay(dir.path(), r#"{ "providers": {} }"#);
-        // SAFETY: ENV_LOCK held.
+        // SAFETY: env_lock held.
         unsafe {
             std::env::set_var("ANTHROPIC_API_KEY", "sk-anth-gw");
         }
@@ -1322,7 +1323,7 @@ api_key_env = "ANTHROPIC_API_KEY"
             }
             other => panic!("expected Direct via router_cfg, got {other:?}"),
         }
-        // SAFETY: ENV_LOCK held.
+        // SAFETY: env_lock held.
         unsafe {
             std::env::remove_var("ANTHROPIC_API_KEY");
         }
@@ -1332,7 +1333,7 @@ api_key_env = "ANTHROPIC_API_KEY"
 
     #[test]
     fn router_mode_uses_http_listen_url_and_first_auth_token() {
-        let _g = ENV_LOCK.lock().unwrap();
+        let _g = env_lock();
         let cfg = test_router("127.0.0.1:8787", vec!["sk-gw".to_string()]);
         let state = router_state();
         let resolution = compute_provider_resolution(&state, Some(&cfg));
@@ -1347,7 +1348,7 @@ api_key_env = "ANTHROPIC_API_KEY"
 
     #[test]
     fn router_mode_without_cfg_falls_back_to_off() {
-        let _g = ENV_LOCK.lock().unwrap();
+        let _g = env_lock();
         let state = router_state();
         let resolution = compute_provider_resolution(&state, None);
         // mode=router 但没有任何可用 router → 兜底 Off，不拒绝启动（与
@@ -1361,7 +1362,7 @@ api_key_env = "ANTHROPIC_API_KEY"
 
     #[test]
     fn router_mode_empty_listen_returns_error() {
-        let _g = ENV_LOCK.lock().unwrap();
+        let _g = env_lock();
         // parse 走一遍拿到合法 cfg，再把 listen 改成空——这样我们精确覆盖
         // `router_mode_uses_http_listen_url_and_first_auth_token` 的反向分支。
         let mut cfg = test_router("127.0.0.1:8787", vec!["sk-gw".to_string()]);
@@ -1384,7 +1385,7 @@ api_key_env = "ANTHROPIC_API_KEY"
     /// 放进 `extra_env`，spawn wrapper 据此 abort + exit(1)。
     #[test]
     fn resolve_spawn_overrides_error_emits_sebas_provider_error_env() {
-        let _g = ENV_LOCK.lock().unwrap();
+        let _g = env_lock();
         clear_overlay_env();
         // 触发 Error：用 router_state() 配 listen="" 的 RouterConfig。
         // 注：2e5ba41 之后 router_state()+None 改为回退 Off（旧路径不再
@@ -1420,7 +1421,7 @@ api_key_env = "ANTHROPIC_API_KEY"
 
     #[test]
     fn router_mode_emits_anthropic_env_via_driver() {
-        let _g = ENV_LOCK.lock().unwrap();
+        let _g = env_lock();
         let cfg = test_router("127.0.0.1:8787", vec!["sk-gw".to_string()]);
         let state = router_state();
         let (env, args) = resolve_spawn_overrides(&driver(), &state, Some(&cfg), None);
@@ -1439,7 +1440,7 @@ api_key_env = "ANTHROPIC_API_KEY"
 
     #[test]
     fn resolve_spawn_overrides_off_returns_empty() {
-        let _g = ENV_LOCK.lock().unwrap();
+        let _g = env_lock();
         clear_overlay_env();
         let state = off_state();
         let (env, args) = resolve_spawn_overrides(&driver(), &state, None, None);
@@ -1449,7 +1450,7 @@ api_key_env = "ANTHROPIC_API_KEY"
 
     #[test]
     fn resolve_spawn_overrides_direct_does_not_emit_args_without_default_model() {
-        let _g = ENV_LOCK.lock().unwrap();
+        let _g = env_lock();
         let dir = tempfile::tempdir().unwrap();
         let _store = write_overlay(
             dir.path(),
@@ -1462,7 +1463,7 @@ api_key_env = "ANTHROPIC_API_KEY"
                 }
             }"#,
         );
-        // SAFETY: ENV_LOCK held.
+        // SAFETY: env_lock held.
         unsafe {
             std::env::set_var("DEEPSEEK_API_KEY", "sk-ds");
         }
@@ -1471,7 +1472,7 @@ api_key_env = "ANTHROPIC_API_KEY"
         assert!(args.is_empty(), "no default_model → no --model arg");
         assert!(env.iter().any(|(k, _)| k == "ANTHROPIC_BASE_URL"));
         assert!(env.iter().any(|(k, _)| k == "ANTHROPIC_AUTH_TOKEN"));
-        // SAFETY: ENV_LOCK held.
+        // SAFETY: env_lock held.
         unsafe {
             std::env::remove_var("DEEPSEEK_API_KEY");
         }
@@ -1493,7 +1494,7 @@ api_key_env = "ANTHROPIC_API_KEY"
     /// 这两个变量都已退休，行为面因此被完整保留而耦合面消失。
     #[test]
     fn end_to_end_mode_setting_flows_through_to_spawn_env() {
-        let _g = ENV_LOCK.lock().unwrap();
+        let _g = env_lock();
 
         fn seed(mode: Value, providers: Value, deleted: Vec<String>, selection: Value) -> Value {
             serde_json::json!({
@@ -1631,7 +1632,7 @@ api_key_env = "ANTHROPIC_API_KEY"
     /// 被偷改。显式 `protocol=openai` 走 OpenAI 由另一个测试覆盖。
     #[tokio::test(flavor = "multi_thread")]
     async fn direct_prefers_anthropic_when_both_base_urls_set() {
-        let _g = ENV_LOCK.lock().unwrap();
+        let _g = env_lock();
         let dir = tempfile::tempdir().unwrap();
         let _store = write_overlay(
             dir.path(),
@@ -1667,7 +1668,7 @@ api_key_env = "ANTHROPIC_API_KEY"
     /// 两个 URL 都配了 → 强制走 OpenAI（不再走 auto 的 anthropic 优先）。
     #[tokio::test(flavor = "multi_thread")]
     async fn direct_explicit_protocol_openai_with_both_urls_uses_openai() {
-        let _g = ENV_LOCK.lock().unwrap();
+        let _g = env_lock();
         let dir = tempfile::tempdir().unwrap();
         let _store = write_overlay(
             dir.path(),
@@ -1705,7 +1706,7 @@ api_key_env = "ANTHROPIC_API_KEY"
     /// 而是返回 Error（spawn wrapper abort + 用户看到错误）。
     #[tokio::test(flavor = "multi_thread")]
     async fn direct_explicit_protocol_anthropic_with_only_openai_url_returns_error() {
-        let _g = ENV_LOCK.lock().unwrap();
+        let _g = env_lock();
         let dir = tempfile::tempdir().unwrap();
         let _store = write_overlay(
             dir.path(),
@@ -1747,7 +1748,7 @@ api_key_env = "ANTHROPIC_API_KEY"
     /// anthropic URL → 同样返回 Error（对称分支）。
     #[tokio::test(flavor = "multi_thread")]
     async fn direct_explicit_protocol_openai_with_only_anthropic_url_returns_error() {
-        let _g = ENV_LOCK.lock().unwrap();
+        let _g = env_lock();
         let dir = tempfile::tempdir().unwrap();
         let _store = write_overlay(
             dir.path(),
@@ -1789,7 +1790,7 @@ api_key_env = "ANTHROPIC_API_KEY"
     /// 两个 URL 都配了 → 强制走 Anthropic（覆盖 auto 优先级）。
     #[tokio::test(flavor = "multi_thread")]
     async fn direct_explicit_protocol_anthropic_with_both_urls_uses_anthropic() {
-        let _g = ENV_LOCK.lock().unwrap();
+        let _g = env_lock();
         let dir = tempfile::tempdir().unwrap();
         let _store = write_overlay(
             dir.path(),
@@ -1824,7 +1825,7 @@ api_key_env = "ANTHROPIC_API_KEY"
     /// auth 的合法状态。
     #[tokio::test(flavor = "multi_thread")]
     async fn router_with_empty_auth_token_still_constructs_url() {
-        let _g = ENV_LOCK.lock().unwrap();
+        let _g = env_lock();
         let raw = r#"
 [router]
 listen = "127.0.0.1:8787"
@@ -1925,7 +1926,7 @@ base_url_anthropic = "https://api.anthropic.com"
     /// 无映射零模型键（任意 provider 模式一致）。
     #[test]
     fn resolve_spawn_overrides_no_mapping_injects_no_model_keys() {
-        let _g = ENV_LOCK.lock().unwrap();
+        let _g = env_lock();
         clear_overlay_env();
         // Off：无 env。
         let (env, _args) = resolve_spawn_overrides(&driver(), &off_state(), None, None);
@@ -1946,7 +1947,7 @@ base_url_anthropic = "https://api.anthropic.com"
     /// （Router 就是普通 provider）。
     #[test]
     fn slot_mapping_applies_identically_in_router_and_direct() {
-        let _g = ENV_LOCK.lock().unwrap();
+        let _g = env_lock();
         clear_overlay_env();
         let m = slot_mapping(
             &[(ModelSlot::Opus, "o"), (ModelSlot::Sonnet, "s")],
@@ -1982,7 +1983,7 @@ base_url_anthropic = "https://api.anthropic.com"
     /// 端到端：Direct + 有映射 → 模型键 + 凭据键同现；无 `--model` argv。
     #[test]
     fn resolve_spawn_overrides_direct_with_mapping_emits_model_env_no_argv() {
-        let _g = ENV_LOCK.lock().unwrap();
+        let _g = env_lock();
         let dir = tempfile::tempdir().unwrap();
         let _store = write_overlay(
             dir.path(),
@@ -2125,7 +2126,7 @@ base_url_anthropic = "https://api.anthropic.com"
     /// 相同（spec：MUST NOT 改变 env 的实际传递行为）。
     #[test]
     fn posture_detection_leaves_process_env_and_spawn_output_untouched() {
-        let _g = ENV_LOCK.lock().unwrap();
+        let _g = env_lock();
         // 默认 Off 形态的库（provider 空表、无 tombstone）。
         let _store = sebas_dispatch::test_engine::install_fresh();
         unsafe {
@@ -2156,7 +2157,7 @@ base_url_anthropic = "https://api.anthropic.com"
             std::env::var("ANTHROPIC_BASE_URL").as_deref(),
             Ok("https://corp-gw.internal")
         );
-        // SAFETY: ENV_LOCK held。
+        // SAFETY: env_lock held。
         unsafe {
             std::env::remove_var("ANTHROPIC_MODEL");
             std::env::remove_var("ANTHROPIC_BASE_URL");
@@ -2168,7 +2169,7 @@ base_url_anthropic = "https://api.anthropic.com"
     /// 继承的模型变量如实点名（不再因 provider 有 models 而静默）。
     #[test]
     fn posture_wiring_covers_credentials_but_lists_inherited_model_vars() {
-        let _g = ENV_LOCK.lock().unwrap();
+        let _g = env_lock();
         // Direct 指向带 models 的 provider（预置进状态库）。
         let (_e, _store) = sebas_dispatch::test_engine::install_fresh_with(
             serde_json::from_value(serde_json::json!({
@@ -2187,7 +2188,7 @@ base_url_anthropic = "https://api.anthropic.com"
             }))
             .unwrap(),
         );
-        // SAFETY: ENV_LOCK held。
+        // SAFETY: env_lock held。
         unsafe {
             std::env::set_var("ANTHROPIC_BASE_URL", "https://corp-gw.internal");
             std::env::set_var("ANTHROPIC_AUTH_TOKEN", "stale-token");
@@ -2218,7 +2219,7 @@ base_url_anthropic = "https://api.anthropic.com"
             ],
             "provider models 不再覆盖模型变量，继承值如实点名"
         );
-        // SAFETY: ENV_LOCK held。
+        // SAFETY: env_lock held。
         unsafe {
             std::env::remove_var("ANTHROPIC_BASE_URL");
             std::env::remove_var("ANTHROPIC_AUTH_TOKEN");
@@ -2235,7 +2236,7 @@ base_url_anthropic = "https://api.anthropic.com"
     /// baseUrl；密钥真值只留在内存凭据里，**不**落盘）。
     #[test]
     fn pi_anthropic_provider_emits_bridge_entry() {
-        let _g = ENV_LOCK.lock().unwrap();
+        let _g = env_lock();
         let dir = tempfile::tempdir().unwrap();
         let _store = write_overlay(
             dir.path(),
@@ -2275,7 +2276,7 @@ base_url_anthropic = "https://api.anthropic.com"
     /// 同样生效。
     #[test]
     fn pi_openai_provider_emits_bridge_entry_from_api_key_env() {
-        let _g = ENV_LOCK.lock().unwrap();
+        let _g = env_lock();
         let dir = tempfile::tempdir().unwrap();
         let _store = write_overlay(
             dir.path(),
@@ -2288,7 +2289,7 @@ base_url_anthropic = "https://api.anthropic.com"
                 }
             }"#,
         );
-        // SAFETY: ENV_LOCK held。
+        // SAFETY: env_lock held。
         unsafe {
             std::env::set_var("DASHSCOPE_PI_KEY", "sk-dash");
         }
@@ -2302,7 +2303,7 @@ base_url_anthropic = "https://api.anthropic.com"
             "端点来自 base_url_openai_chat: {entries:?}"
         );
         assert_eq!(entries[0].key_value, "sk-dash");
-        // SAFETY: ENV_LOCK held。
+        // SAFETY: env_lock held。
         unsafe {
             std::env::remove_var("DASHSCOPE_PI_KEY");
         }
@@ -2311,7 +2312,7 @@ base_url_anthropic = "https://api.anthropic.com"
     /// 1.1 无法映射的协议（无 base_url）跳过 + 诊断记录，不产条目。
     #[test]
     fn pi_unmappable_provider_is_skipped_with_diagnostic() {
-        let _g = ENV_LOCK.lock().unwrap();
+        let _g = env_lock();
         let dir = tempfile::tempdir().unwrap();
         let _store = write_overlay(
             dir.path(),
@@ -2337,7 +2338,7 @@ base_url_anthropic = "https://api.anthropic.com"
     /// 1.2 同族冲突：默认 provider 优先占名，其余同协议 provider 跳过 + 诊断。
     #[test]
     fn pi_default_provider_wins_bridge_family_collision() {
-        let _g = ENV_LOCK.lock().unwrap();
+        let _g = env_lock();
         let dir = tempfile::tempdir().unwrap();
         let _store = write_overlay(
             dir.path(),
@@ -2373,7 +2374,7 @@ base_url_anthropic = "https://api.anthropic.com"
     /// 1.2 Router 模式：pi 经 router 走 anthropic 协议（base_url = listen）。
     #[test]
     fn pi_router_mode_emits_router_bridge_entry() {
-        let _g = ENV_LOCK.lock().unwrap();
+        let _g = env_lock();
         let cfg = test_router("127.0.0.1:8787", vec!["sk-gw-pi".to_string()]);
         let state = router_state();
         let (entries, diags) =
@@ -2388,7 +2389,7 @@ base_url_anthropic = "https://api.anthropic.com"
     /// 1.2 Off + 空注册表（无默认）→ 空条目；仍记「无默认」诊断。
     #[test]
     fn pi_off_empty_registry_emits_no_bridge_entry() {
-        let _g = ENV_LOCK.lock().unwrap();
+        let _g = env_lock();
         let dir = tempfile::tempdir().unwrap();
         let _store = write_overlay(dir.path(), r#"{"providers":{}}"#);
         let state = off_state();
@@ -2407,7 +2408,7 @@ base_url_anthropic = "https://api.anthropic.com"
     /// 的首次可用路径。
     #[test]
     fn pi_off_without_default_uses_first_resolvable_provider() {
-        let _g = ENV_LOCK.lock().unwrap();
+        let _g = env_lock();
         let dir = tempfile::tempdir().unwrap();
         let _store = write_overlay(
             dir.path(),
@@ -2452,7 +2453,7 @@ base_url_anthropic = "https://api.anthropic.com"
     /// 「有 provider 条目」误判成可达）。
     #[test]
     fn pi_off_without_default_and_unresolvable_provider_stays_unreachable() {
-        let _g = ENV_LOCK.lock().unwrap();
+        let _g = env_lock();
         let dir = tempfile::tempdir().unwrap();
         let _store = write_overlay(
             dir.path(),
@@ -2485,7 +2486,7 @@ base_url_anthropic = "https://api.anthropic.com"
     /// provider；空注册表 → 不可达 + 指向 Settings → Models 的 cause。
     #[tokio::test(flavor = "multi_thread")]
     async fn pi_provider_ready_follows_registry() {
-        let _g = ENV_LOCK.lock().unwrap();
+        let _g = env_lock();
         let dir = tempfile::tempdir().unwrap();
         let empty = write_overlay(dir.path(), r#"{"providers":{}}"#);
         sebas_dispatch::provider_state::update(|rs| {
@@ -2525,10 +2526,10 @@ base_url_anthropic = "https://api.anthropic.com"
     /// 4.1：装配期凭据来自注册表真值；桥只写 baseUrl，密钥只进内存。
     #[tokio::test(flavor = "multi_thread")]
     async fn resolve_pi_credentials_returns_memory_keys_and_writes_base_url_only() {
-        let _g = ENV_LOCK.lock().unwrap();
+        let _g = env_lock();
         let home = tempfile::tempdir().unwrap();
         let saved_home = std::env::var_os("SEBAS_HOME");
-        // SAFETY: ENV_LOCK held; SEBAS_HOME pinned to a temp dir.
+        // SAFETY: env_lock held; SEBAS_HOME pinned to a temp dir.
         unsafe { std::env::set_var("SEBAS_HOME", home.path()) };
 
         let store = write_overlay(
@@ -2572,7 +2573,7 @@ base_url_anthropic = "https://api.anthropic.com"
         );
         drop(empty);
 
-        // SAFETY: ENV_LOCK held.
+        // SAFETY: env_lock held.
         match saved_home {
             Some(v) => unsafe { std::env::set_var("SEBAS_HOME", v) },
             None => unsafe { std::env::remove_var("SEBAS_HOME") },
@@ -2583,8 +2584,8 @@ base_url_anthropic = "https://api.anthropic.com"
     /// `SEBAS_PROVIDER_ERROR` 显式失败，继承 env 根本不会在子进程生效。
     #[test]
     fn posture_error_resolution_stays_silent() {
-        let _g = ENV_LOCK.lock().unwrap();
-        // SAFETY: ENV_LOCK held。
+        let _g = env_lock();
+        // SAFETY: env_lock held。
         unsafe {
             std::env::set_var("ANTHROPIC_BASE_URL", "https://corp-gw.internal");
         }
@@ -2596,7 +2597,7 @@ base_url_anthropic = "https://api.anthropic.com"
             listed.is_empty(),
             "Error 解析下 env posture 必须让位于配置错误；got {listed:?}"
         );
-        // SAFETY: ENV_LOCK held。
+        // SAFETY: env_lock held。
         unsafe {
             std::env::remove_var("ANTHROPIC_BASE_URL");
         }

@@ -2139,7 +2139,13 @@ bootstrap_token_ttl_secs = 120
             .unwrap_or_else(|e| e.into_inner());
         let pin = tempfile::tempdir().unwrap();
         let saved = std::env::var_os("SEBAS_STATE_DIR");
-        unsafe { std::env::set_var("SEBAS_STATE_DIR", pin.path()) };
+        // SEBAS_HOME 是正名（优先级高于兼容别名 SEBAS_STATE_DIR）：外层 env
+        // 若已设它，钉 SEBAS_STATE_DIR 会被无视——先摘下，末尾还原。
+        let saved_home = std::env::var_os("SEBAS_HOME");
+        unsafe {
+            std::env::remove_var("SEBAS_HOME");
+            std::env::set_var("SEBAS_STATE_DIR", pin.path());
+        }
         let cfg = Config::parse("[node_link]\nenabled = true\n").expect("config parses");
         let derived = cfg
             .node_link
@@ -2160,11 +2166,15 @@ bootstrap_token_ttl_secs = 120
         let derived = cfg
             .node_link
             .registry_path(std::path::Path::new("/etc/sebas/config.toml"));
+        let expected = sebas_domain::state_paths::StatePath::NodeRegistry.resolve();
         match &saved {
             Some(v) => unsafe { std::env::set_var("SEBAS_STATE_DIR", v) },
             None => unsafe { std::env::remove_var("SEBAS_STATE_DIR") },
         }
-        let expected = sebas_domain::state_paths::StatePath::NodeRegistry.resolve();
+        match &saved_home {
+            Some(v) => unsafe { std::env::set_var("SEBAS_HOME", v) },
+            None => unsafe { std::env::remove_var("SEBAS_HOME") },
+        }
         assert_eq!(derived, expected, "目录派生与映射表一致");
         drop(lock);
     }

@@ -225,16 +225,50 @@ fn providers_and_aliases_survive_writer_restart() {
 /// 现在钉状态目录。
 static STATE_DIR_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+/// 钉住状态目录到 `dir`：`SEBAS_HOME`（正名）优先于兼容别名
+/// `SEBAS_STATE_DIR`，外层 env 设了它就必须一并摘下；Drop 还原，断言
+/// 失败展开时也不污染后续用例。
+struct PinnedStateDir {
+    home: Option<std::ffi::OsString>,
+    state: Option<std::ffi::OsString>,
+}
+
+impl PinnedStateDir {
+    fn new(dir: &std::path::Path) -> Self {
+        let home = std::env::var_os("SEBAS_HOME");
+        let state = std::env::var_os("SEBAS_STATE_DIR");
+        // SAFETY: 调用方持有 STATE_DIR_LOCK。
+        unsafe {
+            std::env::remove_var("SEBAS_HOME");
+            std::env::set_var("SEBAS_STATE_DIR", dir);
+        }
+        Self { home, state }
+    }
+}
+
+impl Drop for PinnedStateDir {
+    fn drop(&mut self) {
+        // SAFETY: 调用方持有 STATE_DIR_LOCK。
+        unsafe {
+            match &self.home {
+                Some(v) => std::env::set_var("SEBAS_HOME", v),
+                None => std::env::remove_var("SEBAS_HOME"),
+            }
+            match &self.state {
+                Some(v) => std::env::set_var("SEBAS_STATE_DIR", v),
+                None => std::env::remove_var("SEBAS_STATE_DIR"),
+            }
+        }
+    }
+}
+
 /// 1.1 验收：经 settings 域写入默认 provider/model 后，默认值与 provider
 /// 数据同库持久化（重启仍在），且不产生独立的 defaults 文件。
 #[test]
 fn defaults_round_trip_with_provider_data_and_no_defaults_file() {
     let _g = STATE_DIR_LOCK.lock().unwrap();
     let dir = tempfile::tempdir().unwrap();
-    // SAFETY: STATE_DIR_LOCK 全程持有。
-    unsafe {
-        std::env::set_var("SEBAS_STATE_DIR", dir.path().to_str().unwrap());
-    }
+    let _pin = PinnedStateDir::new(dir.path());
 
     let path = dir.path().join("defaults-domain.db");
     let writer = StateWriter::start(path.clone()).unwrap();
@@ -308,10 +342,7 @@ fn legacy_defaults_json_imports_exactly_once() {
         r#"{"provider": "legacy", "model": "legacy-model"}"#,
     )
     .unwrap();
-    // SAFETY: STATE_DIR_LOCK 全程持有。
-    unsafe {
-        std::env::set_var("SEBAS_STATE_DIR", dir.path().to_str().unwrap());
-    }
+    let _pin = PinnedStateDir::new(dir.path());
 
     let path = dir.path().join("import-once.db");
     let writer = StateWriter::start(path.clone()).unwrap();
