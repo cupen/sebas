@@ -728,6 +728,17 @@ impl SessionBackend for InProcessBackend {
             .await
             .and_then(|m| m.session_id().map(str::to_owned))
         else {
+            // 0-turn 占位还没有 routing session_id：把选择记成待生效模型，
+            // 首条消息 spawn 时带出（与创建期 model 参数同语义）。此处失败
+            // 才是真正的 UnknownSession。
+            if self
+                .router
+                .map
+                .set_pending_model(&key, model_id.clone())
+                .await
+            {
+                return Ok(());
+            }
             return Err(SessionRejection::UnknownSession {
                 key: key.reference.clone(),
             });
