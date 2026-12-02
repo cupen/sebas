@@ -330,21 +330,13 @@ pub fn is_archived(session_key: &str) -> bool {
 /// 必须与本模块测试共用一把锁，否则并发测试会在彼此临界区内改写 env。
 #[cfg(test)]
 pub(crate) fn test_env_lock() -> std::sync::MutexGuard<'static, ()> {
-    tests::ARCHIVE_TEST_LOCK
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+    crate::test_env::lock()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Mutex;
-
-    /// Serialize archive tests because `SEBAS_ARCHIVE_PATH` is a process-global
-    /// env var and Rust tests run in parallel.
-    // pub(crate)：供上方 cfg(test) 的 test_env_lock 把锁交给同 crate 的路由级
-    // 测试（workspace_root_tests），与 archive env 写放同一临界区。
-    pub(crate) static ARCHIVE_TEST_LOCK: Mutex<()> = Mutex::new(());
+    use crate::test_env::EnvVar;
 
     /// Use a unique directory per test inside a shared temp root.
     fn test_path(test_name: &str) -> PathBuf {
@@ -354,7 +346,7 @@ mod tests {
         // Clean up from previous runs.
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        // SAFETY: test-only, serialized by ARCHIVE_TEST_LOCK.
+        // SAFETY: test-only, serialized by crate::test_env::lock().
         unsafe {
             std::env::set_var("SEBAS_ARCHIVE_PATH", dir.join("archive.json"));
         }
@@ -363,7 +355,7 @@ mod tests {
 
     #[test]
     fn empty_file_returns_empty_list() {
-        let _lock = ARCHIVE_TEST_LOCK.lock().unwrap();
+        let _lock = crate::test_env::lock();
         let p = test_path("empty_file");
         // Ensure the file does not exist.
         let _ = std::fs::remove_file(&p);
@@ -373,7 +365,7 @@ mod tests {
 
     #[test]
     fn add_and_list_entry() {
-        let _lock = ARCHIVE_TEST_LOCK.lock().unwrap();
+        let _lock = crate::test_env::lock();
         let _p = test_path("add_and_list");
         let entry = archive_session(
             "sess_abc",
@@ -401,7 +393,7 @@ mod tests {
 
     #[test]
     fn remove_entry() {
-        let _lock = ARCHIVE_TEST_LOCK.lock().unwrap();
+        let _lock = crate::test_env::lock();
         let _p = test_path("remove_entry");
         archive_session(
             "sess_xyz",
@@ -426,7 +418,7 @@ mod tests {
 
     #[test]
     fn restore_nonexistent_returns_none() {
-        let _lock = ARCHIVE_TEST_LOCK.lock().unwrap();
+        let _lock = crate::test_env::lock();
         let _p = test_path("restore_nonexistent");
         let result = restore_session("sess_nonexistent");
         assert!(result.is_none(), "must return None for unknown key");
@@ -434,7 +426,7 @@ mod tests {
 
     #[test]
     fn cleanup_expired_removes_old_entries() {
-        let _lock = ARCHIVE_TEST_LOCK.lock().unwrap();
+        let _lock = crate::test_env::lock();
         let _p = test_path("cleanup_expired");
         // Add an entry with 0-day retention — it should be expired immediately.
         archive_session(
@@ -473,7 +465,7 @@ mod tests {
 
     #[test]
     fn duplicate_archive_rejected() {
-        let _lock = ARCHIVE_TEST_LOCK.lock().unwrap();
+        let _lock = crate::test_env::lock();
         let _p = test_path("dup_rejected");
         archive_session(
             "sess_dup",
@@ -504,7 +496,7 @@ mod tests {
 
     #[test]
     fn is_archived_checks_correctly() {
-        let _lock = ARCHIVE_TEST_LOCK.lock().unwrap();
+        let _lock = crate::test_env::lock();
         let _p = test_path("is_archived");
         assert!(!is_archived("sess_check"), "must not find unarchived key");
         archive_session(
@@ -524,7 +516,7 @@ mod tests {
 
     #[test]
     fn unparseable_file_returns_empty() {
-        let _lock = ARCHIVE_TEST_LOCK.lock().unwrap();
+        let _lock = crate::test_env::lock();
         let p = test_path("unparseable");
         // Write garbage to the file.
         std::fs::write(&p, "not json").unwrap();
@@ -537,49 +529,39 @@ mod tests {
 
     // ── polish-workbench-walkthrough-ux 1.1/1.2：路径三级解析 + 迁移 ─────
 
-    /// 沙箱式 env 写放（持锁调用）：设置/移除必须在同一把 ARCHIVE_TEST_LOCK
-    /// 临界区内，防止并行测试互相改写进程全局 env。
-    fn set_env(key: &str, value: Option<&str>) {
-        // SAFETY: test-only, serialized by ARCHIVE_TEST_LOCK.
-        unsafe {
-            match value {
-                Some(v) => std::env::set_var(key, v),
-                None => std::env::remove_var(key),
-            }
-        }
-    }
-
     /// 1.1 三级解析：显式 `SEBAS_ARCHIVE_PATH` 最高优先（single-state-dir
     /// D1：逐文件覆盖 > 状态目录 > 默认）。
     #[test]
     fn explicit_override_wins_resolution() {
-        let _lock = ARCHIVE_TEST_LOCK.lock().unwrap();
+        let _lock = crate::test_env::lock();
         let dir = std::env::temp_dir().join("sebas-archive-test/override_wins");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let state_pin = std::env::temp_dir().join("sebas-archive-test/override_wins_state");
-        set_env(
+        // 自卫：SEBAS_HOME 优先级高于 SEBAS_STATE_DIR，外层 env 若设了它
+        // 会压过本用例的钉法；显式摘下（守卫 Drop 还原）。
+        let _home = EnvVar::set("SEBAS_HOME", None);
+        let _archive = EnvVar::set(
             "SEBAS_ARCHIVE_PATH",
             Some(dir.join("override.json").to_str().unwrap()),
         );
-        set_env("SEBAS_STATE_DIR", Some(state_pin.to_str().unwrap()));
+        let _state = EnvVar::set("SEBAS_STATE_DIR", Some(state_pin.to_str().unwrap()));
         assert_eq!(resolved_archive_path(), dir.join("override.json"));
-        set_env("SEBAS_ARCHIVE_PATH", None);
-        set_env("SEBAS_STATE_DIR", None);
     }
 
     /// single-state-dir 4.1：无 override 时归档跟随**状态目录**（映射表
     /// `StatePath::Archive` 派生——`SEBAS_STATE_DIR` 钉住即归档在内）。
     #[test]
     fn state_dir_pins_the_archive() {
-        let _lock = ARCHIVE_TEST_LOCK.lock().unwrap();
+        let _lock = crate::test_env::lock();
         let dir = std::env::temp_dir().join("sebas-archive-test/state_dir_pin");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        set_env("SEBAS_ARCHIVE_PATH", None);
-        set_env("SEBAS_STATE_DIR", Some(dir.to_str().unwrap()));
+        // SEBAS_HOME 会赢得优先级：先摘掉，保证断言的是别名派生。
+        let _home = EnvVar::set("SEBAS_HOME", None);
+        let _archive = EnvVar::set("SEBAS_ARCHIVE_PATH", None);
+        let _state = EnvVar::set("SEBAS_STATE_DIR", Some(dir.to_str().unwrap()));
         assert_eq!(resolved_archive_path(), dir.join("archive.json"));
-        set_env("SEBAS_STATE_DIR", None);
     }
 
     /// single-state-dir 4.1 验收：无任何变量时与改造前逐字相等——默认
@@ -587,16 +569,15 @@ mod tests {
     /// 解析的第二、三级收敛为同一个默认状态目录）。
     #[test]
     fn no_env_at_all_resolves_to_the_same_default_as_before() {
-        let _lock = ARCHIVE_TEST_LOCK.lock().unwrap();
-        set_env("SEBAS_ARCHIVE_PATH", None);
-        set_env("SEBAS_STATE_DIR", None);
-        set_env("SEBAS_HOME", Some("/tmp/sebas-archive-test/home"));
+        let _lock = crate::test_env::lock();
+        let _archive = EnvVar::set("SEBAS_ARCHIVE_PATH", None);
+        let _state = EnvVar::set("SEBAS_STATE_DIR", None);
+        let _home = EnvVar::set("SEBAS_HOME", Some("/tmp/sebas-archive-test/home"));
         // 改造前：legacy_default_path() = $SEBAS_HOME/archive.json。
         assert_eq!(
             resolved_archive_path(),
             PathBuf::from("/tmp/sebas-archive-test/home/archive.json")
         );
-        set_env("SEBAS_HOME", None);
     }
 
     /// 1.2 迁移成功：resolved 无文件且 legacy 有 → rename 到新位置。
@@ -655,7 +636,7 @@ mod tests {
     /// 2.1：归档条目携带对话快照，读回逐一对应。
     #[test]
     fn archived_entry_round_trips_transcript() {
-        let _lock = ARCHIVE_TEST_LOCK.lock().unwrap();
+        let _lock = crate::test_env::lock();
         let _p = test_path("transcript_round_trip");
         let transcript = vec![
             sebas_dispatch::TurnEntry::prompt(0, "hello"),
@@ -682,7 +663,7 @@ mod tests {
     /// 归档条目携带身份四项，落盘读回逐一对应（3.1）。
     #[test]
     fn archived_entry_carries_and_round_trips_identity() {
-        let _lock = ARCHIVE_TEST_LOCK.lock().unwrap();
+        let _lock = crate::test_env::lock();
         let _p = test_path("identity_round_trip");
         let identity = SessionIdentity {
             agent_kind: Some("claude".into()),
@@ -720,7 +701,7 @@ mod tests {
     /// 如实回退（不迁移旧档，spec 合同）。
     #[test]
     fn legacy_archive_entry_without_identity_fields_deserializes() {
-        let _lock = ARCHIVE_TEST_LOCK.lock().unwrap();
+        let _lock = crate::test_env::lock();
         let p = test_path("legacy_identity");
         let legacy = r#"{
             "entries": [{
@@ -746,7 +727,7 @@ mod tests {
     /// 归档条目携带操作者 label 与首条 prompt 预览，落盘读回逐一对应。
     #[test]
     fn archived_entry_round_trips_naming_sources() {
-        let _lock = ARCHIVE_TEST_LOCK.lock().unwrap();
+        let _lock = crate::test_env::lock();
         let _p = test_path("naming_round_trip");
         archive_session(
             "sess_name",
@@ -769,7 +750,7 @@ mod tests {
     /// （无字段）读回两处皆 None——恢复回退现状行为。
     #[test]
     fn legacy_archive_entry_without_naming_fields_deserializes() {
-        let _lock = ARCHIVE_TEST_LOCK.lock().unwrap();
+        let _lock = crate::test_env::lock();
         let p = test_path("legacy_naming");
         archive_session(
             "sess_naming_omit",
@@ -808,7 +789,7 @@ mod tests {
     /// 字段，不破坏旧读端）。
     #[test]
     fn empty_identity_is_omitted_from_the_wire() {
-        let _lock = ARCHIVE_TEST_LOCK.lock().unwrap();
+        let _lock = crate::test_env::lock();
         let _p = test_path("identity_omit");
         archive_session(
             "sess_omit",
