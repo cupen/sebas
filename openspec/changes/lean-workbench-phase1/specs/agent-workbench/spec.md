@@ -264,56 +264,45 @@ The History group SHALL contain only archived sessions, listed newest-first by a
 
 The composer's execution-body selector and the creation dialog's agent list SHALL
 reflect, for each execution body, whether it can serve new sessions in the current
-process configuration. The built-in `native` (PI) slot's availability SHALL be
-derived from the pi coding agent's presence (its resolved binary), NOT from provider
-credentials: provider credentials configured in sebas SHALL NOT gate this slot,
-because pi does not require an interactive login to serve sessions. When pi is absent,
-the slot SHALL be presented as unavailable with its cause stated and SHALL NOT be
-selectable; the remediation copy SHALL point at the pi installation surface
-（Settings → Agent 一键安装 pi）rather than credential configuration. When pi is
-present but unauthenticated (`pi auth check` not ready), the slot SHALL remain
-selectable with the authentication state stated as an advisory cause. Availability
-SHALL be derived from the session backend's own report of the execution bodies, not
-from the client alone, and SHALL recover without reload when the blocking cause is
-resolved while the page stays open. Other execution bodies keep their existing
-availability semantics.
+process configuration. An execution body that cannot serve new sessions — for
+example the built-in pi slot when no provider can be resolved — SHALL be presented
+as unavailable with its cause stated, and SHALL NOT be selectable such that the
+operator only discovers the failure on submission. Availability SHALL be derived
+from the session backend's own report of both execution bodies, not from the ACP
+side alone. The built-in slot's availability SHALL NOT depend on any external
+binary or runtime being installed; its only precondition is a resolvable provider.
+
+The cause SHALL be stated in operator-facing language: it SHALL name the
+remediation surface (for example "未配置模型凭据 — 到 Settings → Models 配置
+provider"), and SHALL NOT expose internal environment variable names or other
+implementation identifiers in the default-visible copy; such identifiers MAY
+appear in a tooltip or help link only. The cause SHALL NOT direct the operator
+to install any agent binary.
 
 #### Scenario: native kernel without credentials shown as unavailable
 
-- **WHEN** the built-in slot cannot serve new sessions because the pi binary is not
-  installed (the slot no longer has a credential gate)
-- **THEN** the `native` (PI) option is shown as unavailable with the cause stated,
-  and submitting a spawn on it is prevented at the surface rather than failing on
-  submission
+- **WHEN** the built-in pi slot has no resolvable provider and the composer is rendered
+- **THEN** the `native` option is shown as unavailable with the cause stated,
+  and submitting a native spawn is prevented at the composer rather than
+  failing at the core
 
 #### Scenario: unavailable cause speaks operator language
 
-- **WHEN** the built-in slot is unavailable because pi is not installed
-- **THEN** the visible cause names the remediation surface
-  （Settings → Agent 一键安装 pi）and contains no environment variable identifier such
-  as `SEBAS_AGENT_PROVIDER_API_KEY`
-
-#### Scenario: pi present but unauthenticated stays selectable
-
-- **WHEN** pi is installed but `pi auth check` reports not_ready, and no sebas
-  provider env applies
-- **THEN** the slot remains selectable, with the authentication state stated as an
-  advisory cause rather than a blocker
+- **WHEN** the native slot is unavailable for lack of a provider
+- **THEN** the visible cause names the remediation surface and contains no
+  environment variable identifier such as `SEBAS_AGENT_PROVIDER_API_KEY`, and
+  no installation instruction
 
 #### Scenario: both bodies available
 
-- **WHEN** both the ACP bridge and the built-in slot can serve new sessions
+- **WHEN** both the ACP bridge and the built-in pi slot can serve new sessions
 - **THEN** the selector offers both without degradation notices
 
 #### Scenario: availability recovers without reload
 
-- **WHEN** the blocking cause (pi installation) is resolved while the page stays open
-- **THEN** the selector offers the built-in slot again without the operator reloading
-
-#### Scenario: native cause names the core env condition
-
-- **WHEN** the built-in `native` (PI) slot is unavailable because the pi binary is absent
-- **THEN** the visible cause names the pi installation surface（Settings → Agent 一键安装 pi）and contains no environment variable identifier — availability is derived from the binary's presence, not from provider credentials
+- **WHEN** the cause making an execution body unavailable is resolved while the
+  page stays open
+- **THEN** the selector offers that body again without the operator reloading
 
 ### Requirement: Parked remote approvals surface in the workbench
 
