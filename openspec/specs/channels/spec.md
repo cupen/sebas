@@ -2,7 +2,7 @@
 
 ## Purpose
 
-Defines the core's neutral channel abstraction: a channel-agnostic session key, inbound event model, outbound presentation model, and adapter registry. The core depends only on this abstraction; concrete channels (Feishu, WebUI, future IM/agent clients) plug in as adapters without reshaping core domain types. Terminology (session, project, workbench, channel, adapter, execution body) is defined in `openspec/glossary.md`.
+Defines the channel-agnostic session key (`ChannelKey`) that addresses sessions across the workbench. The former inbound event model, outbound presentation model, and adapter registry moved to a later phase; only the session key remains, and the workbench surface addresses sessions through it without reshaping core domain types. Terminology (session, project, workbench, channel, execution body) is defined in `openspec/glossary.md`.
 
 ## Requirements
 

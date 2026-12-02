@@ -1,7 +1,7 @@
 # session-lifecycle Specification
 
 ## Purpose
-Owns the mapping between channel conversations and agent sessions: per-thread session identity, lazy spawn on first message, race-safe spawn bookkeeping, dormant sessions restored across daemon restarts, turn queuing with back-pressure, and the full cleanup contract when a session dies.
+Owns the mapping between channel keys and agent sessions: per-key session identity, lazy spawn on first message, race-safe spawn bookkeeping, dormant sessions restored across daemon restarts, turn queuing with back-pressure, and the full cleanup contract when a session dies.
 
 ## Requirements
 
@@ -369,3 +369,69 @@ agent 子进程回合中途死亡时，后端回合 SHALL 在 UI 错误卡片呈
 
 - **WHEN** 一次崩溃已将回合终态化
 - **THEN** 该回合之后不需要停滞看门狗的强制收尾兜底（无二次「回合停滞」卡片）
+
+### Requirement: Persisted spawning states settle on restore
+
+恢复路径载入持久化状态时，任何处于 spawning 相位的会话 SHALL 被强制落定：要么按
+既定 spawn 流程重新投递（spawn 指令重发，成功则照常激活），要么在会话投影追加一条
+合成错误条目并转为明确的失败/idle 终态。恢复完成后 SHALL NOT 存在任何仍停留在
+spawning 相位的会话。单个会话的落定 MUST NOT 延迟或抑制其它会话的恢复。
+
+#### Scenario: 重启后不留僵尸 spawning
+
+- **WHEN** 实例在某会话处于 spawning 相位时退出，随后实例重启并恢复状态
+- **THEN** 该会话不再处于 spawning 相位：或已重新进入 spawn 流程，或其投影含
+  合成失败条目且状态为非 spawning 终态
+
+#### Scenario: 落定不阻塞其余恢复
+
+- **WHEN** 恢复时同时存在 spawning 会话与多个 dormant 会话
+- **THEN** dormant 会话的恢复不被 spawning 会话的落定过程阻塞
+
+### Requirement: Turn completing without visible output appends a notice
+
+一个真实回合（由消息或显式激活触发）终止时，若未产生任何可见输出条目（正文、
+thinking、工具、错误皆无），系统 SHALL 向会话投影追加一条合成提示条目，说明回合
+已结束且无输出。该提示条目在会话时间线上 SHALL 与其它条目同样可见。MUST NOT 让
+一个回合在时间线上不可见地消失。
+
+#### Scenario: 空回合有落点
+
+- **WHEN** 会话收到一条消息，子进程正常结束回合但未产生任何输出条目
+- **THEN** 会话投影追加合成提示条目，回合在时间线上可见
+
+#### Scenario: 正常回合不受影响
+
+- **WHEN** 回合正常产生正文或工具输出后结束
+- **THEN** 不追加零输出提示条目
+
+### Requirement: Native-backed sessions report lifecycle truth
+
+A session driven by the native agent kernel SHALL advance the shared session-state vocabulary exactly like ACP-backed sessions do — through the same metadata channel, with status derivation remaining the single shared function. The native path SHALL publish, at minimum: the turn-in-flight truth while a native turn is streaming or parked on a pending permission request; the terminal transition when a turn settles (done for a completed turn, failed for an errored one); and the session title derived from the operator's first message. Consequences that MUST hold for every observer (rail status dot, history cards, active/dormant counters, composer control): a native session that finished a turn SHALL NOT present as queued or active; the top-level active/active-vs-dormant counts SHALL reflect native sessions truthfully; and a native session SHALL NOT remain unnamed («未命名会话») after its first message when ACP sessions in the same view are named.
+
+#### Scenario: native turn reports in-flight while streaming
+
+- **WHEN** a native session is streaming a turn (e.g. a long trickle scenario)
+- **THEN** the session reports turn-in-flight truth on the shared channel
+- **AND** the composer shows the stop affordance and the rail dot shows the working status
+
+#### Scenario: native turn settles to done
+
+- **WHEN** a native turn completes normally
+- **THEN** the session's status advances to done on the rail and history cards
+- **AND** the active/dormant counters no longer count it as active
+
+#### Scenario: native turn settles to failed
+
+- **WHEN** a native turn ends in an upstream error
+- **THEN** the session's status advances to failed, not queued
+
+#### Scenario: native session is named after the first message
+
+- **WHEN** the operator sends the first message in a new native session
+- **THEN** the rail and history present the session titled from that message, matching the ACP naming behavior
+
+#### Scenario: counts include native sessions truthfully
+
+- **WHEN** the history page renders with a mix of ACP and native sessions, of which some native turns have completed
+- **THEN** the active and dormant counters agree with the per-session statuses shown on the same page

@@ -40,7 +40,7 @@ The system SHALL treat one directory (default `~/.agents/skills/`, overridable v
 
 ### Requirement: Webui is a viewing and removal window, not an editor
 
-The webui Settings/Skills page SHALL list the store's skills, render each skill's `SKILL.md` (with attachment file browsing), delete an entry, refresh the listing from disk, and trigger projection. The page SHALL NOT offer create or edit affordances: creation and modification flow through the CLI or community tools (`git`, `npx skills add`), after which the user clicks refresh.
+The webui Settings/Skills page SHALL list the store's skills, render each skill's `SKILL.md` (with attachment file browsing), delete an entry, refresh the listing from disk, and trigger projection. The page SHALL NOT offer create or edit affordances: creation and modification flow through the CLI or community tools (`git`, `npx skills add`), after which the user clicks refresh. Deletion and projection (sync) are store- and backend-mutating actions — sync re-projects the store into the backend placements and removes entries it previously projected that are gone from the store — and SHALL be gated to root/admin (the `settings.manage` permission key, consistent with provider management): the server routes for both delete and sync SHALL reject requests from member/viewer with a typed permission error, and the page SHALL NOT render the delete or sync affordance for read-only roles. The rejection SHALL present the same inline permission notice style the project-registration path uses.
 
 #### Scenario: Refresh reflects on-disk community changes
 
@@ -52,6 +52,30 @@ The webui Settings/Skills page SHALL list the store's skills, render each skill'
 
 - **WHEN** the user deletes skill `beads` on the Skills page
 - **THEN** `<store>/beads/` is removed from disk and subsequent listings (webui and CLI) no longer show it
+
+#### Scenario: viewer cannot delete a skill
+
+- **WHEN** a viewer-role user opens the Skills page
+- **THEN** no delete affordance is rendered for any skill entry
+- **AND** a direct delete request from that session is rejected by the server with a permission error
+- **AND** the store directory on disk is unchanged
+
+#### Scenario: member cannot delete a skill
+
+- **WHEN** a member-role user issues a skill delete request
+- **THEN** the server rejects it with the same permission error and the store is unchanged
+
+#### Scenario: viewer sees no sync affordance
+
+- **WHEN** a viewer-role user opens the Skills page
+- **THEN** the sync control is not rendered alongside the refresh control
+- **AND** the refresh (read-only re-listing) control remains available
+
+#### Scenario: viewer cannot trigger projection
+
+- **WHEN** a viewer-role session issues the sync request directly (API replay with the viewer session cookie)
+- **THEN** the server rejects it with the same typed permission error
+- **AND** no backend placement directory is written or cleaned
 
 ### Requirement: Manual projection with mirror semantics
 
@@ -90,3 +114,11 @@ Projection SHALL target only backend directories on the local machine. Delivery 
 
 - **WHEN** a remote execution node is configured and connected
 - **THEN** `sebas skills sync` writes only to local backend directories and emits no node-link traffic for skills purposes
+
+### Requirement: 技能预览只渲染正文
+
+技能详情预览 SHALL 只渲染 SKILL.md frontmatter 之后的正文内容，SHALL NOT 把 frontmatter 块当作正文渲染。
+
+#### Scenario: 打开带 frontmatter 的技能预览
+- **WHEN** 操作者点击技能名展开 SKILL.md 预览
+- **THEN** 预览内容自正文开始，不含 `---` 包裹的元数据头块

@@ -1,13 +1,15 @@
 # permission-flow Specification
 
 ## Purpose
-Governs the full round-trip of a Claude tool-permission request: from the agent's PreToolUse hook, through a Feishu interactive card with Allow-once / Allow-session / Deny buttons, back to the hook response that unblocks the tool call. Defines how per-chat allowlists suppress repeat prompts and how stale clicks, session ends, and unanswered requests stay fail-closed.
+Governs the full round-trip of a Claude tool-permission request: from the agent's PreToolUse hook, through the workbench approval card with Allow-once / Allow-session / Deny buttons, back to the hook response that unblocks the tool call. Defines how per-session mode gating and allowlists suppress repeat prompts and how stale clicks, session ends, and unanswered requests stay fail-closed.
 
 ## Requirements
 
 ### Requirement: Hook-driven permission request
 
 The system SHALL surface every Claude PreToolUse hook invocation as a permission decision point keyed by the hook control `request_id` (which equals the Claude `tool_use_id`). The system SHALL park the hook callback until a decision is returned, and SHALL correlate the decision to the request strictly by `request_id`, never by position or arrival order.
+
+This SHALL hold for every turn of a session, not only the first: a session that has already decided at least one approval in an earlier turn SHALL register subsequent tool approvals exactly like the first — the pending request SHALL appear in the per-session approvals read model and SHALL render an approval card in every connected workbench client without a page reload. A turn whose approval request fails to register SHALL NOT remain silently parked: it MUST be observable as pending (read model + rail waiting badge) or must not park at all; an unregistered-but-parked turn that only cancel can recover is a violation.
 
 #### Scenario: First-time tool call emits a permission card
 
@@ -21,6 +23,16 @@ The system SHALL surface every Claude PreToolUse hook invocation as a permission
 - **WHEN** the agent invokes multiple tools concurrently
 - **THEN** each PreToolUse hook callback parks an independent oneshot under its own `request_id`
 - **AND** replies to one request do not resolve any other request
+
+#### Scenario: 每一轮工具环的审批请求都到达审批面
+
+- **WHEN** a session in ask mode completes a decided approval turn (allow or deny) and a later turn in the same session requests another tool approval
+- **THEN** the new pending request appears in the session approvals read model and an approval card renders in the workbench without a page reload
+
+#### Scenario: 第二轮审批不丢（进程级）
+
+- **WHEN** a fake-claude session driven through two `perm` turns (first decided via the API, second observed read-only)
+- **THEN** the approvals read model lists the second pending request while the turn waits, and the session is decidable through the same surface as the first
 
 ### Requirement: Three decision outcomes
 
@@ -237,33 +249,39 @@ into generic markdown).
 
 After a parked permission request is decided (allow once, allow for
 session, deny, or escalate), the outcome SHALL be observable in the UI
-without manual unfolding: the tool entry produced by the approved or denied
-call SHALL present its execution outcome (success payload or typed denial)
-at the entry's top level, and a denied call SHALL be visually
-distinguishable from a successful one. Deep folding (a process group fold
-inside another fold) SHALL NOT be the only way to reach a tool result's
-outcome text.
+without manual unfolding: the tool call block produced by the approved or
+denied call SHALL carry its execution outcome marker (已执行 / 已拒绝) on its
+collapsed affordance, and the containing process fold's summary row SHALL
+carry the same outcome marker, so a denied call is visually distinguishable
+from a successful one at a glance. No fold SHALL be the only way to learn
+the outcome. The result content itself SHALL be reachable through that
+call's own block as the only content-fold toggle: ancestor folds on the
+path may need expanding to reach the block (pure navigation that hides no
+content), but no other content fold's state SHALL need toggling, and any
+fold toggle SHALL never collapse or hide another layer (no deadlock).
 
 #### Scenario: 放行后结果可见
 
 - **WHEN** the operator allows a gated tool call and the tool executes
-- **THEN** the corresponding tool entry shows its success outcome at the top
-  level without requiring two levels of manual expansion
+- **THEN** the corresponding tool call block shows its success outcome marker
+  while still collapsed, and — after expanding the containing process fold
+  to reach it — expanding that block alone reveals the result content, with
+  no other content fold needing to be toggled
 
 #### Scenario: 拒绝结果可辨识
 
 - **WHEN** the operator denies a gated tool call
-- **THEN** the tool entry renders the denial as an error-class outcome that
-  is distinguishable from a success at a glance
+- **THEN** the tool call block renders the denial as an error-class outcome
+  marker that is distinguishable from a success at a glance
 
 ### Requirement: Decision results are readable in the transcript
 
-审批决策完成后，tool 结果内容（成功或错误文本）SHALL 可被操作员读达：折叠/展开任一转写可供性不得连带隐藏另一层（无「点子折叠先折叠父级」的死路）；决策结果标识（已执行/已拒绝）SHALL 常驻条目可见处。单工具审批回合 SHALL 呈现工具环之后的 assistant 正文，不得丢失。
+审批决策完成后，决策结果标识（已执行/已拒绝）SHALL 在**收起态**即可读（工具调用块的收起标题，以及其所属过程折叠的汇总行）；tool 结果内容 SHALL 以「展开该调用块本身」为唯一的内容开合动作即可读达——到达路径上的祖先过程折叠可为到达而展开（纯导航，不隐藏任何内容），除此之外无任何其它**内容**折叠需要切换；任一折叠的开合绝不连带隐藏另一层（无「点子折叠先折叠父级」的死路）——层级绝不死锁。单工具审批回合 SHALL 呈现工具环之后的 assistant 正文，不得丢失。
 
 #### Scenario: allow then read the result
 
 - **WHEN** 操作员批准一张权限卡且工具执行完成
-- **THEN** 转写中无需折叠任何其它条目即可读到 tool 结果内容，且其后的 assistant 正文完整呈现
+- **THEN** 该调用块的收起标题即标明「已执行」，展开其所属过程折叠到达该块后、展开该块本身即读到结果内容（除此之外无任何其它内容折叠需要切换），且其后的 assistant 正文完整呈现
 
 #### Scenario: decision stays labeled
 
@@ -273,6 +291,8 @@ outcome text.
 ### Requirement: Parallel approvals render concurrently
 
 同一回合同时挂起多个权限请求时，每个待批请求 SHALL 同时拥有各自可直达的决策入口（可独立寻址，不排队串行呈现）；决策完成后，每个请求的条目（无论允许或拒绝）SHALL 连同各自结果保留在转写中，不得整体消失。
+
+每张待批卡 SHALL 与唯一 `request_id` 精确配对：操作员在任一张卡上做出的决定 SHALL 原样携带该卡的 `request_id` 到达引擎，并被路由到对应的待批请求——任何到达顺序、合并顺序或页面刷新后重排都不得引起错配。待批卡的显示顺序 SHALL 确定：同一待批集合在刷新前后不得无因翻转（排序键任选，稳定即可）。
 
 #### Scenario: two pending requests both decidable
 
@@ -284,6 +304,21 @@ outcome text.
 - **WHEN** 并行请求之一被允许、另一个被拒绝
 - **THEN** 两个工具条目都留在转写中，各带自己的结果（成功文本 / 错误标识）
 
+#### Scenario: decision routes to the clicked card
+
+- **WHEN** 两张待批卡（工具 A、工具 B）同时呈现，操作员对工具 A 的卡点 Allow、对工具 B 的卡点 Deny（先后顺序任意，包括先 Deny 后 Allow 的乱序）
+- **THEN** 工具 A 被允许执行、工具 B 被拒绝，两者的 tool_result 与各自身份一致，不发生互换
+
+#### Scenario: decision after reload still routes correctly
+
+- **WHEN** 两个请求同时挂起期间刷新页面，挂起卡按稳定顺序重新呈现后操作员再决策
+- **THEN** 每张卡的决策仍精确路由到该卡自己的 `request_id`，结果不互换
+
+#### Scenario: pending card order is stable
+
+- **WHEN** 同一待批集合在决策前后的两次呈现（含刷新页面后重建审批面）
+- **THEN** 卡片显示顺序保持一致，不随无关状态翻转
+
 ### Requirement: Mode descriptions state behavioral equivalence honestly
 
 模式菜单的描述文案 SHALL 如实陈述各模式的门控行为；行为同档的模式 SHALL 被描述为等价——任何描述不得暗示不存在的行为差异。
@@ -292,3 +327,29 @@ outcome text.
 
 - **WHEN** 操作员查看两个门控行为完全一致的模式（如 allow 与 auto 同为全放行档）的描述
 - **THEN** 两段描述不声称任何行为差异，且明确说明二者等价
+
+### Requirement: 升级决策的可见降级
+
+当会话的执行体不支持「升级（escalate）」语义时，审批卡提交升级 SHALL 产生可见结果：转录追加系统条目，说明该决策已按「仅放行一次」降级、以及操作者填写的原因已被记录；该路径下工具的执行 SHALL NOT 无任何痕迹。
+
+#### Scenario: ACP 会话提交升级
+- **WHEN** 操作者在 ACP 驱动会话的审批卡上选择「升级」并填写原因
+- **THEN** 转录出现一条系统条目说明降级与原因去向，而非静默放行
+
+#### Scenario: native 会话提交升级不回归
+- **WHEN** 操作者在 native 内核会话的审批卡上选择「升级」
+- **THEN** 升级按既有路径原样上抛，行为不因本需求回归
+
+### Requirement: Approval answer surfacing and observability
+
+The review card SHALL bound its `answering` state: if the answer POST neither succeeds nor fails within 10 seconds, the card SHALL return to a retryable pending state with a visible error naming the timeout, instead of remaining silently disabled. The core SHALL log every approval answer it accepts (request_id, decision, session) at info level, so a click that never took effect can be distinguished from one that was never sent by comparing the browser network log with the core log.
+
+#### Scenario: answer request hangs
+
+- **WHEN** the operator clicks a decision and the POST to the answer endpoint never completes
+- **THEN** within 10 seconds the card shows a visible timeout error, leaves the buttons enabled for retry, and the turn remains parked (fail-closed unchanged)
+
+#### Scenario: answer accepted is traceable
+
+- **WHEN** an answer POST reaches the core and is delivered to the parked request
+- **THEN** the core log contains one info line naming the request_id, the decision, and the session, correlating with the browser's network log

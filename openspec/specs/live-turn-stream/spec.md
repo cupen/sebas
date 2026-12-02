@@ -71,3 +71,32 @@ core SHALL 把本机会话执行体产生的回合事件（文本增量、思考
 
 - **WHEN** the operator reads a streaming turn to the bottom and then switches away and back
 - **THEN** the stored segment anchor equals the session's current message count, so no badge or seam reappears for the content just read
+
+### Requirement: Submission acknowledgment is bounded
+
+用户在任一提交面（composer 文本、斜杠命令、显式激活）提交后，该提交面 SHALL 在
+5 秒内呈现可见反馈——排队指示、pending 堆栈条目或回合开始帧三者任一。超过 5 秒
+无任何可见反馈即违反本要求，无论后端最终是否处理该提交。反馈允许前端乐观呈现
+（本地先显示排队，后端确认后再对齐）。
+
+#### Scenario: 提交即时可见
+
+- **WHEN** 用户在 composer 提交一条消息
+- **THEN** 5 秒内提交面出现可见的已接收/排队指示
+
+#### Scenario: 慢后端不吞反馈
+
+- **WHEN** 核心通道对提交的确认延迟超过 5 秒
+- **THEN** 提交面仍在 5 秒内呈现本地排队指示（乐观呈现即满足），后端确认后对齐
+
+### Requirement: 零输出判定在终态时点求值
+
+空回合 notice 的判定 SHALL 在回合终态（含错误条目落地）之后进行；以错误收尾的回合 SHALL NOT 被附加「零输出」notice。
+
+#### Scenario: 错误回合不误报空回合
+- **WHEN** 一个回合以错误形态收尾（上游 5xx 等）
+- **THEN** 转录只呈现错误形态，不出现「本回合无输出」类 notice
+
+#### Scenario: 真空回合 notice 不回归
+- **WHEN** 一个回合确实零内容块且正常收尾
+- **THEN** 空回合 notice 按既有语义照常出现

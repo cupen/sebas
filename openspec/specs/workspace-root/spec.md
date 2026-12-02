@@ -1,7 +1,7 @@
 # workspace-root Specification
 
 ## Purpose
-定义工作区根目录（workspace root）：每台机器一个项目目录 containment 边界，约定其取值解析顺序与路径范围判定语义，供 WebUI 项目面与执行节点共同引用。
+定义工作区根目录（workspace root）：工作台所在机器的项目目录 containment 边界，约定其取值解析顺序与路径范围判定语义，供 WebUI 项目面引用。
 
 ## Requirements
 

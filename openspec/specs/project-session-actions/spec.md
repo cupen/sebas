@@ -265,15 +265,9 @@ A project row SHALL expose exactly two hover-revealed affordances, in order: an 
 
 ### Requirement: Session rows are named by the first prompt
 
-A rail session row SHALL display a name for the session: if the operator has set a label for the session, the label SHALL be shown; otherwise, if an auto-generated title exists, the title SHALL be shown; otherwise the preview of the session's first user message SHALL be used. A session that has neither a label, nor an auto-generated title, nor any user message (a zero-turn placeholder) SHALL fall back to its short session identifier. Names longer than the implementation-defined display cap SHALL be truncated with an ellipsis, while the row's hover title SHALL carry the full text. When the first message is sent to a placeholder session, its name SHALL update from the identifier to the message preview without a page reload — unless an operator label is set, which SHALL stay stable. The operator SHALL be able to set and change the label from the rail (row actions), and the rail's session dialogs SHALL name the session by the same label as its row.
+A rail session row SHALL display a name for the session: if the operator has set a label for the session, the label SHALL be shown; otherwise, if an auto-generated title exists, the title SHALL be shown; otherwise the preview of the session's first user message SHALL be used. A session that has neither a label, nor an auto-generated title, nor any user message (a zero-turn placeholder) SHALL show the readable placeholder name 「未命名会话」 instead of a raw (or truncated) session identifier. Names longer than the implementation-defined display cap SHALL be truncated with an ellipsis, while the row's hover title SHALL carry the full text. When the first message is sent to a placeholder session, its name SHALL update from the 「未命名会话」 placeholder to the message preview without a page reload — unless an operator label is set, which SHALL stay stable. The operator SHALL be able to set and change the label from the rail (row actions), and the rail's session dialogs SHALL name the session by the same label as its row.
 
-The workbench focused-session header SHALL name the session by the same chain (operator label, then auto-generated title, then first-message preview, then identifier) — it SHALL NOT display a raw session identifier or its truncation while any naming source exists. A rename SHALL reach the focused-session header through the same live update as the rail row: after a confirmed label write, the header SHALL show the new label without a page reload and without waiting for the next turn.
-
-Restoring an archived session SHALL preserve the naming inputs captured at archive time: the first-prompt preview and the operator label (if any) SHALL survive the restore, so the restored row is named exactly as before archival and never regresses to the raw session identifier while a naming source exists.
-
-A label write that the server accepts SHALL reach connected clients as a session update event, and every connected client's rail SHALL re-render that row's name from the event without a page reload — the same liveness the first-message preview already enjoys, regardless of whether the write came from the rail dialog or the API. The rename dialog SHALL persist exactly the value it displays: submitting the dialog SHALL deliver the shown text to the label write path, and a confirmed save SHALL never leave the stored label unchanged while the dialog rendered a non-empty value.
-
-Naming inputs produced by a turn (the first-message preview appearing, the auto-title arriving) SHALL update the rail row and the focused-session header live through the session update stream, without a page reload; a row that keeps a stale name until the next full list fetch SHALL be treated as a violation.
+The first-message preview SHALL be captured once, at the session's first user message, and SHALL remain the naming source across subsequent turn events — including child-process crash and respawn, non-terminal errors, and cancel — for as long as no operator label or auto-generated title exists. A session row whose displayed name is neither its first-message preview, nor its label, nor its auto-title, nor the 「未命名会话」 placeholder is a violation.
 
 #### Scenario: named by the first message
 
@@ -283,7 +277,7 @@ Naming inputs produced by a turn (the first-message preview appearing, the auto-
 #### Scenario: placeholder falls back to the identifier
 
 - **WHEN** a zero-turn placeholder session has no user message, no label, and no auto-generated title
-- **THEN** its rail row shows the short session identifier as the name
+- **THEN** its rail row shows 「未命名会话」 as the name, never a raw or truncated session identifier
 
 #### Scenario: long first message is truncated
 
@@ -328,7 +322,7 @@ Naming inputs produced by a turn (the first-message preview appearing, the auto-
 #### Scenario: header follows the rename immediately
 
 - **WHEN** the operator renames the focused session
-- **THEN** the focused-session header shows the new label without a page reload, instead of continuing to display the identifier truncation
+- **THEN** the focused-session header shows the new label without a page reload
 
 #### Scenario: label writes through any path update the row live
 
@@ -339,6 +333,16 @@ Naming inputs produced by a turn (the first-message preview appearing, the auto-
 
 - **WHEN** an archived session that was named by its first-prompt preview (or carried an operator label) is restored to a project
 - **THEN** the restored row shows the same name source as before archival instead of the raw session identifier
+
+#### Scenario: crash 重生后行名仍取首条 prompt
+
+- **WHEN** a session named by its first prompt ("hello") experiences a mid-turn child crash and the next message respawns the child
+- **THEN** the rail row and focused-session header still display the first-prompt preview, not any later message text
+
+#### Scenario: 未发消息的占位会话行名可读
+
+- **WHEN** a session is created through the creation dialog and has no messages yet
+- **THEN** its rail row shows a readable placeholder name (「未命名会话」) instead of a truncated raw identifier, and updates to the first-prompt preview when the first message lands
 
 ### Requirement: Sessions are auto-titled from the first prompt
 
@@ -389,3 +393,22 @@ The fallback preview SHALL be computed from the session's FIRST user message and
 
 - **WHEN** 操作员正在键入一个尚不完整的路径
 - **THEN** UI 不逐键击发起被 400 拒绝的请求，也不显示误导性错误（如「路径不存在」）直到提交或去抖窗口结束
+
+### Requirement: Rename a project
+
+The workbench SHALL let the operator rename a registered project from the project row menu. The backend SHALL expose `POST /api/projects/{id}/rename` accepting `{ name }`: a non-empty name SHALL be persisted in the project registry (SQLite, surviving restart) and the rail SHALL reflect the new name without a page reload; an empty or whitespace-only name SHALL be rejected with a 400 and the dialog SHALL surface the error inline. Renaming SHALL NOT change the project's path, sort order, node attribution, or its sessions' attribution.
+
+#### Scenario: rename via rail menu
+
+- **WHEN** the operator picks "重命名" in a project row menu, enters a new name, and confirms
+- **THEN** the rail row shows the new name immediately and the name is persisted across a core restart
+
+#### Scenario: empty name rejected
+
+- **WHEN** the operator submits a rename with an empty or whitespace-only name
+- **THEN** the request fails with a 400 and the dialog shows the inline error without closing
+
+#### Scenario: rename leaves sessions attributed
+
+- **WHEN** a project with existing sessions is renamed
+- **THEN** its sessions remain listed under the project and keep their history, keys, and unread state

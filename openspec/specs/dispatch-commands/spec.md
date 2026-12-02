@@ -1,7 +1,7 @@
 # dispatch-commands Specification
 
 ## Purpose
-Defines the slash-command surface: how commands are parsed from inbound text, how each command is routed (local handling, forwarding to the live session, or forwarding to the watchdog control plane), the behavior when no live session exists, and the feedback the user receives for each command class.
+Defines the slash-command surface: how commands are parsed from inbound text, how each command is routed (local handling or forwarding to the live session), the behavior when no live session exists, and the feedback the user receives for each command class.
 
 ## Requirements
 

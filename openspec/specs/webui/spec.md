@@ -1,11 +1,10 @@
 # webui Specification
 
 ## Purpose
-Defines the local web dashboard: its HTTP route surface, the local-only
-security baseline (loopback binding, optional admin password, mutation
-guards), the session dashboard and its focus/close semantics, the detached
-behavior of the watchdog-spawned instance, and the admin actions proxied to
-the watchdog control plane.
+Defines the local web workbench: its HTTP route surface, the local-only
+security baseline (loopback binding, request-source guards, mutation
+guards), the session dashboard and its focus/close semantics, and the
+in-process backend seam to the session core.
 
 ## Requirements
 
@@ -35,8 +34,12 @@ review cards), `POST /api/sessions/{key}/label` (set the operator label),
 the agent management cluster `GET /api/agents` (the built-in native kernel
 plus every agents-store row — config-seeded or UI-created — with id, display
 name, reachability, optional cause and version), `POST /api/agents` (create),
-`PUT /api/agents/{id}` (update) and `DELETE /api/agents/{id}` (delete),
-`GET /api/nodes` (remote execution node list),
+`PUT /api/agents/{id}` (update), `DELETE /api/agents/{id}` (delete), and
+`POST /api/agents/install` (body `{recipe}`; one-click npm installation of a
+known agent recipe into the sebas-private prefix under the sebas home, per
+the agent-settings capability — same SettingsManage permission and mutation
+origin posture as the other agent mutations), `GET /api/nodes` (remote
+execution node list),
 the skills surface `GET/POST /api/skills` (store listing; sync trigger) and
 `GET/DELETE /api/skills/{name}`, `GET /api/provider-presets` (read-only preset
 table), `POST /api/auth/login` (the login page itself is rendered by the SPA),
@@ -151,6 +154,15 @@ position, disposition (`staging` | `turn`) and priority flag.
   `POST /api/agents`, `PUT /api/agents/{id}`, or `DELETE /api/agents/{id}`
 - **THEN** the mutation commits to the agents store and a subsequent
   `GET /api/agents` reflects it without a WebUI or core restart
+
+#### Scenario: agent install endpoint runs the recipe installer
+
+- **WHEN** `POST /api/agents/install` carries a known `recipe` from a
+  SettingsManage role with a loopback origin
+- **THEN** the WebUI backend performs the npm installation into the
+  sebas-private prefix and the response reports the final binary path plus
+  whether a catalog row was created; an unknown recipe, a missing npm, or a
+  concurrent install of the same recipe is a typed 4xx/409 failure
 
 #### Scenario: create session requires an explicit agent
 
@@ -491,6 +503,8 @@ remain as display metadata.
 
 The cross-project session list SHALL render one row per known session (encoded key, operator label or first-message preview, session id, status slug, relative last-active), active-first, and SHALL be reachable from the workbench rather than from primary navigation. The session list SHALL exclude archived sessions — those are served by `GET /api/archive`. Selecting a session in the rail, opening its `/sessions/{key}` deep link, or posting `/switch` SHALL focus that session in place — a display pointer only that never changes message routing — and `switch` returns the redirect target or 404 for an unknown key. There SHALL be no separate per-session detail surface: the workbench renders the focused session. Switching the displayed project SHALL NOT alter the focused session pointer. The rail's current-session marker SHALL be derived from the focused-session pointer, not from the browser location.
 
+会话选择 SHALL 反映到 URL：聚焦任一会话时地址 SHALL 更新为其 `/sessions/{key}` 形式（history pushState，不引发页面跳转）；无焦点（新建态）时地址回落 `/`。带会话地址刷新/重开 SHALL 恢复对该会话的焦点（会话已不存在时按未知键如实降级）。rail 标记仍由焦点指针派生，不因 URL 直接改写。
+
 The focused-session pointer SHALL be the single source of truth for the workbench composer's follow-up vs creation mode: with a focused session the composer targets that session; without one the composer is in creation mode. Any path that focuses a session (switch endpoint, deep-link visit, placeholder creation) SHALL leave the composer able to submit a follow-up message to that session without further operator action.
 
 `GET /api/summary` SHALL NOT embed the focused session's full transcript; conversation content SHALL be fetched via the per-session detail endpoint with an incremental cursor. The dashboard SHALL rate-limit and dispatch refetches: lightweight events (session metadata, presence) refresh lists, turn content events update only the focused conversation via its cursor — an operator's browser SHALL NOT issue a full refetch storm (multi-request × whole-transcript responses) per streamed frame.
@@ -498,6 +512,8 @@ The focused-session pointer SHALL be the single source of truth for the workbenc
 前端 SHALL 在会话重建或 core 重启后作废本地增量游标：当快照响应携带的世代/起始位置与本地游标矛盾（本地游标大于服务端当前日志长度，或会话标识世代变化）时，客户端 SHALL 丢弃本地游标与缓冲、重取全量快照，不得因陈旧游标永久拒收增量。
 
 对话视图 SHALL 在回合进行中自动跟随流式输出：当操作者已聚焦该会话并处于贴底跟随状态时，新到内容 SHALL 持续滚动可见；未读缝的显隐 SHALL NOT 重建整个对话 DOM（既有条目的展开态 SHALL 保留）。流式期间渲染 SHALL NOT 对未变化的历史条目做整块重解析——正文增量 SHALL 以增量方式合并进当前条目。
+
+会话列表页（`/sessions`）在 1280px 宽视口 SHALL 完整可用：卡片栅格 SHALL 换行收纳或提供横向滚动，任何卡片的操作入口（如 Focus/Close）SHALL 可达，SHALL NOT 出现被视口裁剪且不可滚动回收的列。
 
 #### Scenario: focus is cosmetic
 
@@ -513,6 +529,16 @@ The focused-session pointer SHALL be the single source of truth for the workbenc
 
 - **WHEN** the operator selects a session in the rail
 - **THEN** that session becomes focused, the workbench renders its conversation in place, and the operator is not navigated to a separate detail page
+
+#### Scenario: selection writes the session URL
+
+- **WHEN** the operator selects a session in the rail（或经任意聚焦路径）
+- **THEN** 地址栏更新为该会话的 `/sessions/{key}`，页面不发生跳转重载
+
+#### Scenario: reload keeps focus from URL
+
+- **WHEN** the operator reloads the page while the address carries `/sessions/{key}`
+- **THEN** 该会话恢复为焦点会话；地址指向未知会话时工作台如实降级（空焦新建态或未知提示），不白屏
 
 #### Scenario: project switch leaves focus alone
 
@@ -553,6 +579,11 @@ The focused-session pointer SHALL be the single source of truth for the workbenc
 
 - **WHEN** the unread seam appears or disappears during streaming
 - **THEN** previously rendered entries are not rebuilt from scratch and expanded thinking/tool items keep their open state
+
+#### Scenario: sessions grid stays usable at 1280
+
+- **WHEN** 1280px 宽视口打开会话列表页且卡片不少于三张
+- **THEN** 栅格换行或可横向滚动，任一卡片的 Focus/Close 等操作完整可达，无被裁剪且不可达的列
 
 ### Requirement: Web session close
 
@@ -1414,6 +1445,8 @@ WebUI SHALL 暴露 `POST /api/sessions/{key}/mode`（请求体 `{"mode": "<ask|e
 
 会话 dashboard SHALL 展示当前会话的 mode（含远端会话已有的 desired/effective 呈现），切换入口 SHALL 位于输入框底沿左端，与模型芯片、提交按钮同一工具条，提交后走中途切换端点。会话头部 SHALL NOT 渲染 mode 切换控件。mode 显示对远端节点会话沿用 effective/desired 差异化呈现（effective 缺失时只显 desired）。
 
+mode 切换下拉（含创建对话框的 mode 下拉）SHALL 支持连续指针交互：选择一项后，再次以鼠标点击 SHALL 重新展开选项列表（组件的展开态视觉与实际行为 SHALL 一致），无需刷新页面或改用键盘。
+
 #### Scenario: composer 创建表单的 mode 选择
 
 - **WHEN** 操作者在创建对话框展开表单
@@ -1423,6 +1456,11 @@ WebUI SHALL 暴露 `POST /api/sessions/{key}/mode`（请求体 `{"mode": "<ask|e
 
 - **WHEN** 操作者在输入框底沿的 mode 下拉选择另一个 mode
 - **THEN** 前端提交 `POST /api/sessions/{key}/mode`；成功后下拉显示的 mode 更新，失败显示非致命错误且保持原显示
+
+#### Scenario: 下拉可再次展开
+
+- **WHEN** 操作者从 mode 下拉选择一项后，再次以鼠标点击该下拉
+- **THEN** 选项列表重新展开；且下拉的展开指示（箭头方向）与列表实际显隐一致
 
 ### Requirement: SessionBackend seam 承载 mode
 
@@ -1540,12 +1578,19 @@ fatal、单个视图 / 能力不可用 = error、单个操作失败且可立即�
 状态提示 = info；HTTP 状态码只是信号、不直接定级。API 客户端 SHALL 对未豁免
 的请求失败自动按级弹出（操作失败类 → warn），而有内联错误呈现的表单调用点与
 带重试的列表加载 SHALL 豁免统一拦截、维持内联呈现；401 SHALL 走既有登录跳
-转、SHALL NOT 进入通知层。通知层 SHALL 满足：瞬时 toast 栈上限三条、超出挤
-掉最旧瞬时条（显式驻留条不参与挤占；error 默认条按瞬时条参与挤占）；同一文
-案在去重窗口内 SHALL NOT 重复弹出；info / warn / error toast 可提前手动关
-闭；fatal 横幅不可手动关闭。既有「与服务器的连接已断开」横幅 SHALL 收编为本
-层的持续 warn 驻留横幅，旧实现 SHALL 移除。通知层与 settings 弹窗等浮层叠放
-时 SHALL 保持在上；窄屏 SHALL 退化为全宽贴顶。
+转、SHALL NOT 进入通知层。动作回执之外，回合事件 SHALL 同样接入该层：当聚焦
+中的会话以外有会话的回合完成或失败时，通知层 SHALL 弹出一条 info 级通知指明
+该会话（完成）或 error 级通知指明该失败，使操作者停留在其它页面时也能感知后
+台回合的终点；聚焦中的会话其回合终点由转录本身呈现，SHALL NOT 重复弹通知；
+回合终点通知按瞬时条语义呈现（不驻留、不引入新通道）。回合终点通知 SHALL 由
+`/ws` 推送的全局会话事件流（会话状态 / 回合终点事件）驱动，SHALL NOT 依赖前
+台对该会话的轮询、订阅或聚焦历史——本标签页从未聚焦过的会话其回合终点同样触
+发通知。通知层 SHALL 满足：瞬时 toast 栈上限三条、超出挤掉最旧瞬时条（显式
+驻留条不参与挤占；error 默认条按瞬时条参与挤占）；同一文案在去重窗口内 SHALL
+NOT 重复弹出；info / warn / error toast 可提前手动关闭；fatal 横幅不可手动关
+闭。既有「与服务器的连接已断开」横幅 SHALL 收编为本层的持续 warn 驻留横幅，
+旧实现 SHALL 移除。通知层与 settings 弹窗等浮层叠放时 SHALL 保持在上；窄屏
+SHALL 退化为全宽贴顶。
 
 #### Scenario: 四级形态可辨识
 
@@ -1587,6 +1632,28 @@ fatal、单个视图 / 能力不可用 = error、单个操作失败且可立即�
 
 - **WHEN** 登录态下 `/ws` 因鉴权被拒而断开（而非网络断开），且重连退避在运行
 - **THEN** 不弹出「服务器断开」warn 横幅（避免误导为服务故障）；页面就绪即重连并清空退避，连接恢复后一切照常
+
+#### Scenario: 非聚焦会话回合完成通知
+
+- **WHEN** 操作者停留在历史页（或另一会话）时会话 A 的回合完成
+- **THEN** 通知层弹出一条 info 通知指明会话 A 的回合已完成
+
+#### Scenario: 非聚焦会话回合失败通知
+
+- **WHEN** 操作者停留在其它页面时会话 B 的回合失败
+- **THEN** 通知层弹出一条 error 通知指明会话 B 的回合失败
+
+#### Scenario: 聚焦会话不重复通知
+
+- **WHEN** 操作者正聚焦会话 A 且其回合完成
+- **THEN** 转录呈现回合终点，通知层不额外弹出完成通知
+
+#### Scenario: 通知不依赖会话在本标签页被打开过
+
+- **WHEN** 会话 C 由另一标签页（或另一客户端）创建并发起回合
+- **AND** 当前标签页从打开起就停留在历史页、从未聚焦会话 C
+- **WHEN** 会话 C 的回合完成
+- **THEN** 当前标签页的通知层同样弹出一条 info 通知指明会话 C 的回合已完成
 
 ### Requirement: 项目注册与移除后的焦点一致性
 
@@ -1734,3 +1801,191 @@ exist.
 
 - **WHEN** 操作员以已存在的 id 创建 agent
 - **THEN** UI 给出可见的重名提示，不静默产生歧义条目
+
+### Requirement: Probe errors stay legible
+
+provider 编辑面内的探测/抓取失败反馈 SHALL 完整可读：长错误文本 SHALL 换行或在可展开区域呈现，SHALL NOT 被表单右缘单行裁切至不可读。错误反馈不得要求操作者借助 devtools 才能看到失败原因。
+
+#### Scenario: long probe failure is fully readable
+
+- **WHEN** 操作者对一个指向不可达地址的 provider 执行探测且失败返回长错误文本
+- **THEN** 错误文本完整呈现（换行或展开），不因容器宽度被截断
+
+### Requirement: 界面文案语言一致性
+
+工作台界面以中文为基准语言。用户可见文案——确认框与对话框（标题、正文、按钮）、Settings 分区名与标题、表格表头、输入占位符、空态文案、统计行、title/tooltips、通知——SHALL 使用中文；SHALL NOT 出现同位面的中英混排（如全中文确认框夹一段英文正文、中文界面切占位符后变英文）。品牌名、产品 id（agent/模型/命令/协议字段名）与技术术语的英文形态不在此列。前端拼装的错误前缀 SHALL 与后端消息语言一致（不添加英文前缀）。
+
+浏览器原生表单校验气泡 SHALL 以中文呈现校验消息（novalidate + 自定义消息或等价机制），SHALL NOT 弹出浏览器缺省英文气泡。
+
+#### Scenario: 确认框整段中文
+
+- **WHEN** 操作者触发任一确认类操作（Close 会话、删除 provider/skill、归档、移除项目等）
+- **THEN** 确认框的标题、正文、按钮全部为中文，无英文段落
+
+#### Scenario: 常驻界面文案中文
+
+- **WHEN** 操作者浏览侧栏、Settings 各分区、Env Vars 表、usage 视图与新建会话对话框
+- **THEN** 分区名、标题、表头、占位符、统计行均为中文（品牌/id/技术术语除外）
+
+#### Scenario: 原生校验气泡中文
+
+- **WHEN** 操作者在 setup 或其它表单提交缺填字段
+- **THEN** 校验提示以中文呈现，不出现 "Please fill out this field." 类浏览器缺省英文气泡
+
+#### Scenario: 错误前缀不混排
+
+- **WHEN** 前端展示一条后端错误消息（如权限不足）
+- **THEN** 呈现文本不含英文 "Error:" 类前缀，与后端消息语言一致
+
+#### Scenario: 文案快照防回归
+
+- **WHEN** 文案改动破坏 zh 基准一致性（快照断言失败）
+- **THEN** 前端单测在 CI 报红，阻止混排回归
+
+### Requirement: WS 连接跟随认证态
+
+SPA SHALL NOT 在未认证状态下发起 `/ws` 连接：登录页、登出后的任意页面与首启
+设置页 SHALL 保持无 WS 连接（或不重试的静默单次尝试），SHALL NOT 出现秒级重
+连循环；`/ws` 因认证失效被服务端拒绝或关闭后，客户端 SHALL NOT 自动重连，直
+到登录成功（或首启完成）后再建立连接。登录成功后的连接建立、断线重连与「核心
+已连接」指示器的既有语义不变。`auth = false` 部署（无认证门）下连接姿态不变：
+应用启动即建连。
+
+#### Scenario: 登录页无 WS 重连风暴
+
+- **WHEN** 浏览器停留在登录页（或登出后的任意页）超过一分钟
+- **THEN** console 不出现周期性的 WS 连接失败错误（至多一条静默的未连说明）
+
+#### Scenario: 登出即断开
+
+- **WHEN** 已登录用户登出
+- **THEN** 现有 `/ws` 连接关闭，且不再自动重连
+
+#### Scenario: 登录后建连自愈
+
+- **WHEN** 用户在登录页完成登录
+- **THEN** SPA 建立 `/ws` 连接，「核心已连接」指示器按既有语义亮起
+
+#### Scenario: 认证失效不重连
+
+- **WHEN** 服务端在会话过期后拒绝 `/ws` 升级
+- **THEN** 客户端放弃重试并回到登录墙，不以错误刷屏的方式反复升级
+
+### Requirement: 不可用 agent 的禁用提示如实
+
+会话创建对话框对不可用 agent 的禁用选项 SHALL 如实呈现不可用原因与启用条件。
+native 内核不可用时，提示 SHALL 指向真实启用条件——core 进程启动 env
+（`SEBAS_AGENT_PROVIDER_API_KEY` 或 `SEBAS_AGENT_ROUTER_URL` 至少其一）——并如实
+说明该条件无法在 WebUI 内满足；SHALL NOT 引导操作者到对启用无效的界面
+（QA round13 实证：在「设置 → 模型」配置 provider 不能点亮 native，现提示
+「到「设置 → 模型」配置」失实）。其它 agent 的不可用提示（如启动定义缺失指向
+「设置 → Agent」）不受本要求影响，按既有口径保留。
+
+#### Scenario: native 禁用提示指向真实启用条件
+
+- **WHEN** native 内核因缺 env 被禁用（`/api/summary` 的 execution_bodies 中
+  native `ok=false`）
+- **THEN** 新建会话对话框中 native 选项的禁用提示说明需以 core env 方式启用
+  （提及 `SEBAS_AGENT_PROVIDER_API_KEY` 或 `SEBAS_AGENT_ROUTER_URL` 至少其一）
+- **AND** 提示中不出现「到「设置 → 模型」配置」字样
+
+#### Scenario: 配置 provider 不改变 native 可用性
+
+- **WHEN** 操作者在「设置 → 模型」添加或修改任意 provider 配置
+- **THEN** native 选项的可用性保持由 core env 决定，不因该配置而点亮或变化，
+  禁用提示保持如实
+
+### Requirement: Session creation rejections are surfaced
+
+When `POST /api/sessions` (or the follow-up focus/navigation it triggers) is
+rejected with a typed rejection, the webui SHALL present that rejection's
+operator-facing message at the point of action. The presentation SHALL reuse
+the backend's message text (e.g. 「会话数已达上限 32」 for a capacity
+rejection) so the operator learns the actual cause, and the UI SHALL NOT
+navigate to a session URL that was never created (no phantom deep link).
+
+#### Scenario: capacity rejection is shown at the point of action
+
+- **WHEN** the dispatch engine is at capacity and the operator submits the
+  creation dialog
+- **THEN** the webui presents the typed rejection message (会话数已达上限 N)
+  as a notice on the creation surface, and the browser stays on the workbench
+  instead of navigating to a non-existent session
+
+#### Scenario: no phantom session URL
+
+- **WHEN** a session creation request fails for any typed reason
+- **THEN** no `/sessions/<key>` URL for the failed creation is pushed into the
+  history, and revisiting the workbench shows no ghost entry for it
+
+### Requirement: Model aliases are first-class in model selection surfaces
+
+The composer's model menu and the creation dialog's model selector SHALL
+include model alias short names from the alias store alongside provider
+catalog models, so the operator can pick a model by its alias without free
+text entry. Alias entries SHALL be visually distinguishable from provider
+catalog entries (source marker), and selecting one SHALL submit the alias
+name as the model value. The alias editor's target-provider dropdown SHALL
+list providers from the store and the config.toml seed entries; seed-only
+entries SHALL be marked and SHALL NOT be selectable as creation targets —
+the stated reason is that an alias can only bind a store provider (the state
+store's aliases table enforces this by foreign key). When no store provider
+exists at all, the dropdown SHALL state why no target is selectable instead
+of being silently inert.
+
+#### Scenario: alias appears in the composer model menu
+
+- **WHEN** an alias `my-claude` exists and the operator opens the focused
+  session's model menu
+- **THEN** `my-claude` is offered as a choice with a source marker, selecting
+  it sends `my-claude` as the model value, and the session's model display
+  reflects the selection
+
+#### Scenario: alias appears in the creation dialog
+
+- **WHEN** the operator opens the creation dialog's model selector
+- **THEN** alias short names are offered alongside provider catalog models
+
+#### Scenario: alias editor lists seed providers as marked, non-target rows
+
+- **WHEN** the operator opens the alias editor's target-provider dropdown and
+  a provider exists only as a config.toml seed entry (not a store row)
+- **THEN** that provider is listed with a config-seed marker but is disabled
+  as a creation target with the stated reason (别名只能绑定 store provider)
+
+#### Scenario: alias editor empty state explained
+
+- **WHEN** no provider exists in store or seed entries and the operator opens
+  the alias editor
+- **THEN** the target-provider control is disabled with a stated reason
+  (no provider configured yet), not silently inert
+
+### Requirement: Sessions overview page honors role visibility
+
+The `/sessions` overview page SHALL consume the same role→visibility mapping
+as the workbench rail: entry points whose permission the current role lacks —
+session creation, per-session focus/close and other write actions — SHALL be
+hidden (or clearly disabled with the reason) for roles without
+`sessions.write`, and any action the backend rejects SHALL surface an explicit
+permission-denied presentation. Error banners on the page SHALL distinguish
+「无权限」（a rejected action） from 「加载失败」（a failed read）.
+
+#### Scenario: viewer sees no write entries on /sessions
+
+- **WHEN** a viewer opens the `/sessions` overview page
+- **THEN** the creation form and per-session write action buttons are not
+  offered, while the read-only listing renders normally
+
+#### Scenario: rejected action presents permission denial
+
+- **WHEN** a viewer triggers an action that the backend rejects with 403
+- **THEN** the webui presents an explicit permission-denied notice naming the
+  role restriction, instead of failing silently
+
+#### Scenario: banner semantics distinguish denial from failure
+
+- **WHEN** a write action is rejected by permission versus a read request
+  fails
+- **THEN** the former shows 无权限 wording and the latter shows 加载失败
+  wording; a permission denial SHALL NOT replace the whole listing with a
+  load-failure banner
