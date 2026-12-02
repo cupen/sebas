@@ -125,6 +125,25 @@ impl Fixture {
         base_url: &str,
         secret: &str,
     ) -> (PathBuf, Vec<ProviderCredential>) {
+        self.write_bridge_and_credentials_with_default(base_url, secret, Some(PROVIDER))
+    }
+
+    /// `default_provider = None` 形态：注册表里没有默认（WebUI 只建 provider、
+    /// 不设默认的真实姿态），`bridge_entries` 按族取第一个。
+    fn write_bridge_and_credentials_without_default(
+        &self,
+        base_url: &str,
+        secret: &str,
+    ) -> (PathBuf, Vec<ProviderCredential>) {
+        self.write_bridge_and_credentials_with_default(base_url, secret, None)
+    }
+
+    fn write_bridge_and_credentials_with_default(
+        &self,
+        base_url: &str,
+        secret: &str,
+        default_provider: Option<&str>,
+    ) -> (PathBuf, Vec<ProviderCredential>) {
         use sebas::pi_provider_bridge::{ProviderFamily, ResolvedProvider, bridge_entries, write_bridge};
         let providers = vec![ResolvedProvider {
             name: PROVIDER.to_string(),
@@ -132,7 +151,7 @@ impl Fixture {
             base_url: base_url.to_string(),
             api_key: secret.to_string(),
         }];
-        let (entries, skipped) = bridge_entries(&providers, Some(PROVIDER));
+        let (entries, skipped) = bridge_entries(&providers, default_provider);
         assert!(skipped.is_empty(), "single provider: {skipped:?}");
         let path = write_bridge(&self.pi_agent_dir, &entries)
             .expect("write bridge")
@@ -370,4 +389,77 @@ async fn empty_registry_writes_no_bridge_and_refuses_to_spawn() {
         !message.contains("${"),
         "the error must not echo a placeholder: {message}"
     );
+}
+
+/// （7.2 返修）**无默认 provider** 也能跑通回合：WebUI 只建 provider、不设
+/// `default_selection` 时，桥仍按注册表第一个可解析项生成，凭据照常内存注入。
+/// 这条旅程对齐生产 `pi_bridge_entries` 的「无默认 → 纯字典序取第一个」，
+/// 覆盖旧用例预置默认所漏掉的首次使用者路径。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bridge_without_default_selection_still_runs_a_turn() {
+    let fixture = Fixture::new();
+    let fake = FakeProvider::start(fixture._root.path());
+    let (bridge_path, credentials) =
+        fixture.write_bridge_and_credentials_without_default(&fake.base_url(), SECRET);
+
+    let bridge: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(&bridge_path).expect("read bridge"),
+    )
+    .expect("bridge json");
+    assert_eq!(
+        bridge["providers"][ANTHROPIC]["baseUrl"],
+        fake.base_url(),
+        "no default → the registry's first resolvable provider still bridges: {bridge}"
+    );
+    assert_eq!(credentials.len(), 1, "one in-memory credential: {credentials:?}");
+
+    let mgr = fixture.manager(credentials);
+    let sid = mgr
+        .create_session(
+            "pi",
+            Vec::new(),
+            Some(fixture.work_dir.to_string_lossy().into_owned()),
+            Vec::new(),
+            "hi".to_string(),
+        )
+        .await
+        .expect("pi session spawns without a default selection");
+    let rx = mgr.event_rx(&sid).await.expect("event rx");
+    mgr.send(
+        &sid,
+        AcpCommand::ContinueSession {
+            session_id: sid.clone(),
+            prompt: "hello".to_string(),
+        },
+    )
+    .await
+    .expect("prompt accepted");
+    let events = collect_turn(&rx, Duration::from_secs(90)).await;
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, AcpEvent::Finished { .. })),
+        "turn must finish even without a default provider: {events:?}"
+    );
+
+    let headers = fake
+        .journal_entries()
+        .into_iter()
+        .find_map(|entry| entry["headers"].as_object().cloned())
+        .expect("journal records headers");
+    let received = headers
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("x-api-key"))
+        .and_then(|(_, value)| value.as_str())
+        .or_else(|| {
+            headers
+                .iter()
+                .find(|(name, _)| name.eq_ignore_ascii_case("authorization"))
+                .and_then(|(_, value)| value.as_str())
+                .and_then(|value| value.strip_prefix("Bearer "))
+        })
+        .expect("the request carries the injected credential");
+    assert_eq!(received, SECRET, "upstream key must be the in-memory value");
+
+    mgr.kill(&sid).await;
 }

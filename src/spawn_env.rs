@@ -137,21 +137,28 @@ fn pi_bridge_entries(
     }
 
     // Direct / 隐式 Direct：枚举注册表；默认 provider 优先占名。
+    //
+    // （pi-embedded-runtime「Availability reflects provider configuration」）
+    // Off 且**无默认**时不再直接返回空：只要注册表里有可解析 provider，pi 就该
+    // 可用。WebUI 只建 provider、没有设置默认的入口（default_selection 的唯一
+    // 写入面是 IM 卡片），首次使用者不能被卡在门外。无默认 → 纯字典序枚举，
+    // 由 `bridge_entries` 的 `unwrap_or(same_family[0])` 按族取第一个。
     let default_provider = match &state.mode {
         ProviderMode::Direct { provider } => Some(provider.clone()),
         ProviderMode::Off => state.default_selection.as_ref().map(|d| d.provider.clone()),
         ProviderMode::Router => unreachable!("handled above"),
     };
-    let Some(default_provider) = default_provider else {
-        // Off 且无默认：pi 无凭据，如实不生成桥。
-        return (Vec::new(), diagnostics);
-    };
 
-    // 枚举顺序：默认 provider 第一（占名），其余按名字典序（确定性）。
+    // 枚举顺序：有默认 → 默认第一（占名），其余按名字典序（确定性）；
+    // 无默认 → 纯字典序。
     let mut names: Vec<String> = persisted.providers.keys().cloned().collect();
     names.sort();
-    names.retain(|n| n != &default_provider);
-    names.insert(0, default_provider.clone());
+    if let Some(default_provider) = &default_provider {
+        names.retain(|n| n != default_provider);
+        names.insert(0, default_provider.clone());
+    } else {
+        diagnostics.push("无默认 provider，按注册表顺序取第一个可解析项".into());
+    }
 
     let mut resolved: Vec<ResolvedProvider> = Vec::new();
     for name in names {
@@ -187,7 +194,7 @@ fn pi_bridge_entries(
             _ => continue,
         }
     }
-    let (entries, skipped) = bridge_entries(&resolved, Some(&default_provider));
+    let (entries, skipped) = bridge_entries(&resolved, default_provider.as_deref());
     diagnostics.extend(skipped);
     (entries, diagnostics)
 }
@@ -2378,15 +2385,100 @@ base_url_anthropic = "https://api.anthropic.com"
         assert_eq!(entries[0].key_value, "sk-gw-pi");
     }
 
-    /// 1.2 Off（无默认）→ 空条目（pi 无凭据，如实不生成桥）。
+    /// 1.2 Off + 空注册表（无默认）→ 空条目；仍记「无默认」诊断。
     #[test]
-    fn pi_off_mode_emits_no_bridge_entry() {
+    fn pi_off_empty_registry_emits_no_bridge_entry() {
         let _g = ENV_LOCK.lock().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let _store = write_overlay(dir.path(), r#"{"providers":{}}"#);
         let state = off_state();
-        let (entries, diags) =
-            pi_bridge_entries(&state, &sebas_dispatch::state_store::load(), None);
+        let persisted = sebas_dispatch::state_store::load();
+        let (entries, diags) = pi_bridge_entries(&state, &persisted, None);
         assert!(entries.is_empty());
-        assert!(diags.is_empty());
+        assert!(
+            diags.iter().any(|d| d.contains("无默认")),
+            "无默认的降级路径要进诊断: {diags:?}"
+        );
+    }
+
+    /// （返修 1）Off + 无 `default_selection` + 注册表有可解析 provider：不再
+    /// 返回空——按纯字典序取第一个（`bridge_entries` 的 `same_family[0]`），
+    /// 内置 PI 槽位如实可达。这是纯 WebUI 用户（只建 provider、无默认入口）
+    /// 的首次可用路径。
+    #[test]
+    fn pi_off_without_default_uses_first_resolvable_provider() {
+        let _g = ENV_LOCK.lock().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let _store = write_overlay(
+            dir.path(),
+            r#"{
+                "providers": {
+                    "alpha": {
+                        "base_url_anthropic": "https://alpha.example/anthropic",
+                        "api_key": "sk-alpha"
+                    },
+                    "beta": {
+                        "base_url_anthropic": "https://beta.example/anthropic",
+                        "api_key": "sk-beta"
+                    }
+                }
+            }"#,
+        );
+        sebas_dispatch::provider_state::update(|rs| {
+            rs.mode = ProviderMode::Off;
+            rs.default_selection = None;
+        })
+        .expect("off without default");
+
+        let persisted = sebas_dispatch::state_store::load();
+        let state = ProviderRuntimeState::from(&persisted);
+        let (entries, diags) = pi_bridge_entries(&state, &persisted, None);
+        assert_eq!(entries.len(), 1, "同族只留一条: {entries:?}");
+        assert_eq!(
+            entries[0].source_provider, "alpha",
+            "无默认 → 纯字典序第一个可解析项: {entries:?}"
+        );
+        assert!(
+            diags.iter().any(|d| d.contains("无默认")),
+            "降级顺序要进诊断: {diags:?}"
+        );
+
+        let (ok, cause) = pi_provider_ready_with(&persisted, None);
+        assert!(ok, "注册表有可解析 provider → 可达: {cause:?}");
+        assert!(cause.is_none());
+    }
+
+    /// （返修 3）有 provider 名字但解析不出 key/endpoint → 仍不可达（不能把
+    /// 「有 provider 条目」误判成可达）。
+    #[test]
+    fn pi_off_without_default_and_unresolvable_provider_stays_unreachable() {
+        let _g = ENV_LOCK.lock().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let _store = write_overlay(
+            dir.path(),
+            r#"{
+                "providers": {
+                    "nokey": { "base_url_anthropic": "https://nokey.example/anthropic" }
+                }
+            }"#,
+        );
+        sebas_dispatch::provider_state::update(|rs| {
+            rs.mode = ProviderMode::Off;
+            rs.default_selection = None;
+        })
+        .expect("off without default");
+
+        let persisted = sebas_dispatch::state_store::load();
+        let (entries, _diags) = pi_bridge_entries(
+            &ProviderRuntimeState::from(&persisted),
+            &persisted,
+            None,
+        );
+        assert!(entries.is_empty(), "无 key 的条目不能进桥: {entries:?}");
+
+        let (ok, cause) = pi_provider_ready_with(&persisted, None);
+        assert!(!ok, "无 key → 不可达");
+        assert_eq!(cause.as_deref(), Some(PI_NO_PROVIDER_CAUSE));
     }
 
     /// 4.5：内置 PI 槽位可用性 = 注册表里至少一个可解析 endpoint+key 的
