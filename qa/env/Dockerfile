@@ -14,7 +14,7 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends git \
     && rm -rf /var/lib/apt/lists/*
 
-# 桩 agent（qa/env/stub-agent.sh）不烘进镜像：core 启动期要求至少一个可达
+# 桩 agent（qa/env/stub-agent.sh）不烘进镜像：启动期要求至少一个可达
 # agent，而 runtime 镜像没有真实 agent CLI（与生产一致）。桩由 compose 只读
 # bind-mount 到 /usr/local/bin/qa-stub-agent——与 bd 同样的处理，本镜像只补
 # git 这一项外部依赖。

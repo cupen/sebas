@@ -1,19 +1,18 @@
 #!/usr/bin/env python3
 """产物冒烟：对已启动的 sebas 产物（容器镜像 / 降级本地产物）走一遍上线级短线。
 
-只依赖标准库（urllib + cookiejar），零第三方包。断言落在**用户可见面**：
-二进制内建前端能开、登录能过、workspace 边界能注册项目、任务面按 bd 在场与否
-如实应答。会话回合不在此跑——runtime 镜像不带 agent CLI（生产同样不带），
-会话链路由 qa/run.py 的进程级 e2e 与 GUI 层覆盖。
+只依赖标准库（urllib），零第三方包。断言落在**用户可见面**：二进制内建前端
+能开、summary 的可达性如实呈现、workspace 边界能注册项目、任务面按 bd 在场
+与否如实应答。单进程阶段没有登录面——工作台就是裸 `sebas` 一个进程。会话
+回合不在此跑——runtime 镜像不带 agent CLI（生产同样不带），会话链路由
+qa/run.py 的进程级 e2e 与 GUI 层覆盖。
 
-用法: python qa/env/smoke.py --base-url http://127.0.0.1:9890 \
-          --user qa --password qa-local-admin
+用法: python qa/env/smoke.py --base-url http://127.0.0.1:9890
 输出: 单行 JSON（checks / events / failures），退出码 0=全过 1=有失败。
 """
 from __future__ import annotations
 
 import argparse
-import http.cookiejar
 import json
 import sys
 import urllib.error
@@ -25,10 +24,8 @@ REACT_MOUNT = 'id="react-root"'      # frontend/index.html 的挂载点
 class Client:
     def __init__(self, base_url: str) -> None:
         self.base = base_url.rstrip("/")
-        self.jar = http.cookiejar.CookieJar()
-        self.opener = urllib.request.build_opener(
-            urllib.request.HTTPCookieProcessor(self.jar)
-        )
+        # 无登录面：不需要 cookie jar，普通 opener 即可。
+        self.opener = urllib.request.build_opener()
 
     def request(self, method: str, path: str, payload=None):
         data = None
@@ -57,8 +54,6 @@ class Client:
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--base-url", required=True)
-    ap.add_argument("--user", required=True)
-    ap.add_argument("--password", required=True)
     ap.add_argument("--workspace-root", default="/work",
                     help="产物的 workspace root（容器内 /work，本地降级为一次性目录）")
     args = ap.parse_args()
@@ -76,7 +71,7 @@ def main() -> int:
             failures.append({"layer": "产物冒烟", "case": name, "detail": detail})
         return ok
 
-    # 1. 存活探针（未鉴权）
+    # 1. 存活探针
     status, _h, body = c.request("GET", "/health")
     if not check("health", status == 200 and body.strip() == "ok", f"HTTP {status}"):
         print(json.dumps({"checks": checks, "events": events, "failures": failures}))
@@ -95,23 +90,13 @@ def main() -> int:
         status, _h, _b = c.request("GET", asset)
         check(f"静态资源 {asset.rsplit('/', 1)[-1]}", status == 200, f"HTTP {status}")
 
-    # 3. 鉴权面：非 loopback bind 的安全门要求 auth 开且有用户
-    status, login = c.json("POST", "/api/auth/login",
-                           {"username": args.user, "password": args.password})
-    if not check("登录", status == 200, f"HTTP {status} {login}"):
-        print(json.dumps({"checks": checks, "events": events, "failures": failures}))
-        return 1
-    status, me = c.json("GET", "/api/auth/me")
-    check("会话身份", status == 200 and (me or {}).get("authenticated") is True
-          and (me or {}).get("username") == args.user, f"HTTP {status} {me}")
-
-    # 4. 聚合面：core 通道可达（bare core 自带 webui，reachability 必须 ok）
+    # 3. 聚合面：进程内核心可达（单进程工作台，reachability 必须 ok）
     status, summary = c.json("GET", "/api/summary")
     reach = (summary or {}).get("reachability") or {}
     check("summary·通道可达", status == 200 and reach.get("ok") is True,
           f"HTTP {status} reachability={reach}")
 
-    # 5. workspace 边界：新建目录 → 注册项目（越界拒绝由单测覆盖，这里走正路）
+    # 4. workspace 边界：新建目录 → 注册项目（越界拒绝由单测覆盖，这里走正路）
     status, mk = c.json("POST", "/api/fs/mkdir",
                         {"path": workspace_root, "name": "qa-demo"})
     if status not in (201, 400):
@@ -129,7 +114,7 @@ def main() -> int:
         print(json.dumps({"checks": checks, "events": events, "failures": failures}))
         return 1
 
-    # 6. 任务中心：bd 在场 → 200；缺 bd → 503 bd_not_installed（如实标注）
+    # 5. 任务中心：bd 在场 → 200；缺 bd → 503 bd_not_installed（如实标注）
     status, payload = c.json("GET", f"/api/projects/{project_id}/tasks")
     tasks = (payload or {}).get("tasks") if isinstance(payload, dict) else None
     if status == 200 and isinstance(tasks, list):
@@ -140,7 +125,7 @@ def main() -> int:
     else:
         check("任务面（beads）", False, f"HTTP {status} {payload}")
 
-    # 7. 其余一等内容面：技能仓钉在 qa home 内，agent 目录呈现真实可达性
+    # 6. 其余一等内容面：技能仓钉在 qa home 内，agent 目录呈现真实可达性
     for name, path in (("技能面", "/api/skills"), ("agent 面", "/api/agents")):
         status, payload = c.json("GET", path)
         check(name, status == 200, f"HTTP {status} {str(payload)[:120]}")

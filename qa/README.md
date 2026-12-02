@@ -10,23 +10,24 @@
 | # | 层 | 命令（真源） | 说明 |
 |---|---|---|---|
 | 1 | 构建·产物镜像 | `docker build -f Dockerfile -t qa-sebas:qa .` 再 `docker build -f qa/env/Dockerfile -t qa-sebas:qa-deps .` | 前者与生产**同一构建管线**（release `sebas` + 内建前端 dist）；后者只在它之上加一层 `git`（bd init 的硬依赖）。无容器引擎时降级 `cargo build --release --locked --bin sebas` 并标注 |
-| 2 | 集成·后端 | `cargo build --bin sebas --bin fake-claude` · `cargo build -p sebas-node --bin sebas-node` · `cargo test --workspace --no-fail-fast` | 与 `.github/workflows/ci.yml` 的 test job 同款 |
+| 2 | 集成·后端 | `cargo build --bin sebas --bin fake-claude` · `cargo test --workspace --no-fail-fast` | 与 `.github/workflows/ci.yml` 的 test job 同款 |
 | 3 | 集成·前端单测 | `pnpm install --frozen-lockfile`（缺 node_modules 时）· `pnpm test` | 与 CI 的 frontend job 同款（vitest） |
 | 4 | e2e·进程级旅程 | `cargo build` · `cargo test --test testsuite_e2e_test -- --ignored` | 真 `sebas` 进程 + fake-claude，场景沙箱落 `/tmp` |
 | 5 | e2e·验收旅程 | `cargo test --test testsuite_acceptance_test -- --ignored` | 旅程级：看板全生命周期 + 人/agent 认领竞速 |
 | 6 | e2e·GUI | `pnpm --dir tests/testsuite-webui exec playwright test --config playwright.react.config.ts` | 真实浏览器打生产入口 `/`；config 自带沙箱（9893）+ Vite（5290） |
-| 7 | 产物冒烟 | `qa/env/smoke.py` | 对**已发布形态**：起镜像 → `/health` → 登录 → 注册项目 → 任务面 → 内建前端 |
+| 7 | 产物冒烟 | `qa/env/smoke.py` | 对**已发布形态**：起镜像 → `/health` → `/api/summary` → 注册项目 → 任务面 → 内建前端 |
 
 构建层断路（产物都没有，后面不用跑）；环境探活两轮不健康硬停；用例级失败跑完该层再汇总。
 
 ### 环境方式
 
 `qa/env/compose.yaml` **派生自生产定义**（`Dockerfile` + `debian:stable-slim` 运行时基座），
-只换 qa 参数：命名空间 / 端口 / 卷 / `SEBAS_HOME` / 配置 / 登录引导。
+只换 qa 参数：命名空间 / 发布端口 / 卷 / `SEBAS_HOME` / 配置。
 
-生产镜像的 CMD 是 `core --config`（WebUI 由 watchdog/AppImage 拉起），容器内没有 watchdog，
-因此 compose 显式 `core --webui --webui-host 0.0.0.0`；非 loopback bind 触发安全门，
-所以 `auth = true` + `.env.qa` 的 `SEBAS_WEBUI_USER/PASSWORD` 首启引导 root（幂等）。
+单进程阶段（lean-workbench-phase1）：裸 `sebas` 就是工作台——会话核心与 WebUI 在
+同一进程，无登录、无独立 router、无远端节点。容器内监听 `9797`（容器网络命名空间
+自足），宿主侧发布到 `9890`，绝不占用操作员真实实例的 `9797`。生产镜像的 `CMD`
+同样是裸 `sebas -c`，compose 只额外钉 `--host 0.0.0.0 --port 9797`。
 
 任务中心的两项外部依赖在容器里这样补齐（招牌功能必须能在产物冒烟里打到）：
 
@@ -38,9 +39,9 @@
   天然有，容器部署没有。`qa/env/Dockerfile` 因此派生 `qa-sebas:qa-deps` = 生产镜像 +
   `git` 一个 apt 层：只补这一项外部依赖，产物本体仍是生产同管线产出的镜像（它是
   `FROM` 基座，不是重建）。
-- **agent 桩**：core 启动期要求至少一个可达 agent（`default_kind` 探测链：显式
-  `default` → 单 agent → `pi` → `claude`），零 agent 直接启动失败——镜像里没有真实
-  agent CLI（与生产一致）。`qa/env/stub-agent.sh` 只读 bind-mount 到
+- **agent 桩**：启动期要求默认 agent 二进制可达（`validate_runtime` 探测
+  `default_kind` 的二进制），零 agent 直接启动失败——镜像里没有真实 agent CLI
+  （与生产一致）。`qa/env/stub-agent.sh` 只读 bind-mount 到
   `/usr/local/bin/qa-stub-agent`（与 bd 同样处理，不烘进镜像），`config.toml.qa`
   显式登记它；本地降级路径由 run.py 复制同一份文件。桩只满足启动校验，任何 spawn
   都非零退出如实失败；产物冒烟不跑会话回合。
@@ -65,11 +66,9 @@
 | 任务中心看板 | 建任务 → 认领 → 开会话 → 自动进评审 → 关闭 | `testsuite_acceptance_test::task_board_lifecycle_and_claim_race_journey` + `react-task-center.spec.ts` | ✅ |
 | 任务认领竞速 | 人类 HTTP vs `bd --actor` 并发 claim → 409 点名赢家 | 同上（acceptance） | ✅ |
 | 任务事件实时推送 | 后端变更 → 看板亚秒刷新（WS） | `react-task-center.spec.ts` | ✅ |
-| 多用户鉴权 / RBAC | 登录 / 角色 / 首启建户 | Playwright `auth` / `auth-setup` / `react-auth` / `react-setup` | ✅ |
-| 产物发布形态 | 镜像启动 / health / 登录 / 注册项目 / 任务面 | `qa/env/smoke.py` | ✅ |
+| 产物发布形态 | 镜像启动 / health / summary / 注册项目 / 任务面 | `qa/env/smoke.py` | ✅ |
 | 技能管理面（读） | `GET /api/skills` 扫沙箱仓 | `smoke.py` + 单测 | ⚠️ 写路径（add/remove/sync）无旅程 |
-| 远端执行节点 | 节点配对 / 重连 / 远端会话 | `testsuite_e2e_test`（`remote_node`，**已知预存 flake**） | ⚠️ GUI 面未走查 |
-| 用量落库 | `usage.db` 记录与查询 | 单测 + `fake-provider` 集成 | ⚠️ 无旅程级断言 |
+| 用量落库 | `usage_local.db` 记录与查询 | 单测 + `fake-provider` 集成 | ⚠️ 无旅程级断言 |
 
 已知缺口由 `qa/run.py` 的 `KNOWN_GAPS` 同步进报告，两处不漂移。
 
@@ -77,8 +76,9 @@
 
 - 一切资源进 `qa-sebas` 命名空间：容器 / 卷（`qa-sebas-home`、`qa-sebas-work`）/ 网络
   （`qa-sebas_qa-net`）都带前缀；`down -v` 全清除。
-- 端口：`9890`（产物本体的 webui）。GUI 装配自带 `9893`（沙箱）与 `5290`（Vite），
+- 端口：宿主 `9890` 发布容器内 `9797`；GUI 装配自带 `9893`（沙箱）与 `5290`（Vite），
   由 `playwright.react.config.ts` 的 webServer 管理，run.py 只做占用预检。
+  操作员真实实例的 `9797` 永不被占用。
 - 凭据只来自 `qa/env/.env.qa`（本地占位值）；绝不读 `.env` / `.env.production`；
   不碰操作员真实实例（端口 9797、真实 `~/.sebas`、provider 凭据）。
 - 项目目录：容器内 `/work`（独立卷）；进程级/验收旅程自带 `/tmp/sebas-*` 一次性目录
@@ -114,7 +114,7 @@ docker compose -p qa-sebas -f qa/env/compose.yaml down -v     # 手动拆除（�
 - GUI 层失败：Playwright 原始产物（trace/截图）在 `qa/.run/playwright/`，失败场景目录
   打印在 `logs/e2e·GUI.log`（`TESTSUITE_KEEP=1` 可留住）。
 - **已知间歇**（实测数据在 `run.py` 的 `KNOWN_FLAKES`，报告每条都会带上）：
-  - GUI 任务中心用例 1（新项目首次认领）：整套 25 例跑到第 22 例时偶发 >20s 呈现超时
+  - GUI 任务中心用例 1（新项目首次认领）：整套跑到后段时偶发 >20s 呈现超时
     （3 轮整套 1 次；单跑 3 轮全绿）。诱因是首个任务面访问要懒初始化 `bd init` +
     `config set`，高负载下与看板首拉抢时序。
   - 进程级 e2e 的 webui 端口绑定偶发 `Address already in use`（先取空闲端口再 spawn 的

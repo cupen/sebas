@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""qa 一键验收 —— sebas 全栈（core + webui + agent 驱动 + 任务中心）
+"""qa 一键验收 —— sebas 单进程工作台（会话核心 + WebUI + 任务中心）
 
 纯标准库，跨平台；`python qa/run.py [--keep] [--skip-image]`。
 退出码即结论（0 = 可上线 / 须人工裁决，1 = 不通过），CI 可直接复用。
@@ -9,7 +9,8 @@ skill 的三层模型与本次七层的对应：
   集成   → 2 后端单测/集成（cargo test --workspace）· 3 前端单测（vitest）
   e2e    → 4 进程级旅程 · 5 验收旅程 · 6 GUI（Playwright 真实浏览器）· 7 产物冒烟
 
-产物冒烟是「已发布形态」的短线：起生产镜像 → 探活 → 登录 → 注册项目 → 任务面。
+产物冒烟是「已发布形态」的短线：起生产镜像 → 探活 → 注册项目 → 任务面。
+单进程阶段无登录 / 无 router / 无远端节点——工作台就是裸 `sebas` 一个进程。
 会话回合不在产物内跑（runtime 镜像不带 agent CLI，与生产一致）。
 """
 from __future__ import annotations
@@ -65,7 +66,6 @@ EVENTS: list = []
 # 覆盖清单的已知缺口（账本正文在 qa/README.md；报告同步标注，避免两处漂移）
 KNOWN_GAPS = [
     "技能管理写路径（sebas skills add/remove/sync）无专属旅程：Settings → Skills 只有单测覆盖",
-    "远端节点（sebas-node 配对/重连）只有进程级旅程，GUI 面未走查",
 ]
 
 # 已知间歇（实测：整套高负载下偶发，单跑即过；不是产品功能缺陷，但会翻转结论）
@@ -80,13 +80,6 @@ KNOWN_FLAKES = [
 # 豁免清单（skill 第 5 步的 1% 场景）：命中即结论降为「通过 · 须人工裁决」
 EXEMPTION_PATHS = {
     "数据 schema 迁移 / 不兼容变更": ("sebas-models/", "sebas-db/", "src/sebas_state/"),
-    "跨进程协议变更": ("sebas-ipc/src/protocol.rs",),
-    "权限模型变更": (
-        "sebas-webui/src/auth.rs",
-        "sebas-webui/src/rbac.rs",
-        "sebas-webui/src/admin_auth.rs",
-        "sebas-webui/src/user_store.rs",
-    ),
 }
 
 
@@ -130,8 +123,6 @@ for entry in RUN_DIR.iterdir():
         entry.unlink(missing_ok=True)
 
 QA_ENV = read_env(ENV_FILE)
-WEBUI_USER = QA_ENV.get("SEBAS_WEBUI_USER", "qa")
-WEBUI_PASSWORD = QA_ENV.get("SEBAS_WEBUI_PASSWORD", "qa-local-admin")
 BD_BIN = QA_ENV.get("QA_BD_BIN", "/usr/sbin/bd")
 
 
@@ -239,14 +230,11 @@ def start_env() -> None:
         HOME=str(home),
         SEBAS_HOME=str(home),
         SEBAS_WORKSPACE_ROOT=str(work),
-        SEBAS_WEBUI_USER=WEBUI_USER,
-        SEBAS_WEBUI_PASSWORD=WEBUI_PASSWORD,
     )
     with open(LOGS / "env.log", "ab") as log:
         proc = subprocess.Popen(
-            [str(ROOT / "target" / "release" / "sebas"), "core",
-             "--config", str(local_cfg), "--webui",
-             "--webui-host", "127.0.0.1", "--webui-port", str(APP_PORT)],
+            [str(ROOT / "target" / "release" / "sebas"),
+             "-c", str(local_cfg), "--host", "127.0.0.1", "--port", str(APP_PORT)],
             cwd=str(ROOT), env=env, stdout=log, stderr=subprocess.STDOUT,
         )
     STATE.update(kind="local", base_url=f"http://127.0.0.1:{APP_PORT}", proc=proc,
@@ -341,7 +329,6 @@ def layer_backend_tests() -> bool:
     """CI 同款后端门禁：先构建被测二进制，再跑全 workspace 测试。"""
     return run_layer("集成·后端", [
         ["cargo", "build", "--bin", "sebas", "--bin", "fake-claude"],
-        ["cargo", "build", "-p", "sebas-node", "--bin", "sebas-node"],
         ["cargo", "test", "--workspace", "--no-fail-fast"],
     ])
 
@@ -419,7 +406,6 @@ def layer_artifact_smoke() -> bool:
     rc, out, err = capture([
         _PY, "-I", str(QA / "env" / "smoke.py"),
         "--base-url", STATE["base_url"],
-        "--user", WEBUI_USER, "--password", WEBUI_PASSWORD,
         "--workspace-root", STATE["workspace_root"],
     ])
     with open(LOGS / "产物冒烟.log", "w", encoding="utf-8") as f:

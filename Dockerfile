@@ -24,18 +24,14 @@ RUN curl -fsSL https://deb.nodesource.com/setup_22.x | bash - \
 WORKDIR /app
 
 # 整仓拷贝 + .dockerignore 瘦身：cargo 解析 workspace 需要每个成员的清单存在，
-# 逐成员 COPY 的清单已经两次漏掉新成员（sebas-node-link、后来的 sebas-db 系），
+# 逐成员 COPY 的清单已经两次漏掉新成员（历史链路 crate、后来的 sebas-db 系），
 # 每次漏都让镜像构建在解析阶段以 101 失败。整仓拷贝对新成员免疫；
 # .dockerignore 排除 target/、node_modules、**/dist 等，context 保持在几 MB。
 COPY . .
 
-# 镜像带双二进制：主控 `sebas` 与执行节点 `sebas-node`
-# （节点机 `docker run <image> sebas-node …` 覆盖 command 使用）。
-
+# 单进程阶段只有一个二进制：裸 `sebas` 入口即工作台（会话核心 + WebUI）。
+# 原执行节点二进制已随远端节点能力一起移出二期。
 RUN cargo build --release --locked --bin sebas
-# sebas-node 是独立二进制的执行节点。必须带 -p：`--bin` 只在默认包里解析
-# 目标，跨包要显式指定包（与 ci.yml 一致）。
-RUN cargo build --release --locked -p sebas-node --bin sebas-node
 
 FROM debian:stable-slim AS runtime
 
@@ -46,7 +42,6 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 
 COPY --from=builder /app/target/release/sebas /usr/local/bin/sebas
-COPY --from=builder /app/target/release/sebas-node /usr/local/bin/sebas-node
 
 # 状态存储默认落在 ~/.sebas（容器内即 /root/.sebas），预建避免每次启动报
 # 一次"打开数据库失败→回退文件存储"的 ERROR。
@@ -54,8 +49,8 @@ RUN mkdir -p /root/.sebas
 
 WORKDIR /app
 
-# sebas core 在找不到 config.toml 时会回退到环境变量
-# （SEBAS_FEISHU_APP_ID / SEBAS_FEISHU_APP_SECRET），
-# 也可以用 -v ./config.toml:/app/config.toml 挂载配置。
+# 裸 `sebas` 即单进程工作台（WebUI 恒开）。可用 `-c` 指定配置，
+# `--host/--port` 覆盖绑定地址（容器部署通常需要 `--host 0.0.0.0`）；
+# 找不到 config.toml 时按 env-only bootstrap 用默认值启动。
 ENTRYPOINT ["/usr/local/bin/sebas"]
-CMD ["core", "--config", "/app/config.toml"]
+CMD ["-c", "/app/config.toml"]
