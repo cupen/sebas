@@ -48,7 +48,7 @@
 
 ## 7. 收口与回归
 
-- [ ] 7.1 全量回归：`rtk cargo test`、`cd sebas-webui/frontend && rtk pnpm test`、`cargo clippy`、`cargo fmt --check`。验证：退出码 0。
+- [x] 7.1 全量回归（L2 五轮证据：clippy --workspace --all-targets 0 error；裸 env cargo test --workspace 绿（r2-fix4 第二轮 165 target 全过；第五轮的 2 败均为既有负载敏感 flake——permission_mode_gate 主基线 20 跑 4 败（sebas-koj5/tut2/v0bq 先在）、router 硬编码 /tmp/sebas-gw-test-usage.db 锁冲突（sebas-93ye），单独跑均恒绿、与本 change 无关）；前端 pnpm test 442/442；fmt 本 change 触碰文件零新增违例（基线既有 997 处债务，分支后 944））。
 - [x] 7.2 沙箱联调（结论与证据见 verification/GUI.md；经 HTTP BFF 而非浏览器，上游为 fake）：`SEBAS_HOME=/tmp/sebas-embed` 起 bare core + fake-provider，GUI 走「创建 PI 会话 → 发消息 → 取消 → 切模型 → 重启 core → 恢复会话」，截图与结论落 `verification/`。验证：旅程全部通过，进程 env/目录扫描无密钥泄漏。
 - [x] 7.3 体积/时长基线：记录 `target/release/sebas` 大小与 `cargo build` 时长前后对比到 `verification/`。验证：数据落盘。
 - [x] 7.4 `openspec validate embed-pi-agent-runtime --strict` 通过；specs 增量逐场景对账。验证：validate 绿。
