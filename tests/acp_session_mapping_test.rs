@@ -94,7 +94,6 @@ async fn spawn_fresh(
         None,
         None,
         None,
-        None,
     )
     .await
     .expect("fresh acp spawn must succeed");
@@ -123,7 +122,6 @@ async fn resume(
         "acp",
         "acp", // driver tag
         vec![fake_acp().to_string_lossy().into_owned(), scenario.into()],
-        None,
         None,
         None,
         None,
@@ -253,7 +251,6 @@ async fn acp_resume_uses_mapped_real_id_after_restart() {
         "acp",
         "acp", // driver tag
         vec![fake_acp().to_string_lossy().into_owned(), "load-ok".into()],
-        None,
         None,
         None,
         None,

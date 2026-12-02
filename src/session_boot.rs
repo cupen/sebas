@@ -15,7 +15,6 @@ use sebas_acp::claude::manager::SessionManager;
 use sebas_acp::claude::session::{AcpCommand, AcpEvent};
 use sebas_channels::ChannelKey;
 use sebas_dispatch::engine::DispatchHandle;
-use sebas_router::config::RouterConfig;
 use std::sync::Arc;
 use std::time::Duration;
 use tracing::{debug, warn};
@@ -91,7 +90,6 @@ pub(crate) fn abort_if_provider_error(extra_env: &[(String, String)]) {
 fn spawn_overrides(
     driver: &str,
     command: Vec<String>,
-    router_cfg: Option<&RouterConfig>,
     mapping: Option<&sebas_models::agent::ModelSlotMapping>,
 ) -> (Vec<(String, String)>, Vec<String>) {
     if driver != "claude" {
@@ -99,7 +97,7 @@ fn spawn_overrides(
     }
     let state = sebas_dispatch::provider_state::load();
     let driver = ClaudeCodeDriver;
-    let (extra_env, extra_args) = resolve_spawn_overrides(&driver, &state, router_cfg, mapping);
+    let (extra_env, extra_args) = resolve_spawn_overrides(&driver, &state, mapping);
     abort_if_provider_error(&extra_env);
     let mut full = command;
     full.extend(extra_args);
@@ -125,10 +123,6 @@ pub fn agent_model_mapping(
 /// removal (D6). `pub` for integration tests (tests/spawn_race_test.rs);
 /// not part of the stable API.
 ///
-/// `router_cfg` is the parsed `[router]` config from config.toml (or
-/// `None` when the daemon runs without one). Used to resolve
-/// `ProviderMode::Router` → URL + auth token; ignored for Off / Direct.
-///
 /// `model`（add-acp-model-selection D3）：创建时请求的模型 id。`Some` 时在
 /// 会话建立后、首 prompt 前经 `SetModel` 应用（失败报非致命错误、会话仍
 /// 可对话）；`None` = 用 agent 默认模型。
@@ -146,7 +140,6 @@ pub async fn acp_spawn_and_activate(
     driver: &str,
     command: Vec<String>,
     work_dir: Option<String>,
-    router_cfg: Option<&RouterConfig>,
     model: Option<String>,
     mapping: Option<&sebas_models::agent::ModelSlotMapping>,
 ) -> anyhow::Result<(
@@ -157,7 +150,7 @@ pub async fn acp_spawn_and_activate(
     >,
     Option<sebas_acp::AcpModelInfo>,
 )> {
-    let (extra_env, full_command) = spawn_overrides(driver, command, router_cfg, mapping);
+    let (extra_env, full_command) = spawn_overrides(driver, command, mapping);
     let session_id = mgr
         .create_session(kind, full_command, work_dir, extra_env, prompt.to_string())
         .await?;
@@ -220,7 +213,7 @@ pub async fn acp_spawn_and_activate(
 /// cloned IMMEDIATELY after the spawn returns, before any slow I/O (D6).
 ///
 /// Provider-mode env/args apply on resume just as on fresh spawn — same
-/// `router_cfg` and same runtime state produce the same overrides.
+/// The same runtime state produces the same overrides.
 ///
 /// `model`（add-acp-model-selection）：`Some` 时在 resume（或 fallback-fresh）
 /// 建立后、首 prompt 前经 `SetModel` 应用；`None` = 沿用 agent 会话设置的
@@ -236,7 +229,6 @@ pub async fn acp_resume_and_activate(
     driver: &str,
     command: Vec<String>,
     work_dir: Option<String>,
-    router_cfg: Option<&RouterConfig>,
     model: Option<String>,
     mapping: Option<&sebas_models::agent::ModelSlotMapping>,
 ) -> anyhow::Result<(
@@ -247,7 +239,7 @@ pub async fn acp_resume_and_activate(
     >,
     bool,
 )> {
-    let (extra_env, full_command) = spawn_overrides(driver, command, router_cfg, mapping);
+    let (extra_env, full_command) = spawn_overrides(driver, command, mapping);
     // Resume by the agent's real ACP session id when the persisted mapping
     // for `key` has one (native-ACP agents like opencode address a
     // conversation by their OWN id, not sebas's routing uuid); `None` keeps

@@ -65,7 +65,6 @@ async fn fake_claude_stream_merges_five_chunks_then_done() {
         None,
         None,
         None,
-        None,
     )
     .await
     .expect("spawn ok");

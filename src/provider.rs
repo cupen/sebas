@@ -22,7 +22,7 @@ use sebas_feishu::cards::{
     CardElement, CardText, CollapsiblePanel, CollapsiblePanelHeader, StandardIcon,
 };
 use sebas_feishu::forms::{FormField, FormSpec, SelectOption};
-use sebas_router::config::RouterConfig;
+use sebas_router::config::parse_provider_seeds;
 use serde_json::{Map, Value, json};
 
 use std::sync::Arc;
@@ -329,14 +329,13 @@ pub use sebas_dispatch::crud::ProviderForms;
 /// 返回 `None` 只在「构造表单本身失败」时（今天不会发生——`FileStore::load`
 /// 不再有 IO 失败面），保留该形状让 `/provider` 的「不可用」呈现路径不消失。
 pub fn build_form(raw_config: &str) -> Option<Arc<ProviderForms>> {
-    let seed = match RouterConfig::parse(raw_config) {
-        Ok(g) => g
-            .providers
+    let seed = match parse_provider_seeds(raw_config) {
+        Ok(providers) => providers
             .iter()
             .map(|(name, p)| item_from_provider(name, p))
             .collect(),
         Err(e) => {
-            tracing::warn!(error = %e, "failed to parse provider seed from config.toml ([router] / [provider.*] are optional), starting empty");
+            tracing::warn!(error = %e, "failed to parse provider seed from config.toml ([provider.*] is optional), starting empty");
             Vec::new()
         }
     };
@@ -400,12 +399,9 @@ mod tests {
     }
 
     /// 写一个最小 config.toml（含 `[provider.deepseek]` 种子），让
-    /// `build_form` 走真实 RouterConfig::parse 路径。
+    /// `build_form` 走真实 `parse_provider_seeds` 路径。
     fn minimal_config_with_seed() -> String {
         r#"
-[router]
-listen = "127.0.0.1:0"
-
 [provider.deepseek]
 "#
         .to_string()

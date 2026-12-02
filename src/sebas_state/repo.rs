@@ -250,8 +250,10 @@ pub fn load_persisted_state(
         );
     }
 
-    // 读 settings 中的 mode/default_selection (如果存在)
-    let (mode, default_selection) = runtime_state::load_runtime_state(conn);
+    // 读 settings 中的 mode/default_selection (如果存在)。旧词表值
+    // （`router` / `gateway`）在这里解析失败并点名 settings 存储——不猜模式
+    // （lean-workbench-phase1 D5）。
+    let (mode, default_selection) = runtime_state::load_runtime_state(conn)?;
 
     Ok(PersistedState {
         version: sebas_dispatch::state_store::STATE_VERSION_V2,
@@ -547,6 +549,29 @@ mod tests {
         assert_eq!(state.default_selection, None);
     }
 
+    /// provider-management「pre-rename state value rejected」（任务 2.3
+    /// 验收）：settings 库里存着 `router` / `gateway` 时，加载以 Err 拒绝并
+    /// 点名 settings 存储，而不是静默猜一个模式。
+    #[test]
+    fn stored_retired_mode_value_is_rejected_naming_the_store() {
+        for kind in ["router", "gateway"] {
+            let (_dir, mut conn) = settings_db();
+            SettingRow {
+                key: runtime_state::RUNTIME_STATE_KEY.to_string(),
+                value: format!(r#"{{"mode":{{"kind":"{kind}"}}}}"#),
+            }
+            .save(&conn)
+            .unwrap();
+
+            let err = load_persisted_state(&mut conn).expect_err("retired mode must be rejected");
+            assert!(
+                err.contains("settings") && err.contains("runtime_state"),
+                "错误须点名 settings 存储与 runtime_state: {err}"
+            );
+            assert!(err.contains(kind), "错误须点名非法值 {kind}: {err}");
+        }
+    }
+
     /// 3.2 验收：providers 的 wire 形状（Item）经 save/load 往返与写入时
     /// 一致——类型化列对 channel 形状透明。
     #[test]
@@ -659,12 +684,19 @@ mod tests {
         let (_dir, mut conn) = settings_db();
 
         update_persisted_state(&mut conn, |s| {
-            s.mode = ProviderMode::Router;
+            s.mode = ProviderMode::Direct {
+                provider: "deepseek".into(),
+            };
         })
         .unwrap();
 
         let state = load_persisted_state(&mut conn).unwrap();
-        assert_eq!(state.mode, ProviderMode::Router);
+        assert_eq!(
+            state.mode,
+            ProviderMode::Direct {
+                provider: "deepseek".into()
+            }
+        );
     }
 
     // ---- 任务 2.3 验收：save_persisted_state 只触达 settings 库的连接 ----
@@ -684,7 +716,9 @@ mod tests {
                 serde_json::from_value(serde_json::json!({"preset": "deepseek"})).unwrap(),
             )]),
             deleted: vec!["openai".into()],
-            mode: ProviderMode::Router,
+            mode: ProviderMode::Direct {
+                provider: "deepseek".into(),
+            },
             default_selection: Some(DefaultSelection::new("deepseek")),
             model_aliases: BTreeMap::from([(
                 "my-claude".into(),
@@ -706,8 +740,13 @@ mod tests {
             .unwrap();
         assert_eq!(providers, 2, "1 行在用 + 1 行墓碑");
         assert_eq!(aliases, 1);
-        let runtime = runtime_state::load_runtime_state(&mut conn);
-        assert_eq!(runtime.0, ProviderMode::Router);
+        let runtime = runtime_state::load_runtime_state(&mut conn).expect("valid runtime row");
+        assert_eq!(
+            runtime.0,
+            ProviderMode::Direct {
+                provider: "deepseek".into()
+            }
+        );
         let project_tables: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM sqlite_master WHERE type='table' \
@@ -1811,8 +1850,7 @@ mod active_record_tests {
 #[cfg(test)]
 mod writer_wiring_tests {
     use super::{
-        PROJECTS_TABLES, SETTINGS_TABLES, TableSchema, delete_agent, load_agents,
-        load_persisted_state, save_agent,
+        SETTINGS_TABLES, TableSchema, delete_agent, load_agents, load_persisted_state, save_agent,
     };
     use crate::sebas_state::writer::StateWriter;
     use sebas_db::schema::open_and_sync;

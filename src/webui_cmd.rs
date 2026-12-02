@@ -144,11 +144,10 @@ pub async fn run(args: WebUiArgs) -> Result<()> {
         .map_err(|e| SebasError::Config(format!("read config {}: {e}", args.config)))?;
     let cfg = Config::parse(&raw)?;
 
-    // `[router]` 段解析一次，供下方 router_info 共用。env posture 报告
-    // （close-acceptance-blind-spots 盲区 2）要求 standalone webui 启动日志
-    // 也点名继承变量——本进程无状态库，provider 真相经核心状态通道读取
-    // （有界重试覆盖 core 启动窗口；通道不可达按空状态呈现）。
-    let router_cfg = sebas_router::config::RouterConfig::parse(&raw).ok();
+    // `[router]` 段不再由 root 解析（lean-workbench-phase1 D5：router provider
+    // 模式退役）。env posture 报告（close-acceptance-blind-spots 盲区 2）仍要求
+    // standalone webui 启动日志点名继承变量——本进程无状态库，provider 真相经
+    // 核心状态通道读取（有界重试覆盖 core 启动窗口；通道不可达按空状态呈现）。
     {
         let secret_file = crate::config::core_secret_file_path(
             cfg.service.core.secret_file.as_deref(),
@@ -157,7 +156,6 @@ pub async fn run(args: WebUiArgs) -> Result<()> {
         let channel_secret =
             crate::core_channel::secret::ChannelSecret::from_env_or_file(Some(secret_file));
         crate::spawn_env::warn_inherited_provider_env_via_channel(
-            router_cfg.as_ref(),
             &crate::core_channel::socket_path(&cfg),
             &channel_secret,
         )
@@ -286,12 +284,15 @@ pub async fn run(args: WebUiArgs) -> Result<()> {
     // add-system-dir-denylist 3.1：root 落在系统目录上只警示不阻断。
     crate::config::warn_if_workspace_root_is_system_dir(&webui_workspace_root);
 
-    // Run the WebUI server. This blocks until the server stops.
-    // fix-webui-detached-status：router 静态事实（listen/debug/has_auth 与
-    // TOML 声明的 provider）与 in-process 形态同一装配，不再以
-    // `RouterInfo::default()` 占位——那会让 composer 恒显
-    // "no provider configured"。
-    let router_info = crate::run::build_router_info(router_cfg.as_ref());
+    // fix-webui-detached-status：provider 静态事实（TOML 声明的 `[provider.*]`
+    // 种子）与 in-process 形态同一装配，不再以 `RouterInfo::default()` 占位
+    // ——那会让 composer 恒显 "no provider configured"。D5 后 listen/debug/
+    // has_auth 不再来自 root 侧的 router 配置。
+    let provider_seeds = sebas_router::config::parse_provider_seeds(&raw).unwrap_or_else(|e| {
+        warn!(error = %e, "provider 种子解析失败；webui 静态信息按空目录呈现");
+        Default::default()
+    });
+    let router_info = crate::run::build_router_info(&provider_seeds);
     let backend_dyn: Arc<dyn sebas_webui::SessionBackend> = backend;
     // add-agent-skills 5.1：skills 管理面的仓操作接缝——仓目录与
     // placement/no_placement 表从 config 装配（core 逻辑在 sebas::skills）。

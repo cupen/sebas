@@ -1,16 +1,19 @@
 //! `sebas fake-provider`：本地 Anthropic `/v1/messages` 假上游（fake-provider-upstream）。
 //!
 //! 供进程级 e2e / 本地演示使用：零 token、确定性应答、可离线断言。设计与
-//! `test_provider` 的区别：内置 debug `test` provider 在 router **内部**自答、
-//! 不经过拨号路径；本模块是一个**真正可拨的 HTTP 上游**，router 以自定义
-//! provider（`base_url_anthropic` 指向它）零改动接入，透传引擎（header 过滤 /
-//! key 注入 / SSE 透传 / usage 结算）因此首次在进程级可验收。
+//! `test_provider` 的关系：`test/<scenario>` 模型表由本服务承载（lean-workbench
+//! phase1 D6：`router --debug` 退役，场景迁到可拨的 fake 上游），与 router 内置
+//! test provider 共用同一套场景代码（`crate::test_provider` + `agent_loop`）。
 //!
 //! 三个能力面：
 //!
-//! - **内置确定性规则**（无剧本）：请求带非空 `tools` 且消息历史无 `tool_result`
-//!   → 首个（优先只读/命令类）tool 的 `tool_use` 块，`stop_reason=tool_use`；
-//!   已含 `tool_result` → 终文本（`end_turn`）；无 `tools` → 纯文本。
+//! - **场景模型**（`test` / `test/<scenario>`）：按模型名选确定性剧本，零上游
+//!   调用；未知 `test/<x>` 回落 bare `test` 的 echo（fake-provider-upstream
+//!   spec「Scenario models are served by the fake upstream」）。
+//! - **内置确定性规则**（无剧本、非 test 模型）：请求带非空 `tools` 且消息历史
+//!   无 `tool_result` → 首个（优先只读/命令类）tool 的 `tool_use` 块，
+//!   `stop_reason=tool_use`；已含 `tool_result` → 终文本（`end_turn`）；无
+//!   `tools` → 纯文本。
 //! - **scenario 文件**（`--scenario`）：JSON 剧本按序消费，耗尽回落内置规则；
 //!   条目可注入错误（状态码 + `retry-after`）。
 //! - **journal**（`--journal`）：NDJSON 逐行记录收到的请求（method / path /
@@ -18,8 +21,9 @@
 //!   **journal 属测试工件**：只应指向 dummy key 的 fake 上游，绝不可把生产
 //!   凭据指向本服务。
 //!
-//! 只实现 Anthropic 协议面（design D5：OpenAI 面留后续 change）。auth header
-//! 不校验具体值。
+//! Anthropic 面是主协议；OpenAI chat / Responses 面也接受 `test` 场景模型并按
+//! 该家族形状降级（thinking → 纯文本，`test/error` → OpenAI 错误体）。
+//! auth header 不校验具体值。
 
 use std::collections::VecDeque;
 use std::io::Write;
@@ -38,6 +42,7 @@ use serde_json::{Value, json};
 use thiserror::Error;
 
 use crate::anthropic_wire::{AnthropicMessage, AnthropicUsage, text_block, tool_use_block};
+use crate::proto::WireProtocol;
 
 /// 内置规则的确定性 usage（spec「确定性 usage 计量」：默认值固定且非零）。
 pub const DEFAULT_INPUT_TOKENS: u64 = 12;
@@ -232,7 +237,6 @@ pub fn builtin_response(body: Option<&Value>) -> (Vec<Value>, String) {
 // ---------------------------------------------------------------------------
 
 /// 引擎产出的响应计划（纯数据，便于单测；axum handler 只做转译）。
-#[derive(Debug, Clone, PartialEq)]
 pub enum NextResponse {
     Json {
         status: StatusCode,
@@ -242,6 +246,21 @@ pub enum NextResponse {
     Sse {
         body: String,
     },
+    /// 直接交给 axum 的完整响应（场景模型的流式滴流 body 无法压成字符串）。
+    Axum(Response),
+}
+
+impl std::fmt::Debug for NextResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            NextResponse::Json { status, .. } => f
+                .debug_struct("Json")
+                .field("status", status)
+                .finish_non_exhaustive(),
+            NextResponse::Sse { .. } => f.write_str("Sse"),
+            NextResponse::Axum(_) => f.write_str("Axum"),
+        }
+    }
 }
 
 impl NextResponse {
@@ -267,6 +286,7 @@ impl NextResponse {
                 .header("content-type", "text/event-stream")
                 .body(Body::from(body))
                 .expect("static response parts valid"),
+            NextResponse::Axum(resp) => resp,
         }
     }
 }
@@ -306,6 +326,25 @@ impl Engine {
         self.journalize(method, path, headers, raw_body);
         let parsed: Option<Value> = serde_json::from_slice(raw_body).ok();
         let stream = wants_stream(parsed.as_ref());
+        // D6：`test` / `test/<scenario>` 由场景表应答（先于剧本消费——场景
+        // 应答必须对同一请求恒等，不能被剧本队列的消费顺序扰动）。
+        if let Some(model) = parsed
+            .as_ref()
+            .and_then(|v| v.get("model"))
+            .and_then(Value::as_str)
+            && (model == "test" || model.starts_with("test/"))
+        {
+            let bytes = axum::body::Bytes::copy_from_slice(raw_body);
+            let scenario = crate::test_provider::scenario_from_model(model);
+            let echoed = crate::test_provider::echo_text(Some(&bytes));
+            return NextResponse::Axum(crate::test_provider::scenario_response(
+                protocol_for_path(path),
+                scenario,
+                Some(&bytes),
+                &echoed,
+                stream,
+            ));
+        }
         let entry = self
             .scenario
             .lock()
@@ -470,6 +509,15 @@ fn request_model(body: Option<&Value>) -> Option<String> {
         .map(str::to_string)
 }
 
+/// 请求路径 → 场景应答的协议面（OpenAI 家族只对 test 模型开放）。
+fn protocol_for_path(path: &str) -> WireProtocol {
+    match path {
+        "/v1/chat/completions" => WireProtocol::OpenAiChat,
+        "/v1/responses" => WireProtocol::OpenAiResponses,
+        _ => WireProtocol::Anthropic,
+    }
+}
+
 fn default_usage() -> AnthropicUsage {
     AnthropicUsage {
         input_tokens: DEFAULT_INPUT_TOKENS,
@@ -515,10 +563,13 @@ fn error_body(status: StatusCode) -> Value {
 // HTTP 面
 // ---------------------------------------------------------------------------
 
-/// 组装 axum router（`POST /v1/messages`）。auth header 不校验。
+/// 组装 axum router（Anthropic `/v1/messages` + OpenAI 家族场景面）。auth
+/// header 不校验。
 pub fn build_router(engine: Arc<Engine>) -> Router {
     Router::new()
         .route("/v1/messages", post(handle_messages))
+        .route("/v1/chat/completions", post(handle_messages))
+        .route("/v1/responses", post(handle_messages))
         .with_state(engine)
 }
 
@@ -629,7 +680,261 @@ mod tests {
             NextResponse::Sse { body } => {
                 serde_json::from_str(body).unwrap_or_else(|_| json!({"sse": body}))
             }
+            NextResponse::Axum(_) => panic!("scenario responses are read via json_response"),
         }
+    }
+
+    /// 读一个（可能是 `NextResponse::Axum` 的）响应体为 JSON。
+    async fn json_response(resp: NextResponse) -> Value {
+        match resp {
+            NextResponse::Axum(resp) => {
+                let bytes = to_bytes(resp.into_body(), 4 * 1024 * 1024)
+                    .await
+                    .expect("read body");
+                serde_json::from_slice(&bytes).expect("json body")
+            }
+            other => parse(&other),
+        }
+    }
+
+    // ---------------- D6：fake 上游承载 test/<scenario> 模型表 ----------------
+
+    const TWO_TOOLS: &str = r#"[{"name":"Bash","input_schema":{"type":"object","required":["command"],"properties":{"command":{"type":"string"}}}},{"name":"Read","input_schema":{"type":"object","required":["path"],"properties":{"path":{"type":"string"}}}}]"#;
+
+    fn scenario_request(model: &str, tools: Option<&str>) -> Bytes {
+        let mut body = json!({
+            "model": model,
+            "messages": [{"role": "user", "content": "hello"}],
+        });
+        if let Some(tools) = tools {
+            body["tools"] = serde_json::from_str(tools).expect("valid tools json");
+        }
+        json_body(body)
+    }
+
+    #[tokio::test]
+    async fn every_scenario_model_is_served_with_documented_shape() {
+        let e = engine(Scenario::default(), None);
+        let kind = |v: &Value| -> Vec<String> {
+            v["content"]
+                .as_array()
+                .expect("content")
+                .iter()
+                .map(|b| b["type"].as_str().unwrap_or("").to_string())
+                .collect()
+        };
+
+        // bare test：既有 echo 契约 + 全零 usage。
+        let v = json_response(e.respond(
+            "POST",
+            "/v1/messages",
+            &headers(),
+            &scenario_request("test", None),
+        ))
+        .await;
+        assert_eq!(v["id"], "msg_test_debug");
+        assert_eq!(
+            v["content"][0]["text"],
+            "I'm test provider. I received your message \"hello\"."
+        );
+        assert_eq!(v["stop_reason"], "end_turn");
+        assert_eq!(v["usage"]["input_tokens"], 0);
+        assert_eq!(v["usage"]["output_tokens"], 0);
+
+        // test/text：同 echo 文案，非零确定 usage。
+        let v = json_response(e.respond(
+            "POST",
+            "/v1/messages",
+            &headers(),
+            &scenario_request("test/text", None),
+        ))
+        .await;
+        assert_eq!(v["id"], "msg_test_text");
+        assert_eq!(v["usage"]["input_tokens"], 11);
+        assert_eq!(v["usage"]["output_tokens"], 7);
+
+        // test/long：>1000 字符固定正文。
+        let v = json_response(e.respond(
+            "POST",
+            "/v1/messages",
+            &headers(),
+            &scenario_request("test/long", None),
+        ))
+        .await;
+        let text = v["content"][0]["text"].as_str().expect("text");
+        assert!(text.starts_with(crate::test_provider::LONG_TEXT_HEADER));
+        assert!(text.len() > 1000);
+        assert_eq!(v["usage"]["output_tokens"], 101);
+
+        // test/thinking：thinking 带签名 → text。
+        let v = json_response(e.respond(
+            "POST",
+            "/v1/messages",
+            &headers(),
+            &scenario_request("test/thinking", None),
+        ))
+        .await;
+        assert_eq!(kind(&v), vec!["thinking", "text"]);
+        assert!(v["content"][0]["signature"].is_string());
+        assert_eq!(v["usage"]["input_tokens"], 17);
+
+        // test/tool-use：首个声明 tool + 批准命令。
+        let v = json_response(e.respond(
+            "POST",
+            "/v1/messages",
+            &headers(),
+            &scenario_request("test/tool-use", Some(TWO_TOOLS)),
+        ))
+        .await;
+        assert_eq!(kind(&v), vec!["tool_use"]);
+        assert_eq!(v["content"][0]["name"], "Bash");
+        assert_eq!(
+            v["content"][0]["input"]["command"],
+            crate::agent_loop::GATED_COMMAND_PREFIX
+        );
+        assert_eq!(v["stop_reason"], "tool_use");
+        assert_eq!(v["usage"]["output_tokens"], 29);
+
+        // test/tools-parallel：每个声明 tool 一块，input 互不相同。
+        let v = json_response(e.respond(
+            "POST",
+            "/v1/messages",
+            &headers(),
+            &scenario_request("test/tools-parallel", Some(TWO_TOOLS)),
+        ))
+        .await;
+        let blocks = v["content"].as_array().expect("content");
+        assert_eq!(blocks.len(), 2);
+        assert_ne!(blocks[0]["input"], blocks[1]["input"]);
+        assert_eq!(v["stop_reason"], "tool_use");
+        assert_eq!(v["usage"]["output_tokens"], 31);
+
+        // test/full：thinking → text → tool_use。
+        let v = json_response(e.respond(
+            "POST",
+            "/v1/messages",
+            &headers(),
+            &scenario_request("test/full", Some(TWO_TOOLS)),
+        ))
+        .await;
+        assert_eq!(kind(&v), vec!["thinking", "text", "tool_use"]);
+        assert_eq!(v["stop_reason"], "tool_use");
+        assert_eq!(v["usage"]["output_tokens"], 37);
+
+        // test/empty：零块完成。
+        let v = json_response(e.respond(
+            "POST",
+            "/v1/messages",
+            &headers(),
+            &scenario_request("test/empty", None),
+        ))
+        .await;
+        assert_eq!(v["content"], json!([]));
+        assert_eq!(v["stop_reason"], "end_turn");
+        assert_eq!(v["usage"]["input_tokens"], 0);
+
+        // test/error：5xx api_error，无 message。
+        let resp = e
+            .respond(
+                "POST",
+                "/v1/messages",
+                &headers(),
+                &scenario_request("test/error", None),
+            )
+            .into_http();
+        assert!(resp.status().is_server_error());
+        let bytes = to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
+        let v: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(v["type"], "error");
+        assert_eq!(v["error"]["type"], "api_error");
+        assert!(v.get("content").is_none());
+    }
+
+    #[tokio::test]
+    async fn unknown_scenario_model_equals_bare_test_echo() {
+        let e = engine(Scenario::default(), None);
+        let bare = json_response(e.respond(
+            "POST",
+            "/v1/messages",
+            &headers(),
+            &scenario_request("test", None),
+        ))
+        .await;
+        for model in ["test/no-such-scenario", "test/", "test/TEXT"] {
+            let v = json_response(e.respond(
+                "POST",
+                "/v1/messages",
+                &headers(),
+                &scenario_request(model, None),
+            ))
+            .await;
+            // 回带请求的 model 名是既有契约；echo 内容/块/stop/usage 必须一致。
+            assert_eq!(v["content"], bare["content"], "model {model}");
+            assert_eq!(v["id"], bare["id"], "model {model}");
+            assert_eq!(v["stop_reason"], bare["stop_reason"], "model {model}");
+            assert_eq!(v["usage"], bare["usage"], "model {model}");
+        }
+    }
+
+    #[tokio::test]
+    async fn scenario_models_are_deterministic_and_ignore_the_scenario_queue() {
+        // 剧本里有一条 "scripted"，但 test 模型必须仍确定性应答。
+        let e = engine(
+            Scenario {
+                responses: vec![ScenarioEntry {
+                    text: Some("scripted".into()),
+                    ..Default::default()
+                }],
+            },
+            None,
+        );
+        let body = scenario_request("test/text", None);
+        let a = json_response(e.respond("POST", "/v1/messages", &headers(), &body)).await;
+        let b = json_response(e.respond("POST", "/v1/messages", &headers(), &body)).await;
+        assert_eq!(a, b, "same request → same response");
+        assert_ne!(a["content"][0]["text"], "scripted");
+        // 剧本仍完好地留给非 test 模型。
+        let v = json_response(e.respond(
+            "POST",
+            "/v1/messages",
+            &headers(),
+            &json_body(json!({"model": "fake-model", "messages": []})),
+        ))
+        .await;
+        assert_eq!(v["content"][0]["text"], "scripted");
+    }
+
+    #[tokio::test]
+    async fn openai_family_serves_scenario_models_with_family_shapes() {
+        let e = engine(Scenario::default(), None);
+        // thinking 在 OpenAI 家族降级为纯文本。
+        let v = json_response(e.respond(
+            "POST",
+            "/v1/chat/completions",
+            &headers(),
+            &scenario_request("test/thinking", None),
+        ))
+        .await;
+        let text = v["choices"][0]["message"]["content"]
+            .as_str()
+            .expect("openai content");
+        assert!(text.contains("test provider thinking"));
+        assert!(v["choices"][0]["message"].get("tool_calls").is_none());
+
+        // error 走 OpenAI 错误体（无 Anthropic 外壳）。
+        let resp = e
+            .respond(
+                "POST",
+                "/v1/responses",
+                &headers(),
+                &scenario_request("test/error", None),
+            )
+            .into_http();
+        assert!(resp.status().is_server_error());
+        let bytes = to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
+        let v: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(v["error"]["type"], "api_error");
+        assert!(v.get("type").is_none());
     }
 
     // ---------------- 1.3 内置规则三路径 + 同请求同应答 ----------------

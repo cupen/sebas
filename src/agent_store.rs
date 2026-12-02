@@ -257,18 +257,14 @@ pub async fn resolve_agent_config(cfg: &Config, kind: &str) -> Option<AgentConfi
 /// - `pi`：**进程内** `EmbeddedPiDriver`（不 spawn 子进程），凭据在装配时
 ///   从 settings.db provider 注册表解析并内存注入（`path`/`args` 不参与）。
 ///
-/// `router_cfg` 只服务 pi 的 Router 模式解析（`[router] listen` + auth token）。
-pub(crate) async fn build_driver(
-    agent: &AgentConfig,
-    router_cfg: Option<&sebas_router::config::RouterConfig>,
-) -> Arc<dyn sebas_acp::AgentDriver> {
+pub(crate) async fn build_driver(agent: &AgentConfig) -> Arc<dyn sebas_acp::AgentDriver> {
     match agent {
         AgentConfig::Claude(c) => {
             Arc::new(sebas_acp::ClaudeDriver::with_models(c.resolved_models()))
         }
         AgentConfig::Acp { .. } => Arc::new(sebas_acp::AcpDriver),
         AgentConfig::Pi(c) => {
-            let credentials = crate::spawn_env::resolve_pi_credentials(router_cfg).await;
+            let credentials = crate::spawn_env::resolve_pi_credentials().await;
             Arc::new(
                 sebas_pi_embedded::EmbeddedPiDriver::new(
                     Some(c.sessions_dir.clone()),
@@ -290,9 +286,8 @@ pub async fn ensure_registered(
     mgr: &Arc<SessionManager>,
     kind: &str,
     agent: &AgentConfig,
-    router_cfg: Option<&sebas_router::config::RouterConfig>,
 ) -> Duration {
-    let driver = build_driver(agent, router_cfg).await;
+    let driver = build_driver(agent).await;
     let startup_timeout = agent.startup_timeout();
     mgr.upsert_agent(
         kind,

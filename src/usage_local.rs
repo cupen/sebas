@@ -49,32 +49,19 @@ use sebas_db::schema::TableSchema;
 use sebas_db::writer::{StateHandle, StateWriter};
 use sebas_domain::state_paths::StatePath;
 use sebas_domain::usage::{
-    merge_timeseries, timeseries, Timeseries, TimeseriesParams, UsageRecord,
+    Timeseries, TimeseriesParams, UsageRecord, merge_timeseries, timeseries,
 };
 use sebas_schema_derive::{ActiveRecord, SchemaColumns};
 use tokio::sync::mpsc;
 
-// ---- 落账门控（design D1：双算规避的写入侧规则）----
+// ---- 落账规则（design D1）----
 
-/// native 回合是否落**本地**账：内核装配时注入了 `SEBAS_AGENT_ROUTER_URL`
-/// 即经 router（router 已记）→ 不本地记；直连 provider → 本地记。ACP 会话
-/// 的 agent 永不经过 router，恒落本地（不走本判定）。
-pub fn native_records_locally(router_url: Option<&str>) -> bool {
-    match router_url {
-        None => true,
-        Some(u) => u.trim().is_empty(),
-    }
-}
-
-/// 进程装配态的判定（读 env；内核经 [`crate::agent_backend`] 装配时注入）。
-pub fn native_records_locally_from_env() -> bool {
-    native_records_locally(std::env::var("SEBAS_AGENT_ROUTER_URL").ok().as_deref())
-}
+// `router` provider 模式退役（lean-workbench-phase1 D5）：native 回合不再有
+// 「经 router 已记」的分支，恒由本地落账；ACP 会话一直如此。门控函数已删除。
 
 /// 回合终态 → 记录的 `status`（domain 常量原位再导出：本 crate 既有引用面）。
 pub use sebas_domain::usage::{
-    PROTOCOL_ACP, PROTOCOL_NATIVE, TURN_STATUS_CANCELLED, TURN_STATUS_FAILED,
-    TURN_STATUS_FINISHED,
+    PROTOCOL_ACP, PROTOCOL_NATIVE, TURN_STATUS_CANCELLED, TURN_STATUS_FAILED, TURN_STATUS_FINISHED,
 };
 
 // ---- 行 struct（写入者 = core，归属本模块）----
@@ -188,10 +175,7 @@ impl LocalUsageSink {
     ///
     /// `tokio::spawn` 要求调用线程处于 tokio 运行时上下文（run.rs 在 async
     /// 装配内调用；测试用 `#[tokio::test]`）。
-    pub fn spawn(
-        path: impl AsRef<Path>,
-        policy: LocalRetentionPolicy,
-    ) -> io::Result<Self> {
+    pub fn spawn(path: impl AsRef<Path>, policy: LocalRetentionPolicy) -> io::Result<Self> {
         let path: PathBuf = path.as_ref().to_path_buf();
         // 父目录先建：避免 writer task 启动时 open 失败导致所有记录丢弃。
         if let Some(parent) = path.parent()
@@ -449,7 +433,10 @@ pub async fn usage_timeseries_outcome(
                 }
             };
             let (router_ts, cause) = match router_listen {
-                None => (None, Some(crate::router_admin::ROUTER_NOT_CONFIGURED_CAUSE.to_string())),
+                None => (
+                    None,
+                    Some(crate::router_admin::ROUTER_NOT_CONFIGURED_CAUSE.to_string()),
+                ),
                 Some(listen) => {
                     match crate::router_admin::fetch_usage_timeseries(
                         listen,
@@ -700,7 +687,8 @@ mod tests {
         // 制造写失败：删表（后续写命令随之失败）。
         {
             let conn = sebas_db::conn::open(&path).unwrap();
-            conn.execute_batch("DROP TABLE local_usage_records").unwrap();
+            conn.execute_batch("DROP TABLE local_usage_records")
+                .unwrap();
         }
         for i in 0..8 {
             let mut rec = sample_record("2026-08-07T00:00:01+00:00");
@@ -710,7 +698,10 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(250)).await;
         let start = std::time::Instant::now();
         sink.record(sample_record("2026-08-07T00:00:02+00:00"));
-        assert!(start.elapsed() < Duration::from_millis(200), "写失败后仍不阻塞");
+        assert!(
+            start.elapsed() < Duration::from_millis(200),
+            "写失败后仍不阻塞"
+        );
     }
 
     #[tokio::test]
@@ -840,34 +831,16 @@ mod tests {
         }
         // 「重启」：新连接打开同一个库——此前落账的行原样可查。
         let writer = StateWriter::start(path.clone(), local_usage_tables()).unwrap();
-        let ts = local_timeseries(
-            Some(writer.handle()),
-            params(),
-            now_utc(),
-        )
-        .await
-        .unwrap();
+        let ts = local_timeseries(Some(writer.handle()), params(), now_utc())
+            .await
+            .unwrap();
         assert_eq!(ts.totals.requests, 2, "重启后本地历史仍在聚合里");
-    }
-
-    // ---- 2.4：双算规避门控 ----
-
-    #[test]
-    fn native_gate_records_locally_only_for_direct_connections() {
-        // ACP 恒本地（不走门控）；native 直连 = 本地。
-        assert!(native_records_locally(None), "直连（无 router URL）→ 本地记");
-        assert!(native_records_locally(Some("")), "空串视同未注入");
-        assert!(
-            !native_records_locally(Some("http://127.0.0.1:8787")),
-            "注入 router URL → router 已记，本地不记"
-        );
     }
 
     // ---- 4.1/4.2：source 三口径 ----
 
     async fn seeded_local_handle(dir: &Path, records: &[UsageRecord]) -> StateHandle {
-        let writer =
-            StateWriter::start(dir.join("usage_local.db"), local_usage_tables()).unwrap();
+        let writer = StateWriter::start(dir.join("usage_local.db"), local_usage_tables()).unwrap();
         let handle = writer.handle().clone();
         let rows: Vec<LocalUsageRow> = records.iter().map(LocalUsageRow::from).collect();
         handle
@@ -898,14 +871,16 @@ mod tests {
     }
 
     /// 起 HTTP 服务的辅助：在一个已知端口上挂一个假 router admin 端点。
-    async fn spawn_fake_router(
-        status: u16,
-        body: Value,
-    ) -> (String, tokio::task::JoinHandle<()>) {
+    async fn spawn_fake_router(status: u16, body: Value) -> (String, tokio::task::JoinHandle<()>) {
         use axum::routing::get;
         let app = axum::Router::new().route(
             "/admin/usage/timeseries",
-            get(move || async move { (axum::http::StatusCode::from_u16(status).unwrap(), axum::Json(body.clone())) }),
+            get(move || async move {
+                (
+                    axum::http::StatusCode::from_u16(status).unwrap(),
+                    axum::Json(body.clone()),
+                )
+            }),
         );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -918,12 +893,16 @@ mod tests {
     #[tokio::test]
     async fn source_local_aggregates_only_the_local_store() {
         let dir = tempdir().unwrap();
-        let handle = seeded_local_handle(
-            dir.path(),
-            &[sample_record("2026-10-09T08:00:00+00:00")],
+        let handle =
+            seeded_local_handle(dir.path(), &[sample_record("2026-10-09T08:00:00+00:00")]).await;
+        let out = usage_timeseries_outcome(
+            Some(&handle),
+            None,
+            usage_source::LOCAL,
+            params(),
+            now_utc(),
         )
         .await;
-        let out = usage_timeseries_outcome(Some(&handle), None, usage_source::LOCAL, params(), now_utc()).await;
         let UsageQueryOutcome::Ok(payload) = out else {
             panic!("source=local 恒 200，got {out:?}");
         };
@@ -931,12 +910,17 @@ mod tests {
         assert_eq!(ts.totals.requests, 1);
         assert_eq!(ts.totals.input_tokens, 10);
         assert!(ts.router_cause.is_none(), "local 口径不携带 router_cause");
-        assert!(ts.buckets.iter().all(|b| b.models.iter().all(|m| m.by_source.is_none())));
+        assert!(
+            ts.buckets
+                .iter()
+                .all(|b| b.models.iter().all(|m| m.by_source.is_none()))
+        );
     }
 
     #[tokio::test]
     async fn source_router_without_router_is_unreachable() {
-        let out = usage_timeseries_outcome(None, None, usage_source::ROUTER, params(), now_utc()).await;
+        let out =
+            usage_timeseries_outcome(None, None, usage_source::ROUTER, params(), now_utc()).await;
         let UsageQueryOutcome::RouterUnreachable { cause } = out else {
             panic!("router 未配置必须不可达，got {out:?}");
         };
@@ -946,11 +930,8 @@ mod tests {
     #[tokio::test]
     async fn source_all_merges_local_and_router_without_double_counting() {
         let dir = tempdir().unwrap();
-        let handle = seeded_local_handle(
-            dir.path(),
-            &[sample_record("2026-10-09T08:00:00+00:00")],
-        )
-        .await;
+        let handle =
+            seeded_local_handle(dir.path(), &[sample_record("2026-10-09T08:00:00+00:00")]).await;
         // 假 router：同模型同桶 1 行（input 100）。
         let router_body = serde_json::json!({
             "granularity": "day",
@@ -989,13 +970,21 @@ mod tests {
             panic!("source=all 恒 200，got {out:?}");
         };
         let ts: Timeseries = serde_json::from_value(payload).unwrap();
-        let m = &ts.buckets.iter().find(|b| b.bucket == "2026-10-09").unwrap().models[0];
+        let m = &ts
+            .buckets
+            .iter()
+            .find(|b| b.bucket == "2026-10-09")
+            .unwrap()
+            .models[0];
         assert_eq!(m.requests, 2, "合计 = 两源之和（本地 1 + router 1）");
         assert_eq!(m.input_tokens, 110);
         let split = m.by_source.as_ref().expect("all 口径必带小计");
         assert_eq!(split.local.requests, 1);
         assert_eq!(split.router.requests, 1);
-        assert_eq!(split.local.input_tokens + split.router.input_tokens, m.input_tokens);
+        assert_eq!(
+            split.local.input_tokens + split.router.input_tokens,
+            m.input_tokens
+        );
         assert!(ts.router_cause.is_none(), "router 在场不标缺席");
         server.abort();
     }
@@ -1003,13 +992,12 @@ mod tests {
     #[tokio::test]
     async fn source_all_survives_router_absence_with_a_cause() {
         let dir = tempdir().unwrap();
-        let handle = seeded_local_handle(
-            dir.path(),
-            &[sample_record("2026-10-09T08:00:00+00:00")],
-        )
-        .await;
+        let handle =
+            seeded_local_handle(dir.path(), &[sample_record("2026-10-09T08:00:00+00:00")]).await;
         // router 未启用（listen = None）。
-        let out = usage_timeseries_outcome(Some(&handle), None, usage_source::ALL, params(), now_utc()).await;
+        let out =
+            usage_timeseries_outcome(Some(&handle), None, usage_source::ALL, params(), now_utc())
+                .await;
         let UsageQueryOutcome::Ok(payload) = out else {
             panic!("source=all 的 router 缺席必须仍 200，got {out:?}");
         };

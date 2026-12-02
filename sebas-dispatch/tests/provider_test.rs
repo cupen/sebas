@@ -149,13 +149,17 @@ async fn provider_command_opens_main_card_with_seed() {
             // provider-create-custom）取代旧的 `{form, op: "create"}`。
             assert!(s.contains("\"form\":\"provider-create-preset\""), "{s}");
             assert!(s.contains("\"form\":\"provider-create-custom\""), "{s}");
-            // 三个 mode 按钮。
-            for m in ["off", "direct", "router"] {
+            // 两个 mode 按钮（D5：router 模式退役）。
+            for m in ["off", "direct"] {
                 assert!(
                     s.contains(&format!("\"mode\":\"{m}\"")),
                     "应渲染 mode={m} 按钮：{s}"
                 );
             }
+            assert!(
+                !s.contains("\"mode\":\"router\""),
+                "router 模式按钮必须消失：{s}"
+            );
         }
         other => panic!("expected SendCard, got {other:?}"),
     }

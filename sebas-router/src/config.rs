@@ -18,7 +18,7 @@
 use serde::Deserialize;
 use std::collections::HashMap;
 
-use crate::error::{RouterError, Result};
+use crate::error::{Result, RouterError};
 use crate::key_resolver::{EnvKeyResolver, KeyResolver, hint_from_provider};
 use crate::proto::WireProtocol;
 
@@ -179,12 +179,12 @@ fn default_usage_prune_interval_secs() -> u64 {
 fn default_config_source() -> String {
     std::env::var("SEBAS_ROUTER_CONFIG")
         .ok()
-            .filter(|v| !v.is_empty())
-            .unwrap_or_else(|| {
-                sebas_domain::state_paths::default_config_path()
-                    .display()
-                    .to_string()
-            })
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| {
+            sebas_domain::state_paths::default_config_path()
+                .display()
+                .to_string()
+        })
 }
 
 /// 上游 provider。`api_key_env` 优先；明文 `api_key` 由 UI/overlay 正常
@@ -401,11 +401,26 @@ const PROVIDER_PRESETS: &[ProviderPreset] = &[
         base_url_openai_responses: None,
         api_key_env: "ANTHROPIC_API_KEY",
         models: &[
-            PresetModel { id: "claude-opus-4-20250514", tags: VISION },
-            PresetModel { id: "claude-sonnet-4-20250514", tags: VISION },
-            PresetModel { id: "claude-haiku-4-20250514", tags: VISION },
-            PresetModel { id: "claude-3-7-sonnet-20250219", tags: VISION },
-            PresetModel { id: "claude-3-5-haiku-20241022", tags: &[] },
+            PresetModel {
+                id: "claude-opus-4-20250514",
+                tags: VISION,
+            },
+            PresetModel {
+                id: "claude-sonnet-4-20250514",
+                tags: VISION,
+            },
+            PresetModel {
+                id: "claude-haiku-4-20250514",
+                tags: VISION,
+            },
+            PresetModel {
+                id: "claude-3-7-sonnet-20250219",
+                tags: VISION,
+            },
+            PresetModel {
+                id: "claude-3-5-haiku-20241022",
+                tags: &[],
+            },
         ],
     },
     ProviderPreset {
@@ -415,13 +430,34 @@ const PROVIDER_PRESETS: &[ProviderPreset] = &[
         base_url_openai_responses: Some("https://api.openai.com/v1"),
         api_key_env: "OPENAI_API_KEY",
         models: &[
-            PresetModel { id: "gpt-4o", tags: VISION_AUDIO },
-            PresetModel { id: "gpt-4o-mini", tags: VISION },
-            PresetModel { id: "gpt-4-turbo", tags: VISION },
-            PresetModel { id: "o1", tags: &[] },
-            PresetModel { id: "o1-mini", tags: &[] },
-            PresetModel { id: "o3-mini", tags: &[] },
-            PresetModel { id: "gpt-3.5-turbo", tags: &[] },
+            PresetModel {
+                id: "gpt-4o",
+                tags: VISION_AUDIO,
+            },
+            PresetModel {
+                id: "gpt-4o-mini",
+                tags: VISION,
+            },
+            PresetModel {
+                id: "gpt-4-turbo",
+                tags: VISION,
+            },
+            PresetModel {
+                id: "o1",
+                tags: &[],
+            },
+            PresetModel {
+                id: "o1-mini",
+                tags: &[],
+            },
+            PresetModel {
+                id: "o3-mini",
+                tags: &[],
+            },
+            PresetModel {
+                id: "gpt-3.5-turbo",
+                tags: &[],
+            },
         ],
     },
     ProviderPreset {
@@ -431,8 +467,14 @@ const PROVIDER_PRESETS: &[ProviderPreset] = &[
         base_url_openai_responses: None,
         api_key_env: "DEEPSEEK_API_KEY",
         models: &[
-            PresetModel { id: "deepseek-chat", tags: &[] },
-            PresetModel { id: "deepseek-reasoner", tags: &[] },
+            PresetModel {
+                id: "deepseek-chat",
+                tags: &[],
+            },
+            PresetModel {
+                id: "deepseek-reasoner",
+                tags: &[],
+            },
         ],
     },
     ProviderPreset {
@@ -442,10 +484,22 @@ const PROVIDER_PRESETS: &[ProviderPreset] = &[
         base_url_openai_responses: None,
         api_key_env: "MOONSHOT_API_KEY",
         models: &[
-            PresetModel { id: "moonshot-v1-8k", tags: &[] },
-            PresetModel { id: "moonshot-v1-32k", tags: &[] },
-            PresetModel { id: "moonshot-v1-128k", tags: &[] },
-            PresetModel { id: "kimi-k2-0711-preview", tags: &[] },
+            PresetModel {
+                id: "moonshot-v1-8k",
+                tags: &[],
+            },
+            PresetModel {
+                id: "moonshot-v1-32k",
+                tags: &[],
+            },
+            PresetModel {
+                id: "moonshot-v1-128k",
+                tags: &[],
+            },
+            PresetModel {
+                id: "kimi-k2-0711-preview",
+                tags: &[],
+            },
         ],
     },
     ProviderPreset {
@@ -455,11 +509,26 @@ const PROVIDER_PRESETS: &[ProviderPreset] = &[
         base_url_openai_responses: None,
         api_key_env: "ZHIPU_API_KEY",
         models: &[
-            PresetModel { id: "glm-4-plus", tags: &[] },
-            PresetModel { id: "glm-4-0520", tags: VISION },
-            PresetModel { id: "glm-4-air", tags: &[] },
-            PresetModel { id: "glm-4-airx", tags: &[] },
-            PresetModel { id: "glm-4-flash", tags: VISION },
+            PresetModel {
+                id: "glm-4-plus",
+                tags: &[],
+            },
+            PresetModel {
+                id: "glm-4-0520",
+                tags: VISION,
+            },
+            PresetModel {
+                id: "glm-4-air",
+                tags: &[],
+            },
+            PresetModel {
+                id: "glm-4-airx",
+                tags: &[],
+            },
+            PresetModel {
+                id: "glm-4-flash",
+                tags: VISION,
+            },
         ],
     },
     ProviderPreset {
@@ -470,10 +539,22 @@ const PROVIDER_PRESETS: &[ProviderPreset] = &[
         api_key_env: "MINIMAX_API_KEY",
         // TODO: 实际 ids 待确认 (MiniMax 官方 model 命名常变)
         models: &[
-            PresetModel { id: "MiniMax-Text-01", tags: &[] },
-            PresetModel { id: "MiniMax-VL-01", tags: VISION },
-            PresetModel { id: "abab6.5s-chat", tags: &[] },
-            PresetModel { id: "abab6.5g-chat", tags: &[] },
+            PresetModel {
+                id: "MiniMax-Text-01",
+                tags: &[],
+            },
+            PresetModel {
+                id: "MiniMax-VL-01",
+                tags: VISION,
+            },
+            PresetModel {
+                id: "abab6.5s-chat",
+                tags: &[],
+            },
+            PresetModel {
+                id: "abab6.5g-chat",
+                tags: &[],
+            },
         ],
     },
     ProviderPreset {
@@ -484,9 +565,18 @@ const PROVIDER_PRESETS: &[ProviderPreset] = &[
         api_key_env: "ARK_API_KEY",
         // TODO: 实际 endpoint ids (doubao-pro / lite 等含版本号后缀) 待确认
         models: &[
-            PresetModel { id: "doubao-pro", tags: VISION },
-            PresetModel { id: "doubao-lite", tags: &[] },
-            PresetModel { id: "doubao-1-5-pro", tags: &[] },
+            PresetModel {
+                id: "doubao-pro",
+                tags: VISION,
+            },
+            PresetModel {
+                id: "doubao-lite",
+                tags: &[],
+            },
+            PresetModel {
+                id: "doubao-1-5-pro",
+                tags: &[],
+            },
         ],
     },
     ProviderPreset {
@@ -496,10 +586,22 @@ const PROVIDER_PRESETS: &[ProviderPreset] = &[
         base_url_openai_responses: None,
         api_key_env: "DASHSCOPE_API_KEY",
         models: &[
-            PresetModel { id: "qwen-turbo", tags: &[] },
-            PresetModel { id: "qwen-plus", tags: &[] },
-            PresetModel { id: "qwen-max", tags: &[] },
-            PresetModel { id: "qwen-long", tags: &[] },
+            PresetModel {
+                id: "qwen-turbo",
+                tags: &[],
+            },
+            PresetModel {
+                id: "qwen-plus",
+                tags: &[],
+            },
+            PresetModel {
+                id: "qwen-max",
+                tags: &[],
+            },
+            PresetModel {
+                id: "qwen-long",
+                tags: &[],
+            },
         ],
     },
     ProviderPreset {
@@ -509,10 +611,22 @@ const PROVIDER_PRESETS: &[ProviderPreset] = &[
         base_url_openai_responses: None,
         api_key_env: "GEMINI_API_KEY",
         models: &[
-            PresetModel { id: "gemini-1.5-pro", tags: VISION },
-            PresetModel { id: "gemini-1.5-flash", tags: VISION },
-            PresetModel { id: "gemini-1.5-flash-8b", tags: &[] },
-            PresetModel { id: "gemini-2.0-flash-exp", tags: VISION_AUDIO },
+            PresetModel {
+                id: "gemini-1.5-pro",
+                tags: VISION,
+            },
+            PresetModel {
+                id: "gemini-1.5-flash",
+                tags: VISION,
+            },
+            PresetModel {
+                id: "gemini-1.5-flash-8b",
+                tags: &[],
+            },
+            PresetModel {
+                id: "gemini-2.0-flash-exp",
+                tags: VISION_AUDIO,
+            },
         ],
     },
 ];
@@ -709,7 +823,11 @@ fn parse_models_list(
 fn deprecated_routes_key_hit(raw: &str) -> bool {
     raw.parse::<toml::Table>()
         .ok()
-        .and_then(|v| v.get("router").and_then(|r| r.as_table()).map(|r| r.contains_key("routes")))
+        .and_then(|v| {
+            v.get("router")
+                .and_then(|r| r.as_table())
+                .map(|r| r.contains_key("routes"))
+        })
         .unwrap_or(false)
 }
 
@@ -785,6 +903,19 @@ pub fn declares_router_section(raw: &str) -> bool {
     toml::from_str::<RouterFile>(raw)
         .map(|f| f.router.is_some())
         .unwrap_or(false)
+}
+
+/// 只解析顶层 `[provider.*]` 种子，**不**消费 `[router]` 段、不应用
+/// `SEBAS_ROUTER_LISTEN` 等 router 运行参数。
+///
+/// lean-workbench-phase1 D5：root 进程不再持有 router 配置（`router` provider
+/// 模式已退役），但 `/provider` 表单种子与 webui 的 provider 静态信息仍来自
+/// config.toml 的顶层 provider 表。这个入口把「provider 种子」与「router 运行
+/// 配置」切开，root 无须 `RouterConfig::parse`。
+pub fn parse_provider_seeds(raw: &str) -> Result<HashMap<String, ProviderConfig>> {
+    let file: RouterFile =
+        toml::from_str(raw).map_err(|e| RouterError::Config(format!("toml parse: {e}")))?;
+    resolve_providers(file.provider)
 }
 
 impl RouterConfig {
@@ -914,9 +1045,8 @@ impl RouterConfig {
     /// providers/deleted/model_aliases 段）应用 overlay 合并（5.3 投影）。
     /// 返回 Err 由调用方记入 reload_status（校验失败保旧内核）。
     pub fn apply_overlay_value(&mut self, snapshot: &serde_json::Value) -> Result<()> {
-        let overlay: ProviderOverlay = serde_json::from_value(snapshot.clone()).map_err(|e| {
-            RouterError::Config(format!("state snapshot 不是合法 overlay: {e}"))
-        })?;
+        let overlay: ProviderOverlay = serde_json::from_value(snapshot.clone())
+            .map_err(|e| RouterError::Config(format!("state snapshot 不是合法 overlay: {e}")))?;
         self.apply_overlay(overlay)
     }
 
@@ -950,9 +1080,7 @@ impl RouterConfig {
         if let Some(rpm) = self.rate_limit.rpm
             && rpm == 0
         {
-            return Err(RouterError::Config(
-                "router.rate_limit.rpm 必须 ≥ 1".into(),
-            ));
+            return Err(RouterError::Config("router.rate_limit.rpm 必须 ≥ 1".into()));
         }
         if let Some(cap) = self.rate_limit.capacity
             && cap == 0
@@ -1264,10 +1392,7 @@ api_key = "test-key"
             msg.contains("usage_file"),
             "报错必须点名退休键，实际: {msg}"
         );
-        assert!(
-            msg.contains("usage_db"),
-            "报错必须指出替代键，实际: {msg}"
-        );
+        assert!(msg.contains("usage_db"), "报错必须指出替代键，实际: {msg}");
     }
 
     /// persist-router-usage 3.1/3.2/3.3：保留期三个键的保守默认值与可配置性。
@@ -1343,9 +1468,19 @@ auth_token = "sk-test"
     #[test]
     fn preset_table_carries_vision_entries() {
         let openai = find_preset("openai").expect("openai preset");
-        let gpt4o = openai.models.iter().find(|m| m.id == "gpt-4o").expect("gpt-4o");
+        let gpt4o = openai
+            .models
+            .iter()
+            .find(|m| m.id == "gpt-4o")
+            .expect("gpt-4o");
         let e = gpt4o.to_entry();
-        assert_eq!(e.tags, vec![crate::models::ModelCapability::Vision, crate::models::ModelCapability::Audio]);
+        assert_eq!(
+            e.tags,
+            vec![
+                crate::models::ModelCapability::Vision,
+                crate::models::ModelCapability::Audio
+            ]
+        );
         // resolve 管线物化后仍然带着标记。
         let _g = LOCK.lock().unwrap();
         unsafe {
@@ -1358,7 +1493,11 @@ auth_token = "sk-test"
             .iter()
             .find(|m| m.id == "gpt-4o")
             .expect("gpt-4o entry");
-        assert!(vision.tags.contains(&crate::models::ModelCapability::Vision));
+        assert!(
+            vision
+                .tags
+                .contains(&crate::models::ModelCapability::Vision)
+        );
         // text 隐含、永不落盘：条目序列化形状里没有 text 一词。
         for m in &p.models {
             let v = serde_json::to_value(m).expect("entry serializes");
@@ -1618,7 +1757,10 @@ models = ["deepseek-v4-pro[1m]", "deepseek-v4-flash"]
         let cfg = parse_isolated(raw).expect("provider with models should parse");
         let ds = cfg.providers.get("ds-custom").expect("custom provider");
         // models 手写列表按从强到弱保留（条目 id 视图）。
-        assert_eq!(ds.model_ids(), vec!["deepseek-v4-pro[1m]", "deepseek-v4-flash"]);
+        assert_eq!(
+            ds.model_ids(),
+            vec!["deepseek-v4-pro[1m]", "deepseek-v4-flash"]
+        );
         assert!(ds.models.iter().all(|m| m.tags.is_empty()));
         // 最强 = 默认 = 首条条目的 id（task 1.3「首条即默认」）。
         assert_eq!(ds.default_model(), Some("deepseek-v4-pro[1m]"));
@@ -1964,12 +2106,19 @@ api_key = "test-key"
             .resolve(Some("bare"), crate::proto::WireProtocol::Anthropic)
             .expect("bare alias resolves");
         assert_eq!(d.provider, "beta");
-        assert_eq!(d.upstream_model.as_deref(), Some("bare"), "缺省 upstream 透传别名");
+        assert_eq!(
+            d.upstream_model.as_deref(),
+            Some("bare"),
+            "缺省 upstream 透传别名"
+        );
 
         // 别名 RouteGroup 编译进 routes（config routes 已作废，routes 只剩
         // 别名与 debug 注入）；字典序确定性排列。
         assert_eq!(
-            cfg.routes.iter().map(|r| r.model.as_str()).collect::<Vec<_>>(),
+            cfg.routes
+                .iter()
+                .map(|r| r.model.as_str())
+                .collect::<Vec<_>>(),
             vec!["bare", "my-claude"]
         );
     }
@@ -1999,7 +2148,10 @@ m1 = ["anthropic"]
         let d = table
             .resolve(Some("m1"), crate::proto::WireProtocol::Anthropic)
             .expect("m1 resolves");
-        assert_eq!(d.provider, "beta", "alias stays authoritative over legacy route");
+        assert_eq!(
+            d.provider, "beta",
+            "alias stays authoritative over legacy route"
+        );
     }
 
     /// 命名空间仍优先于别名：`beta/m1` 走 beta 的 rest 而非 alias 改写。
@@ -2096,10 +2248,7 @@ api_key = "test-key"
         let err = validate_provider_entry("mystery", &bad).unwrap_err();
         let msg = err.to_string();
         assert!(msg.contains("mystery"), "错误信息须含 provider 名: {msg}");
-        assert!(
-            msg.contains("base_url"),
-            "错误信息须说明缺 URL: {msg}"
-        );
+        assert!(msg.contains("base_url"), "错误信息须说明缺 URL: {msg}");
 
         let mut good = serde_json::Map::new();
         good.insert("preset".into(), serde_json::json!("deepseek"));
@@ -2152,7 +2301,10 @@ api_key = "test-key"
         // 未知能力标记 → 显式拒绝（task 1.4），错误含 provider 名与原词。
         let mut unknown = serde_json::Map::new();
         unknown.insert("base_url_anthropic".into(), serde_json::json!("https://x"));
-        unknown.insert("models".into(), serde_json::json!([{"id": "m1", "tags": ["telepathy"]}]));
+        unknown.insert(
+            "models".into(),
+            serde_json::json!([{"id": "m1", "tags": ["telepathy"]}]),
+        );
         let err = validate_provider_entry("um", &unknown).unwrap_err();
         let msg = err.to_string();
         assert!(msg.contains("um") && msg.contains("telepathy"), "{msg}");

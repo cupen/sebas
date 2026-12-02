@@ -70,7 +70,6 @@ async fn racing_texts_yield_one_spawn_and_joined_pending() {
             None,
             None,
             None,
-            None,
         )
         .await
     });
@@ -166,7 +165,6 @@ async fn crash_on_first_prompt_reaches_pump_despite_slow_sendcard() {
         "claude",
         "claude", // driver tag
         vec![fake().to_str().unwrap().to_string()],
-        None,
         None,
         None,
         None,

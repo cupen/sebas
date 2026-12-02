@@ -113,14 +113,9 @@ async fn run_workbench(
     let (bind_host, bind_port) =
         cli::resolve_bind_address(host.as_deref(), port, &cfg.service.webui);
 
-    // `[router]` 段解析一次供既有装配使用（router 提供商模式随 2.3 退役；
-    // 本 leg 只做入口收敛，不改装配语义）。
-    let router_cfg = sebas_router::config::RouterConfig::parse(&raw).ok();
-
     if let Err(e) = sebas::run::run(
         cfg,
         raw,
-        router_cfg,
         true, // webui 恒开（单进程，无 webui 的 core 没有客户端）
         bind_port,
         bind_host,

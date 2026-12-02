@@ -72,7 +72,6 @@ async fn second_text_flips_fsm_and_forwards_continue() {
         Some(work_dir.path().to_string_lossy().into_owned()),
         None,
         None,
-        None,
     )
     .await
     .expect("spawn bridge");

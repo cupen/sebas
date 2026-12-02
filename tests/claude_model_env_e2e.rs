@@ -19,9 +19,9 @@
 //! 断言用轮询读 journal。
 
 use sebas::spawn_env::resolve_spawn_overrides;
+use sebas_acp::claude::ClaudeCodeDriver;
 use sebas_acp::claude::manager::SessionManager;
 use sebas_acp::claude::session::{AcpCommand, AcpEvent};
-use sebas_acp::claude::ClaudeCodeDriver;
 use sebas_dispatch::provider_state::{ProviderMode, ProviderRuntimeState};
 use sebas_dispatch::state_store::{DefaultSelection, PersistedState};
 use sebas_dispatch::test_engine;
@@ -34,7 +34,10 @@ use std::time::Duration;
 /// （add-claude-model-slots）测试用档位映射。
 fn mapping(slots: &[(ModelSlot, &str)], default_slot: ModelSlot) -> ModelSlotMapping {
     ModelSlotMapping::new(
-        slots.iter().map(|(s, m)| (*s, m.to_string())).collect::<BTreeMap<_, _>>(),
+        slots
+            .iter()
+            .map(|(s, m)| (*s, m.to_string()))
+            .collect::<BTreeMap<_, _>>(),
         default_slot,
     )
     .expect("test mapping is valid")
@@ -66,23 +69,19 @@ fn wait_meta_env(journal_path: &PathBuf) -> serde_json::Value {
     for _ in 0..200 {
         if let Ok(content) = std::fs::read_to_string(journal_path) {
             for line in content.lines() {
-                if !line.contains("\"dir\":\"meta_env\"")
-                    || !line.contains("ANTHROPIC_BASE_URL")
-                {
+                if !line.contains("\"dir\":\"meta_env\"") || !line.contains("ANTHROPIC_BASE_URL") {
                     continue;
                 }
                 if let Ok(v) = serde_json::from_str::<serde_json::Value>(line)
-                    && let Some(env) = v.pointer("/msg/env").cloned() {
-                        return env;
-                    }
+                    && let Some(env) = v.pointer("/msg/env").cloned()
+                {
+                    return env;
+                }
             }
         }
         std::thread::sleep(Duration::from_millis(50));
     }
-    panic!(
-        "no meta_env line in {} within 10s",
-        journal_path.display()
-    );
+    panic!("no meta_env line in {} within 10s", journal_path.display());
 }
 
 /// 装一个预置 provider 条目的内存状态引擎（retire-legacy-state-json 3.4：
@@ -188,11 +187,9 @@ async fn direct_provider_injects_endpoint_and_slot_mapping_env_into_claude_child
 
     // 走真实调用链：resolve_spawn_overrides 是 session_boot::spawn_overrides
     // 的核心，被 acp_spawn_and_activate / acp_resume_and_activate 用。
-    let (extra_env, extra_args) =
-        resolve_spawn_overrides(&ClaudeCodeDriver, &state, None, Some(&m));
+    let (extra_env, extra_args) = resolve_spawn_overrides(&ClaudeCodeDriver, &state, Some(&m));
 
-    let keys: std::collections::HashSet<&str> =
-        extra_env.iter().map(|(k, _)| k.as_str()).collect();
+    let keys: std::collections::HashSet<&str> = extra_env.iter().map(|(k, _)| k.as_str()).collect();
     for required in [
         "ANTHROPIC_BASE_URL",
         "ANTHROPIC_AUTH_TOKEN",
@@ -285,51 +282,34 @@ async fn direct_provider_injects_endpoint_and_slot_mapping_env_into_claude_child
 }
 
 /// 第三关（add-claude-model-slots 2.2/spec claude-env-cover「Mapping applies
-/// identically in Router mode」）：provider 模式 Router 时，档位映射派生的
-/// 模型 env 与 Direct 同构——真实子进程回读，证明模式特判确实消亡（旧
-/// 实现 Router 模式从不注入模型 env）。
+/// identically across provider modes」）：档位映射派生的模型 env 与 provider
+/// 模式解耦——真实子进程回读，证明模式特判确实消亡。
 ///
-/// Router 模式没有 provider 凭据解析（凭据半边 = router 端点），故只断言
-/// 模型键到达子进程：ANTHROPIC_MODEL = 默认档值、启用档 DEFAULT 键、
-/// SUBAGENT = 最弱启用档；停用档不出键。
+/// lean-workbench-phase1 D5：`router` 模式退役后，本关的 Router 半边不再存在；
+/// Direct 模式已在上一关覆盖，此处只保留 Off（无凭据）模式下模型键仍到达子进程
+/// 的正交性断言。
 #[allow(clippy::await_holding_lock)] // 串行锁有意横跨整个测试调用
 #[tokio::test(flavor = "multi_thread")]
-async fn router_mode_injects_slot_mapping_env_into_claude_child() {
+async fn off_mode_injects_slot_mapping_env_into_claude_child() {
     let _g = ENV_LOCK.lock().unwrap();
-    let journal_path = journal("router_slot_env");
+    let journal_path = journal("off_slot_env");
     let _ = std::fs::remove_file(&journal_path);
 
-    // Router 模式的端点 env 来自 router config（listen + auth_token），与
-    // 模型 env 的来源（档位映射）彼此独立——正是本关要钉的正交性。
-    let router_cfg = sebas_router::config::RouterConfig::parse(
-        r#"
-[router]
-listen = "127.0.0.1:18787"
-auth_token = ["sk-router-test"]
-[provider.anthropic]
-api_key = "sk-dummy"
-"#,
-    )
-    .expect("router config parses");
-
+    // Off 模式没有 provider 凭据解析（凭据半边为空），模型 env 仍由档位
+    // 映射独立注入——正是本关要钉的正交性。
     let state = ProviderRuntimeState {
-        mode: ProviderMode::Router,
+        mode: ProviderMode::Off,
         default_selection: None,
     };
     // 映射：opus/sonnet 启用，opus 默认；fable/haiku 停用。
     let m = mapping(
         &[
-            (ModelSlot::Opus, "router-opus"),
-            (ModelSlot::Sonnet, "router-sonnet"),
+            (ModelSlot::Opus, "off-opus"),
+            (ModelSlot::Sonnet, "off-sonnet"),
         ],
         ModelSlot::Opus,
     );
-    let (extra_env, extra_args) =
-        resolve_spawn_overrides(&ClaudeCodeDriver, &state, Some(&router_cfg), Some(&m));
-    assert!(
-        extra_env.iter().any(|(k, _)| k == "ANTHROPIC_BASE_URL"),
-        "Router mode still injects the endpoint credential env: {extra_env:?}"
-    );
+    let (extra_env, extra_args) = resolve_spawn_overrides(&ClaudeCodeDriver, &state, Some(&m));
     assert!(
         extra_args.is_empty(),
         "no --model argv in any provider mode: {extra_args:?}"
@@ -349,25 +329,25 @@ api_key = "sk-dummy"
         "".into(),
     )
     .await
-    .expect("spawn under Router mode");
+    .expect("spawn under Off mode");
 
     let env_dump = wait_meta_env(&journal_path);
     let s = |k: &str| env_dump[k].as_str().unwrap_or("<missing>").to_string();
     assert_eq!(
         s("ANTHROPIC_MODEL"),
-        "router-opus",
-        "default slot → ANTHROPIC_MODEL under Router mode"
+        "off-opus",
+        "default slot → ANTHROPIC_MODEL under Off mode"
     );
-    assert_eq!(s("ANTHROPIC_DEFAULT_OPUS_MODEL"), "router-opus");
-    assert_eq!(s("ANTHROPIC_DEFAULT_SONNET_MODEL"), "router-sonnet");
+    assert_eq!(s("ANTHROPIC_DEFAULT_OPUS_MODEL"), "off-opus");
+    assert_eq!(s("ANTHROPIC_DEFAULT_SONNET_MODEL"), "off-sonnet");
     assert_eq!(
         s("CLAUDE_CODE_SUBAGENT_MODEL"),
-        "router-sonnet",
+        "off-sonnet",
         "weakest enabled slot → SUBAGENT"
     );
     assert!(
         env_dump["ANTHROPIC_DEFAULT_HAIKU_MODEL"].is_null(),
-        "disabled slot must not be injected under Router mode; got {:?}",
+        "disabled slot must not be injected under Off mode; got {:?}",
         env_dump["ANTHROPIC_DEFAULT_HAIKU_MODEL"]
     );
 
@@ -408,8 +388,7 @@ async fn set_model_after_slot_env_takes_effect_from_next_turn() {
         ],
         ModelSlot::Sonnet,
     );
-    let (extra_env, extra_args) =
-        resolve_spawn_overrides(&ClaudeCodeDriver, &state, None, Some(&m));
+    let (extra_env, extra_args) = resolve_spawn_overrides(&ClaudeCodeDriver, &state, Some(&m));
 
     let mut command = vec![fake().to_str().unwrap().to_string()];
     command.push("--journal".into());
@@ -446,7 +425,10 @@ async fn set_model_after_slot_env_takes_effect_from_next_turn() {
         matches!(evt, AcpEvent::ModelChanged { ref model_id, .. } if model_id == "fake"),
         "first turn's init frame must observe the agent's actual model 'fake', got {evt:?}"
     );
-    drain_until(&mgr, &session_id, |e| matches!(e, AcpEvent::Finished { .. })).await;
+    drain_until(&mgr, &session_id, |e| {
+        matches!(e, AcpEvent::Finished { .. })
+    })
+    .await;
 
     // 2) Switch to "opus": optimistic ModelChanged("opus"), fake's assistant
     //    frame next turn reports "opus".
@@ -465,7 +447,9 @@ async fn set_model_after_slot_env_takes_effect_from_next_turn() {
     //    value (D5 self-heal). The cover env in the child process is
     //    irrelevant here — fake's init frame still reports "fake" because
     //    it ignores the cover env (it's not a real claude).
-    mgr.set_model(&session_id, "default").await.expect("set default");
+    mgr.set_model(&session_id, "default")
+        .await
+        .expect("set default");
     let evt = drain_until(&mgr, &session_id, |e| {
         matches!(e, AcpEvent::ModelChanged { .. })
     })
@@ -493,7 +477,10 @@ async fn set_model_after_slot_env_takes_effect_from_next_turn() {
         "frame observation must overwrite optimistic 'default' with the agent's real model; \
          cover env does not change fake's reported model, got {evt:?}"
     );
-    drain_until(&mgr, &session_id, |e| matches!(e, AcpEvent::Finished { .. })).await;
+    drain_until(&mgr, &session_id, |e| {
+        matches!(e, AcpEvent::Finished { .. })
+    })
+    .await;
 
     let _ = std::fs::remove_file(&journal_path);
 }

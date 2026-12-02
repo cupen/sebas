@@ -8,7 +8,6 @@
 //! See openspec/specs/router-core/spec.md.
 
 use sebas_router::config::RouterConfig;
-use sebas_router::debug;
 use sebas_router::server;
 
 use crate::error::{Result, SebasError};
@@ -16,8 +15,6 @@ use crate::error::{Result, SebasError};
 /// Arguments for `sebas router --config <path>`.
 pub struct RouterArgs {
     pub config: String,
-    /// debug 模式：内置 test 模型，router 自身应答。
-    pub debug: bool,
 }
 
 /// CLI entry: read + parse the router config, then run the server.
@@ -34,11 +31,6 @@ pub async fn run(args: RouterArgs) -> Result<()> {
     // `<SEBAS_HOME>/config.toml`；独立 router 进程不设该 env 时热重载会去读操作员
     // 的真实配置（或直接失败），provider 变更静默不生效。
     cfg.config_source = args.config.clone();
-    if args.debug {
-        // parse 完成后注入内置 test provider（不改变配置解析语义）。
-        // 实现在 `sebas_router::debug`。
-        debug::enable_debug_test_provider(&mut cfg);
-    }
     server::run(cfg)
         .await
         .map_err(|e| SebasError::Router(e.to_string()))?;

@@ -24,7 +24,6 @@ use sebas_acp::AgentDriver;
 use sebas_acp::claude::manager::{AgentEntry, SessionManager};
 use sebas_channels::AdapterRegistry;
 use sebas_dispatch::engine::DispatchHandle;
-use sebas_router::config::RouterConfig;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
@@ -34,16 +33,13 @@ use tracing::{error, info, warn};
 /// through. Driver selection is closed (Claude → dedicated, Acp → generic,
 /// Pi → in-process embedded); adding a new native-ACP agent only changes
 /// config, not this function.
-async fn build_agent_registry(
-    cfg: &Config,
-    router_cfg: Option<&RouterConfig>,
-) -> HashMap<String, AgentEntry> {
+async fn build_agent_registry(cfg: &Config) -> HashMap<String, AgentEntry> {
     let mut registry = HashMap::new();
     for (slug, agent_cfg) in &cfg.acp.agents {
         // pi 的进程内驱动在构造时解析 provider 凭据（内存注入）。
         let driver: Arc<dyn AgentDriver> =
-            crate::agent_store::build_driver(agent_cfg, router_cfg).await;
-            let entry = AgentEntry {
+            crate::agent_store::build_driver(agent_cfg).await;
+        let entry = AgentEntry {
                 driver,
                 startup_timeout: cfg.acp.startup_timeout_for(slug),
             };
@@ -98,7 +94,6 @@ pub(crate) fn log_env_posture_warnings() {
 pub async fn run(
     cfg: Config,
     raw_config: String,
-    router_cfg: Option<RouterConfig>,
     webui: bool,
     webui_port: u16,
     webui_host: String,
@@ -126,12 +121,9 @@ pub async fn run(
     // Friendly Config error, no panic; runs before any network/spawn work.
     cfg.validate_runtime()?;
 
-    // unify-router-process-shape 1.1（D1）：内嵌 router 启动块已删除——core
-    // 进程内不再有任何 router HTTP 面。`router_cfg` 只是配置声明的 `[router]`
-    // 段（listen / auth_token / providers 种子），供 spawn env 翻译（
-    // ProviderMode::Router 指向独立 router 进程）、出站分发与节点链路
-    // RouterEndpoint 使用。随机端口回写与 `router started (core --router)`
-    // 日志随形态消亡。
+    // unify-router-process-shape 1.1（D1）：core 进程内没有 router HTTP 面；
+    // lean-workbench-phase1 D5 后 `[router]` 段整体退休，provider 真相只在
+    // 状态库注册表。
 
     // extract-im-service M3：core 不再接入任何 IM。飞书装配（token/WS/
     // 卡片呈现）整体移至 `sebas im` 独立服务；`[feishu]` 配置节由 im 消费，
@@ -267,7 +259,7 @@ pub async fn run(
     // shell 且不被 cover 语义覆盖的 ANTHROPIC_* 逐变量 WARN 点名（只报告，
     // 不篡改 env，design D1）。放在 state store 初始化之后：provider 解析
     // 与 spawn 路径同源（库权威）。
-    crate::spawn_env::warn_inherited_provider_env(router_cfg.as_ref());
+    crate::spawn_env::warn_inherited_provider_env();
 
     // TOML `[card]` 是唯一引导值。
     //
@@ -308,7 +300,7 @@ pub async fn run(
 
     let mgr = Arc::new(SessionManager::new(
         cfg.acp.default_kind().to_string(),
-        build_agent_registry(&cfg, router_cfg.as_ref()).await,
+        build_agent_registry(&cfg).await,
     ));
     let provider_forms = crate::provider::build_form(&raw_config);
     // WebUI 设置页的快照配置是 feishu 渲染配置（`[card]`），与 router 镜像
@@ -391,14 +383,12 @@ pub async fn run(
     let cfg_for_outbound = cfg.clone();
     let router_for_outbound = router.clone();
     let mgr_for_outbound = mgr.clone();
-    let router_cfg_for_outbound = router_cfg.clone();
     tokio::spawn(async move {
         while let Some(out) = out_rx.recv().await {
             if let Err(e) = dispatch_out_without_feishu(
                 &cfg_for_outbound,
                 &router_for_outbound,
                 &mgr_for_outbound,
-                router_cfg_for_outbound.as_ref(),
                 out,
             )
             .await
@@ -500,13 +490,8 @@ pub async fn run(
     );
     let _registry = registry;
 
-    // （add-usage-statistics 3c 勘误）usage 反代的取数目标：config 显式声明了
-    // `[router]` 段才取 listen；`None` = router 未随部署启用（usage 请求如实回
-    // 「未配置」cause，而不是把缺省 8787 当可拨目标）。
-    let usage_router_listen = router_cfg
-        .as_ref()
-        .filter(|_| sebas_router::config::declares_router_section(&raw_config))
-        .map(|c| c.listen.clone());
+    // lean-workbench-phase1 D5：本阶段没有 router；usage 只读本地账本。
+    let usage_router_listen: Option<String> = None;
 
     // Start WebUI dashboard server if requested. 双执行后端（Claude Code 桥 +
     // 原生内核；sebas-agent-next 5.1/5.2）。核心常驻一份，webui 与核心通道
@@ -534,17 +519,23 @@ pub async fn run(
             // （add-usage-statistics 2.2）config `[router] listen`。
             usage_router_listen.clone(),
         );
-        // （embed-pi-agent-runtime 4.5）内置槽位（native/PI）可达性按 provider
-        // 注册表判定（`settings.db` providers ∪ `[router]` 段）：空注册表 →
-        // cause 指向 Settings → Models；不探测 pi 二进制、不跑 `pi auth check`。
-        dual.with_router_config(router_cfg.clone())
+        dual
     };
     if webui {
         // The core IS this process: serve the dashboard over the in-process
         // session backend (no SessionManager — spawn/close dispatch through
         // the router's outbound pump).
         let backend = webui_backend.clone();
-        let router_info = build_router_info(router_cfg.as_ref());
+        // lean-workbench-phase1 D5：root 不再持有 router 运行配置；webui 的静态
+        // provider 目录只从 TOML 种子投影（`/api/providers` 是库权威读面）。
+        let provider_seeds = match sebas_router::config::parse_provider_seeds(&raw_config) {
+            Ok(p) => p,
+            Err(e) => {
+                tracing::warn!(error = %e, "provider 种子解析失败；webui 静态信息按空目录呈现");
+                std::collections::HashMap::new()
+            }
+        };
+        let router_info = build_router_info(&provider_seeds);
         // 创建会话下拉的可达 agent 列表：从 `cfg.acp.agents` 提取 (slug, argv)。
         // 排序确定性（workbench-agent-wire-fix）：HashMap 迭代序随机，「首个
         // 可达 agent」预选不能在进程间漂移——default kind 最先，其余字典序。
@@ -695,10 +686,7 @@ pub async fn run(
         &router,
         node_registry.clone(),
         projection.clone(),
-        // add-usage-statistics：config 声明的 `[router] listen`。以原始 config
-        // 是否含 `[router]` 段为准判定「router 未随部署启用」（3c 勘误）——
-        // RouterConfig::parse 对缺段也给缺省 listen，parse 成败当信号会把
-        // 未配置伪成可拨 8787。
+        // lean-workbench-phase1 D5：本阶段没有 router，usage 只读本地账本。
         usage_router_listen,
         // add-local-usage-statistics 2.1：本地用量库查询句柄（source=local|
         // all 聚合的数据源；与写入共用单写线程）。
@@ -721,11 +709,10 @@ pub async fn run(
             // 下游凭据一并告知节点——节点因此**零 provider 凭据**也能出网（7.2）。
             // 没启用内置 router 时是 None：节点配了 control-plane-router 会如实拒绝，
             // 而不是猜一个地址去撞。
+            // lean-workbench-phase1 D5：本阶段没有 router 可下发。
             let router_endpoint = crate::node_link::server::RouterEndpoint {
-                url: router_cfg.as_ref().map(|c| format!("http://{}", c.listen)),
-                token: router_cfg
-                    .as_ref()
-                    .and_then(|c| c.auth_token.first().cloned()),
+                url: None,
+                token: None,
             };
             let served = crate::node_link::runtime::serve_registry(
                 &cfg.node_link,
@@ -875,17 +862,17 @@ fn webui_host_is_loopback(host: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// Build a RouterInfo from the optional router config for the WebUI.
+/// Build a RouterInfo from the config-declared provider seeds for the WebUI.
 /// fix-webui-detached-status：pub(crate) 供 standalone webui（`sebas webui`）
 /// 复用同一装配——detached 形态不再以 `RouterInfo::default()` 占位。
+///
+/// lean-workbench-phase1 D5：root 不再持有 router 运行配置（`listen` /
+/// `auth_token` / `debug` 随 `router` 模式退役），这里只投影 TOML 声明的
+/// provider 目录；webui 的静态事实不再声称一个可拨的 router 地址。
 pub(crate) fn build_router_info(
-    router_cfg: Option<&RouterConfig>,
+    seeds: &std::collections::HashMap<String, sebas_router::config::ProviderConfig>,
 ) -> sebas_webui::models::RouterInfo {
-    let Some(gw) = router_cfg else {
-        return sebas_webui::models::RouterInfo::default();
-    };
-    let providers = gw
-        .providers
+    let providers: Vec<_> = seeds
         .iter()
         .map(|(name, p)| sebas_webui::models::ProviderInfo {
             name: name.clone(),
@@ -896,10 +883,10 @@ pub(crate) fn build_router_info(
         })
         .collect();
     sebas_webui::models::RouterInfo {
-        listen: Some(gw.listen.clone()),
-        provider_count: gw.providers.len(),
-        debug: gw.debug,
-        has_auth: !gw.auth_token.is_empty(),
+        listen: None,
+        provider_count: providers.len(),
+        debug: false,
+        has_auth: false,
         providers,
     }
 }
@@ -1024,60 +1011,38 @@ pub(crate) async fn arm_core_channel(
 #[cfg(test)]
 mod router_info_tests {
     use super::build_router_info;
-    use sebas_router::config::{ProviderConfig, RouterConfig};
+    use sebas_router::config::ProviderConfig;
     use std::collections::HashMap;
 
-    // fix-webui-detached-status 2.1：detached webui 与 in-process 共用同一
-    // 装配。直接构造 RouterConfig，不走 env 敏感的 parse（并行测试会改
-    // SEBAS_ROUTER_LISTEN，污染 parse）。
-    fn gw_config() -> RouterConfig {
-        RouterConfig {
-            listen: "127.0.0.1:50770".into(),
-            max_body_bytes: 1024,
-            connect_timeout_secs: 5,
-            read_timeout_secs: 5,
-            usage_db: String::new(),
-            usage_retention_days: 30,
-            usage_max_rows: 200_000,
-            usage_prune_interval_secs: 0,
-            debug: false,
-            default_provider: None,
-            auth_token: vec!["tok".into()],
-            rate_limit: Default::default(),
-            providers: HashMap::from([(
-                "anthropic".into(),
-                ProviderConfig {
-                    preset: Some("anthropic".into()),
-                    base_url_anthropic: Some("https://api.anthropic.com".into()),
-                    base_url_openai_chat: None,
-                    base_url_openai_responses: None,
-                    api_key_env: None,
-                    api_key: Some("sk-x".into()),
-                    model_map: HashMap::new(),
-                    models: vec![],
-                },
-            )]),
-            routes: vec![],
-            model_aliases: HashMap::new(),
-            config_source: String::new(),
-        }
+    fn provider_seeds() -> HashMap<String, ProviderConfig> {
+        HashMap::from([(
+            "anthropic".into(),
+            ProviderConfig {
+                preset: Some("anthropic".into()),
+                base_url_anthropic: Some("https://api.anthropic.com".into()),
+                base_url_openai_chat: None,
+                base_url_openai_responses: None,
+                api_key_env: None,
+                api_key: Some("sk-x".into()),
+                model_map: HashMap::new(),
+                models: vec![],
+            },
+        )])
     }
 
     #[test]
-    fn router_config_populates_info() {
-        let info = build_router_info(Some(&gw_config()));
-        assert_eq!(info.listen.as_deref(), Some("127.0.0.1:50770"));
+    fn provider_seeds_populate_info_without_a_router_endpoint() {
+        let info = build_router_info(&provider_seeds());
+        assert_eq!(info.listen, None, "本阶段没有可拨的 router 地址");
         assert_eq!(info.provider_count, 1);
         assert_eq!(info.providers[0].name, "anthropic");
-        assert!(info.has_auth);
+        assert!(!info.has_auth);
         assert!(!info.debug);
     }
 
-    // 无 router 配置（纯会话核心）→ default：这是"真的没配 router"，
-    // 与 detached 占位缺陷不同。
     #[test]
-    fn missing_router_section_falls_back_to_default() {
-        let info = build_router_info(None);
+    fn empty_seeds_fall_back_to_empty_catalog() {
+        let info = build_router_info(&HashMap::new());
         assert_eq!(info.listen, None);
         assert_eq!(info.provider_count, 0);
         assert!(info.providers.is_empty());

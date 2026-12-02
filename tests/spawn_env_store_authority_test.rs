@@ -121,10 +121,7 @@ fn write_conflicting_file(
     // SAFETY: ENV_LOCK 全程持有。
     unsafe {
         std::env::set_var("SEBAS_ROUTER_PROVIDER_OVERLAY", path.to_str().unwrap());
-        std::env::set_var(
-            "SEBAS_STATE_FILE",
-            dir.join("state.json").to_str().unwrap(),
-        );
+        std::env::set_var("SEBAS_STATE_FILE", dir.join("state.json").to_str().unwrap());
     }
     path
 }
@@ -137,7 +134,7 @@ fn direct_spawn_endpoint(provider: &str) -> String {
         },
         default_selection: Some(DefaultSelection::new(provider)),
     };
-    let resolution = sebas::spawn_env::compute_provider_resolution(&state, None);
+    let resolution = sebas::spawn_env::compute_provider_resolution(&state);
     match resolution {
         sebas_acp::claude::ProviderResolution::Direct {
             base_url,
@@ -187,7 +184,7 @@ async fn store_tombstone_beats_legacy_file_entry() {
         },
         default_selection: Some(DefaultSelection::new("gone")),
     };
-    let resolution = sebas::spawn_env::compute_provider_resolution(&state, None);
+    let resolution = sebas::spawn_env::compute_provider_resolution(&state);
     assert!(
         matches!(resolution, sebas_acp::claude::ProviderResolution::Off),
         "库墓碑必须压过文件条目，got {resolution:?}"
@@ -195,7 +192,7 @@ async fn store_tombstone_beats_legacy_file_entry() {
 }
 
 /// 库为空（无该条目）而文件有 → **不**从文件救场（文件已退休，不是数据源）：
-/// 视同「找不到」，回退 router_cfg（这里没有 → Off + warn）。
+/// 视同「找不到」，回退 Off + warn（无文件救场、无 router 配置兜底）。
 #[tokio::test(flavor = "multi_thread")]
 async fn file_only_entry_no_longer_shadows_missing_store_row() {
     let _g = ENV_LOCK.lock().unwrap();
@@ -209,7 +206,7 @@ async fn file_only_entry_no_longer_shadows_missing_store_row() {
         },
         default_selection: Some(DefaultSelection::new("ghost")),
     };
-    let resolution = sebas::spawn_env::compute_provider_resolution(&state, None);
+    let resolution = sebas::spawn_env::compute_provider_resolution(&state);
     assert!(
         matches!(resolution, sebas_acp::claude::ProviderResolution::Off),
         "store 缺条目时文件不得再充当数据源，got {resolution:?}"

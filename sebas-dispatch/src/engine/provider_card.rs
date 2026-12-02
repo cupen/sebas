@@ -165,7 +165,9 @@ async fn handle_mode(
                 provider: provider.unwrap_or_default(),
             }
         }
-        "router" => ProviderMode::Router,
+        // lean-workbench-phase1 D5：Router 模式已移出二期。旧卡片/旧事件
+        // 仍可能发来 `router`——按无效请求拒绝（保持当前 off/direct 不变），
+        // 不写盘、不启动任何网关。
         other => {
             tracing::warn!(mode = %other, "unknown provider mode, ignoring");
             return refresh_card(handle, key, None).await;
@@ -551,7 +553,7 @@ fn build_card(
     card
 }
 
-/// 「Off / Direct <name> / Router」文本标签。
+/// 「Off / Direct <name>」文本标签。Router 模式随模型网关移出二期。
 fn mode_display_label(mode: &ProviderMode) -> String {
     match mode {
         ProviderMode::Off => "Off".into(),
@@ -562,17 +564,15 @@ fn mode_display_label(mode: &ProviderMode) -> String {
                 format!("Direct ({provider})")
             }
         }
-        ProviderMode::Router => "Router".into(),
     }
 }
 
-/// 三个模式按钮。当前模式高亮（primary），其余 default。
-/// 按顺序：Off / Direct / Router。`behaviors[].value` 携带
-/// `{form, mode}`，触发 `card.action.trigger` 路由到 `dispatch()`。
+/// 两个模式按钮。当前模式高亮（primary），其余 default。
+/// 按顺序：Off / Direct。`behaviors[].value` 携带 `{form, mode}`，
+/// 触发 `card.action.trigger` 路由到 `dispatch()`。
 fn render_mode_buttons(current: &ProviderMode) -> Vec<ChannelElement> {
     let off_selected = matches!(current, ProviderMode::Off);
     let direct_selected = matches!(current, ProviderMode::Direct { .. });
-    let router_selected = matches!(current, ProviderMode::Router);
     vec![
         button_from(
             "Off",
@@ -587,15 +587,6 @@ fn render_mode_buttons(current: &ProviderMode) -> Vec<ChannelElement> {
                 "default"
             },
             &mode_button_payload("direct"),
-        ),
-        button_from(
-            "Router",
-            if router_selected {
-                "primary"
-            } else {
-                "default"
-            },
-            &mode_button_payload("router"),
         ),
     ]
 }
@@ -1113,9 +1104,9 @@ mod tests {
         assert_eq!(card.title, "Provider 管理");
 
         // 序列化 JSON 里数 button + select_static 个数。
-        // 3 模式 + 2 新建 + 详情面板 4（探测/编辑/删除/设为默认）= 9。
+        // 2 模式 + 2 新建 + 详情面板 4（探测/编辑/删除/设为默认）= 8。
         let button_count = serialised.matches("\"tag\":\"button\"").count();
-        assert_eq!(button_count, 9, "3 模式 + 2 新建 + 面板 4 = 9");
+        assert_eq!(button_count, 8, "2 模式 + 2 新建 + 面板 4 = 8");
         // 两个 select_static：DIRECT 默认 provider（顶部）+ 详情面板的
         // 「协议」radio（openspec/specs/provider-management/spec.md）。
         let sel_count = serialised.matches("\"tag\":\"select_static\"").count();
@@ -1125,12 +1116,16 @@ mod tests {
         );
 
         // button payload 应携带 form + mode 名。
-        for m in ["off", "direct", "router"] {
+        for m in ["off", "direct"] {
             assert!(
                 serialised.contains(&format!("\"mode\":\"{m}\"")),
                 "应渲染模式按钮 {m}：{serialised}"
             );
         }
+        assert!(
+            !serialised.contains("\"mode\":\"router\""),
+            "Router 模式按钮应已移除：{serialised}"
+        );
         // 新建按钮。
         assert!(
             serialised.contains(FORM_CREATE_PRESET),
@@ -1198,17 +1193,25 @@ mod tests {
         let types = button_mode_types(&card);
         assert_eq!(types.get("off").map(String::as_str), Some("primary"));
         assert_eq!(types.get("direct").map(String::as_str), Some("default"));
-        assert_eq!(types.get("router").map(String::as_str), Some("default"));
+        assert!(
+            !types.contains_key("router"),
+            "Router 模式已移出二期，卡片不应再有按钮"
+        );
 
-        // 2) 切到 Router → Router primary。
-        provider_state::update(|s| s.mode = ProviderMode::Router).unwrap();
+        // 2) 切到 Direct → Direct primary。
+        provider_state::update(|s| {
+            s.mode = ProviderMode::Direct {
+                provider: "deepseek".into(),
+            }
+        })
+        .unwrap();
         let out = render_main_card(&handle, &test_key()).await;
         let card = match out {
             Out::SendCard { card, .. } => card,
             _ => panic!(),
         };
         let types = button_mode_types(&card);
-        assert_eq!(types.get("router").map(String::as_str), Some("primary"));
+        assert_eq!(types.get("direct").map(String::as_str), Some("primary"));
         assert_eq!(types.get("off").map(String::as_str), Some("default"));
 
         // 重置回 Off，避免污染其他测试。
@@ -1306,20 +1309,20 @@ mod tests {
         );
     }
 
+    /// lean-workbench-phase1 D5 / provider-management「router mode write」：
+    /// 客户端再发 `mode = router` 时按无效请求拒绝，存储保持原值，不写盘。
     #[tokio::test(flavor = "multi_thread")]
-    async fn dispatch_route_for_mode_updates_state_and_refreshes() {
+    async fn dispatch_route_for_retired_router_mode_is_rejected() {
         let dir = tempfile::tempdir().unwrap();
         let (handle, _guard) = handle_with(dir.path(), vec![item("deepseek", Some("deepseek"))]);
         let key = test_key();
 
         let payload = json!({ "form": FORM_MODE, "mode": "router" });
         let out = dispatch(&handle, &key, &payload, &BTreeMap::new(), None).await;
+        // 仍是刷新卡片（给出诚实反馈），但状态不变。
         assert!(matches!(out, Some(Out::SendCard { .. })));
         let state = provider_state::load();
-        assert_eq!(state.mode, ProviderMode::Router);
-
-        // 重置。
-        provider_state::update(|s| s.mode = ProviderMode::Off).unwrap();
+        assert_eq!(state.mode, ProviderMode::Off, "Router 请求不得写盘");
     }
 
     #[tokio::test(flavor = "multi_thread")]

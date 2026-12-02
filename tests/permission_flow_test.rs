@@ -74,7 +74,6 @@ async fn permission_request_emits_sendcard_and_button_reply_sends_acp() {
         Some(work_dir.path().to_string_lossy().into_owned()),
         None,
         None,
-        None,
     )
     .await
     .expect("spawn fake CLI");
