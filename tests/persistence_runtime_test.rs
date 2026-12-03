@@ -7,7 +7,9 @@
 //!    引入域依赖或角色 crate 即失败）；
 //! 2. `sebas-db` 的公开源文件不得出现域表名字面量或域/角色 crate 引用
 //!    （公开面纪律——域表名 `projects` / `session_map` / `users` 等只能
-//!    出现在根注册表或按写入者归属的模型 crate）。
+//!    出现在根注册表或按写入者归属的模型 crate）；
+//! 3. `libactor` 同样保持叶子属性——共享 actor 执行模型必须能被任意组件
+//!    复用，不得反向依赖任何 sebas-* crate。
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -63,14 +65,26 @@ fn rs_files(dir: &Path) -> Vec<PathBuf> {
 /// 本测试即红（失败演示已做并在 change 汇报中记录）。
 #[test]
 fn sebas_db_dependency_tree_contains_no_sebas_crates() {
+    assert_tree_has_no_sebas_crates("sebas-db");
+}
+
+/// formalize-actor-interface：共享 actor 执行模型是可复用叶子库。
+/// `sebas-db` 依赖 `libactor` 之后仍保持叶子树——actor crate 自身也不得
+/// 反向依赖任何 sebas-* crate。
+#[test]
+fn libactor_dependency_tree_contains_no_sebas_crates() {
+    assert_tree_has_no_sebas_crates("libactor");
+}
+
+fn assert_tree_has_no_sebas_crates(package: &str) {
     let output = Command::new(env!("CARGO"))
-        .args(["tree", "-p", "sebas-db"])
+        .args(["tree", "-p", package])
         .current_dir(workspace_root())
         .output()
         .expect("cargo tree must run");
     assert!(
         output.status.success(),
-        "cargo tree -p sebas-db failed: {}",
+        "cargo tree -p {package} failed: {}",
         String::from_utf8_lossy(&output.stderr)
     );
 
@@ -78,13 +92,13 @@ fn sebas_db_dependency_tree_contains_no_sebas_crates() {
     let mut lines = tree.lines();
     let root = lines.next().expect("tree prints the package itself");
     assert!(
-        root.starts_with("sebas-db"),
-        "tree root should be sebas-db itself: {root}"
+        root.starts_with(package),
+        "tree root should be {package} itself: {root}"
     );
     for line in lines {
         assert!(
             !line.contains("sebas-"),
-            "sebas-db 依赖树出现 sebas-* crate（叶子属性被破坏）: {line}"
+            "{package} 依赖树出现 sebas-* crate（叶子属性被破坏）: {line}"
         );
     }
 }

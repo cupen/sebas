@@ -40,7 +40,8 @@ bd dolt push            # Push beads data to remote
 | Crate | 定位 |
 |---|---|
 | `sebas-domain` | 中立共享域层：跨角色域概念的唯一定义处（准入：≥2 个 crate 需要 + 角色中立）。 |
-| `sebas-db` | **持久层 runtime**（唯一提供者）：连接配方（WAL + busy_timeout=5s + foreign_keys=ON）、schema 原语与启动同步、单写 actor（`StateWriter`/`StateHandle`）、泛型 `Record` trait。**域无关**：不知道任何域表/域类型；叶子 crate（`cargo tree -p sebas-db` 不得出现 sebas-*，机械断言在 `tests/persistence_runtime_test.rs`）。 |
+| `libactor` | **共享 actor 执行模型**（唯一提供者）：`Actor`/`ActorRef`/`ActorCell`——一条命名线程 + 有界 mailbox + 单命令枚举 + 类型化回复，不内置运行时。无 `sebas-` 前缀的叶子 crate（`cargo tree -p libactor` 不得出现 sebas-*），任何组件都可复用；`sebas-db` 的单写库写者是首个实现。 |
+| `sebas-db` | **持久层 runtime**（唯一提供者）：连接配方（WAL + busy_timeout=5s + foreign_keys=ON）、schema 原语与启动同步、基于 `libactor` 的单写 actor（`StateWriter`/`StateHandle`）、泛型 `Record` trait。**域无关**：不知道任何域表/域类型；叶子 crate（`cargo tree -p sebas-db` 不得出现 sebas-*，机械断言在 `tests/persistence_runtime_test.rs`）。 |
 | `sebas-models` | core 各表的 **ActiveRecord struct**（一表一 struct、一行一实例）+ 返回 struct 实例的域查询。依赖 `sebas-db`/`sebas-domain`。 |
 | 根 crate `sebas_state` | 域接线：五表注册表（手写 DDL，`CREATE TABLE` 只允许在这里）、`DbStateEngine`（dispatch 端口实现）、`StateWriter` 域包装、PersistedState/CardConfig 存储胶水。 |
 | `sebas-provider` | provider 目录 / preset / 探测、Anthropic wire 与 agent loop；`test/<scenario>` 场景模型与 `sebas fake-provider`（`--listen` / `--journal` / `--scenario`）都在这里。前端模型目录与本地用量之外，provider 真值只有状态库注册表。 |
@@ -69,6 +70,9 @@ bd dolt push            # Push beads data to remote
 4. **事务行为调用方自选**：settings.db / projects.db（single-state-dir 分层
    库）走单写线程 + 默认 deferred。登录面退役后没有第二个库的例外
    （auth.db 随 `webui-user-management` 进 drafts）。
+5. **actor 执行模型的唯一定义处是 `libactor`**：需要「单线程所有者 + 有界
+   mailbox + 类型化回复」的组件依赖 `libactor`，不得再手写线程/mpsc/oneshot
+   循环；`sebas-db` 只是把数据库写者实现成 `Actor`，不复制执行模型。
 
 ### 二期移出与草稿索引
 
