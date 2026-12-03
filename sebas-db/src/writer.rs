@@ -1,8 +1,8 @@
-//! 专职写者 actor: 专用线程 + mpsc mailbox + oneshot 应答（extract-sebas-db
-//! 2.3 下沉，design D4：整体搬迁，线程名 / 通道容量 / 就绪信号 / 错误语义
-//! 一律不变）。
+//! 专职写者 actor: 基于 `libactor` 的专用线程 + 有界 mailbox + 类型化回复
+//! （formalize-actor-interface）。整体语义沿用 extract-sebas-db 2.3 / design
+//! D4 的搬迁结论：线程名 / 通道容量 / 就绪信号 / 错误语义一律不变。
 //!
-//! 所有数据库操作通过 [`StateHandle`] 提交, 由 [`StateWriter`] 在专用线程中
+//! 所有数据库操作通过 [`StateHandle`] 提交, 由 [`StateWriter`] 的 actor 线程
 //! 串行执行。命令是 `Box<dyn FnOnce(&mut Connection)…>`，对表结构一无所知
 //! ——域无关（spec「Commands serialize through one owner」）。
 //!
@@ -11,8 +11,8 @@
 //! ```text
 //! StateHandle (Clone, Send)
 //!     │
-//!     ▼  mpsc::Sender<Command>        (容量 128)
-//! StateWriter (专用线程 "sebas-state-db")
+//!     ▼  libactor::ActorRef<StateCommand, CmdOutcome>   (容量 128)
+//! StateActor (专用线程 "sebas-state-db")
 //!     │
 //!     ▼  rusqlite::Connection (同步; 启动时 open + schema sync)
 //! ```
@@ -24,21 +24,51 @@
 
 use crate::record::Record;
 use crate::schema::TableSchema;
+use libactor::{Actor, ActorCell, ActorError, ActorRef};
 use rusqlite::Connection;
 use std::path::PathBuf;
-use std::sync::mpsc as std_mpsc;
-use tokio::sync::{mpsc, oneshot};
 
-/// 写者命令: 闭包 `FnOnce(&mut Connection) -> R + Send`, 结果通过 oneshot 返回。
+/// 写者命令: 闭包 `FnOnce(&mut Connection) -> R + Send`, 结果通过类型化回复返回。
 type Cmd = Box<dyn FnOnce(&mut Connection) -> Result<Box<dyn std::any::Any + Send>, String> + Send>;
 
 /// 单条写命令的执行结果（动态擦除，调用方 downcast）。
 type CmdOutcome = Result<Box<dyn std::any::Any + Send>, String>;
 
+/// 写者 actor 的命令：闭包对表结构一无所知——域无关。
+enum StateCommand {
+    Exec(Cmd),
+}
+
+/// 独占单条 `rusqlite::Connection` 的 actor 状态。
+struct StateActor {
+    conn: Connection,
+}
+
+impl Actor for StateActor {
+    type Command = StateCommand;
+    type Reply = CmdOutcome;
+    const NAME: &'static str = "sebas-state-db";
+    const MAILBOX_CAPACITY: usize = 128;
+
+    fn handle(&mut self, command: Self::Command) -> Self::Reply {
+        match command {
+            StateCommand::Exec(cmd) => cmd(&mut self.conn),
+        }
+    }
+}
+
 /// 异步句柄, 克隆后多消费者共享同一写者线程。
-#[derive(Clone)]
 pub struct StateHandle {
-    tx: mpsc::Sender<(Cmd, oneshot::Sender<CmdOutcome>)>,
+    inner: ActorRef<StateCommand, CmdOutcome>,
+}
+
+// `ActorRef` 的克隆不要求命令/回复实现 Clone，故不能 derive。
+impl Clone for StateHandle {
+    fn clone(&self) -> Self {
+        Self {
+            inner: self.inner.clone(),
+        }
+    }
 }
 
 impl StateHandle {
@@ -47,18 +77,18 @@ impl StateHandle {
         &self,
         f: impl FnOnce(&mut Connection) -> Result<R, String> + Send + 'static,
     ) -> Result<R, String> {
-        let (tx, rx) = oneshot::channel();
         let cmd: Cmd =
             Box::new(move |conn| f(conn).map(|v| Box::new(v) as Box<dyn std::any::Any + Send>));
-        self.tx
-            .send((cmd, tx))
+        let outcome = self
+            .inner
+            .send(StateCommand::Exec(cmd))
             .await
-            .map_err(|_| "state writer 已关闭".to_string())?;
-        let result = rx
-            .await
-            .map_err(|_| "state writer 响应通道已关闭".to_string())?;
+            .map_err(|e| match e {
+                ActorError::MailboxClosed => "state writer 已关闭".to_string(),
+                ActorError::ReplyDropped => "state writer 响应通道已关闭".to_string(),
+            })?;
         // 把 Box<dyn Any> 转回 R
-        result.map(|any| {
+        outcome.map(|any| {
             *any.downcast::<R>()
                 .expect("type mismatch in StateHandle::exec")
         })
@@ -114,69 +144,45 @@ impl StateHandle {
     }
 }
 
-/// 专职写者线程。
+/// 专职写者 actor 的所有者。
 ///
-/// 启动后, 在专用线程中循环接收命令, 串行执行。
-/// `drop` 时自动关闭 mpsc 通道, 写者线程退出。
+/// `start` 阻塞到数据库打开与 schema 同步完成；之后命令在专用线程中串行
+/// 执行。`drop` 只释放本实例的句柄，最后一个 `StateHandle` 释放时写者线程
+/// 退出（与迁移前一致）。
 pub struct StateWriter {
     handle: StateHandle,
-    #[allow(dead_code)]
-    join_handle: Option<std::thread::JoinHandle<()>>,
+    /// 持有 actor 线程；字段本身不再被读取（线程由 mailbox 关闭自然退出）。
+    _cell: ActorCell<StateActor>,
 }
 
 impl StateWriter {
-    /// 启动写者线程, 使用给定的数据库路径与注册表。
+    /// 启动写者 actor, 使用给定的数据库路径与注册表。
     /// 会自动打开/创建数据库并同步 schema（tables 由调用方传入——域 schema
     /// 事实留在域侧，actor 只管"怎么开、怎么串行"）。
     /// 在同步完成前阻塞, 返回后 DB 已就绪。
     pub fn start(db_path: PathBuf, tables: &'static [TableSchema]) -> Result<Self, String> {
-        let (tx, mut rx) = mpsc::channel::<(
-            Cmd,
-            oneshot::Sender<Result<Box<dyn std::any::Any + Send>, String>>,
-        )>(128);
-        let (ready_tx, ready_rx) = std_mpsc::channel::<Result<(), String>>();
-
-        let join_handle = std::thread::Builder::new()
-            .name("sebas-state-db".into())
-            .spawn(move || {
-                // 打开 + schema 同步: open 失败按损坏拒启;
-                // 任何结构差异都在 sync 层原位保数据迁移（不删库、失败即拒启），
-                // 这里只区分"就绪/失败"。
-                let mut conn =
-                    match crate::schema::open_and_sync(&db_path, tables) {
-                        Ok((conn, outcome)) => {
-                            tracing::info!(path = %db_path.display(), outcome = ?outcome, "state store schema synced");
-                            conn
-                        }
-                        Err(e) => {
-                            tracing::error!(path = %db_path.display(), error = %e, "state writer failed to open/sync database");
-                            let _ = ready_tx.send(Err(format!("状态库初始化失败: {e}")));
-                            return;
-                        }
-                    };
-
-                tracing::info!(path = %db_path.display(), "state writer ready");
-                let _ = ready_tx.send(Ok(()));
-
-                // 命令循环: 串行处理
-                while let Some((cmd, tx)) = rx.blocking_recv() {
-                    let result = cmd(&mut conn);
-                    // 如果接收端已关闭, 忽略
-                    let _ = tx.send(result);
+        let cell = ActorCell::start(move || {
+            // 打开 + schema 同步: open 失败按损坏拒启;
+            // 任何结构差异都在 sync 层原位保数据迁移（不删库、失败即拒启），
+            // 这里只区分"就绪/失败"。
+            let (conn, outcome) = match crate::schema::open_and_sync(&db_path, tables) {
+                Ok(ready) => ready,
+                Err(e) => {
+                    tracing::error!(path = %db_path.display(), error = %e, "state writer failed to open/sync database");
+                    return Err(format!("状态库初始化失败: {e}"));
                 }
+            };
+            tracing::info!(path = %db_path.display(), outcome = ?outcome, "state store schema synced");
+            tracing::info!(path = %db_path.display(), "state writer ready");
+            Ok(StateActor { conn })
+        })?;
 
-                tracing::info!("state writer stopped");
-            })
-            .map_err(|e| format!("创建 state writer 线程失败: {e}"))?;
-
-        // 等待打开 + schema 同步完成
-        ready_rx
-            .recv()
-            .map_err(|_| "state writer 启动失败: 通道关闭".to_string())??;
-
+        let handle = StateHandle {
+            inner: cell.handle().clone(),
+        };
         Ok(Self {
-            handle: StateHandle { tx },
-            join_handle: Some(join_handle),
+            handle,
+            _cell: cell,
         })
     }
 
