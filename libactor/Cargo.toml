@@ -1,0 +1,19 @@
+[package]
+name = "libactor"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.90"
+description = "Single-threaded actor runtime: one named thread, one bounded mailbox, typed replies."
+
+# 共享 actor 执行模型（formalize-actor-interface）：不依赖任何 sebas-* crate，
+# 因此任何组件都能复用它而不破坏 sebas-db 的叶子属性
+# （根 crate tests/persistence_runtime_test.rs 的机械断言）。
+[dependencies]
+# 仅 sync 原语（mpsc / oneshot），不带运行时。
+tokio = { version = "1.40", features = ["sync"] }
+tracing = "0.1"
+thiserror = "2"
+
+[dev-dependencies]
+# actor 单测的 #[tokio::test] 与并发命令用例。
+tokio = { version = "1.40", features = ["rt", "macros"] }
