@@ -11,6 +11,8 @@ description = "Single-threaded actor runtime: one named thread, one bounded mail
 [dependencies]
 # 仅 sync 原语（mpsc / oneshot），不带运行时。
 tokio = { version = "1.40", features = ["sync"] }
+# ActorPool::broadcast 的并发 join（runtime 无关）。
+futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
 tracing = "0.1"
 thiserror = "2"
 

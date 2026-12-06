@@ -38,6 +38,17 @@ pub trait Actor: Sized + Send + 'static {
 
 `StateActor` 独占 `rusqlite::Connection`，`StateHandle` 只把 `exec` 闭包包进 `StateCommand::Exec` 并映射错误文案。`StateWriter` 持有 `ActorCell`，公共构造签名 `start(PathBuf, &'static [TableSchema])` 与所有句柄方法不变。
 
+### D5：并行 = 同构 worker 池，不做工作窃取
+
+`ActorPool<A>` 启动 N 个 `ActorCell<A>`，每个 worker 一条命名线程（`<A::NAME>-<i>`）与独立有界 mailbox：
+
+- `send`：轮询派发（`AtomicUsize` 自增取模），适合无关联的独立命令；
+- `worker_for(key)`：`DefaultHasher` 分片，**同一进程内**同一 key 恒定落到同一 worker；哈希种子随进程变化，跨重启不保证——需要跨进程稳定分片时由调用方自带确定性映射；
+- `broadcast`：经 `futures_util::future::join_all` 把同一命令扇出到全部 worker（并发执行），按 worker 顺序收集回复；
+- `join`：先释放池持有的全部句柄，再逐个 join worker 线程。
+
+不引入共享工作队列或工作窃取：本项目是 I/O 型负载，CPU 并行需求用显式 worker 数表达即可；窃取式调度与 tokio 已有职责重叠，且会让“哪个 worker 处理了哪条命令”不可预测。
+
 ## Risks
 
 - `ActorRef`/`StateHandle` 的 `Clone` 必须手写：derive 会对泛型参数错误地添加 `C: Clone`/`R: Clone` 约束。

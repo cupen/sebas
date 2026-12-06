@@ -6,7 +6,7 @@ rust-version = "1.97"
 
 [workspace]
 resolver = "2"
-members = ["sebas-dispatch", "sebas-acp", "sebas-provider", "sebas-webui", "xtask", "sebas-agent", "sebas-channels", "sebas-schema-derive", "sebas-domain", "sebas-db", "sebas-models", "sebas-pi-embedded", "libactor"]
+members = ["sebas-dispatch", "sebas-acp", "sebas-provider", "sebas-webui", "xtask", "sebas-agent", "sebas-channels", "sebas-schema-derive", "sebas-domain", "sebas-db", "sebas-models", "sebas-pi-embedded", "crates/libactor"]
 # vendor 目录里的 path 依赖默认会被自动收编为 workspace 成员，进而以它自己的
 # default features（含 ftui → nightly-only E0554）参与 `cargo check --workspace`。
 # 显式排除：只经 `sebas-pi-embedded`（default-features=false）消费。
@@ -24,7 +24,7 @@ pi_agent_rust = { path = "vendor/pi_agent_rust", default-features = false }
 # 共享 actor 执行模型（formalize-actor-interface）：叶子 crate，不带 sebas-
 # 前缀——sebas-db 依赖它之后，`cargo tree -p sebas-db` 仍不含任何 sebas-*
 # （tests/persistence_runtime_test.rs 的机械断言）。
-libactor = { path = "libactor" }
+libactor = { path = "crates/libactor" }
 
 # Debug profile: 产物最小化
 [profile.dev]
