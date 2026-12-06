@@ -1,5 +1,9 @@
-//! 单线程 actor 执行模型：一个 actor 一条命名线程、一个有界 mailbox、
-//! 一种命令类型、类型化回复（formalize-actor-interface）。
+//! core 的通用执行库：单线程 actor + 同构并行池（formalize-actor-interface）。
+//!
+//! 一个 actor 一条命名线程、一个有界 mailbox、一种命令类型、类型化回复。
+//! 并行度来自 worker 数量：[`ActorPool`] 启动 N 个同构 actor，支持轮询派发、
+//! 按 key 稳定分片与扇出收集。本 crate **不**替代 tokio：I/O 并发仍走
+//! tokio，这里只提供「串行所有权 + 可预测并行」的基础设施。
 //!
 //! # 模式
 //!
@@ -29,6 +33,9 @@
 #![forbid(unsafe_code)]
 
 use std::fmt;
+use std::hash::{Hash, Hasher};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread::JoinHandle;
 use tokio::sync::{mpsc, oneshot};
 
@@ -127,24 +134,35 @@ impl<C: Send + 'static, R: Send + 'static> ActorRef<C, R> {
 
 /// actor 线程的所有者：启动、就绪握手、join。
 pub struct ActorCell<A: Actor> {
+    name: String,
     handle: ActorRef<A::Command, A::Reply>,
     join: Option<JoinHandle<()>>,
 }
 
 impl<A: Actor> ActorCell<A> {
-    /// 在新线程上启动 actor，阻塞到 `init` 成功（就绪握手）后返回。
-    ///
-    /// `init` 在 actor 线程上执行；它返回的错误原样上抛（文案由调用方决定），
-    /// 线程创建失败或就绪通道断开时返回带 actor 名的诊断。
+    /// 在新线程上启动 actor（线程名为 [`Actor::NAME`]），阻塞到 `init` 成功
+    /// （就绪握手）后返回。
     pub fn start(
         init: impl FnOnce() -> Result<A, String> + Send + 'static,
     ) -> Result<Self, String> {
-        let name = A::NAME;
+        Self::start_named(A::NAME, init)
+    }
+
+    /// 以指定线程名启动 actor；[`ActorPool`] 用它给每个 worker 一个可区分的名字。
+    ///
+    /// `init` 在 actor 线程上执行；它返回的错误原样上抛（文案由调用方决定），
+    /// 线程创建失败或就绪通道断开时返回带 actor 名的诊断。
+    pub fn start_named(
+        name: impl Into<String>,
+        init: impl FnOnce() -> Result<A, String> + Send + 'static,
+    ) -> Result<Self, String> {
+        let name = name.into();
+        let thread_name = name.clone();
         let (tx, mut rx) = mpsc::channel::<Envelope<A::Command, A::Reply>>(A::MAILBOX_CAPACITY);
         let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<(), String>>();
 
         let join = std::thread::Builder::new()
-            .name(name.to_string())
+            .name(thread_name.clone())
             .spawn(move || {
                 let mut actor = match init() {
                     Ok(actor) => actor,
@@ -157,14 +175,14 @@ impl<A: Actor> ActorCell<A> {
                 if ready_tx.send(Ok(())).is_err() {
                     return;
                 }
-                tracing::info!(actor = name, "actor started");
+                tracing::info!(actor = %thread_name, "actor started");
                 while let Some(envelope) = rx.blocking_recv() {
                     let reply = actor.handle(envelope.command);
                     if let Some(reply_tx) = envelope.reply {
                         let _ = reply_tx.send(reply);
                     }
                 }
-                tracing::info!(actor = name, "actor stopped");
+                tracing::info!(actor = %thread_name, "actor stopped");
             })
             .map_err(|e| format!("创建 {name} 线程失败: {e}"))?;
 
@@ -173,6 +191,7 @@ impl<A: Actor> ActorCell<A> {
             .map_err(|_| format!("{name} 启动失败: 通道关闭"))??;
 
         Ok(Self {
+            name,
             handle: ActorRef { tx },
             join: Some(join),
         })
@@ -188,12 +207,12 @@ impl<A: Actor> ActorCell<A> {
     /// 只有所有外部 [`ActorRef`] 都已 drop 时才会真正关停；否则会一直等到
     /// 最后一个句柄释放。线程 panic 时返回错误。
     pub fn join(self) -> Result<(), String> {
-        let Self { handle, join } = self;
+        let Self { name, handle, join } = self;
         drop(handle);
         match join {
             Some(join) => join
                 .join()
-                .map_err(|_| format!("actor `{}` 线程 panic", A::NAME)),
+                .map_err(|_| format!("actor `{name}` 线程 panic")),
             None => Ok(()),
         }
     }
@@ -202,7 +221,119 @@ impl<A: Actor> ActorCell<A> {
 impl<A: Actor> fmt::Debug for ActorCell<A> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ActorCell")
+            .field("name", &self.name)
+            .finish_non_exhaustive()
+    }
+}
+
+/// 同构 actor 的并行池：N 个 worker，每个 worker 独占一条命名线程。
+///
+/// 并行度 = `workers` 数量；池本身不创建额外线程。派发方式：
+///
+/// - [`send`](Self::send)：轮询（round-robin），适合无关联的独立命令；
+/// - [`worker_for`](Self::worker_for)：按 key 稳定分片，适合同一 key 的命令
+///   必须落到同一 actor（例如按会话分片的有状态计算）；
+/// - [`broadcast`](Self::broadcast)：同一命令扇出到全部 worker 并收集回复。
+///
+/// 池不提供工作窃取：某个 worker 积压不会自动迁移到空闲 worker。需要负载
+/// 均衡时按 key 分片或增大 worker 数，而不是依赖调度器偷任务。
+pub struct ActorPool<A: Actor> {
+    workers: Vec<ActorRef<A::Command, A::Reply>>,
+    cells: Vec<ActorCell<A>>,
+    next: AtomicUsize,
+}
+
+impl<A: Actor> ActorPool<A> {
+    /// 启动 `workers` 个同构 actor；`init` 收到 worker 下标，便于分片初始化。
+    ///
+    /// 任一 worker 初始化失败即整体失败：已启动的 worker 随句柄释放退出。
+    pub fn start(
+        workers: usize,
+        init: impl Fn(usize) -> Result<A, String> + Send + Sync + 'static,
+    ) -> Result<Self, String> {
+        if workers == 0 {
+            return Err("actor pool 需要至少一个 worker".to_string());
+        }
+        let init = Arc::new(init);
+        let mut handles = Vec::with_capacity(workers);
+        let mut cells = Vec::with_capacity(workers);
+        for index in 0..workers {
+            let name = format!("{}-{index}", A::NAME);
+            let init = Arc::clone(&init);
+            let cell = ActorCell::start_named(name, move || init(index))?;
+            handles.push(cell.handle().clone());
+            cells.push(cell);
+        }
+        Ok(Self {
+            workers: handles,
+            cells,
+            next: AtomicUsize::new(0),
+        })
+    }
+
+    /// worker 数量（= 最大并行度）。
+    pub fn worker_count(&self) -> usize {
+        self.workers.len()
+    }
+
+    /// 按下标取 worker 句柄；越界返回 `None`。
+    pub fn worker(&self, index: usize) -> Option<&ActorRef<A::Command, A::Reply>> {
+        self.workers.get(index)
+    }
+
+    /// 按 key 的分片结果：同一进程内同一 key 恒定落到同一 worker。
+    ///
+    /// 哈希种子随进程变化，跨进程重启后同一 key 可能映射到不同 worker——需要
+    /// 跨重启稳定的分片时由调用方自带确定性映射（如取模业务键）。
+    pub fn worker_for<K: Hash + ?Sized>(&self, key: &K) -> &ActorRef<A::Command, A::Reply> {
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        key.hash(&mut hasher);
+        let index = (hasher.finish() as usize) % self.workers.len();
+        &self.workers[index]
+    }
+
+    /// 轮询派发一条命令并等待类型化回复。
+    pub async fn send(&self, command: A::Command) -> Result<A::Reply, ActorError> {
+        let index = self.next.fetch_add(1, Ordering::Relaxed) % self.workers.len();
+        self.workers[index].send(command).await
+    }
+
+    /// 把同一命令扇出到全部 worker（并发执行），按 worker 顺序收集回复。
+    pub async fn broadcast(&self, command: A::Command) -> Result<Vec<A::Reply>, ActorError>
+    where
+        A::Command: Clone,
+    {
+        let replies = futures_util::future::join_all(
+            self.workers
+                .iter()
+                .map(|worker| worker.send(command.clone())),
+        )
+        .await;
+        replies.into_iter().collect()
+    }
+
+    /// 释放池持有的全部句柄并等待每个 worker 线程退出。
+    pub fn join(self) -> Result<(), String> {
+        let Self { workers, cells, .. } = self;
+        drop(workers);
+        let mut first_error = None;
+        for cell in cells {
+            if let Err(e) = cell.join() {
+                first_error.get_or_insert(e);
+            }
+        }
+        match first_error {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    }
+}
+
+impl<A: Actor> fmt::Debug for ActorPool<A> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ActorPool")
             .field("name", &A::NAME)
+            .field("workers", &self.workers.len())
             .finish_non_exhaustive()
     }
 }
@@ -386,5 +517,111 @@ mod tests {
         let handle = cell.handle().clone();
         drop(handle);
         cell.join().unwrap();
+    }
+
+    struct PoolCounter {
+        seen: Arc<AtomicUsize>,
+    }
+
+    impl Actor for PoolCounter {
+        type Command = ();
+        type Reply = usize;
+        const NAME: &'static str = "test-pool-counter";
+
+        fn handle(&mut self, (): ()) -> Self::Reply {
+            self.seen.fetch_add(1, Ordering::SeqCst) + 1
+        }
+    }
+
+    #[tokio::test]
+    async fn pool_send_round_robins_across_workers() {
+        let pool = ActorPool::<PoolCounter>::start(2, |_| {
+            Ok(PoolCounter {
+                seen: Arc::new(AtomicUsize::new(0)),
+            })
+        })
+        .unwrap();
+        assert_eq!(pool.worker_count(), 2);
+
+        let replies = [
+            pool.send(()).await.unwrap(),
+            pool.send(()).await.unwrap(),
+            pool.send(()).await.unwrap(),
+            pool.send(()).await.unwrap(),
+        ];
+        // 每个 worker 有自己的计数器：0/1/0/1 各加一次 → 1,1,2,2。
+        assert_eq!(replies, [1, 1, 2, 2]);
+
+        pool.join().unwrap();
+    }
+
+    struct PoolProbe {
+        in_flight: Arc<AtomicUsize>,
+        max_in_flight: Arc<AtomicUsize>,
+    }
+
+    impl Actor for PoolProbe {
+        type Command = ();
+        type Reply = ();
+        const NAME: &'static str = "test-pool-probe";
+
+        fn handle(&mut self, (): ()) {
+            let now = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+            self.max_in_flight.fetch_max(now, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(30));
+            self.in_flight.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    #[tokio::test]
+    async fn pool_broadcast_runs_workers_in_parallel() {
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let max_in_flight = Arc::new(AtomicUsize::new(0));
+        let (observed_in_flight, observed_max) = (in_flight.clone(), max_in_flight.clone());
+        let pool = ActorPool::<PoolProbe>::start(3, move |_| {
+            Ok(PoolProbe {
+                in_flight: observed_in_flight.clone(),
+                max_in_flight: observed_max.clone(),
+            })
+        })
+        .unwrap();
+
+        let replies = pool.broadcast(()).await.unwrap();
+        assert_eq!(replies.len(), 3);
+        assert!(
+            max_in_flight.load(Ordering::SeqCst) >= 2,
+            "broadcast 应让多个 worker 同时处理命令，实际最大并发 {}",
+            max_in_flight.load(Ordering::SeqCst)
+        );
+
+        pool.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn pool_shards_by_key_stably() {
+        let pool = ActorPool::<PoolCounter>::start(2, |_| {
+            Ok(PoolCounter {
+                seen: Arc::new(AtomicUsize::new(0)),
+            })
+        })
+        .unwrap();
+
+        let first = pool.worker_for("session-42");
+        let second = pool.worker_for("session-42");
+        assert!(std::ptr::eq(first, second), "同一 key 必须落到同一 worker");
+        assert!(pool.worker(2).is_none(), "越界 worker 返回 None");
+
+        pool.join().unwrap();
+    }
+
+    #[test]
+    fn pool_rejects_zero_workers() {
+        let err = ActorPool::<PoolCounter>::start(0, |_| {
+            Ok(PoolCounter {
+                seen: Arc::new(AtomicUsize::new(0)),
+            })
+        })
+        .expect_err("zero workers must fail");
+        assert!(err.contains("至少一个 worker"));
     }
 }
