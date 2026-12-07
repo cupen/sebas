@@ -156,63 +156,61 @@ fn append_frame_texts(ev: &serde_json::Value) -> Vec<String> {
 }
 
 // ---------------------------------------------------------------------------
-// embed-pi-agent-runtime 6.3：内置 `native`（PI）槽位已在 core 进程内 embedded
-// 运行。旅程不再装配 fake pi 桩，改用 `sebas fake-provider` 作为 LLM 上游：
-// 起单进程工作台 → 经 BFF `POST /api/providers` 登记 anthropic provider（端点
-// 指 fake 的 addr）→ 建 `agent = "sebas"` 会话。回合形状由 fake 内置规则驱动
-// （带 tools 无 tool_result → tool_use；有 → 终文本）。
+// own-sebas-agent：内置 `sebas` 槽位在单进程工作台内运行。旅程不装配任何 ACP
+// 桩，改用 `sebas fake-provider` 作为 LLM 上游：起单进程工作台 → 经 BFF
+// `POST /api/providers` 登记 anthropic provider（端点指 fake 的 addr）→ 建
+// `agent = "sebas"` 会话。回合形状由 fake 内置规则驱动（带 tools 无
+// tool_result → tool_use；有 → 终文本）。
 // ---------------------------------------------------------------------------
 
 /// 沙箱注入 provider 的 key（fake-provider journal 里看到的认证真值）。
-const PI_E2E_KEY: &str = "sk-pi-e2e-injected";
+const SEBAS_E2E_KEY: &str = "sk-sebas-e2e-injected";
 
-/// 组装「内置 native 槽位 → fake-provider 上游」栈（单进程：core 与 in-process
+/// 组装「内置 sebas 槽位 → fake-provider 上游」栈（单进程：工作台与 in-process
 /// webui 同属一个 `sebas` child，无独立 webui 进程）。`scenario` 是可选
 /// `(文件名, 剧本 JSON)`：`None` 走 fake 内置规则（带 tools 无 tool_result →
 /// tool_use；有 → 终文本）。
 ///
 /// 返回的 FakeUpstream / Child 由调用方绑定保活（`sb` 自带收尾清理）。
-async fn spawn_pi_fake_provider_stack(
+async fn spawn_sebas_fake_provider_stack(
     sub: &str,
     scenario: Option<(&str, serde_json::Value)>,
 ) -> (Sandbox, support::FakeUpstream, tokio::process::Child) {
     let sb = Sandbox::new("testsuite_e2e", sub);
-    write_pi_defaults(&sb);
 
-    let scenario_path = scenario.map(|(name, body)| write_pi_scenario(&sb, name, body));
+    let scenario_path = scenario.map(|(name, body)| write_sebas_scenario(&sb, name, body));
     let fake = sb.spawn_fake_provider(scenario_path.as_deref()).await;
     let (core, _dashboard_port) = sb.spawn_core_inprocess_webui(&[]);
     wait_reachable(&http_client(), &sb).await;
-    register_pi_provider(&http_client(), &sb, &fake.base_url).await;
+    register_sebas_provider(&http_client(), &sb, &fake.base_url).await;
     (sb, fake, core)
 }
 
-/// 首启经 legacy `defaults.json` 把默认 provider 导入状态库——embedded pi
-/// 的桥/凭据解析只枚举 `default_selection` 指向的 provider。
-fn write_pi_defaults(sb: &Sandbox) {
-    std::fs::write(sb.path.join("defaults.json"), r#"{"provider": "piup"}"#)
-        .expect("write defaults.json");
-}
-
-/// BFF 建 provider（写入 core 状态库）——embedded pi 的端点/密钥解析源。
-async fn register_pi_provider(cli: &reqwest::Client, sb: &Sandbox, base_url: &str) {
+/// BFF 建 provider（写入状态库）——内置内核的端点/密钥解析源。
+///
+/// **故意不登记模型面**：fake-provider 对已知场景 id（`test`、`test/text`…）走
+/// 场景应答，会绕过内置工具环规则与 `--scenario` 剧本；无模型面时内核落到兜底
+/// 模型（上游视作未知 id），内置规则与剧本才生效——这是本套件多数旅程依赖的
+/// 形状。带模型面的注册（含 UI 切换生效）由浏览器套件 `tasks.py` 的 native
+/// 装配覆盖。
+async fn register_sebas_provider(cli: &reqwest::Client, sb: &Sandbox, base_url: &str) {
     let (status, body) = post_json(
         cli,
         &format!("{}/api/providers", sb.webui_url()),
         serde_json::json!({
-            "name": "piup",
+            "name": "sebasup",
             "protocol": "anthropic",
             "base_url_anthropic": base_url,
-            "api_key": PI_E2E_KEY,
+            "api_key": SEBAS_E2E_KEY,
         }),
     )
     .await
-    .expect("create pi provider via BFF");
+    .expect("create sebas provider via BFF");
     assert_eq!(status, 201, "provider create: {body}");
 }
 
 /// 写一份 fake-provider 剧本（JSON 顶层数组）到沙箱，返回路径。
-fn write_pi_scenario(sb: &Sandbox, name: &str, responses: serde_json::Value) -> std::path::PathBuf {
+fn write_sebas_scenario(sb: &Sandbox, name: &str, responses: serde_json::Value) -> std::path::PathBuf {
     let path = sb.path.join(name);
     std::fs::write(&path, responses.to_string()).expect("write fake-provider scenario");
     path
@@ -329,7 +327,7 @@ fn frame_targets_session(ev: &serde_json::Value, key: &str) -> bool {
     reference.is_some_and(|reference| key.ends_with(&reference))
 }
 
-/// 驱动一个**内置 PI 槽位**回合到收尾（make-pi-the-builtin-agent 5.5）：读与
+/// 驱动一个**内置 `sebas` 槽位**回合到收尾：读与
 /// `key` 相关的 WS 帧，收下 `turn.append` 的转录条目；回合边界不是内核的
 /// 「🗒 turn summary」（pi 路径不产该条目），而是相位帧的**终态**
 /// （`session.updated`/`session.created` 的 `status_slug ∈ {done, failed,
@@ -343,7 +341,7 @@ fn frame_targets_session(ev: &serde_json::Value, key: &str) -> bool {
 /// 走两条独立广播，终态帧可能先于本回合最后一批正文帧到达（150ms 泵 flush +
 /// 250ms 合并窗）。见到终态帧后再读一小段（≤1.2s 静默窗口）把本回合的尾巴
 /// 收齐，避免「已 done 但正文未到」的假空转录。
-async fn drive_pi_turn(ws: &mut WsStream, key: &str, timeout: Duration) -> NativeTurnTrace {
+async fn drive_sebas_turn(ws: &mut WsStream, key: &str, timeout: Duration) -> NativeTurnTrace {
     let mut trace = NativeTurnTrace::default();
     let mut armed = false;
     let mut settled = false;
@@ -399,7 +397,7 @@ async fn drive_pi_turn(ws: &mut WsStream, key: &str, timeout: Duration) -> Nativ
 }
 
 /// `POST /api/sessions/{key}/message`（提交一条后续消息）。
-async fn pi_send_message(cli: &reqwest::Client, sb: &Sandbox, key: &str, text: &str) {
+async fn sebas_send_message(cli: &reqwest::Client, sb: &Sandbox, key: &str, text: &str) {
     let (status, body) = post_json(
         cli,
         &format!("{}/api/sessions/{key}/message", sb.webui_url()),
@@ -410,9 +408,9 @@ async fn pi_send_message(cli: &reqwest::Client, sb: &Sandbox, key: &str, text: &
     assert_eq!(status, 200, "follow-up must be accepted: {body}");
 }
 
-/// 建一个内置 PI 槽位会话（`agent=native`），可选随创建选定场景模型。
+/// 建一个内置 `sebas` 槽位会话（`agent = "sebas"`），可选随创建选定场景模型。
 /// 返回会话 key。
-async fn pi_create_session(
+async fn sebas_create_session(
     cli: &reqwest::Client,
     sb: &Sandbox,
     project_id: &str,
@@ -429,7 +427,7 @@ async fn pi_create_session(
     }
     let (status, resp) = post_json(cli, &format!("{}/api/sessions", sb.webui_url()), body)
         .await
-        .expect("create native(PI) session");
+        .expect("create built-in sebas session");
     assert_eq!(status, 201, "native spawn must not be rejected: {resp}");
     let key = resp["key"].as_str().expect("session key").to_string();
     // own-sebas-agent 5.2：内置 `sebas` 槽位的会话走 native 派发通道
@@ -1783,7 +1781,7 @@ mod router_and_provider {
     async fn agent_loop_journey_sebas_over_fake_upstream() {
         const TOOL_FINAL_TEXT: &str = "test provider: tool loop complete.";
 
-        let (sb, fake, _core) = spawn_pi_fake_provider_stack("agent-loop", None).await;
+        let (sb, fake, _core) = spawn_sebas_fake_provider_stack("agent-loop", None).await;
         let cli = http_client();
         let project_id = scene_project_id(&cli, &sb).await;
         let (status, body) = post_json(
@@ -2932,15 +2930,15 @@ mod mode_and_model {
             { "kind": "text", "text": "gated run done" }
         ]);
         let (sb, _fake, _core) =
-            spawn_pi_fake_provider_stack("mode-switch", Some(("mode.json", scenario))).await;
+            spawn_sebas_fake_provider_stack("mode-switch", Some(("mode.json", scenario))).await;
         let cli = http_client();
         let mut ws = ws_subscribe(&sb).await;
         let project_id = scene_project_id(&cli, &sb).await;
-        let key = pi_create_session(&cli, &sb, &project_id, "first turn", None).await;
+        let key = sebas_create_session(&cli, &sb, &project_id, "first turn", None).await;
         let detail_url = format!("{}/api/sessions/{key}", sb.webui_url());
 
         // 首回合：剧本的纯文本条目 → Done（会话活的证据）。
-        let first = drive_pi_turn(&mut ws, &key, Duration::from_secs(60)).await;
+        let first = drive_sebas_turn(&mut ws, &key, Duration::from_secs(60)).await;
         assert!(
             first.joined().contains("first turn done"),
             "the first turn must complete: {}",
@@ -2985,8 +2983,8 @@ mod mode_and_model {
         .await;
 
         // 次回合：破坏面工具（mkdir 不在只读启发式表里）在 allow 档直跑。
-        pi_send_message(&cli, &sb, &key, "second turn").await;
-        let second = drive_pi_turn(&mut ws, &key, Duration::from_secs(60)).await;
+        sebas_send_message(&cli, &sb, &key, "second turn").await;
+        let second = drive_sebas_turn(&mut ws, &key, Duration::from_secs(60)).await;
         let joined = second.joined();
         assert!(
             joined.contains("📖 **bash**") && joined.contains("✓ **bash**"),
@@ -4580,11 +4578,11 @@ mod streaming_and_transcript {
             { "kind": "text", "text": "loop done" }
         ]);
         let (sb, _fake, _core) =
-            spawn_pi_fake_provider_stack("perm-loop-session", Some(("perm.json", scenario))).await;
+            spawn_sebas_fake_provider_stack("perm-loop-session", Some(("perm.json", scenario))).await;
         let cli = http_client();
         let mut ws = ws_subscribe(&sb).await;
         let project_id = scene_project_id(&cli, &sb).await;
-        let key = pi_create_session(&cli, &sb, &project_id, "run the tool twice", None).await;
+        let key = sebas_create_session(&cli, &sb, &project_id, "run the tool twice", None).await;
         let detail_url = format!("{}/api/sessions/{key}", sb.webui_url());
 
         // 第一次破坏面调用泊车：经 webui 审批面答 allow_session。
@@ -4628,7 +4626,7 @@ mod streaming_and_transcript {
         assert_eq!(status, 200, "answer must be delivered: {body}");
 
         // 同一回合继续：第二次同签名调用被会话 allowlist 吸收，回合完成。
-        let trace = drive_pi_turn(&mut ws, &key, Duration::from_secs(60)).await;
+        let trace = drive_sebas_turn(&mut ws, &key, Duration::from_secs(60)).await;
         let joined = trace.joined();
         assert!(
             joined.contains("loop done"),
@@ -5096,7 +5094,7 @@ mod streaming_and_transcript {
     }
 
     /// fix-webui-streaming-liveness 6.2（embed-pi-agent-runtime 6.3 迁移）：
-    /// 内置 PI 槽位会话的正文经 webui WS 增量送达，且在相位帧 done **之前**
+    /// 内置 `sebas` 槽位会话的正文经 webui WS 增量送达，且在相位帧 done **之前**
     /// 就已有 turn.append 正文帧（不是收尾一次性整块）。fake 上游保持单帧
     /// delta 形状，故本旅程只钉「先正文后收尾」的次序与转录对账；多帧/时间
     /// 间隔的字节级滴流能力随 fake-pi 桩退役（见 verification/REPORT.md）。
@@ -5106,12 +5104,12 @@ mod streaming_and_transcript {
     async fn native_turn_streams_deltas_to_the_webui() {
         use sebas_provider::fake_provider::FINAL_TEXT;
 
-        let (sb, _fake, _core) = spawn_pi_fake_provider_stack("native-drip", None).await;
+        let (sb, _fake, _core) = spawn_sebas_fake_provider_stack("native-drip", None).await;
         let cli = http_client();
         let mut ws = ws_subscribe(&sb).await;
 
         let project_id = scene_project_id(&cli, &sb).await;
-        let key = pi_create_session(&cli, &sb, &project_id, "hi", None).await;
+        let key = sebas_create_session(&cli, &sb, &project_id, "hi", None).await;
         let detail_url = format!("{}/api/sessions/{key}", sb.webui_url());
 
         let mut frames: Vec<Vec<String>> = Vec::new();
@@ -6159,15 +6157,15 @@ mod streaming_and_transcript {
     async fn native_tool_and_final_blocks_reach_the_transcript() {
         use sebas_provider::fake_provider::FINAL_TEXT;
 
-        let (sb, _fake, _core) = spawn_pi_fake_provider_stack("test-model-thinking", None).await;
+        let (sb, _fake, _core) = spawn_sebas_fake_provider_stack("test-model-thinking", None).await;
         let cli = http_client();
         let mut ws = ws_subscribe(&sb).await;
         let project_id = scene_project_id(&cli, &sb).await;
 
-        let key = pi_create_session(&cli, &sb, &project_id, "think about it", None).await;
+        let key = sebas_create_session(&cli, &sb, &project_id, "think about it", None).await;
 
         // ── 首回合：tool_use → 工具结果 → 终文本，块序保持 ──
-        let trace = drive_pi_turn(&mut ws, &key, Duration::from_secs(60)).await;
+        let trace = drive_sebas_turn(&mut ws, &key, Duration::from_secs(60)).await;
         let joined = trace.joined();
         for needle in ["📖 **", "✓ **", FINAL_TEXT] {
             assert!(
@@ -6183,8 +6181,8 @@ mod streaming_and_transcript {
         );
 
         // ── 次回合：历史已含 tool_result → 直接终文本；两回合共存 ──
-        pi_send_message(&cli, &sb, &key, "mix it").await;
-        let next = drive_pi_turn(&mut ws, &key, Duration::from_secs(60)).await;
+        sebas_send_message(&cli, &sb, &key, "mix it").await;
+        let next = drive_sebas_turn(&mut ws, &key, Duration::from_secs(60)).await;
         assert!(
             next.joined().contains(FINAL_TEXT),
             "the follow-up turn converges on the final text: {}",
@@ -6208,14 +6206,14 @@ mod streaming_and_transcript {
     #[tokio::test]
     #[ignore = "process-level e2e; run with -- --ignored or invoke testsuite-e2e"]
     async fn native_empty_upstream_answer_surfaces_the_zero_output_notice() {
-        let (sb, _fake, _core) = spawn_pi_fake_provider_stack("test-model-empty", None).await;
+        let (sb, _fake, _core) = spawn_sebas_fake_provider_stack("test-model-empty", None).await;
         let cli = http_client();
         let mut ws = ws_subscribe(&sb).await;
         let project_id = scene_project_id(&cli, &sb).await;
 
         let key =
-            pi_create_session(&cli, &sb, &project_id, "say nothing", Some("test/empty")).await;
-        let trace = drive_pi_turn(&mut ws, &key, Duration::from_secs(60)).await;
+            sebas_create_session(&cli, &sb, &project_id, "say nothing", Some("test/empty")).await;
+        let trace = drive_sebas_turn(&mut ws, &key, Duration::from_secs(60)).await;
 
         // 零输出回合：恰好一条域层零输出 notice，且没有被伪造成正文。
         let notices: Vec<&String> = trace
@@ -6292,12 +6290,12 @@ mod streaming_and_transcript {
             }
         ]);
         let (sb, _fake, _core) =
-            spawn_pi_fake_provider_stack("test-model-long", Some(("long.json", scenario))).await;
+            spawn_sebas_fake_provider_stack("test-model-long", Some(("long.json", scenario))).await;
         let cli = http_client();
         let mut ws = ws_subscribe(&sb).await;
         let project_id = scene_project_id(&cli, &sb).await;
 
-        let key = pi_create_session(&cli, &sb, &project_id, "cancel me mid-stream", None).await;
+        let key = sebas_create_session(&cli, &sb, &project_id, "cancel me mid-stream", None).await;
 
         // 等工具过程上屏（回合确实在飞）再取消。
         let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
@@ -6332,8 +6330,8 @@ mod streaming_and_transcript {
         );
 
         // 会话此后仍可发起并跑完新回合（剧本第二条：确定性终文本）。
-        pi_send_message(&cli, &sb, &key, "run it again").await;
-        let after = drive_pi_turn(&mut ws, &key, Duration::from_secs(60)).await;
+        sebas_send_message(&cli, &sb, &key, "run it again").await;
+        let after = drive_sebas_turn(&mut ws, &key, Duration::from_secs(60)).await;
         assert!(
             after.joined().contains(FINAL_TEXT),
             "the session stays usable after the cancel: {}",
@@ -6351,7 +6349,7 @@ mod streaming_and_transcript {
     #[tokio::test]
     #[ignore = "process-level e2e; run with -- --ignored or invoke testsuite-e2e"]
     async fn test_model_error_surfaces_and_the_session_stays_workable() {
-        let (sb, _fake, _core) = spawn_pi_fake_provider_stack(
+        let (sb, _fake, _core) = spawn_sebas_fake_provider_stack(
             "test-model-error",
             Some(("error.json", serde_json::json!([{ "status": 500 }]))),
         )
@@ -6360,9 +6358,9 @@ mod streaming_and_transcript {
         let mut ws = ws_subscribe(&sb).await;
         let project_id = scene_project_id(&cli, &sb).await;
 
-        let key = pi_create_session(&cli, &sb, &project_id, "fail please", None).await;
+        let key = sebas_create_session(&cli, &sb, &project_id, "fail please", None).await;
 
-        let _failed = drive_pi_turn(&mut ws, &key, Duration::from_secs(45)).await;
+        let _failed = drive_sebas_turn(&mut ws, &key, Duration::from_secs(45)).await;
         let entries = wait_entry_containing(&cli, &sb, &key, "HTTP 500").await;
         let report = entries
             .iter()
@@ -6406,8 +6404,8 @@ mod streaming_and_transcript {
         );
 
         // 非终局错误：同一会话仍能完成一次正常回合（可用性）。
-        pi_send_message(&cli, &sb, &key, "recovered").await;
-        let recovered = drive_pi_turn(&mut ws, &key, Duration::from_secs(60)).await;
+        sebas_send_message(&cli, &sb, &key, "recovered").await;
+        let recovered = drive_sebas_turn(&mut ws, &key, Duration::from_secs(60)).await;
         assert!(
             recovered.joined().contains("📖 **") || recovered.joined().contains("✓ **"),
             "a normal turn completes after the failure: {}",
@@ -6445,7 +6443,7 @@ mod streaming_and_transcript {
     async fn terminal_upstream_error_keeps_the_built_in_session_browsable() {
         // 剧本：首条上游请求注入 401（`LlmErrorKind::Authentication`，
         // terminal = true）。之后剧本耗尽，回落 fake-provider 内置规则。
-        let (sb, _fake, _core) = spawn_pi_fake_provider_stack(
+        let (sb, _fake, _core) = spawn_sebas_fake_provider_stack(
             "terminal-teardown",
             Some((
                 "error401.json",
@@ -6455,13 +6453,13 @@ mod streaming_and_transcript {
         .await;
         let cli = http_client();
         let mut ws = ws_subscribe(&sb).await;
-        // 第二路订阅：`drive_pi_turn` 会跳过（吞掉）无关帧，Removed 的缺席
+        // 第二路订阅：`drive_sebas_turn` 会跳过（吞掉）无关帧，Removed 的缺席
         // 需要独立见证者。该连接必须**持续被轮询**（WS 服务端 ping 超时会
         // 断开闲置 socket），故放在后台任务里读，收尾时 abort。
         let mut watcher = ws_subscribe(&sb).await;
         let project_id = scene_project_id(&cli, &sb).await;
 
-        let key = pi_create_session(&cli, &sb, &project_id, "fail with 401", None).await;
+        let key = sebas_create_session(&cli, &sb, &project_id, "fail with 401", None).await;
         let removed = std::sync::Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
         let watch_removed = removed.clone();
         let watch_key = key.clone();
@@ -6484,7 +6482,7 @@ mod streaming_and_transcript {
             }
         });
 
-        let _failed = drive_pi_turn(&mut ws, &key, Duration::from_secs(45)).await;
+        let _failed = drive_sebas_turn(&mut ws, &key, Duration::from_secs(45)).await;
 
         // 失败条目点名原因（内置体错误文案约定：⚠ markdown 正文）。
         let entries = wait_entry_containing(&cli, &sb, &key, "HTTP 401").await;
@@ -6523,8 +6521,8 @@ mod streaming_and_transcript {
         );
 
         // provider 可用后同一会话继续：首条消息重建内核，回合照常完成。
-        pi_send_message(&cli, &sb, &key, "recovered").await;
-        let recovered = drive_pi_turn(&mut ws, &key, Duration::from_secs(60)).await;
+        sebas_send_message(&cli, &sb, &key, "recovered").await;
+        let recovered = drive_sebas_turn(&mut ws, &key, Duration::from_secs(60)).await;
         assert!(
             recovered.joined().contains("📖 **") || recovered.joined().contains("✓ **"),
             "a normal turn completes on the same session after the terminal error: {}",
@@ -6586,13 +6584,13 @@ mod streaming_and_transcript {
     #[ignore = "process-level e2e; run with -- --ignored or invoke testsuite-e2e"]
     async fn native_session_lifecycle_advances_working_done_on_the_operator_surface() {
         let (sb, _fake, _core) =
-            spawn_pi_fake_provider_stack("test-model-native-lifecycle", None).await;
+            spawn_sebas_fake_provider_stack("test-model-native-lifecycle", None).await;
         let cli = http_client();
         let mut ws = ws_subscribe(&sb).await;
         let project_id = scene_project_id(&cli, &sb).await;
         let prompt = "lifecycle probe: first message names the session";
 
-        let key = pi_create_session(&cli, &sb, &project_id, prompt, None).await;
+        let key = sebas_create_session(&cli, &sb, &project_id, prompt, None).await;
         let sessions_url = format!("{}/api/sessions", sb.webui_url());
 
         let mut saw_working = false;
@@ -6687,7 +6685,7 @@ mod streaming_and_transcript {
     /// 由 session.created/首个 working 帧武装，第 2+ 回合若缺武装帧，客户端记录的
     /// 占用停在 false，收尾帧不再构成迁移 → 非聚焦会话的完成通知漏发。
     ///
-    /// 内置 PI 槽位在 core 进程内 embedded 运行，上游为 fake-provider 内置规则。
+    /// 内置 `sebas` 槽位在工作台进程内运行，上游为 fake-provider 内置规则。
     /// 断言意图保持：每回合都能观察到 working（turn_engaged=true）→ done
     /// （turn_engaged=false）的迁移。
     #[cfg(unix)]
@@ -6695,13 +6693,13 @@ mod streaming_and_transcript {
     #[ignore = "process-level e2e; run with -- --ignored or invoke testsuite-e2e"]
     async fn native_turn_start_reannounces_turn_engaged_for_subsequent_turns() {
         let (sb, _fake, _core) =
-            spawn_pi_fake_provider_stack("test-model-native-rearm", None).await;
+            spawn_sebas_fake_provider_stack("test-model-native-rearm", None).await;
         let cli = http_client();
         let mut ws = ws_subscribe(&sb).await;
         let project_id = scene_project_id(&cli, &sb).await;
 
         // 首回合：spawn 帧序列武装 engaged=true，收尾帧解除。
-        let key = pi_create_session(&cli, &sb, &project_id, "turn one", None).await;
+        let key = sebas_create_session(&cli, &sb, &project_id, "turn one", None).await;
         let armed_frame = loop {
             let ev = next_phase_frame(&mut ws, &key).await;
             if ev["params"]["turn_engaged"].as_bool() == Some(true)
@@ -6729,7 +6727,7 @@ mod streaming_and_transcript {
 
         // 第 2、3 回合（空闲直投）：开轮武装帧必须重新出现，且先于收尾帧。
         for turn in ["turn two", "turn three"] {
-            pi_send_message(&cli, &sb, &key, turn).await;
+            sebas_send_message(&cli, &sb, &key, turn).await;
             let deadline = tokio::time::Instant::now() + Duration::from_secs(45);
             let mut rearmed = false;
             let settle = loop {
@@ -7064,14 +7062,14 @@ mod scenario_projection {
     #[ignore = "process-level e2e; run with -- --ignored or invoke testsuite-e2e"]
     async fn error_scenario_projects_an_error_entry() {
         let (sb, _fake, _core) =
-            spawn_pi_fake_provider_stack("test-model-error-projection", None).await;
+            spawn_sebas_fake_provider_stack("test-model-error-projection", None).await;
         let cli = http_client();
         let mut ws = ws_subscribe(&sb).await;
         let project_id = scene_project_id(&cli, &sb).await;
 
         let key =
-            pi_create_session(&cli, &sb, &project_id, "explode please", Some("test/error")).await;
-        let _turn = drive_pi_turn(&mut ws, &key, Duration::from_secs(45)).await;
+            sebas_create_session(&cli, &sb, &project_id, "explode please", Some("test/error")).await;
+        let _turn = drive_sebas_turn(&mut ws, &key, Duration::from_secs(45)).await;
 
         let entries = wait_entry_containing(&cli, &sb, &key, "HTTP 500").await;
         let report = entries
