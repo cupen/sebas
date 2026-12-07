@@ -1,7 +1,0 @@
-# qa 验收环境叠加层：只读挂入宿主 bd 二进制（beads ≥ 1.3.4）。
-# 单独成文件是为了「宿主没有 bd 时不挂」——静态 compose 里挂不存在的路径会让
-# docker 建出同名目录，`bd` 在 PATH 上变成目录，任务面静默 503。
-services:
-  app:
-    volumes:
-      - ${QA_BD_BIN:-/usr/sbin/bd}:/usr/local/bin/bd:ro
