@@ -19,12 +19,15 @@
  *   属载体已知差异；
  * - `test/empty`：零输出回合在 **native 载体**上也落 notice 中性条目（与 ACP
  *   载体的 empty-turn-notice.spec.ts 双载体同断言，对应会话管理「零输出回合
- *   追加通知」）。
- *
- * 3.10 的另两项按 delta spec 的「双载体」口径由既有浏览器旅程承担，账本在
- * tests/acceptance/COVERAGE.md：UI 取消 → stop-settle.spec.ts（ACP 载体）；
- * UI 切模型 → models.spec.ts（切换生效 + composer chip 呈现，ACP 载体）；
- * native 侧的取消/切换生效由进程级 journey 3.6 / 3.7 覆盖。
+ *   追加通知」）；
+ * - `test/long` + composer 停止：流式中经 UI 取消（流停止、取消以中性
+ *   notice 如实呈现、会话此后可再跑完新回合）——对应 testsuite-webui-browser
+ *   「流式中经 UI 取消」的 sebas 通路半边（ACP 半边在 stop-settle.spec.ts，
+ *   双载体分工见 spec 正文，互不替代）；
+ * - `test/text` → UI 切 `test/tool-use`：切换后的下一回合按新场景行为弹
+ *   审批卡，切换前后两个回合各留自己的呈现形状——对应「UI 模型切换下一
+ *   回合生效」（该场景的后半句「新场景行为生效」只有 sebas 通路能证明：
+ *   ACP 载体的模型切换只改 configOption，改不了下一回合的响应形状）。
  */
 import { writeFileSync } from 'node:fs'
 import path from 'node:path'
@@ -35,6 +38,7 @@ import {
   ErrorCollector,
   getSession,
   getSessionApprovals,
+  pickSelectOption,
   resetState,
   sceneDir,
   sendMessage,
@@ -186,6 +190,176 @@ test.describe('场景模型（native）呈现（extend-test-model-scenarios）',
       // 控制台错误与 JS 异常照旧零容忍。
       expect(collector.pageErrors).toEqual([])
       expect(collector.consoleErrors).toEqual([])
+    })
+  })
+
+  test.describe('流式中经 UI 取消', () => {
+    test('test/long 流式期间经 composer 停止：流停止、取消如实呈现，会话此后可再发起并跑完新回合', async ({
+      page,
+    }) => {
+      test.setTimeout(180_000)
+      await resetState(page.request)
+      await ensureSceneProject(page.request)
+      const key = await createSession(page.request, { prompt: null, agent: 'sebas' })
+      await setModel(page.request, key, 'test/long')
+      await page.goto(`/sessions/${key}`)
+
+      const transcript = page.locator('[data-testid="react-transcript"]')
+      const composer = page.getByTestId('composer')
+      const input = composer.getByRole('textbox', { name: '输入消息' })
+      const stop = composer.locator('button[data-state]')
+      // 完整应答的确定性指纹：test/long 的 39 行 26 字母正文（markdown 把
+      // 单个换行并成空格，同样这 26 字母段在正文里重复出现）。半截流 < 39。
+      const LONG_LINE = 'abcdefghijklmnopqrstuvwxyz'
+      const longLines = async () => (await transcript.innerText()).split(LONG_LINE).length - 1
+
+      // 开轮（操作者路径）：提交后回合占用 = 停止控件与占位文案同时就位
+      // （滴流窗口 ≈2s：33 帧 × 60ms，另加内核首启开销）。
+      await input.fill('stream me')
+      await input.press('Enter')
+      await expect(
+        transcript.locator('[data-unit-key]:has-text("你")', { hasText: 'stream me' }),
+      ).toBeVisible({ timeout: 15_000 })
+      await expect(stop).toHaveAttribute('data-state', 'stop', { timeout: 15_000 })
+      await expect(input, 'engaged turn announces the queue behaviour').toHaveAttribute(
+        'placeholder',
+        /回合进行中/,
+      )
+
+      // 经 UI 取消（操作者路径）：流停止 → 回合以中性取消条目收尾，停止
+      // 控件随结算退出 stop 态。呈现形状是「提示」中性条目（notice 单元），
+      // 不是错误面（error 单元带 role=alert）——主动停止不是失败语义。
+      const cancelNotice = transcript.locator('[data-unit-key]').filter({ hasText: '回合已取消' })
+      await stop.click()
+      await expect(cancelNotice).toBeVisible({ timeout: 15_000 })
+      await expect(cancelNotice.getByText('提示', { exact: true })).toBeVisible()
+      await expect(
+        cancelNotice.locator('[role="alert"]'),
+        'an operator cancel is a notice, not an error surface',
+      ).toHaveCount(0)
+      await expect(stop).not.toHaveAttribute('data-state', 'stop', { timeout: 15_000 })
+
+      // 取消如实呈现（API 真源）：中性 notice、无 turn_engaged、无 error
+      // 条目——主动停止不是失败语义。
+      const settled = (await getSession(page.request, key)).detail!
+      expect(settled.turn_engaged).toBeUndefined()
+      expect(
+        settled.entries.some(
+          (e) => e.element_type === 'notice' && e.content.includes('回合已取消'),
+        ),
+        'the cancellation is recorded as a neutral notice',
+      ).toBe(true)
+      expect(
+        settled.entries.filter((e) => e.element_type === 'error'),
+        'an operator cancel is not an error entry',
+      ).toEqual([])
+      // 流真的停在中间：被取消的回合没有把完整长文落地。
+      const aborted = await longLines()
+      expect(aborted, 'the cancelled stream never lands the complete response').toBeLessThan(39)
+
+      // 会话此后可发起新回合：同一会话再跑一轮 test/long 并等到完整应答
+      // （39 行全到）。取消条目与新回合并存。
+      await input.fill('again please')
+      await input.press('Enter')
+      await expect.poll(longLines, { timeout: 60_000 }).toBeGreaterThanOrEqual(39 + aborted)
+      await expect(cancelNotice, 'the cancel entry survives the next turn').toBeVisible()
+
+      expect(collector.clean()).toEqual([])
+    })
+  })
+
+  test.describe('UI 模型切换下一回合生效', () => {
+    test('test/text 首回合 → composer 切到 test/tool-use → 下一回合弹审批卡，前后回合各留其呈现形状', async ({
+      page,
+    }) => {
+      test.setTimeout(180_000)
+      await resetState(page.request)
+      await ensureSceneProject(page.request)
+      const key = await createSession(page.request, { prompt: null, agent: 'sebas', mode: 'ask' })
+      // 切换前的形状锚：会话真的从注册表默认场景模型起步。
+      expect(
+        (await getSession(page.request, key)).detail?.current_model,
+        'the session starts on the default scenario model',
+      ).toBe('test/text')
+
+      await page.goto(`/sessions/${key}`)
+      const transcript = page.locator('[data-testid="react-transcript"]')
+      const composer = page.getByTestId('composer')
+      const input = composer.getByRole('textbox', { name: '输入消息' })
+      const cards = page.locator('[aria-label="待审批工具调用"] [role="alertdialog"]')
+
+      // ── 切换前：test/text 的纯文本回合 ──
+      const firstTag = 'plain turn'
+      await input.fill(firstTag)
+      await input.press('Enter')
+      const firstReply = `I'm test provider. I received your message "${firstTag}".`
+      const firstTurn = transcript
+        .locator('[data-unit-key^="agent-"]')
+        .filter({ hasText: firstReply })
+      await expect(firstTurn).toHaveCount(1, { timeout: 30_000 })
+      // 纯文本形状：无过程折叠、无审批卡、无模型徽章（切换前无观察值，
+      // 徽章如实缺省而不是从「当前模型」回填）。
+      await expect(firstTurn.locator('details')).toHaveCount(0)
+      await expect(cards).toHaveCount(0)
+      expect(
+        (await getSession(page.request, key)).detail?.entries.filter(
+          (e) => e.element_type === 'tool',
+        ),
+        'a pure-text turn leaves no tool entries',
+      ).toEqual([])
+
+      // ── 经 UI 切换模型（操作者路径）──
+      const chip = composer.getByRole('combobox', { name: '会话模型' })
+      await expect(chip).toBeVisible({ timeout: 15_000 })
+      await pickSelectOption(page, chip, 'test/tool-use')
+      // 切换确实下发并生效：服务端 current_model 与 composer 芯片回读一致。
+      await expect
+        .poll(async () => (await getSession(page.request, key)).detail?.current_model, {
+          timeout: 15_000,
+        })
+        .toBe('test/tool-use')
+      await expect(chip.locator('xpath=..'), 'the chip reads back the applied model').toContainText(
+        'test/tool-use',
+        { timeout: 15_000 },
+      )
+      const change = transcript.getByTestId('model-change-entry')
+      await expect(change).toContainText('test/text')
+      await expect(change).toContainText('test/tool-use')
+
+      // ── 切换后：含工具的任务 → 审批卡出现（新场景行为真的生效）──
+      await input.fill('tool please')
+      await input.press('Enter')
+      const card = cards.first()
+      await expect(card).toBeVisible({ timeout: 30_000 })
+      await expect(card.locator('strong')).toHaveText('bash')
+      await expect(card.locator('pre')).toContainText('mkdir -p .sebas-probe')
+      await card.getByRole('button', { name: /允\s*许\s*一\s*次/ }).click()
+
+      const terminalText = 'test provider: tool loop complete.'
+      await expect(transcript).toContainText(terminalText, { timeout: 60_000 })
+
+      // 切换后的回合自留其形状：过程折叠 + 本回合生效模型徽章。切换前的
+      // 回合仍是纯文本（无折叠、无徽章），两回合互不串。
+      const secondTurn = transcript
+        .locator('[data-unit-key^="agent-"]')
+        .filter({ hasText: terminalText })
+      await expect(secondTurn).toHaveCount(1)
+      await expect(secondTurn.locator('[data-testid="turn-model"]')).toHaveText('test/tool-use')
+      await expect(secondTurn.locator('details')).toHaveCount(1)
+      await expect(firstTurn).toHaveCount(1)
+      await expect(firstTurn.locator('details')).toHaveCount(0)
+      await expect(firstTurn.locator('[data-testid="turn-model"]')).toHaveCount(0)
+      // API 真源：工具条目只属于切换后的回合（调用 + 结果各一）。
+      const toolEntries =
+        (await getSession(page.request, key)).detail?.entries.filter(
+          (e) => e.element_type === 'tool',
+        ) ?? []
+      expect(
+        toolEntries.length,
+        'the tool call belongs to the post-switch turn',
+      ).toBe(2)
+
+      expect(collector.clean()).toEqual([])
     })
   })
 })
