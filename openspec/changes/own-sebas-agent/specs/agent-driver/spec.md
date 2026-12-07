@@ -91,8 +91,8 @@ The system SHALL define an `AgentDriver` trait that abstracts driving one third-
 
 #### Scenario: Retired driver tags are rejected
 
-- **WHEN** a configuration declares `driver = "claude"` or `driver = "pi"` for an agent
-- **THEN** the loader returns a configuration error naming the unsupported driver and refuses to start
+- **WHEN** a configuration declares a driver tag the product has retired
+- **THEN** the loader returns a configuration error naming the offending tag and refuses to start
 
 ### Requirement: Product default agent is sebas
 

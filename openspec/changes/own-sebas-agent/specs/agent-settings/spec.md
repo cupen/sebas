@@ -112,3 +112,21 @@ Settings 的 Agents 分区 SHALL 呈现一个封闭的内置安装配方清单�
 
 - **WHEN** config.toml 存在 `[acp.agents.opencode]` 条目而 store 无该行时安装成功
 - **THEN** 不创建 store 行（该 id 已有定义），应答标记已存在未改动
+
+## MODIFIED Requirements
+
+### Requirement: Store-row reachability probe honors absolute paths
+
+The agent catalog probe SHALL treat an agent command whose first element is an absolute path (forward- or backslash-separated) as a direct file-existence check, identically for config-seeded rows and Settings-store rows. A store-row agent whose binary exists and is spawnable SHALL be reported reachable, and SHALL be selectable in the new-session dialog without a restart. The probe MUST NOT report `command not found` for a path that exists on disk.
+
+#### Scenario: GUI-created agent with an absolute Windows path is reachable
+
+- **WHEN** an operator creates an agent in Settings → Agents with the binary path `C:/<repo>/target/debug/fake-acp-agent.exe` (or the backslash form), where the file exists
+- **THEN** the catalog row shows the reachable badge (no `command not found` cause)
+- **AND** the agent appears enabled in the new-session dialog's agent dropdown immediately, without a core restart
+
+#### Scenario: Unreachable guidance names the failing surface
+
+- **WHEN** an agent is reported unreachable because its binary cannot be resolved
+- **THEN** the new-session dialog's guidance for that agent directs the operator to Settings → Agents (the binary path surface)
+- **AND** only a model/credential-caused unavailability (the built-in `sebas` agent without provider credentials) directs to Settings → Models

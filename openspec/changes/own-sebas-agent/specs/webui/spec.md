@@ -18,6 +18,12 @@
 
 **Migration**: 由新要求「不可用 agent 的禁用提示如实且指向启用条件」整体接替；禁用提示如实指向真实启用条件的语义不变。
 
+### Requirement: Session backend seam
+
+**Reason**: 该要求的「补充」段与多条 scenario 以 `fake-claude` 沙箱为端到端载体（含 scenario 名 `startup-failure banner via fake-claude sandbox`），而 `claude` 桥随 `sebas-acp/src/claude/` 与 `tests/bin/fake-claude.rs` 整体退役，产品与套件的 ACP 桩统一为可编程的 `fake-acp-agent`（`crates/sebas-acp/Cargo.toml:29-30` 注册的二进制，源码 `crates/sebas-acp/tests/bin/fake-acp-agent.rs`）。scenario 名点名的退役桩使旧标题无法原样保留。
+
+**Migration**: 由新增的「Session backend seam is a swappable abstraction」整体接替；seam 抽象、启动失败语义、审批与模型切换的端到端路径原样保留，仅把 `fake-claude` 载体换为 `fake-acp-agent` 桩。
+
 ## ADDED Requirements
 
 ### Requirement: HTTP route surface and agent catalog
@@ -377,6 +383,88 @@ sebas 缺 provider 凭据），SHALL NOT 以笼统的「不可达」字样掩盖
 
 - **WHEN** 操作者在「设置 → 模型」添加一个能解析出 endpoint 与凭据的 provider
 - **THEN** sebas 选项的可用性随之点亮（无需重启进程），禁用提示不再出现
+
+### Requirement: Session backend seam is a swappable abstraction
+
+The WebUI SHALL access sessions through a backend abstraction rather than a
+concrete dispatch handle, so route tests can drive the surface through a fake
+backend. The WebUI crate SHALL NOT depend on the sebas binary crate to obtain
+the backend; the binary crate SHALL supply the single in-process
+implementation at startup. **补充**：approval_answer 与 set_session_model SHALL
+端到端走 `fake-acp-agent` 沙箱验证（happy-path + typed-rejection 路径）；
+approval_answer 流程 SHALL 经真实审批路径（acp gated tool call → webui
+review-card → POST `/api/permissions/{rid}/answer` → acp 子进程以 allow/deny
+语义继续）。
+
+#### Scenario: WebUI is testable without a core
+
+- **WHEN** the WebUI's route tests run
+- **THEN** they drive routes through a fake backend, with no ACP child and no
+  network
+
+#### Scenario: no backend leaks into templates
+
+- **WHEN** a page is rendered
+- **THEN** which backend is in use is not visible in the markup
+
+#### Scenario: startup-failure banner via the ACP stub sandbox
+
+- **WHEN** the workbench process fails at startup (for example a bad
+  configuration)
+- **THEN** it exits non-zero with the cause on stderr; there is no banner, no
+  startup-error latch file, and no `reachability.kind` to report
+
+#### Scenario: runtime disconnect banner distinguishes from startup failure
+
+- **WHEN** the browser's `/ws` connection drops while the workbench process
+  keeps running
+- **THEN** the loss is presented as the notification layer's persistent
+  connection-lost warn banner; there is no separate
+  startup-failure/disconnect banner taxonomy
+
+#### Scenario: approval_answer end-to-end (detached topology)
+
+- **WHEN** 同一审批流程在单进程沙箱重复执行（`fake-acp-agent` 触发 gated tool call
+  → review-card → answer → acp 子进程继续）
+- **THEN** allow / deny 各一条旅程全绿（分离部署形态已不存在，无双拓扑对照）
+
+#### Scenario: approval_answer end-to-end (allow path)
+
+- **WHEN** `fake-acp-agent` 触发 gated tool call（触发词 "perm"）、后端将审批请求呈现为 webui review-card、操作员点 allow
+- **THEN** webui POST `/api/permissions/{rid}/answer` with allow；审批应答送达 acp 子进程；子进程以 allowed 工具结果呈现；transcript 完成（acp 回合 Done）
+
+#### Scenario: approval_answer end-to-end (deny path)
+
+- **WHEN** `fake-acp-agent` 触发 gated tool call、操作员点 deny
+- **THEN** webui POST `/api/permissions/{rid}/answer` with deny；审批应答送达 acp 子进程；子进程以 denied 工具结果呈现；回合 Done
+
+#### Scenario: approval_answer rejects unknown request_id
+
+- **WHEN** webui POST `/api/permissions/{rid}/answer` with `rid` 不存在
+- **THEN** 后端回 4xx typed rejection（`UnknownRequestId` 或同类）；前端不渲染成功状态
+
+#### Scenario: set_session_model happy-path via webui
+
+- **WHEN** 沙箱 `fake-acp-agent` 启动带 `configOptions.model` 多 model、用户 POST `/api/sessions/{key}/model` with `{model_id: "<另一 model>"}`
+- **THEN** 后端将模型切换送达 acp 子进程；子进程回 `ModelChanged` 事件；webui snapshot 同步 `current_model`；前端 UI 显示新 model selected
+
+#### Scenario: set_session_model rejects unknown model
+
+- **WHEN** 用户 POST `/api/sessions/{key}/model` with `{model_id: "<不存在的 model>"}`
+- **THEN** 后端送达切换请求；acp 子进程回 `Error`（typed rejection）；webui 端呈现内联错误；session state 不变
+
+#### Scenario: cross_uid rejection covers live process
+
+- **WHEN** a request arrives whose `Host` header is not an IP literal or
+  `localhost`
+- **THEN** the response is 403 and the request does not enter route
+  processing (the request-source guard replaces the former socket peer-uid
+  check)
+
+#### Scenario: backend push renders faithfully
+
+- **WHEN** backend 推送 spawn-failure 事件
+- **THEN** 前端立即渲染该事件为 transcript 内显错误，不等待 Removed 事件；会话状态 SHALL 在 backend 推送 Removed 之前已经标记为 spawn-failed
 
 ## MODIFIED Requirements
 
