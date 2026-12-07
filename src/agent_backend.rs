@@ -354,14 +354,17 @@ impl NativeSession {
     /// 对话。
     ///
     /// - `prompt` 条目 → user 文本；
-    /// - 助手 markdown 条目 → assistant 文本（native 转录逐 delta 落账，
-    ///   合并由 [`Agent::seed_history`] 收口）；
+    /// - 助手 markdown 条目 → assistant 文本：native 转录**逐 delta 落账**
+    ///   （2.1/D2），连续碎片原样拼回一句——逐条 trim 再换行拼接会把
+    ///   `"Hello, wor"` / `"ld!"` 拼成断词，把片段间的空格吃掉；中间隔着
+    ///   被跳过的条目（工具 / 思考 / 合成行）才算两段，用空行分段；
     /// - tool / notice / error / model-change / thinking 条目**整体跳过**：
     ///   工具条目只有渲染后的 markdown 与 call id，没有结构化参数——伪造
     ///   `tool_use` 会让上游拒绝整轮请求，伪造 `tool_result` 更是编造事实；
     /// - native 面的回合摘录、审批/策略/错误行以 markdown 形态落账（没有
     ///   独立 element type），按渲染前缀识别并跳过：这些不是操作者或助手
-    ///   说过的话。
+    ///   说过的话（识别到的合成行同时是分段边界；代价是恰好以这些前缀
+    ///   开头的真实回答会丢掉首段）。
     ///
     /// 尾部未获回复的 user 提示从种子里去掉：调用方马上要追加本轮的新
     /// 用户消息，留着会让上游看到两条相邻 user 消息。
@@ -369,34 +372,39 @@ impl NativeSession {
         use sebas_domain::session::{TurnElementType, TurnKind};
         const SYNTHETIC_MARKDOWN_PREFIXES: [&str; 4] = ["🗒 ", "⏳ ", "🛡 ", "⚠ "];
         let mut messages: Vec<sebas_llm::Message> = Vec::new();
+        let mut block = String::new();
+        let mut gap = false;
         for entry in &self.transcript {
-            let content = entry.content.trim();
-            if content.is_empty() {
-                continue;
-            }
             match (entry.kind.clone(), entry.element_type.clone()) {
                 (TurnKind::Prompt, _) => {
-                    messages.push(sebas_llm::Message::user_text(content));
+                    flush_assistant_block(&mut messages, &mut block, &mut gap);
+                    let content = entry.content.trim();
+                    if !content.is_empty() {
+                        messages.push(sebas_llm::Message::user_text(content));
+                    }
                 }
                 (TurnKind::Content, TurnElementType::Markdown) => {
                     if SYNTHETIC_MARKDOWN_PREFIXES
                         .iter()
-                        .any(|p| content.starts_with(p))
+                        .any(|p| entry.content.trim().starts_with(p))
                     {
+                        // 合成行不是助手说的话：整条丢弃并断开当前段。
+                        gap = true;
                         continue;
                     }
-                    messages.push(sebas_llm::Message {
-                        role: sebas_llm::Role::Assistant,
-                        content: vec![sebas_llm::ContentBlock::Text {
-                            text: content.to_string(),
-                        }],
-                    });
+                    if gap && !block.is_empty() {
+                        block.push_str("\n\n");
+                    }
+                    gap = false;
+                    // 原样拼接：片段首尾的空白是流的一部分。
+                    block.push_str(&entry.content);
                 }
                 // thinking / tool / notice / error / model_change / 其它：
-                // 不重建（见方法文档）。
-                _ => {}
+                // 不重建（见方法文档），但断开当前段。
+                _ => gap = true,
             }
         }
+        flush_assistant_block(&mut messages, &mut block, &mut gap);
         if messages
             .last()
             .is_some_and(|m| m.role == sebas_llm::Role::User)
@@ -405,6 +413,25 @@ impl NativeSession {
         }
         messages
     }
+}
+
+/// 封口一个助手正文段：trim 后空段丢弃，非空则作为一条 assistant 文本入列。
+fn flush_assistant_block(
+    messages: &mut Vec<sebas_llm::Message>,
+    block: &mut String,
+    gap: &mut bool,
+) {
+    let text = block.trim();
+    if !text.is_empty() {
+        messages.push(sebas_llm::Message {
+            role: sebas_llm::Role::Assistant,
+            content: vec![sebas_llm::ContentBlock::Text {
+                text: text.to_string(),
+            }],
+        });
+    }
+    block.clear();
+    *gap = false;
 }
 
 /// 会话键是否属于内置 `sebas` 执行体（feishu 通道 + `agent-*` reference）。
@@ -956,13 +983,18 @@ impl NativeAgentBackend {
         // 内容与 usage 已入账）后写一次。写点在锁外（见循环尾部），且只有
         // 本 pump 写——串行、不会被旧快照覆盖新态。
         let mut checkpoint_due = false;
+        // （own-sebas-agent 5e 补修）终态错误的拆除分两步：error 帧只置位
+        // （失败条目立即落 checkpoint），拆除本身等 summary 帧——账本行、
+        // 回合摘录与 usage 累计都长在 summary 帧上，先拆会让这一回合在账本
+        // 里整行缺失（local-usage-capture：失败的回合也必须记一行）。
+        let mut terminal_error_seen = false;
+        let mut teardown_ready = false;
         loop {
             let ev = match rx.recv().await {
                 Ok(ev) => ev,
                 Err(broadcast::error::RecvError::Lagged(_)) => continue,
                 Err(_) => break,
             };
-            let mut terminal_teardown = false;
             // 锁内只做变更与 frame 计算；发送在锁外（发事件会同步唤醒订阅者）。
             let frame: Option<SessionEvent> = {
                 let mut g = sessions.write().await;
@@ -1174,6 +1206,11 @@ impl NativeAgentBackend {
                         // （own-sebas-agent 5e）回合边界 = checkpoint 落点：
                         // 本回合的正文/工具/错误与 usage 都已入账。
                         checkpoint_due = true;
+                        if terminal_error_seen {
+                            // 拆除点在 summary 之后（见循环外的两步说明）：
+                            // 账本行、回合摘录与 usage 累计此刻已落定。
+                            teardown_ready = true;
+                        }
                         // （2.2 review 补修）summary 落账 = 上一轮的零输出判定
                         // 完结：此刻出队队头、置 in_flight 并交由锁外投递内核。
                         // 队列空（最后一轮）则 in_flight 保持 false。
@@ -1258,7 +1295,7 @@ impl NativeAgentBackend {
                             // 落库是 await，窗口内到达的并发提交必须进队列
                             // （而不是直投即将被丢弃的内核）——它们会随拆除
                             // 被逐条上报为未执行，绝不静默丢失。
-                            terminal_teardown = true;
+                            terminal_error_seen = true;
                             checkpoint_due = true;
                         } else {
                             session.in_flight = false;
@@ -1320,7 +1357,7 @@ impl NativeAgentBackend {
                 };
                 persist_checkpoint(row).await;
             }
-            if terminal_teardown {
+            if teardown_ready {
                 // （own-sebas-agent 5e 补修）终态错误只拆**活绑定与运行时
                 // 态**：内核、在飞/卡相位、泊车审批与排队提交。持久映射行
                 // 与 checkpoint（上面刚写、含失败条目）保留——会话仍在
@@ -4722,6 +4759,24 @@ mod tests {
             .expect("collect")
     }
 
+    /// 账本行的 status（库/表尚未出现时返回空表——配合轮询）。
+    fn read_ledger_statuses(path: &std::path::Path) -> Vec<i64> {
+        if !path.exists() {
+            return Vec::new();
+        }
+        let Ok(conn) = sebas_db::conn::open(path) else {
+            return Vec::new();
+        };
+        let Ok(mut stmt) = conn.prepare("SELECT status FROM local_usage_records ORDER BY id")
+        else {
+            return Vec::new();
+        };
+        let Ok(rows) = stmt.query_map([], |row| row.get::<_, i64>(0)) else {
+            return Vec::new();
+        };
+        rows.filter_map(|r| r.ok()).collect()
+    }
+
     /// 1.1/1.2/1.4/1.7：创建、命名、任务关联随映射持久化；转录随回合边界
     /// 写 checkpoint；新进程恢复成休眠会话（快照如实 Dormant、转录可读）；
     /// 首条消息懒建内核翻 active 并继续转录。
@@ -5093,6 +5148,99 @@ mod tests {
         restarted.close(key).await.unwrap();
     }
 
+    /// 逐 delta 落账的助手正文在恢复时**原样拼回一句**：逐条 trim 再换行
+    /// 拼接会把片段边界变成断词与多余换行（`"Hello, "` + `"world!"` →
+    /// `"Hello,\nworld!"`）。合成行仍整条跳过。
+    #[tokio::test]
+    async fn restored_session_seeds_streamed_fragments_verbatim() {
+        let _engine = sebas_dispatch::test_engine::install_fresh();
+        let ws = tempfile::tempdir().unwrap();
+        let dir = ws.path().to_string_lossy().into_owned();
+        let first = NativeAgentBackend::with_assembly(assembly(FakeLlmClient::stateful(
+            Box::new(|_history: &[sebas_llm::Message]| {
+                vec![
+                    sebas_llm::ContentBlock::Text {
+                        text: "Hello, ".into(),
+                    },
+                    sebas_llm::ContentBlock::Text {
+                        text: "world! ".into(),
+                    },
+                    sebas_llm::ContentBlock::Text {
+                        text: "How are you?".into(),
+                    },
+                ]
+            }),
+        )));
+        let key = first
+            .spawn("q1".into(), Some(dir))
+            .await
+            .expect("spawn built-in session");
+        wait_until_content(&first, &key, "How are you?").await;
+        let session_id = first
+            .snapshot()
+            .await
+            .into_iter()
+            .find(|s| s.channel_key() == key)
+            .and_then(|s| s.session_id)
+            .expect("native session id");
+        wait_until_checkpoint_written(&session_id).await;
+        let engine = sebas_dispatch::state_store::engine().expect("engine installed");
+        let rows: Vec<SessionMapRow> = engine
+            .load_session_map()
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|r| r.thread_id.as_deref() == Some(key.reference.as_str()))
+            .collect();
+        let checkpoints: Vec<SessionCheckpointRow> = engine
+            .load_session_checkpoints()
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|c| c.session_id == session_id)
+            .collect();
+        drop(first);
+
+        let seen: Arc<Mutex<Vec<Vec<sebas_llm::Message>>>> = Arc::new(Mutex::new(Vec::new()));
+        let recorder = seen.clone();
+        let llm = FakeLlmClient::stateful(Box::new(move |history: &[sebas_llm::Message]| {
+            recorder.lock().unwrap().push(history.to_vec());
+            vec![sebas_llm::ContentBlock::Text {
+                text: "second answer".into(),
+            }]
+        }));
+        let restarted = NativeAgentBackend::with_assembly(assembly(llm));
+        restarted.restore_persisted(rows, checkpoints).await;
+        restarted
+            .message(key.clone(), "q2".into())
+            .await
+            .expect("first message claims the kernel");
+        wait_until_content(&restarted, &key, "second answer").await;
+
+        let captured = seen.lock().unwrap().clone();
+        let first_request = captured.first().expect("first LLM request captured");
+        let assistant: Vec<String> = first_request
+            .iter()
+            .filter(|m| m.role == sebas_llm::Role::Assistant)
+            .map(|m| {
+                m.content
+                    .iter()
+                    .filter_map(|b| match b {
+                        sebas_llm::ContentBlock::Text { text } => Some(text.as_str()),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+                    .join("")
+            })
+            .collect();
+        assert_eq!(
+            assistant,
+            vec!["Hello, world! How are you?".to_string()],
+            "流式碎片必须原样拼回一句（合成行仍整条跳过）: {assistant:?}"
+        );
+        restarted.close(key).await.unwrap();
+    }
+
     /// 1.9（bd sebas-h2ge）：内置回合的本地账本行携带解析出的 provider 名
     /// （非空），不再让按 provider 的聚合丢维度。
     #[tokio::test]
@@ -5136,6 +5284,59 @@ mod tests {
         assert_eq!(
             providers[0], "deepseek",
             "provider 列非空且为解析出的注册表名"
+        );
+        backend.close(key).await.unwrap();
+    }
+
+    /// 终态错误的回合仍落一行本地账本（local-usage-capture：失败的回合也必须
+    /// 记请求）。拆除曾抢在 summary 帧之前，账本行、回合摘录与 usage 累计
+    /// 一并缺失。
+    #[tokio::test]
+    async fn terminal_error_still_records_the_usage_ledger_row() {
+        let _engine = sebas_dispatch::test_engine::install_fresh();
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("usage_local.db");
+        let sink = crate::usage_local::LocalUsageSink::spawn(
+            &db,
+            crate::usage_local::LocalRetentionPolicy {
+                prune_interval_secs: 0,
+                ..Default::default()
+            },
+        )
+        .expect("usage sink");
+        let llm = Arc::new(TerminalOnceClient::new());
+        let assembly = KernelAssembly::new(
+            llm.clone(),
+            Toolset::six(Duration::from_secs(10), SandboxMode::Firewall).into_tools(),
+            Duration::from_secs(10),
+            SandboxMode::Firewall,
+            "claude-sonnet-4-5",
+        );
+        let backend = NativeAgentBackend::with_assembly(assembly);
+        backend.set_local_usage(Some(sink.clone()));
+        let ws = tempfile::tempdir().unwrap();
+        let key = backend
+            .spawn("q1".into(), Some(ws.path().to_string_lossy().into()))
+            .await
+            .expect("spawn");
+        llm.release_first_turn();
+
+        let mut statuses: Vec<i64> = Vec::new();
+        let committed = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                statuses = read_ledger_statuses(&db);
+                if !statuses.is_empty() {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await;
+        assert!(committed.is_ok(), "终态错误也必须落一行账本");
+        assert_eq!(
+            statuses[0],
+            i64::from(crate::usage_local::TURN_STATUS_FAILED),
+            "失败回合的账本行状态 = 500"
         );
         backend.close(key).await.unwrap();
     }

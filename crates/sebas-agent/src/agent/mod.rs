@@ -419,6 +419,44 @@ fn merge_adjacent_text(messages: Vec<Message>) -> Vec<Message> {
     out
 }
 
+/// 回合起点按预算从最旧处**成轮**退役历史（`run_turn` 调用）：长会话不会在
+/// `max_messages` / `est_token_budget` 上永久卡死（历史只增不减时，每个回合
+/// 都会在打模型之前就被预算判据收尾）。
+///
+/// 只在「纯用户文本消息」处切：其前的 assistant + tool_result 整组退役，
+/// 剩余序列仍以 user 起头、tool_use / tool_result 逐对完整——绝不留下孤儿
+/// `tool_result`（上游会整轮拒绝）。找不到安全边界（单轮就超预算）时原样
+/// 返回，由回合内的预算判据如实收尾。
+pub(super) fn trim_history(
+    history: &mut Vec<Message>,
+    budget: &crate::message::BudgetConfig,
+    system: &str,
+) {
+    while history.len() > budget.max_messages
+        || crate::context::estimate_tokens(system, history.as_slice()) > budget.est_token_budget
+    {
+        let Some(cut) = history
+            .iter()
+            .enumerate()
+            .skip(1)
+            .find(|(_, m)| is_plain_user_text(m))
+            .map(|(i, _)| i)
+        else {
+            break;
+        };
+        history.drain(0..cut);
+    }
+}
+
+/// 纯用户文本消息（不含 `tool_result`）：安全的退役边界。
+fn is_plain_user_text(message: &Message) -> bool {
+    message.role == crate::message::Role::User
+        && message
+            .content
+            .iter()
+            .all(|b| matches!(b, crate::message::ContentBlock::Text { .. }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -488,6 +526,92 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    /// 长会话不被预算判据永久卡死：回合起点成轮退役最旧历史，后续回合照常
+    /// 打模型（`max_messages` 小到几轮就超）。
+    #[tokio::test]
+    async fn long_sessions_trim_history_instead_of_wedging() {
+        let dir = tempfile::tempdir().unwrap();
+        let llm = FakeLlmClient::stateful(Box::new(|_history: &[sebas_llm::Message]| {
+            vec![sebas_llm::ContentBlock::Text { text: "ok".into() }]
+        }));
+        let mut config = AgentConfig::default();
+        config.budget.max_messages = 4;
+        let agent = agent_with_config(llm, dir.path(), config);
+        for round in 0..6 {
+            let summary = agent.prompt(format!("hello {round}")).await;
+            assert_eq!(
+                summary.outcome,
+                TurnOutcome::Finished {
+                    reason: FinishReason::EndTurn
+                },
+                "round {round} must still reach the model"
+            );
+            assert_eq!(summary.model_calls, 1, "round {round}");
+        }
+        let history = agent.history();
+        assert!(
+            history.len() <= 4,
+            "history stays within budget: {}",
+            history.len()
+        );
+        assert_eq!(
+            history[0].role,
+            crate::message::Role::User,
+            "trimming keeps a user-led prefix"
+        );
+    }
+
+    /// 预算收尾留下的未执行调用也回填 tool_result：assistant 消息里的每个
+    /// tool_use 都有配对结果，否则下一轮请求会被上游整轮拒绝。
+    #[tokio::test]
+    async fn unexecuted_tool_calls_still_get_paired_results() {
+        let dir = tempfile::tempdir().unwrap();
+        let llm = FakeLlmClient::scripted(vec![FakeLlmClient::call_tools(vec![
+            (
+                "t1",
+                "write",
+                serde_json::json!({"path": "a.txt", "content": "x"}),
+            ),
+            ("t2", "read", serde_json::json!({"path": "a.txt"})),
+        ])]);
+        let mut config = AgentConfig::default();
+        config.budget.max_tool_calls = 1;
+        let agent = agent_with_config(llm, dir.path(), config);
+        let summary = agent.prompt("go").await;
+        assert_eq!(summary.tool_calls, 1);
+        assert_eq!(
+            summary.outcome,
+            TurnOutcome::Finished {
+                reason: FinishReason::Budget { which: "tool_calls" }
+            }
+        );
+
+        let history = agent.history();
+        let uses: Vec<String> = history
+            .iter()
+            .flat_map(|m| m.content.iter())
+            .filter_map(|b| match b {
+                ContentBlock::ToolUse { id, .. } => Some(id.clone()),
+                _ => None,
+            })
+            .collect();
+        let results: Vec<String> = history
+            .iter()
+            .flat_map(|m| m.content.iter())
+            .filter_map(|b| match b {
+                ContentBlock::ToolResult { tool_use_id, .. } => Some(tool_use_id.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(uses, vec!["t1".to_string(), "t2".to_string()]);
+        for id in &uses {
+            assert!(
+                results.contains(id),
+                "orphan tool_use {id}: results={results:?}"
+            );
+        }
     }
 
     // ─── 回合循环与事件序（4.1）─────────────────────────────────────────────

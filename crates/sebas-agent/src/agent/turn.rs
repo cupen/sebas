@@ -1,4 +1,4 @@
-use super::{Agent, MAX_CONCURRENT_READONLY, MAX_TOKENS_PER_CALL, is_readonly_tool};
+use super::{Agent, MAX_CONCURRENT_READONLY, MAX_TOKENS_PER_CALL, is_readonly_tool, trim_history};
 use crate::context::{ProjectMemory, cap_tool_declarations, estimate_tokens};
 use crate::event::{FinishReason, TurnOutcome, TurnSummary, turn_usage};
 use crate::hooks::ToolCall;
@@ -29,6 +29,10 @@ impl Agent {
         if let Some(text) = user_text {
             history.push(Message::user_text(text));
         }
+        // 跨回合预算：回合起点成轮退役最旧的整轮（保留本轮用户消息），长会话
+        // 不会在消息数 / token 预算上永久卡死。回合内的增长仍由循环内的预算
+        // 判据如实收尾。
+        trim_history(&mut history, &self.inner.config.budget, &system);
         let deadline = tokio::time::Instant::now() + self.inner.config.budget.turn_timeout;
 
         let outcome = 'turn: loop {
@@ -135,9 +139,14 @@ impl Agent {
             let mut outputs: Vec<Option<ToolOutput>> = vec![None; calls.len()];
             let mut i = 0usize;
             let mut budget_exhausted: Option<&'static str> = None;
+            let mut cancelled = false;
             while i < calls.len() {
                 if cancel.is_cancelled() {
-                    break 'turn TurnOutcome::Cancelled;
+                    // 跳出工具循环而非直接收尾：未执行的调用仍要回填显式
+                    // tool_result（见下方回填块），否则 assistant 消息里的
+                    // tool_use 会留下孤儿，下一轮请求被上游整轮拒绝。
+                    cancelled = true;
+                    break;
                 }
                 // 墙钟预算在工具间同样生效。
                 if tokio::time::Instant::now() >= deadline {
@@ -200,21 +209,34 @@ impl Agent {
                     i += 1;
                 }
             }
-            // tool_result 按响应序回填（入库副本经改写）。
+            // tool_result 按响应序回填（入库副本经改写）。未执行的调用（取消 /
+            // 预算收尾）回填显式错误结果：assistant 消息里的每个 tool_use 都
+            // 必须有配对的 tool_result，否则下一轮请求会被上游整轮拒绝。
+            let unexecuted = if cancelled {
+                "not executed: turn cancelled"
+            } else {
+                "not executed: budget exhausted"
+            };
             for (k, call) in calls.iter().enumerate() {
-                if let Some(out) = &outputs[k] {
-                    history.push(Message {
-                        role: Role::User,
-                        content: vec![ContentBlock::ToolResult {
-                            tool_use_id: call.id.clone(),
-                            content: rewrite_for_history(&out.output),
-                            is_error: !out.ok,
-                        }],
-                    });
-                }
+                let result = match &outputs[k] {
+                    Some(out) => ContentBlock::ToolResult {
+                        tool_use_id: call.id.clone(),
+                        content: rewrite_for_history(&out.output),
+                        is_error: !out.ok,
+                    },
+                    None => ContentBlock::ToolResult {
+                        tool_use_id: call.id.clone(),
+                        content: unexecuted.to_string(),
+                        is_error: true,
+                    },
+                };
+                history.push(Message {
+                    role: Role::User,
+                    content: vec![result],
+                });
             }
-            if cancel.is_cancelled() {
-                break TurnOutcome::Cancelled;
+            if cancelled || cancel.is_cancelled() {
+                break 'turn TurnOutcome::Cancelled;
             }
             if let Some(which) = budget_exhausted {
                 break TurnOutcome::Finished {

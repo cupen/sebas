@@ -6493,6 +6493,28 @@ mod streaming_and_transcript {
             "the terminal upstream failure is a visible error line: {entries:?}"
         );
 
+        // 账本面：终态失败的回合也必须记一行（local-usage-capture：失败的回合
+        // 也计请求）。拆除发生在 summary 帧之后——账本行、回合摘录与 usage
+        // 累计都先落定。
+        let usage_db = sb.path.join("usage_local.db");
+        let landed = tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                if read_local_usage_rows(&usage_db)
+                    .iter()
+                    .any(|r| r.status == 500)
+                {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await;
+        assert!(
+            landed.is_ok(),
+            "the terminal turn must still record a usage row: {:?}",
+            read_local_usage_rows(&usage_db)
+        );
+
         // 会话仍在列表、详情 200，且呈 dormant（不冒充 active/queued）。
         let row = listed_row(&cli, &sb, &key).await;
         assert_eq!(
