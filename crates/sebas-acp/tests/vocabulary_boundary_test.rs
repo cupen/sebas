@@ -3,7 +3,7 @@
 //!
 //! 两条机械断言：
 //! 1. `sebas-acp` 只依赖 `sebas-domain` 就能实现词表——依赖树里不出现任何
-//!    其它驱动 crate（`sebas-agent` / `sebas-pi-embedded` 等）；
+//!    其它驱动 crate（`sebas-agent` 等）；
 //! 2. 具体协议类型（`agent_client_protocol`）只出现在 `src/acp_driver/`
 //!    模块内，驱动模块边界之外只观察中立的 `DriverEvent`/`DriverCommand`。
 

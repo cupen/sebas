@@ -6,21 +6,9 @@ rust-version = "1.97"
 
 [workspace]
 resolver = "2"
-members = ["crates/sebas-dispatch", "crates/sebas-acp", "crates/sebas-provider", "crates/sebas-llm", "crates/sebas-webui", "crates/sebas-agent", "crates/sebas-channels", "crates/sebas-schema-derive", "crates/sebas-domain", "crates/sebas-db", "crates/sebas-models", "crates/sebas-pi-embedded", "crates/libactor"]
-# vendor 目录里的 path 依赖默认会被自动收编为 workspace 成员，进而以它自己的
-# default features（含 ftui → nightly-only E0554）参与 `cargo check --workspace`。
-# 显式排除：只经 `sebas-pi-embedded`（default-features=false）消费。
-exclude = ["vendor/pi_agent_rust"]
+members = ["crates/sebas-dispatch", "crates/sebas-acp", "crates/sebas-provider", "crates/sebas-llm", "crates/sebas-webui", "crates/sebas-agent", "crates/sebas-channels", "crates/sebas-schema-derive", "crates/sebas-domain", "crates/sebas-db", "crates/sebas-models", "crates/libactor"]
 
 [workspace.dependencies]
-# （embed-pi-agent-runtime 1.1 / design D1）pi agent 运行时以进程内库形态编入。
-# crates.io 0.9.0 的 fsqlite 0.4.10 pins 在 x86_64 触发 E0554（nightly-only
-# core_intrinsics）；上游 main（rev c81d0b8）已升 fsqlite 0.5.x 并把 MSRV 抬到
-# 1.97，但在 rustc 1.100 上仍有一处 HRTB 推断不过（见 vendor 内补丁）。故按
-# 上游 `include` 清单 vendor 该 rev + 3 行修复，经下方 [patch] 接入；上游
-# 发版且含修复后切回 git/版本号并删 vendor。
-pi_agent_rust = { path = "vendor/pi_agent_rust", default-features = false }
-
 # 共享 actor 执行模型（formalize-actor-interface）：叶子 crate，不带 sebas-
 # 前缀——sebas-db 依赖它之后，`cargo tree -p sebas-db` 仍不含任何 sebas-*
 # （tests/persistence_runtime_test.rs 的机械断言）。
@@ -31,14 +19,11 @@ libactor = { path = "crates/libactor" }
 opt-level = "z"        # 体积优先
 # lto = true             # 跨 crate LTO
 codegen-units = 1      # 单 codegen unit，最大化内联/去重
-# （embed-pi-agent-runtime 1.2 / design D3）dev 默认 unwind：pi 进程内 panic
-# 需被会话线程的 catch_unwind 接住；panic=abort 会让任何 pi panic 直接终止
-# 整个 core（QA/e2e 用的就是 dev 构建）。release 不动。
 strip = true           # 移除符号表
 debug = false          # 不带 debug info
 
 
-# Release profile: 体积优先（瘦身审查 2026-12：pi runtime/依赖筛查留给后续依赖手术）
+# Release profile: 体积优先（瘦身审查 2026-12：依赖筛查留给后续依赖手术）
 # dev profile 不追求体积——开发迭代优先快，勿改回体积向配置。
 [profile.release]
 lto = true
@@ -54,13 +39,13 @@ debug = false
 urlencoding = "2"
 sebas-dispatch = { path = "crates/sebas-dispatch" }
 sebas-acp = { path = "crates/sebas-acp" }
-# （embed-pi-agent-runtime 4.1）driver="pi" 的进程内执行体；装配点从这里取
-# `EmbeddedPiDriver` 与内存凭据类型（pi 子进程驱动已退役）。
-sebas-pi-embedded = { path = "crates/sebas-pi-embedded" }
 # 模型目录 / provider 定义 / fake 上游（lean-workbench-phase1 D4）。
 sebas-provider = { path = "crates/sebas-provider" }
 sebas-webui = { path = "crates/sebas-webui" }
 sebas-agent = { path = "crates/sebas-agent" }
+# 内核的 LLM 通道词表（`LlmClient` / `LlmRequest` / fake 客户端）在
+# own-sebas-agent 5.1 由根 crate 直接装配。
+sebas-llm = { path = "crates/sebas-llm" }
 sebas-channels = { path = "crates/sebas-channels" }
 # 编译期 schema 提取：Row struct 即建表事实源（sqlite-auto-schema-sync D1）。
 sebas-schema-derive = { path = "crates/sebas-schema-derive" }

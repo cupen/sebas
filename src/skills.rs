@@ -1470,14 +1470,14 @@ exit 0
     }
 
     /// configured_kinds：`[acp.agents.*]` 键按 kind 排序；一个都没配时回退
-    /// default kind（make-pi-the-builtin-agent 后出厂默认 = `pi`）。
+    /// default kind（own-sebas-agent 1.5 删 pi 后出厂默认 = `native`）。
     #[test]
     fn configured_kinds_sorted_with_default_fallback() {
         let none = crate::config::Config::parse("").unwrap();
         assert_eq!(
             configured_kinds(&none),
-            vec!["pi".to_string()],
-            "无 agent 配置回退 default kind（出厂默认 pi）"
+            vec!["native".to_string()],
+            "无 agent 配置回退 default kind（出厂默认 native）"
         );
 
         let both = crate::config::Config::parse(

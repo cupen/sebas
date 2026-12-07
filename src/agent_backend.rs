@@ -1,26 +1,25 @@
-//! The native-agent session backend (openspec/changes/sebas-agent-next
-//! tasks 5.1–5.3, design N5): [`sebas_agent::session::SessionManager`] behind
-//! the WebUI's [`SessionBackend`] seam, plus the composite backend that lets
-//! one dashboard host both execution backends (the Claude Code bridge and
-//! the built-in kernel) selectable per spawn.
+//! The native-agent session backend (openspec/changes/own-sebas-agent tasks
+//! 5.1–5.3, design N5): the in-process kernel [`Agent`] behind the WebUI's
+//! [`SessionBackend`] seam, plus the composite backend that lets one dashboard
+//! host both execution backends (the Claude Code bridge and the built-in
+//! kernel) selectable per spawn.
 //!
 //! Mapping conventions:
 //! - native sessions live under `ChannelKey`s on the `feishu` channel (the
 //!   reference is a bare `agent-{8-hex}` chat id, no `\0` thread part — the
 //!   composite routes on that prefix);
-//! - each `AgentEvent` from the kernel pump updates the session transcript
+//! - each kernel `AgentEvent` from the session pump updates the transcript
 //!   (prompt / streamed text / tool traces, one `TurnEntry` per flush) and
 //!   republishes a session `Updated` event;
 //! - gated calls surface as [`PermissionNotice`]s on the review-card feed;
-//!   operator decisions round-trip through the kernel's [`ApproverHub`].
+//!   operator decisions round-trip through the kernel's shared `ApproverHub`.
 
-use sebas_agent::llm::{
-    AnthropicMessagesClient, LlmClient, LlmError, LlmRequest, LlmTurn, LlmEvent,
+
+use sebas_agent::tools::Toolset;
+use sebas_agent::{
+    Agent, AgentConfig, AgentEvent, BudgetConfig, NoHooks, PolicyConfig, PolicyEngine,
+    SandboxMode, Tool,
 };
-use sebas_agent::policy::SandboxMode;
-use sebas_agent::policy::{Approver, ApproverHub, PolicyConfig, PolicyEngine};
-use sebas_agent::session::{AgentEvent, SessionConfig, SessionHandle, SessionManager};
-use sebas_agent::tools::ToolRegistry;
 use sebas_channels::ChannelKey;
 use sebas_channels::card::AppUsage;
 use sebas_dispatch::{
@@ -28,19 +27,26 @@ use sebas_dispatch::{
     TurnStreamEvent, count_chat_messages,
 };
 use sebas_domain::session::CardPhase;
+use sebas_domain::vocabulary::SessionMode;
+use sebas_llm::{LlmClient, LlmError, LlmEvent, LlmRequest, LlmTurn};
 use sebas_webui::session_backend::{
     CloseReport, PermissionDecision, PermissionNotice, Reachability, SessionBackend,
     SessionRejection,
 };
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::{RwLock, broadcast};
 
-/// One live native session: kernel handle + its rendered transcript.
+/// One live native session: kernel agent + its rendered transcript.
 struct NativeSession {
-    handle: SessionHandle,
+    /// 单会话内核（回合循环 / 工具 / 策略门 / 取消）。
+    agent: Agent,
+    /// 会话级模型 id 单元：`set_session_model` 写入，内核对后续 turn 生效。
+    model_cell: Arc<Mutex<String>>,
+    /// 内核会话 id（`agent-{8-hex}`；`turn_log` 的键）。
+    session_id: String,
     workdir: Option<String>,
     prompt: String,
     /// Rendered transcript entries (turn-content retrieval source).
@@ -58,6 +64,9 @@ struct NativeSession {
     available_models: Vec<String>,
     /// 装配期的默认模型 id（`SEBAS_AGENT_MODEL`），与内核 SessionConfig 共用。
     default_model: String,
+    /// 会话级控制面模式（`ask`/`edit`/`allow`/`auto`）：`set_session_mode`
+    /// 写入内核策略门，立即对后续门控生效（无需 respawn）。
+    mode: SessionMode,
     /// （workbench-interaction-polish 1.1）宿主侧在飞近似：prompt 提交置位、
     /// 终态事件（Finished / Error）复位。内核侧串行队列——排队中的下一条
     /// prompt 开轮时宿主没有事件可依，此标志可能在「排队连跑」窗口里落后
@@ -188,7 +197,7 @@ impl NativeSession {
         SessionInfo {
             channel: key.channel_str().to_string(),
             key: key.reference.clone(),
-            session_id: Some(self.handle.key.clone()),
+            session_id: Some(self.session_id.clone()),
             status: sebas_domain::session::SessionPhase::Active,
             // （fix-webui-qa-round11 1.2，design D1）卡相位随回合真值回填
             // （OnIt/Done/CrossMark）——`SessionStatus::derive` 的输入不再是
@@ -223,9 +232,10 @@ impl NativeSession {
             pending: self.pending_view(),
             // 原生内核会话跑在主控本机，没有节点维度。
             remote: None,
-            // （add-agent-mode-selection）native 内核不承载 mode：不声称生效。
-            desired_mode: sebas_dispatch::engine::ask_mode(),
-            effective_mode: None,
+            // （add-agent-mode-selection）native 内核持有自己的策略门：模式
+            // 由 `set_session_mode` 写入，立即对后续门控生效。
+            desired_mode: self.mode.clone(),
+            effective_mode: Some(self.mode.clone()),
             // rail-declutter-unread D1：可见回复段数——派生口径（2.1 随逐
             // delta 落账切换），transcript 是唯一事实。
             msg_count: self.msg_count(),
@@ -252,10 +262,8 @@ impl NativeSession {
 
 /// The in-process backend over the native agent kernel.
 pub struct NativeAgentBackend {
-    manager: Arc<SessionManager>,
-    /// 内核实际使用的审批回答者（`manager.approver()`；无则补一个 hub）。
-    /// 统一走 trait object，`answer_permission` 直接 `answer()` 到内核。
-    hub: Arc<dyn Approver>,
+    /// 共享内核装配面（LLM / 工具 / 审批枢纽 / 策略配置）。
+    assembly: Arc<KernelAssembly>,
     /// Encoded key → session. Encoded keys are the URL-safe form the WebUI
     /// routes already use.
     sessions: Arc<RwLock<HashMap<String, NativeSession>>>,
@@ -274,18 +282,11 @@ pub struct NativeAgentBackend {
     /// fake-provider 秒回的回合里推送会先于页面挂载到达，没有这层兜底，
     /// native 审批卡在竞态下永久丢失。
     pending_approvals: Arc<RwLock<HashMap<String, HashMap<String, PendingApproval>>>>,
-    /// Why the native backend is unavailable (missing LLM credentials), if so.
-    unavailable_cause: Option<String>,
-    /// （wire-webui-sebas-agent-e2e）原生内核可供选择的模型 id 列表。来自
-    /// `SEBAS_AGENT_MODELS`（逗号分隔），缺省仅含 `SEBAS_AGENT_MODEL`。
-    /// WebUI composer 的模型下拉数据源。
-    available_models: Vec<String>,
-    /// （wire-webui-sebas-agent-e2e）默认模型 id（`SEBAS_AGENT_MODEL`），
-    /// 在 native 会话尚未设置任何覆盖前对所有 turn 生效。
-    default_model: String,
     /// （fix-webui-qa-round8 2.2）影子队列条目的稳定 id 源（后端级单调，跨
     /// 会话唯一——remove/move 按 `(key, id)` 寻址）。
     next_pending_id: std::sync::atomic::AtomicU64,
+    /// 内核会话 id 源（`agent-{8-hex}`；内核本身不带会话身份，由宿主发布）。
+    next_session_id: std::sync::atomic::AtomicU64,
     /// （add-local-usage-statistics 3.2）native 直连回合的本地落账 sink：
     /// pump 在 `SessionSummary` 帧结算一行交它。`None` = 本装配经 router
     /// （`SEBAS_AGENT_ROUTER_URL` 已注入，router 已记）→ 不本地记（design
@@ -294,10 +295,200 @@ pub struct NativeAgentBackend {
     local_usage: std::sync::RwLock<Option<crate::usage_local::LocalUsageSink>>,
 }
 
+/// 内核装配面：LLM 通道 / 工具面 / 审批枢纽 / 策略配置。每个会话从它派生
+/// 一个有状态 [`Agent`]——多会话、转录落账、审批卡、排队重排留在宿主。
+pub struct KernelAssembly {
+    llm: Arc<dyn LlmClient>,
+    tools: Vec<Arc<dyn Tool>>,
+    /// 共享审批枢纽：`answer_permission` 的 request_id 直投这里。
+    hub: Arc<sebas_agent::policy::ApproverHub>,
+    policy_config: PolicyConfig,
+    bash_timeout: Duration,
+    sandbox: SandboxMode,
+    /// 原生内核可供选择的模型 id 列表（`SEBAS_AGENT_MODELS`）。
+    available_models: Vec<String>,
+    /// 默认模型 id（`SEBAS_AGENT_MODEL`），会话未显式选择时对所有 turn 生效。
+    default_model: String,
+    /// 新会话的默认控制面模式（生产恒 `ask`；测试可注入 `allow` 免审批）。
+    default_mode: SessionMode,
+    /// 装配期发现的凭据缺失原因（None = 凭据齐全）。
+    unavailable_cause: Option<String>,
+}
+
+impl KernelAssembly {
+    /// 从环境装配内核（design N9）。优先直连
+    /// `SEBAS_AGENT_PROVIDER_BASE_URL` + `SEBAS_AGENT_PROVIDER_API_KEY`
+    /// （默认端点 `https://api.anthropic.com`），或
+    /// `SEBAS_AGENT_ROUTER_URL`（+ 可选 `SEBAS_AGENT_ROUTER_AUTH`）走 router。
+    ///
+    /// 无凭据时装配仍可建，但 `unavailable_cause` 有值 → 每个 spawn 拒绝并
+    /// 报 cause；可用模型与默认模型从 `SEBAS_AGENT_MODELS` / `SEBAS_AGENT_MODEL`
+    /// 推导（wire-webui-sebas-agent-e2e D5）。
+    pub fn from_env(bash_timeout: Duration) -> Arc<Self> {
+        let (client, cause): (Option<Arc<dyn LlmClient>>, Option<String>) = {
+            let router_url = std::env::var("SEBAS_AGENT_ROUTER_URL").ok();
+            if let Some(url) = router_url {
+                let auth = std::env::var("SEBAS_AGENT_ROUTER_AUTH")
+                    .unwrap_or_else(|_| "sk-gw-local-dev".into());
+                (
+                    Some(Arc::new(sebas_llm::AnthropicMessagesClient::router(
+                        url, auth,
+                    ))),
+                    None,
+                )
+            } else {
+                let base = std::env::var("SEBAS_AGENT_PROVIDER_BASE_URL")
+                    .unwrap_or_else(|_| "https://api.anthropic.com".into());
+                match std::env::var("SEBAS_AGENT_PROVIDER_API_KEY") {
+                    Ok(key) if !key.is_empty() => (
+                        Some(Arc::new(sebas_llm::AnthropicMessagesClient::direct_provider(
+                            base, key,
+                        ))),
+                        None,
+                    ),
+                    _ => (
+                        None,
+                        Some(
+                            "native backend needs SEBAS_AGENT_PROVIDER_API_KEY \
+                             (or SEBAS_AGENT_ROUTER_URL)"
+                                .into(),
+                        ),
+                    ),
+                }
+            }
+        };
+        let model =
+            std::env::var("SEBAS_AGENT_MODEL").unwrap_or_else(|_| "claude-sonnet-4-5".into());
+        // 无凭据时不 panic：以死客户端占位构造。`spawn` 先检查
+        // `unavailable_cause` 并拒绝（诚实降级），占位客户端永远不被调用。
+        let llm = client.unwrap_or_else(|| Arc::new(DeadLlmClient) as Arc<dyn LlmClient>);
+        let available_models: Vec<String> = std::env::var("SEBAS_AGENT_MODELS")
+            .ok()
+            .map(|raw| {
+                raw.split(',')
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .collect::<Vec<_>>()
+            })
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| vec![model.clone()]);
+        let sandbox = agent_sandbox_mode();
+        Arc::new(Self {
+            llm,
+            tools: Toolset::six(bash_timeout, sandbox).into_tools(),
+            hub: sebas_agent::policy::ApproverHub::new(),
+            policy_config: PolicyConfig::default(),
+            bash_timeout,
+            sandbox,
+            available_models,
+            default_model: model,
+            default_mode: SessionMode::Ask,
+            unavailable_cause: cause,
+        })
+    }
+
+    /// 用注入的 LLM / 工具面装配（测试与宿主自读 provider 注册表）。
+    pub fn new(
+        llm: Arc<dyn LlmClient>,
+        tools: Vec<Arc<dyn Tool>>,
+        bash_timeout: Duration,
+        sandbox: SandboxMode,
+        default_model: impl Into<String>,
+    ) -> Arc<Self> {
+        Self::new_with_mode(
+            llm,
+            tools,
+            bash_timeout,
+            sandbox,
+            default_model,
+            SessionMode::Ask,
+        )
+    }
+
+    /// 同 [`Self::new`]，但显式指定新会话的默认模式（测试注入 `allow`
+    /// 以跳过审批门；生产恒走 [`Self::from_env`] 的 `ask`）。
+    pub fn new_with_mode(
+        llm: Arc<dyn LlmClient>,
+        tools: Vec<Arc<dyn Tool>>,
+        bash_timeout: Duration,
+        sandbox: SandboxMode,
+        default_model: impl Into<String>,
+        default_mode: SessionMode,
+    ) -> Arc<Self> {
+        let default_model = default_model.into();
+        Arc::new(Self {
+            llm,
+            tools,
+            hub: sebas_agent::policy::ApproverHub::new(),
+            policy_config: PolicyConfig::default(),
+            bash_timeout,
+            sandbox,
+            available_models: vec![default_model.clone()],
+            default_model,
+            default_mode,
+            unavailable_cause: None,
+        })
+    }
+
+    /// 审批投递面：feishu 桥与 webui 后端共享同一个枢纽（request_id 直投）。
+    pub(crate) fn hub(&self) -> &Arc<sebas_agent::policy::ApproverHub> {
+        &self.hub
+    }
+
+    /// 派生一个会话的内核 agent 与它的模型单元。模型单元让
+    /// `set_session_model` 对后续 turn 立即生效（`AgentConfig.model` 不可变，
+    /// 由 [`SessionLlm`] 在请求边界改写）。
+    pub(crate) fn session_agent(&self, workdir: PathBuf) -> (Agent, Arc<Mutex<String>>) {
+        let model_cell = Arc::new(Mutex::new(self.default_model.clone()));
+        let llm: Arc<dyn LlmClient> = Arc::new(SessionLlm {
+            inner: self.llm.clone(),
+            model: model_cell.clone(),
+        });
+        let policy = Arc::new(
+            PolicyEngine::new(self.policy_config.clone()).with_approver(self.hub.clone()),
+        );
+        let agent = Agent::new(
+            llm,
+            self.tools.clone(),
+            Arc::new(NoHooks),
+            policy,
+            AgentConfig {
+                model: self.default_model.clone(),
+                budget: BudgetConfig::default(),
+                bash_timeout: self.bash_timeout,
+                sandbox: self.sandbox,
+                working_dir: workdir,
+            },
+        );
+        (agent, model_cell)
+    }
+}
+
+/// 会话级模型改写：内核请求的 `model` 每 turn 现读单元（运行时切换立即生效）。
+struct SessionLlm {
+    inner: Arc<dyn LlmClient>,
+    model: Arc<Mutex<String>>,
+}
+
+#[async_trait::async_trait]
+impl LlmClient for SessionLlm {
+    async fn stream_turn(
+        &self,
+        req: &LlmRequest,
+        sink: &(dyn Fn(LlmEvent) + Send + Sync),
+    ) -> Result<LlmTurn, LlmError> {
+        // 先取模型再释放锁——绝不跨 await 持 std 锁。
+        let model = self.model.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let mut req = req.clone();
+        req.model = model;
+        self.inner.stream_turn(&req, sink).await
+    }
+}
+
 /// 无凭据时的占位 LLM 客户端：任何调用都以 terminal 错误失败。
 /// 生产路径调不到它——`NativeAgentBackend::spawn` 先按
-/// `unavailable_cause` 拒绝；它的存在让"manager 可建但不可用"的
-/// 文档语义成立，替代曾经的构造期 panic（bead sebas-rqv）。
+/// `unavailable_cause` 拒绝；它的存在让"装配可建但不可用"的文档语义成立。
 struct DeadLlmClient;
 
 #[async_trait::async_trait]
@@ -315,148 +506,47 @@ impl LlmClient for DeadLlmClient {
 }
 
 impl NativeAgentBackend {
-    /// 从环境装配原生内核 manager（design N9）。优先直连
-    /// `SEBAS_AGENT_PROVIDER_BASE_URL` + `SEBAS_AGENT_PROVIDER_API_KEY`
-    /// （默认端点 `https://api.anthropic.com`），或
-    /// `SEBAS_AGENT_ROUTER_URL`（+ 可选 `SEBAS_AGENT_ROUTER_AUTH`）走 router。
-    ///
-    /// 无凭据时返回 `(manager, Some(cause), …)`——manager 可建但每个 spawn
-    /// 会拒绝并报 cause；可用模型与默认模型从 `SEBAS_AGENT_MODELS` /
-    /// `SEBAS_AGENT_MODEL` 推导，与管理器共享同一装配面（wire-webui-sebas-agent-e2e D5）。
-    pub fn build_native_manager(
-        bash_timeout: Duration,
-    ) -> (Arc<SessionManager>, Option<String>, Vec<String>, String) {
-        let (client, cause): (Option<Arc<dyn LlmClient>>, Option<String>) = {
-            let router_url = std::env::var("SEBAS_AGENT_ROUTER_URL").ok();
-            if let Some(url) = router_url {
-                let auth = std::env::var("SEBAS_AGENT_ROUTER_AUTH")
-                    .unwrap_or_else(|_| "sk-gw-local-dev".into());
-                (
-                    Some(Arc::new(AnthropicMessagesClient::router(url, auth))),
-                    None,
-                )
-            } else {
-                let base = std::env::var("SEBAS_AGENT_PROVIDER_BASE_URL")
-                    .unwrap_or_else(|_| "https://api.anthropic.com".into());
-                match std::env::var("SEBAS_AGENT_PROVIDER_API_KEY") {
-                    Ok(key) if !key.is_empty() => (
-                        Some(Arc::new(AnthropicMessagesClient::direct_provider(
-                            base, key,
-                        ))),
-                        None,
-                    ),
-                    _ => (
-                        None,
-                        Some(
-                            "native backend needs SEBAS_AGENT_PROVIDER_API_KEY \
-                             (or SEBAS_AGENT_ROUTER_URL)"
-                                .into(),
-                        ),
-                    ),
-                }
-            }
-        };
-
-        let model =
-            std::env::var("SEBAS_AGENT_MODEL").unwrap_or_else(|_| "claude-sonnet-4-5".into());
-        // 无凭据时不 panic：以死客户端占位构造。`spawn` 先检查
-        // `unavailable_cause` 并拒绝（诚实降级），占位客户端永远不被调用；
-        // 直接调到它 = 既有门卫失效，terminal 错误立刻暴露。
-        let client = client.unwrap_or_else(|| Arc::new(DeadLlmClient) as Arc<dyn LlmClient>);
-        let available_models: Vec<String> = std::env::var("SEBAS_AGENT_MODELS")
-            .ok()
-            .map(|raw| {
-                raw.split(',')
-                    .map(|s| s.trim())
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string)
-                    .collect::<Vec<_>>()
-            })
-            .filter(|v| !v.is_empty())
-            .unwrap_or_else(|| vec![model.clone()]);
-        let manager = SessionManager::new(
-            client,
-            // 沙箱档位（design N2 配置面）：默认 Auto（Landlock 可用即用，
-            // 否则防火墙回退）；`SEBAS_AGENT_BASH_SANDBOX=firewall` 强制回退档。
-            ToolRegistry::with_sandbox(bash_timeout, agent_sandbox_mode()),
-            SessionConfig {
-                model: model.clone(),
-                ..Default::default()
-            },
-        )
-        .with_policy(Arc::new(PolicyEngine::new(PolicyConfig::default())))
-        .with_approver(ApproverHub::new());
-        (Arc::new(manager), cause, available_models, model)
-    }
-
-    /// Build the backend. Reads the agent LLM channel from the environment
-    /// (design N9). Without credentials the backend reports honestly
-    /// degraded: every spawn rejects with the cause.
+    /// Build the backend from the environment. Without credentials the backend
+    /// reports honestly degraded: every spawn rejects with the cause.
     pub fn from_env(bash_timeout: Duration) -> Arc<Self> {
-        let (manager, cause, available_models, default_model) =
-            Self::build_native_manager(bash_timeout);
-        Self::new(manager, cause, available_models, default_model)
+        Self::with_assembly(KernelAssembly::from_env(bash_timeout))
     }
 
-    /// Inject an already-configured manager (tests, or hosts that read the
-    /// provider registry themselves).
-    pub fn with_manager(manager: SessionManager) -> Arc<Self> {
-        Self::new(
-            Arc::new(manager),
-            None,
-            vec!["claude-sonnet-4-5".into()],
-            "claude-sonnet-4-5".into(),
-        )
-    }
-
-    /// Inject an already-configured manager behind an `Arc`（webui、通道
-    /// server 与 feishu 桥共享同一个内核 manager）。`cause` = 装配时发现的
-    /// 凭据缺失原因（None = 凭据齐全），由宿主从 `build_native_manager` 透传。
-    pub fn with_manager_arc(
-        manager: Arc<SessionManager>,
-        cause: Option<String>,
-        available_models: Vec<String>,
-        default_model: String,
-    ) -> Arc<Self> {
-        Self::new(manager, cause, available_models, default_model)
-    }
-
-    /// 暴露内嵌的内核 manager（供 feishu 原生桥共享同一执行面）。
-    pub fn native_manager(&self) -> Arc<SessionManager> {
-        self.manager.clone()
-    }
-
-    fn new(
-        manager: Arc<SessionManager>,
-        unavailable_cause: Option<String>,
-        available_models: Vec<String>,
-        default_model: String,
-    ) -> Arc<Self> {
-        // The kernel needs an approver to surface gated calls. 生产路径
-        // （`from_env`/`build_native_manager`）已挂 approver；`with_manager`
-        // 注入的 manager 若缺，用它自己的 hub 补一个（此前缺了这个回填，
-        // 双 hub 错位会让 webui 的 answer 到不了内核——sebas-22f 类问题）。
-        let hub: Arc<dyn Approver> = match manager.approver() {
-            Some(a) => a,
-            None => ApproverHub::new(),
-        };
+    /// Inject an already-configured assembly behind an `Arc`（webui、通道
+    /// server 与 feishu 桥共享同一个内核装配面）。
+    pub fn with_assembly(assembly: Arc<KernelAssembly>) -> Arc<Self> {
         let (events, _) = broadcast::channel(256);
         let (turn_events, _) = broadcast::channel(256);
         let (notices, _) = broadcast::channel(64);
         Arc::new(Self {
-            manager,
-            hub,
+            assembly,
             sessions: Arc::new(RwLock::new(HashMap::new())),
             events,
             turn_events,
             notices,
             pending_approvals: Arc::new(RwLock::new(HashMap::new())),
-            unavailable_cause,
-            available_models,
-            default_model,
             next_pending_id: std::sync::atomic::AtomicU64::new(1),
+            next_session_id: std::sync::atomic::AtomicU64::new(1),
             local_usage: std::sync::RwLock::new(None),
         })
+    }
+
+    /// 暴露内嵌的内核装配面（供 feishu 原生桥共享同一执行面）。
+    pub fn assembly(&self) -> Arc<KernelAssembly> {
+        self.assembly.clone()
+    }
+
+    /// 发布一个新的内核会话 id（`agent-{8-hex}`）：内核单会话无身份，参考形
+    /// 由宿主生成（单调计数混入纳秒时间，跨进程重启也不易撞）。
+    fn new_session_id(&self) -> String {
+        let n = self
+            .next_session_id
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let nanos = chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default() as u64;
+        format!(
+            "agent-{:08x}",
+            (nanos ^ n.wrapping_mul(0x9E37_79B9_7F4A_7C15)) as u32
+        )
     }
 
     /// （add-local-usage-statistics 3.2）装配点注入 native 直连回合的本地
@@ -746,9 +836,20 @@ impl NativeAgentBackend {
                         turn_ms,
                         model_calls,
                         tool_calls,
-                        usage,
+                        mut usage,
                         ..
                     } => {
+                        // 内核按不可变 `AgentConfig.model` 记账；会话级 override
+                        // 在请求边界改写——快照/落账一律以当前模型为准。
+                        if let Some(u) = usage.as_mut() {
+                            u.model = Some(
+                                session
+                                    .model_cell
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .clone(),
+                            );
+                        }
                         // extend-test-model-scenarios 3.4：回合正常收尾但本轮零
                         // 可见输出 → 追加域层同文案的 notice 合成提示（与
                         // ACP/IM 引擎面 `append_zero_output_notice_if_empty`
@@ -872,7 +973,7 @@ impl NativeAgentBackend {
                         removed = terminal;
                         None
                     }
-                    AE::Finished { .. } => {
+                    AE::Finished => {
                         // 正文已逐 delta 落账（2.1），收尾无积压可 flush；
                         // Updated 仍照发——状态/段计数随快照刷新。
                         session.in_flight = false;
@@ -903,12 +1004,18 @@ impl NativeAgentBackend {
                 _ => {}
             }
             if dispatch.is_some() {
-                // 锁外投递下一轮（队列推进；prompt 发送在内核 cmd 通道上等待）。
-                // take() 复位标记——下一轮终态重新置位。
+                // 锁外投递下一轮（队列推进）：`Agent::prompt` 跑完整回合，
+                // 孵化而非阻塞 pump 的事件循环。take() 复位标记——下一轮终态
+                // 重新置位。
                 let text = dispatch.take().expect("checked above");
-                let g = sessions.read().await;
-                if let Some(session) = g.get(&encoded) {
-                    session.handle.prompt(text).await;
+                let agent = {
+                    let g = sessions.read().await;
+                    g.get(&encoded).map(|s| s.agent.clone())
+                };
+                if let Some(agent) = agent {
+                    tokio::spawn(async move {
+                        agent.prompt(text).await;
+                    });
                 }
             }
             if removed {
@@ -942,7 +1049,11 @@ impl NativeAgentBackend {
             .clone()
             .or_else(|| Some(session.default_model.clone()));
         session.current_model_override = Some(model_id.to_string());
-        session.handle.set_model(model_id.to_string()).await;
+        // 内核不可变配置 + 请求边界改写：写入模型单元即对后续 turn 生效。
+        *session
+            .model_cell
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = model_id.to_string();
         if from.as_deref() == Some(model_id) {
             return Ok(None);
         }
@@ -953,6 +1064,138 @@ impl NativeAgentBackend {
         session.transcript.push(entry.clone());
         Ok(Some(entry))
     }
+    /// 建一个内核会话：装配面派生 agent + 模型单元，登记映射、孵 pump、
+    /// 非空 prompt 开轮（spawn 与 placeholder 的唯一实现）。
+    async fn open_session(
+        &self,
+        prompt: String,
+        project_dir: Option<String>,
+        model: Option<String>,
+        mode: SessionMode,
+    ) -> Result<ChannelKey, SessionRejection> {
+        if let Some(cause) = &self.assembly.unavailable_cause {
+            // fix-webui-detached-status：执行体侧拒绝不再冒充"核心不可达"。
+            return Err(SessionRejection::BackendUnavailable {
+                backend: "native".into(),
+                cause: cause.clone(),
+            });
+        }
+        let workdir: PathBuf = match project_dir.as_ref() {
+            Some(dir) => {
+                let p = PathBuf::from(dir);
+                if !p.is_dir() {
+                    return Err(SessionRejection::UnusableProjectDir);
+                }
+                p
+            }
+            None => std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+        };
+        let session_id = self.new_session_id();
+        // Native sessions live on the feishu channel with a bare
+        // `agent-{8-hex}` reference (no thread part).
+        let key = ChannelKey::new("feishu", session_id.clone());
+        let encoded = Self::encode_key(&key);
+        let (agent, model_cell) = self.assembly.session_agent(workdir);
+        agent.set_mode(mode.clone());
+        if let Some(model_id) = &model {
+            *model_cell.lock().unwrap_or_else(|e| e.into_inner()) = model_id.clone();
+        }
+        {
+            let mut g = self.sessions.write().await;
+            g.insert(
+                encoded.clone(),
+                NativeSession {
+                    agent,
+                    model_cell,
+                    session_id,
+                    workdir: project_dir.clone(),
+                    prompt: prompt.clone(),
+                    transcript: Vec::new(),
+                    current_model_override: model,
+                    available_models: self.assembly.available_models.clone(),
+                    default_model: self.assembly.default_model.clone(),
+                    mode,
+                    // 首条 prompt 即开轮（串行队列空）；占位创建（prompt 空）
+                    // 不开轮——首条真实消息经 message() 再开（review 修正：
+                    // 空种子回合会在转录顶部留一条空 prompt 条目与空回显）。
+                    in_flight: !prompt.trim().is_empty(),
+                    // 开轮：可见输出计数从头开始（extend-test-model-scenarios
+                    // 3.4，零输出回合补 notice 的判据）。
+                    turn_visible_output: false,
+                    // （2.2）首条提交立即开轮，不入影子队列。
+                    pending_queue: Vec::new(),
+                    // （fix-webui-qa-round11 1.2）带 prompt 的 spawn 即开轮：
+                    // 卡相位 OnIt、首条消息即命名锚——rail 呈 Working 而非
+                    // Queued；占位创建两者皆 None/空（诚实 Queued + 未命名）。
+                    card_phase: (!prompt.trim().is_empty()).then_some(CardPhase::OnIt),
+                    first_prompt_preview: (!prompt.trim().is_empty()).then_some(prompt.clone()),
+                    // （add-local-usage-statistics 3.1）快照 usage 累计从零起步。
+                    session_usage: None,
+                },
+            );
+            // （fix-webui-qa-round8 2.1）首条 prompt 与 ACP `seed_card` 等价：
+            // 投递内核前落 prompt 条目（操作者的第一条消息在转录里可见）。
+            // 占位创建（空 prompt）不落条目、不开轮。
+            if !prompt.trim().is_empty() {
+                let session = g.get_mut(&encoded).expect("just inserted");
+                let entry = session.push_prompt_entry(prompt.clone());
+                NativeSession::broadcast_entry(&self.turn_events, &key, entry);
+            }
+        }
+        let info = self.session_info(&encoded).await;
+        if let Some(info) = info {
+            let _ = self.events.send(SessionEvent::Created { session: info });
+        }
+
+        // Kernel pump：先订阅（broadcast 只转发订阅后的事件）再首 prompt。
+        let rx = {
+            let g = self.sessions.read().await;
+            g.get(&encoded).expect("just inserted").agent.subscribe()
+        };
+        let sessions = self.sessions.clone();
+        let events = self.events.clone();
+        let turn_events = self.turn_events.clone();
+        let notices = self.notices.clone();
+        let pending = self.pending_approvals.clone();
+        let pump_key = key.clone();
+        let pump_encoded = encoded.clone();
+        // （add-local-usage-statistics 3.2）落账 sink 在 pump 孵化时快照：
+        // 装配点先 set 再 serve，会话 spawn 必然晚于注入。
+        let pump_local_usage = self
+            .local_usage
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        tokio::spawn(async move {
+            Self::pump(
+                rx,
+                pump_key,
+                pump_encoded,
+                sessions,
+                events,
+                turn_events,
+                notices,
+                pending,
+                pump_local_usage,
+            )
+            .await;
+        });
+
+        // First prompt drives the first turn（占位创建无 prompt：不开轮）。
+        // `Agent::prompt` 跑完整回合才返回——宿主必须孵化，绝不阻塞提交面。
+        if !prompt.trim().is_empty() {
+            let agent = {
+                let g = self.sessions.read().await;
+                g.get(&encoded).expect("just inserted").agent.clone()
+            };
+            tokio::spawn(async move {
+                agent.prompt(prompt).await;
+            });
+        }
+        Ok(key)
+    }
+
+
 }
 
 #[async_trait::async_trait]
@@ -1002,116 +1245,66 @@ impl SessionBackend for NativeAgentBackend {
         prompt: String,
         project_dir: Option<String>,
     ) -> Result<ChannelKey, SessionRejection> {
-        if let Some(cause) = &self.unavailable_cause {
-            // fix-webui-detached-status：执行体侧拒绝不再冒充"核心不可达"。
-            return Err(SessionRejection::BackendUnavailable {
-                backend: "native".into(),
-                cause: cause.clone(),
+        self.open_session(
+            prompt,
+            project_dir,
+            None,
+            self.assembly.default_mode.clone(),
+        )
+        .await
+    }
+
+    /// 带 agent 绑定的创建：内置槽位的 agent id 恒为 `"native"`（wire 词汇
+    /// 不变），模型随创建透传、模式写入内核策略门。
+    async fn spawn_with(
+        &self,
+        prompt: String,
+        project_dir: Option<String>,
+        agent: &str,
+        model: Option<String>,
+        mode: Option<String>,
+        node: Option<String>,
+        _task_id: Option<String>,
+    ) -> Result<ChannelKey, SessionRejection> {
+        if let Some(remote) = remote_node_of(node.as_deref()) {
+            return Err(SessionRejection::Unavailable {
+                cause: format!("进程内后端不承载远端会话放置（节点 {remote}）"),
             });
         }
-        let workdir: PathBuf = match project_dir.as_ref() {
-            Some(dir) => {
-                let p = PathBuf::from(dir);
-                if !p.is_dir() {
-                    return Err(SessionRejection::UnusableProjectDir);
-                }
-                p
-            }
-            None => std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
-        };
-        let handle = self.manager.create_session(workdir);
-        // Native sessions live on the feishu channel with a bare
-        // `agent-{8-hex}` reference (no thread part).
-        let key = ChannelKey::new(
-            "feishu",
-            format!("agent-{}", &handle.key[..8.min(handle.key.len())]),
-        );
-        let encoded = Self::encode_key(&key);
-        {
-            let mut g = self.sessions.write().await;
-            g.insert(
-                encoded.clone(),
-                NativeSession {
-                    handle,
-                    workdir: project_dir.clone(),
-                    prompt: prompt.clone(),
-                    transcript: Vec::new(),
-                    current_model_override: None,
-                    available_models: self.available_models.clone(),
-                    default_model: self.default_model.clone(),
-                    // 首条 prompt 即开轮（串行队列空）；占位创建（prompt 空）
-                    // 不开轮——首条真实消息经 message() 再开（review 修正：
-                    // 空种子回合会在转录顶部留一条空 prompt 条目与空回显）。
-                    in_flight: !prompt.trim().is_empty(),
-                    // 开轮：可见输出计数从头开始（extend-test-model-scenarios
-                    // 3.4，零输出回合补 notice 的判据）。
-                    turn_visible_output: false,
-                    // （2.2）首条提交立即开轮，不入影子队列。
-                    pending_queue: Vec::new(),
-                    // （fix-webui-qa-round11 1.2）带 prompt 的 spawn 即开轮：
-                    // 卡相位 OnIt、首条消息即命名锚——rail 呈 Working 而非
-                    // Queued；占位创建两者皆 None/空（诚实 Queued + 未命名）。
-                    card_phase: (!prompt.trim().is_empty()).then_some(CardPhase::OnIt),
-                    first_prompt_preview: (!prompt.trim().is_empty()).then_some(prompt.clone()),
-                    // （add-local-usage-statistics 3.1）快照 usage 累计从零起步。
-                    session_usage: None,
-                },
-            );
-            // （fix-webui-qa-round8 2.1）首条 prompt 与 ACP `seed_card` 等价：
-            // 投递内核前落 prompt 条目（操作者的第一条消息在转录里可见）。
-            // 占位创建（空 prompt）不落条目、不开轮。
-            if !prompt.trim().is_empty() {
-                let session = g.get_mut(&encoded).expect("just inserted");
-                let entry = session.push_prompt_entry(prompt.clone());
-                NativeSession::broadcast_entry(&self.turn_events, &key, entry);
-            }
+        if agent != "native" {
+            return Err(SessionRejection::BackendUnavailable {
+                backend: agent.to_string(),
+                cause: "native 后端只承载内置槽位（agent id = \"native\"）".into(),
+            });
         }
-        let info = self.session_info(&encoded).await;
-        if let Some(info) = info {
-            let _ = self.events.send(SessionEvent::Created { session: info });
-        }
+        let mode = parse_session_mode(mode.as_deref(), self.assembly.default_mode.clone())?;
+        self.open_session(prompt, project_dir, model, mode).await
+    }
 
-        // Kernel pump：先订阅（broadcast 只转发订阅后的事件）再首 prompt。
-        let rx = {
-            let g = self.sessions.read().await;
-            g.get(&encoded).expect("just inserted").handle.subscribe()
-        };
-        let sessions = self.sessions.clone();
-        let events = self.events.clone();
-        let turn_events = self.turn_events.clone();
-        let notices = self.notices.clone();
-        let pending = self.pending_approvals.clone();
-        let pump_key = key.clone();
-        let pump_encoded = encoded.clone();
-        // （add-local-usage-statistics 3.2）落账 sink 在 pump 孵化时快照：
-        // 装配点先 set 再 serve，会话 spawn 必然晚于注入。
-        let pump_local_usage = self
-            .local_usage
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        tokio::spawn(async move {
-            Self::pump(
-                rx,
-                pump_key,
-                pump_encoded,
-                sessions,
-                events,
-                turn_events,
-                notices,
-                pending,
-                pump_local_usage,
-            )
-            .await;
-        });
-
-        // First prompt drives the first turn（占位创建无 prompt：不开轮）。
-        if !prompt.trim().is_empty() {
-            let g = self.sessions.read().await;
-            let h = &g.get(&encoded).expect("just inserted").handle;
-            h.prompt(prompt).await;
+    /// 0-turn 占位：建映射但不开轮（空 prompt 不投递内核）。
+    async fn create_placeholder(
+        &self,
+        project_dir: Option<String>,
+        agent: &str,
+        model: Option<String>,
+        mode: Option<String>,
+        node: Option<String>,
+        _task_id: Option<String>,
+    ) -> Result<ChannelKey, SessionRejection> {
+        if let Some(remote) = remote_node_of(node.as_deref()) {
+            return Err(SessionRejection::Unavailable {
+                cause: format!("远端会话不能建 0-turn 占位（节点 {remote}）：请直接发送第一条输入"),
+            });
         }
-        Ok(key)
+        if agent != "native" {
+            return Err(SessionRejection::BackendUnavailable {
+                backend: agent.to_string(),
+                cause: "native 后端只承载内置槽位（agent id = \"native\"）".into(),
+            });
+        }
+        let mode = parse_session_mode(mode.as_deref(), self.assembly.default_mode.clone())?;
+        self.open_session(String::new(), project_dir, model, mode)
+            .await
     }
 
     /// （wire-webui-sebas-agent-e2e）native 会话级模型 override。先写本地
@@ -1132,6 +1325,30 @@ impl SessionBackend for NativeAgentBackend {
         if let Some(entry) = self.apply_model_override(&key, &model_id).await? {
             NativeSession::broadcast_entry(&self.turn_events, &key, entry);
         }
+        Ok(())
+    }
+
+    /// （add-agent-mode-selection）native 会话级模式：严格解析（未知值 typed
+    /// 拒绝，由 API 层转 400），写入内核策略门后对后续门控**立即生效**——
+    /// 无需 respawn，也不回滚已放行的动作。
+    async fn set_session_mode(
+        &self,
+        key: ChannelKey,
+        mode: String,
+    ) -> Result<(), SessionRejection> {
+        let encoded = Self::encode_key(&key);
+        let parsed = parse_session_mode(Some(&mode), SessionMode::Ask)?;
+        let parked = self.parked_count(&encoded).await;
+        let mut g = self.sessions.write().await;
+        let Some(session) = g.get_mut(&encoded) else {
+            return Err(SessionRejection::UnknownSession { key: encoded });
+        };
+        session.mode = parsed.clone();
+        session.agent.set_mode(parsed);
+        // 控制面事实对快照/rail 立即可见（effective_mode 随 Updated 下发）。
+        let _ = self.events.send(SessionEvent::Updated {
+            session: session.info(&key, parked),
+        });
         Ok(())
     }
 
@@ -1200,10 +1417,15 @@ impl SessionBackend for NativeAgentBackend {
             let _ = self.events.send(frame);
         }
         if let Some(text) = dispatch {
-            // 空闲直投（锁外：prompt 发送在内核 cmd 通道上等待）。
-            let g = self.sessions.read().await;
-            if let Some(session) = g.get(&encoded) {
-                session.handle.prompt(text).await;
+            // 空闲直投（锁外）：`Agent::prompt` 跑完整回合，孵化而非阻塞提交面。
+            let agent = {
+                let g = self.sessions.read().await;
+                g.get(&encoded).map(|s| s.agent.clone())
+            };
+            if let Some(agent) = agent {
+                tokio::spawn(async move {
+                    agent.prompt(text).await;
+                });
             }
         }
         Ok(())
@@ -1221,7 +1443,7 @@ impl SessionBackend for NativeAgentBackend {
         if !session.in_flight {
             return Err(SessionRejection::Idle { key: encoded });
         }
-        session.handle.cancel().await;
+        session.agent.abort();
         Ok(())
     }
 
@@ -1231,7 +1453,7 @@ impl SessionBackend for NativeAgentBackend {
         let Some(session) = g.remove(&encoded) else {
             return Err(SessionRejection::UnknownSession { key: encoded });
         };
-        session.handle.cancel().await;
+        session.agent.abort();
         // 会话拆除：泊车审批随会话消失（内核 fail-closed，不再待决）。
         self.pending_approvals.write().await.remove(&encoded);
         // （fix-webui-qa-round8 2.2）影子队列随会话终结清空（映射整体移除，
@@ -1338,7 +1560,7 @@ impl SessionBackend for NativeAgentBackend {
     }
 
     async fn reachability(&self) -> Reachability {
-        match &self.unavailable_cause {
+        match &self.assembly.unavailable_cause {
             // A1.1: this seam only knows "the agent is unavailable right now"
             // — the generic runtime-down shape of the three-way enum.
             Some(cause) => Reachability::Disconnected {
@@ -1385,7 +1607,7 @@ impl SessionBackend for NativeAgentBackend {
             );
             return false;
         }
-        let delivered = self.hub.answer(request_id, decision);
+        let delivered = self.assembly.hub().answer(request_id, decision);
         if delivered {
             // 决定已投递：从泊车登记移除（读模型不再枚举该请求；迟到推送 /
             // 陈旧读模型行由前端墓碑与 404 expired 语义兜住）。
@@ -1409,6 +1631,20 @@ impl SessionBackend for NativeAgentBackend {
 fn remote_node_of(node: Option<&str>) -> Option<&str> {
     node.map(str::trim)
         .filter(|n| !n.is_empty() && *n != sebas_webui::projects::LOCAL_NODE_ID)
+}
+
+/// 严格解析控制面模式（`ask`/`edit`/`allow`/`auto`）：`None`/空 → 装配默认；
+/// 未知值 typed 拒绝，绝不悄悄降级（API 层把它转 400）。
+fn parse_session_mode(
+    raw: Option<&str>,
+    default: SessionMode,
+) -> Result<SessionMode, SessionRejection> {
+    match raw.map(str::trim) {
+        None | Some("") => Ok(default),
+        Some(mode) => SessionMode::parse(mode).ok_or_else(|| SessionRejection::Unavailable {
+            cause: format!("未知会话模式: {mode}"),
+        }),
+    }
 }
 
 pub struct DualSessionBackend {
@@ -1607,12 +1843,11 @@ impl DualSessionBackend {
         }
     }
 
-    /// （embed-pi-agent-runtime 4.5）内置 `native`（PI）槽位的执行体状态：按
-    /// provider 注册表判定——至少一个 provider 能解析出 endpoint + key 即可达。
-    /// 不探测 pi 二进制、不跑 `pi auth check`；不可达时 cause 只指向配置面
-    /// （Settings → Models）。
+    /// （own-sebas-agent 5.1）内置 `native` 槽位的执行体状态：按 provider
+    /// 注册表判定——至少一个 provider 能解析出 endpoint + key 即可达。不探测
+    /// 二进制、不 spawn 子进程；不可达时 cause 只指向配置面（Settings → Models）。
     async fn native_body(&self) -> sebas_webui::session_backend::ExecutionBodyStatus {
-        let (ok, cause) = crate::spawn_env::pi_provider_ready().await;
+        let (ok, cause) = crate::spawn_env::native_provider_ready().await;
         sebas_webui::session_backend::ExecutionBodyStatus {
             name: "native".into(),
             ok,
@@ -1762,15 +1997,11 @@ impl SessionBackend for DualSessionBackend {
         }
         Self::validate_agent_id(agent)?;
         if agent == "native" {
-            // （make-pi-the-builtin-agent 1.1，design D1/D6）内置槽位改指 pi：
-            // 不再走进程内内核，而是转发 ACP 侧 pi driver（session key 为
-            // web 形态）。launch 配置复用 `[acp.agents.pi]` seed / agents-store
-            // 行；两者皆缺时由 dispatch 侧合成缺省 `{driver:"pi"}`（内置槽位
-            // 「恒在」，绝不报 unknown-agent）。模型随 spawn 透传（pi 的
-            // `set_model` 管线，provider/id 词表）。
+            // （own-sebas-agent 5.1）内置槽位跑进程内内核：不再是 ACP 侧
+            // 子进程驱动，会话 key 取 feishu `agent-*` 形态。
             return self
-                .acp
-                .spawn_with(prompt, project_dir, "pi", model, mode, None, task_id)
+                .native
+                .spawn_with(prompt, project_dir, "native", model, mode, None, task_id)
                 .await;
         }
         // agent id 即 kind（D2）：ACP 侧按配置键名钉住 kind。模型 id
@@ -1803,10 +2034,10 @@ impl SessionBackend for DualSessionBackend {
         }
         Self::validate_agent_id(agent)?;
         if agent == "native" {
-            // （1.1）占位创建同样转发 ACP 侧 pi（0-turn，不 spawn 子进程）。
+            // （5.1）占位创建同样落在内核（0-turn，不 spawn 子进程）。
             return self
-                .acp
-                .create_placeholder(project_dir, "pi", model, mode, None, task_id)
+                .native
+                .create_placeholder(project_dir, "native", model, mode, None, task_id)
                 .await;
         } else {
             self.acp
@@ -1990,42 +2221,37 @@ fn agent_sandbox_mode() -> SandboxMode {
 mod tests {
     use super::*;
     use sebas_acp::claude::session::{DriverCommand, DriverEvent, Decision};
-    use sebas_agent::llm::fake::FakeLlmClient;
-    use sebas_agent::policy::NetworkMode;
+    use sebas_llm::fake::FakeLlmClient;
     use sebas_channels::ChannelKey;
     use sebas_dispatch::engine::Out;
     use sebas_dispatch::state::{Mapping, SessionMap};
 
-    fn manager() -> SessionManager {
+    /// 测试装配：注入的 LLM + 六件套工具面 + 共享审批枢纽（策略默认 Ask）。
+    fn assembly(llm: FakeLlmClient) -> Arc<KernelAssembly> {
+        KernelAssembly::new(
+            Arc::new(llm),
+            Toolset::six(Duration::from_secs(10), SandboxMode::Firewall).into_tools(),
+            Duration::from_secs(10),
+            SandboxMode::Firewall,
+            "claude-sonnet-4-5",
+        )
+    }
+
+    fn manager() -> Arc<KernelAssembly> {
         // 脚本化：先破坏面 bash（→ Ask），再收尾文本。
-        let llm = FakeLlmClient::scripted(vec![
+        assembly(FakeLlmClient::scripted(vec![
             FakeLlmClient::call_tools(vec![(
                 "t1",
                 "bash",
                 serde_json::json!({"command": "rm -rf build"}),
             )]),
             FakeLlmClient::say("gated call was approved"),
-        ]);
-        SessionManager::new(
-            Arc::new(llm),
-            ToolRegistry::with_sandbox(
-                Duration::from_secs(10),
-                sebas_agent::policy::SandboxMode::Firewall,
-            ),
-            SessionConfig::default(),
-        )
-        .with_policy(Arc::new(PolicyEngine::new(PolicyConfig {
-            network: NetworkMode::Off,
-            ..Default::default()
-        })))
-        // 生产路径（build_native_manager）已挂 approver；测试 manager 同样
-        // 挂 hub，gated 调用才能呈现审查卡。
-        .with_approver(sebas_agent::policy::ApproverHub::new())
+        ]))
     }
 
     #[tokio::test]
     async fn native_spawn_prompts_and_permission_round_trips() {
-        let backend = NativeAgentBackend::with_manager(manager());
+        let backend = NativeAgentBackend::with_assembly(manager());
         let ws = tempfile::tempdir().unwrap();
         let key = backend
             .spawn("go".into(), Some(ws.path().to_string_lossy().into()))
@@ -2115,7 +2341,7 @@ mod tests {
     // 按普通文本放行（诚实退化）。
     #[tokio::test]
     async fn native_session_snapshot_has_no_command_surface() {
-        let backend = NativeAgentBackend::with_manager(manager());
+        let backend = NativeAgentBackend::with_assembly(manager());
         let ws = tempfile::tempdir().unwrap();
         let key = backend
             .spawn("go".into(), Some(ws.path().to_string_lossy().into()))
@@ -2136,18 +2362,10 @@ mod tests {
     }
 
     /// 纯文本脚本 manager：一回合一段收尾文本，无工具、无审批卡。
-    fn plain_manager() -> SessionManager {
-        let llm = FakeLlmClient::scripted(vec![FakeLlmClient::say("turn answer")]);
-        SessionManager::new(
-            Arc::new(llm),
-            ToolRegistry::with_sandbox(
-                Duration::from_secs(10),
-                sebas_agent::policy::SandboxMode::Firewall,
-            ),
-            SessionConfig::default(),
-        )
-        .with_policy(Arc::new(PolicyEngine::new(PolicyConfig::default())))
-        .with_approver(sebas_agent::policy::ApproverHub::new())
+    fn plain_manager() -> Arc<KernelAssembly> {
+        assembly(FakeLlmClient::scripted(vec![FakeLlmClient::say(
+            "turn answer",
+        )]))
     }
 
     async fn info_for(backend: &NativeAgentBackend, key: &ChannelKey) -> SessionInfo {
@@ -2165,7 +2383,7 @@ mod tests {
     /// 且后续消息绝不移动它。派生保持 `SessionStatus::derive` 单点。
     #[tokio::test]
     async fn native_session_backfills_card_phase_and_title() {
-        let backend = NativeAgentBackend::with_manager(plain_manager());
+        let backend = NativeAgentBackend::with_assembly(plain_manager());
         let ws = tempfile::tempdir().unwrap();
         let key = backend
             .spawn(
@@ -2230,7 +2448,7 @@ mod tests {
     /// 首条 `message()` 落相位与命名锚——rail/历史/计数不再被恒空输入钉死。
     #[tokio::test]
     async fn placeholder_native_session_stays_queued_until_first_message() {
-        let backend = NativeAgentBackend::with_manager(plain_manager());
+        let backend = NativeAgentBackend::with_assembly(plain_manager());
         let ws = tempfile::tempdir().unwrap();
         let key = backend
             .spawn(String::new(), Some(ws.path().to_string_lossy().into()))
@@ -2265,7 +2483,7 @@ mod tests {
     // 第二回合再 +1。badge 数据源的单测钉住口径。
     #[tokio::test]
     async fn native_msg_count_counts_reply_flushes_not_tool_noise() {
-        let backend = NativeAgentBackend::with_manager(manager());
+        let backend = NativeAgentBackend::with_assembly(manager());
         let ws = tempfile::tempdir().unwrap();
         let key = backend
             .spawn("go".into(), Some(ws.path().to_string_lossy().into()))
@@ -2321,9 +2539,9 @@ mod tests {
         let acp: Arc<dyn SessionBackend> = Arc::new(
             sebas_webui::session_backend::InProcessBackend::new(make_router().await),
         );
-        let dual = DualSessionBackend::new(acp, NativeAgentBackend::with_manager(manager()));
-        // （make-pi-the-builtin-agent 1.1）agent=native 改指 ACP 侧 pi：新会话
-        // 走 **web key**（不再是 feishu/agent-* 内核形态）。
+        let dual = DualSessionBackend::new(acp, NativeAgentBackend::with_assembly(manager()));
+        // （own-sebas-agent 5.1）agent=native 跑进程内内核：新会话落
+        // feishu/agent-* 形态（与 webui 的 native 会话同一 key 空间）。
         let key = dual
             .spawn_with(
                 "go".into(),
@@ -2337,11 +2555,11 @@ mod tests {
             .await
             .expect("spawn native");
         assert!(
-            !DualSessionBackend::is_native(&key),
-            "native 新会话必须是 web key（不再落 feishu/agent-*）: {:?}",
+            DualSessionBackend::is_native(&key),
+            "native 新会话必须是 feishu/agent-* 形态: {:?}",
             key.reference
         );
-        assert_eq!(key.channel_str(), "web", "native 新会话走 ACP 侧 web key");
+        assert_eq!(key.channel_str(), "feishu", "native 新会话走 feishu 通道");
         // 默认（无 hint）→ acp 路径：agent 前缀之外的 key。
         // D2：agent 必填——"claude" 在测试配置中不存在，但词汇合法；路由
         // 到 acp 侧（key 非 native 前缀即为断言点）。
@@ -2352,14 +2570,14 @@ mod tests {
         assert!(!DualSessionBackend::is_native(&acp_key));
     }
 
-    /// （make-pi-the-builtin-agent 1.1，design D5）legacy `agent-*` key 仍按
-    /// 前缀路由到内核（resume/归档读路径保留）；新建 native 会话不再落该路径。
+    /// legacy `agent-*` key 仍按前缀路由到内核（resume/归档读路径），
+    /// 新建 native 会话也落同一 key 空间（own-sebas-agent 5.1）。
     #[tokio::test]
     async fn legacy_native_key_still_routes_to_kernel() {
         let acp: Arc<dyn SessionBackend> = Arc::new(
             sebas_webui::session_backend::InProcessBackend::new(make_router().await),
         );
-        let native = NativeAgentBackend::with_manager(manager());
+        let native = NativeAgentBackend::with_assembly(manager());
         let dual = DualSessionBackend::new(acp, native.clone());
         // legacy key：在 native 后端上真实建会话（模拟既有内核会话）。
         let legacy = native
@@ -2394,7 +2612,7 @@ mod tests {
         let acp: Arc<dyn SessionBackend> = Arc::new(
             sebas_webui::session_backend::InProcessBackend::new(make_router().await),
         );
-        let native = NativeAgentBackend::with_manager(manager());
+        let native = NativeAgentBackend::with_assembly(manager());
 
         // 空注册表 → 不可达 + 配置面 cause。
         {
@@ -2404,7 +2622,7 @@ mod tests {
             let native_body = bodies.iter().find(|b| b.name == "native").unwrap();
             assert!(!native_body.ok, "空注册表 → native 不可达: {native_body:?}");
             let cause = native_body.cause.as_deref().unwrap_or_default();
-            assert_eq!(cause, crate::spawn_env::PI_NO_PROVIDER_CAUSE);
+            assert_eq!(cause, crate::spawn_env::NATIVE_NO_PROVIDER_CAUSE);
             assert!(!cause.contains("安装"), "cause 不提安装面: {cause}");
             assert!(!cause.contains("pi 未安装"), "cause 不提二进制: {cause}");
             assert!(
@@ -2460,7 +2678,7 @@ mod tests {
         let acp: Arc<dyn SessionBackend> = Arc::new(
             sebas_webui::session_backend::InProcessBackend::new(make_router().await),
         );
-        let native = NativeAgentBackend::with_manager(manager());
+        let native = NativeAgentBackend::with_assembly(manager());
         let dual = DualSessionBackend::new(acp, native.clone());
 
         // legacy native key：直接在内核后端建会话（模拟既有内核会话）。
@@ -2525,7 +2743,7 @@ mod tests {
         let acp: Arc<dyn SessionBackend> = Arc::new(
             sebas_webui::session_backend::InProcessBackend::new(make_router().await),
         );
-        let dual = DualSessionBackend::new(acp, NativeAgentBackend::with_manager(manager()));
+        let dual = DualSessionBackend::new(acp, NativeAgentBackend::with_assembly(manager()));
 
         // acp 侧（web key 路由到 InProcessBackend）：未知会话/id 同形为
         // PendingRejected::Unknown（桥的类型化拒绝原样透传）。
@@ -2579,7 +2797,7 @@ mod tests {
         let acp: Arc<dyn SessionBackend> = Arc::new(
             sebas_webui::session_backend::InProcessBackend::new(make_router().await),
         );
-        let dual = DualSessionBackend::new(acp, NativeAgentBackend::with_manager(manager()));
+        let dual = DualSessionBackend::new(acp, NativeAgentBackend::with_assembly(manager()));
 
         // 词汇形式非法：driver 命名空间残留（acp:*）、空串。
         for agent in ["acp", "acp:claude", ""] {
@@ -2617,48 +2835,40 @@ mod tests {
         }
     }
 
-    // （embed-pi-agent-runtime 4.5）内置槽位**不再有**内核凭据维度的拒绝：
-    // agent=native 转发 ACP 侧 pi（进程内 embedded），spawn 成败由 provider
-    // 配置决定（运行时诚实失败）。这里钉住「缺内核凭据不再拦 native」——旧
-    // 拒绝形态（BackendUnavailable with SEBAS_AGENT_PROVIDER_API_KEY）已随
-    // 槽位重指向消失；`execution_bodies` 的 native 条目改按 provider 注册表
-    // 判定（空注册表 → 不可达 + 配置面 cause）。
+    // （own-sebas-agent 5.1）内置槽位跑进程内内核：native spawn 建 feishu
+    // `agent-*` 会话（不再是 ACP 侧 web key）；`execution_bodies` 的 native
+    // 条目仍按 provider 注册表判定（空注册表 → 不可达 + 配置面 cause）。
     #[tokio::test(flavor = "multi_thread")]
-    async fn native_slot_no_longer_gated_by_kernel_credentials() {
+    async fn native_slot_runs_on_kernel_and_body_follows_provider_registry() {
         // 空 provider 注册表：native 条目必须如实不可达、cause 指向配置面。
         let _engine = sebas_dispatch::test_engine::install_fresh();
         let acp: Arc<dyn SessionBackend> = Arc::new(
             sebas_webui::session_backend::InProcessBackend::new(make_router().await),
         );
-        // 内核凭据缺失（旧形态会给 native 条目报不可达）。
-        let native = NativeAgentBackend::with_manager_arc(
-            Arc::new(manager()),
-            Some(
-                "native backend needs SEBAS_AGENT_PROVIDER_API_KEY (or SEBAS_AGENT_ROUTER_URL)"
-                    .into(),
-            ),
-            vec!["claude-sonnet-4-5".into()],
-            "claude-sonnet-4-5".into(),
-        );
+        let native = NativeAgentBackend::with_assembly(manager());
         let dual = DualSessionBackend::new(acp, native);
 
-        // agent=native 不再因内核凭据缺失而拒绝——转发到 ACP 侧（web key）。
+        // 注入的内核装配面凭据齐全 → spawn 成功，落到 feishu 内核会话。
         let key = dual
             .spawn_with("hi".into(), None, "native", None, None, None, None)
             .await
-            .expect("native must route to the ACP-side pi slot, not reject on kernel credentials");
-        assert_eq!(key.channel_str(), "web", "native 新会话走 web key");
-        assert!(!DualSessionBackend::is_native(&key));
+            .expect("native must spawn a kernel session");
+        assert_eq!(key.channel_str(), "feishu", "native 新会话走 feishu 通道");
+        assert!(
+            DualSessionBackend::is_native(&key),
+            "native 会话键是 agent-* 前缀: {:?}",
+            key.reference
+        );
 
-        // execution_bodies 的 native 条目也不再读内核凭据：按 provider 注册表
-        // 判定，空注册表 → 不可达且 cause 指向 Settings → Models。
+        // execution_bodies 的 native 条目按 provider 注册表判定：空注册表 →
+        // 不可达且 cause 指向 Settings → Models。
         let bodies = dual.execution_bodies().await.unwrap();
         let native_body = bodies.iter().find(|b| b.name == "native").unwrap();
         assert!(!native_body.ok, "空注册表 → native 不可达: {native_body:?}");
         let cause = native_body.cause.as_deref().unwrap_or_default();
         assert_eq!(
             cause,
-            crate::spawn_env::PI_NO_PROVIDER_CAUSE,
+            crate::spawn_env::NATIVE_NO_PROVIDER_CAUSE,
             "cause 指向配置面"
         );
         assert!(
@@ -2691,7 +2901,7 @@ mod tests {
             sebas_webui::session_backend::InProcessBackend::new(router.clone()),
         );
         let dual =
-            DualSessionBackend::new(acp.clone(), NativeAgentBackend::with_manager(manager()));
+            DualSessionBackend::new(acp.clone(), NativeAgentBackend::with_assembly(manager()));
 
         // 订阅 acp 后端审查卡流，再触发权限请求。
         let mut notices = acp.permission_requests().expect("acp has notices");
@@ -2748,17 +2958,17 @@ mod tests {
 
     /// 一轮两段文本的脚本 turn：kernel 逐段回调 TextDelta，宿主 pump 逐条
     /// 落账并广播 turn 事件。
-    fn two_chunk_turn() -> sebas_agent::llm::LlmTurn {
-        sebas_agent::llm::LlmTurn {
+    fn two_chunk_turn() -> sebas_llm::LlmTurn {
+        sebas_llm::LlmTurn {
             content: vec![
-                sebas_agent::message::ContentBlock::Text {
+                sebas_llm::ContentBlock::Text {
                     text: "chunk one ".into(),
                 },
-                sebas_agent::message::ContentBlock::Text {
+                sebas_llm::ContentBlock::Text {
                     text: "chunk two".into(),
                 },
             ],
-            stop_reason: sebas_agent::llm::StopReason::EndTurn,
+            stop_reason: sebas_llm::StopReason::EndTurn,
             // （add-local-usage-statistics 3.1）脚本 turn 不上报 usage（全
             // None = 只计请求数的诚实形态）。
             usage: Default::default(),
@@ -2771,15 +2981,8 @@ mod tests {
         // （🗒 turn summary，kernel 回合结束才发）到达，position 单调、内容与
         // transcript 一致（文本不再攒到回合边界整块 flush——旧实现下两段会
         // 合成收尾时刻的一条整块条目，turn 流压根不存在）。
-        let manager = {
-            let llm = FakeLlmClient::scripted(vec![two_chunk_turn()]);
-            SessionManager::new(
-                Arc::new(llm),
-                ToolRegistry::with_sandbox(Duration::from_secs(10), SandboxMode::Firewall),
-                SessionConfig::default(),
-            )
-        };
-        let backend = NativeAgentBackend::with_manager(manager);
+        let manager = assembly(FakeLlmClient::scripted(vec![two_chunk_turn()]));
+        let backend = NativeAgentBackend::with_assembly(manager);
         // 先订阅 turn 流，再 spawn（broadcast 只转发订阅后的事件）。
         let mut turns = backend.subscribe_turn_events();
         let ws = tempfile::tempdir().unwrap();
@@ -2839,17 +3042,17 @@ mod tests {
     // ── extend-test-model-scenarios 3.3/3.4：thinking 落账与零输出提示 ──────
 
     /// 一段 thinking + 一段正文的脚本 turn（`test/thinking` 的 wire 形状）。
-    fn thinking_turn() -> sebas_agent::llm::LlmTurn {
-        sebas_agent::llm::LlmTurn {
+    fn thinking_turn() -> sebas_llm::LlmTurn {
+        sebas_llm::LlmTurn {
             content: vec![
-                sebas_agent::message::ContentBlock::Thinking {
+                sebas_llm::ContentBlock::Thinking {
                     thinking: "weighing the options".into(),
                 },
-                sebas_agent::message::ContentBlock::Text {
+                sebas_llm::ContentBlock::Text {
                     text: "final answer".into(),
                 },
             ],
-            stop_reason: sebas_agent::llm::StopReason::EndTurn,
+            stop_reason: sebas_llm::StopReason::EndTurn,
             usage: Default::default(),
         }
     }
@@ -2877,12 +3080,7 @@ mod tests {
     }
 
     fn backend_with(llm: FakeLlmClient) -> Arc<NativeAgentBackend> {
-        let manager = SessionManager::new(
-            Arc::new(llm),
-            ToolRegistry::with_sandbox(Duration::from_secs(10), SandboxMode::Firewall),
-            SessionConfig::default(),
-        );
-        NativeAgentBackend::with_manager(manager)
+        NativeAgentBackend::with_assembly(assembly(llm))
     }
 
     /// （add-local-usage-statistics 3.1）快照 `usage` 如实携带：上报了 token
@@ -2925,7 +3123,8 @@ mod tests {
             .expect("reported usage rides the snapshot");
         assert_eq!(
             usage.model.as_deref(),
-            Some(SessionConfig::default().model.as_str())
+            Some("claude-sonnet-4-5"),
+            "reported model rides the snapshot"
         );
         assert_eq!(usage.total_input, 5);
         assert_eq!(usage.total_output, 8);
@@ -3009,9 +3208,9 @@ mod tests {
     async fn native_pump_appends_zero_output_notice_for_a_silent_turn() {
         // 3.4：回合正常收尾但零可见输出 → 在收尾标记之前补一条 `notice`
         // 合成提示（与 ACP 引擎面同文案、同 element_type）。
-        let silent = sebas_agent::llm::LlmTurn {
+        let silent = sebas_llm::LlmTurn {
             content: vec![],
-            stop_reason: sebas_agent::llm::StopReason::EndTurn,
+            stop_reason: sebas_llm::StopReason::EndTurn,
             usage: Default::default(),
         };
         let backend = backend_with(FakeLlmClient::scripted(vec![silent]));
@@ -3149,21 +3348,10 @@ mod tests {
         // 脚本刻意不含 gated 工具：⏳/🛡/🗒 审批与回合摘要是 webui 面独有
         // 的过程呈现（IM 桥的 pump 本就不渲染这些 AgentEvent，属既有呈现
         // 差异、不属流式粒度）；本对账钉的是内容生产路径（delta 落账）。
-        let make_manager = || {
-            let llm = FakeLlmClient::scripted(vec![two_chunk_turn()]);
-            SessionManager::new(
-                Arc::new(llm),
-                ToolRegistry::with_sandbox(Duration::from_secs(10), SandboxMode::Firewall),
-                SessionConfig::default(),
-            )
-            .with_policy(Arc::new(sebas_agent::policy::PolicyEngine::new(
-                Default::default(),
-            )))
-            .with_approver(sebas_agent::policy::ApproverHub::new())
-        };
+        let make_manager = || assembly(FakeLlmClient::scripted(vec![two_chunk_turn()]));
 
         // ── webui 面：spawn → 等收尾文本落账。
-        let backend = NativeAgentBackend::with_manager(make_manager());
+        let backend = NativeAgentBackend::with_assembly(make_manager());
         let ws = tempfile::tempdir().unwrap();
         let key = backend
             .spawn("go".into(), Some(ws.path().to_string_lossy().into()))
@@ -3194,7 +3382,7 @@ mod tests {
             sebas_dispatch::DispatchHandle::new(sebas_dispatch::state::SessionMap::new());
         tokio::spawn(async move { while out_rx.recv().await.is_some() {} });
         let bridge = crate::native_dispatch_bridge::DispatchNativeBridge::new(
-            Arc::new(make_manager()),
+            make_manager(),
             router.clone(),
         );
         let bridge_key = sebas_channels::ChannelKey::new("feishu", "agent-parity");
@@ -3284,25 +3472,27 @@ mod tests {
             &self,
             _input: serde_json::Value,
             _ctx: &sebas_agent::tools::ToolCtx,
-        ) -> sebas_agent::message::ToolOutput {
+        ) -> sebas_agent::ToolOutput {
             tokio::time::sleep(Duration::from_millis(400)).await;
-            sebas_agent::message::ToolOutput::ok("slow-ok")
+            sebas_agent::ToolOutput::ok("slow-ok")
         }
     }
 
-    /// 无策略引擎（工具不门控）+ 慢工具：turn 1 卡在工具执行窗口，为影子
+    /// 免审批（`allow` 模式）+ 慢工具：turn 1 卡在工具执行窗口，为影子
     /// 队列的「提交即记 → 终态推进」提供确定性在飞窗。
-    fn slow_manager() -> SessionManager {
-        let llm = FakeLlmClient::scripted(vec![
-            FakeLlmClient::call_tools(vec![("t1", "slow", serde_json::json!({}))]),
-            FakeLlmClient::say("turn1 done"),
-            FakeLlmClient::say("turn2 done"),
-            FakeLlmClient::say("turn3 done"),
-        ]);
-        SessionManager::new(
-            Arc::new(llm),
-            ToolRegistry::from_tools(vec![Arc::new(SlowTool)]),
-            SessionConfig::default(),
+    fn slow_manager() -> Arc<KernelAssembly> {
+        KernelAssembly::new_with_mode(
+            Arc::new(FakeLlmClient::scripted(vec![
+                FakeLlmClient::call_tools(vec![("t1", "slow", serde_json::json!({}))]),
+                FakeLlmClient::say("turn1 done"),
+                FakeLlmClient::say("turn2 done"),
+                FakeLlmClient::say("turn3 done"),
+            ])),
+            vec![Arc::new(SlowTool)],
+            Duration::from_secs(10),
+            SandboxMode::Firewall,
+            "claude-sonnet-4-5",
+            SessionMode::Allow,
         )
     }
 
@@ -3324,7 +3514,7 @@ mod tests {
     /// message 追加都在回复之前（`kind = "prompt"`，内容 = 提交原文）。
     #[tokio::test]
     async fn native_transcript_renders_operator_prompts() {
-        let backend = NativeAgentBackend::with_manager(slow_manager());
+        let backend = NativeAgentBackend::with_assembly(slow_manager());
         let ws = tempfile::tempdir().unwrap();
         let key = backend
             .spawn(
@@ -3359,7 +3549,7 @@ mod tests {
     /// 子集一并在在飞窗内断言。
     #[tokio::test]
     async fn native_shadow_queue_records_advances_and_clears() {
-        let backend = NativeAgentBackend::with_manager(slow_manager());
+        let backend = NativeAgentBackend::with_assembly(slow_manager());
         let ws = tempfile::tempdir().unwrap();
         let key = backend
             .spawn("go".into(), Some(ws.path().to_string_lossy().into()))
@@ -3448,7 +3638,7 @@ mod tests {
     /// 一致，且每条排队提交的应答都真实到达。
     #[tokio::test]
     async fn native_shadow_queue_executes_in_order_after_the_turn() {
-        let backend = NativeAgentBackend::with_manager(slow_manager());
+        let backend = NativeAgentBackend::with_assembly(slow_manager());
         let ws = tempfile::tempdir().unwrap();
         let key = backend
             .spawn("go".into(), Some(ws.path().to_string_lossy().into()))
@@ -3497,7 +3687,7 @@ mod tests {
     /// 当前生效模型（override 或内核默认）。
     #[tokio::test]
     async fn native_model_override_lands_model_change_entry() {
-        let backend = NativeAgentBackend::with_manager(slow_manager());
+        let backend = NativeAgentBackend::with_assembly(slow_manager());
         let ws = tempfile::tempdir().unwrap();
         let key = backend
             .spawn("go".into(), Some(ws.path().to_string_lossy().into()))
@@ -3540,7 +3730,7 @@ mod tests {
     /// （7.3）操作者取消 = 中性「已取消」条目（notice），不再是 ⚠ 错误形态。
     #[tokio::test]
     async fn native_cancel_lands_a_neutral_notice() {
-        let backend = NativeAgentBackend::with_manager(slow_manager());
+        let backend = NativeAgentBackend::with_assembly(slow_manager());
         let ws = tempfile::tempdir().unwrap();
         let key = backend
             .spawn("go".into(), Some(ws.path().to_string_lossy().into()))

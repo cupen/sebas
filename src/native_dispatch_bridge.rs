@@ -1,43 +1,59 @@
-//! 原生 sebas-agent 执行体桥（make-feishu-optional-webui-primary，design D2/D3）。
+//! 原生 sebas-agent 执行体桥（own-sebas-agent 5.1，design D2/D3）。
 //!
-//! 把 router 的 `agent-*` 会话执行路由到原生内核（`sebas_agent` 的
-//! `SessionManager`），而不是 acp 桥。飞书侧是唯一调用方：`DispatchHandle`
-//! 在 `on_text`/`PassThrough`/`Btw` 看到 `agent-*` key 时经
+//! 把 router 的 `agent-*` 会话执行路由到进程内内核 [`sebas_agent::Agent`]，
+//! 而不是 acp 桥。飞书侧是唯一调用方：`DispatchHandle` 在
+//! `on_text`/`PassThrough`/`Btw` 看到 `agent-*` key 时经
 //! [`sebas_dispatch::native_bridge::NativeSessionBridge`] 转发到这里。
 //!
 //! 会话状态登记进 router（`Mapping` + `turn_log` + `SessionEvent` + 权限广播），
 //! 所以 webui 与 core session channel 能像看 acp 会话一样看到原生会话——
-//! 权限请求走 `DriverEvent::PermissionRequest` 形状被 `InProcessBackend`
+//! 权限请求以 `DriverEvent::PermissionRequest` 形状被 `InProcessBackend`
 //! 中继到 webui 审查卡（fail-closed：无答即拒）。
 
-use sebas_agent::session::{AgentEvent, SessionManager};
+use crate::agent_backend::KernelAssembly;
+use sebas_agent::{Agent, AgentEvent};
 use sebas_channels::ChannelKey;
 use sebas_dispatch::native_bridge::{NativeApprovalDecision, NativeSessionBridge};
 use sebas_dispatch::{DispatchHandle, TurnEntry};
+use sebas_domain::vocabulary::SessionMode;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-/// 一个原生会话的存活状态：内核句柄（供续聊与权限回填）。
+/// 一个原生会话的存活状态：单会话内核 + 它的模型单元（运行时切模型）。
 #[derive(Clone)]
 struct NativeSession {
-    handle: sebas_agent::session::SessionHandle,
+    agent: Agent,
+    model_cell: Arc<Mutex<String>>,
+}
+
+/// 发布一个新的内核会话 id（`agent-{8-hex}`）：内核单会话无身份，参考形由
+/// 宿主生成（单调计数混入纳秒时间，跨进程重启也不易撞）。
+fn next_session_id() -> String {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let nanos = chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default() as u64;
+    format!(
+        "agent-{:08x}",
+        (nanos ^ n.wrapping_mul(0x9E37_79B9_7F4A_7C15)) as u32
+    )
 }
 
 /// 桥本体（Arc 可克隆、唯一实例由 `run` 装配）。
 /// 内部用 `std::sync::Mutex`：`answer_permission` 是同步 trait 方法，
 /// 不能 `.await`，所以锁必须是非阻塞的。
 pub struct DispatchNativeBridge {
-    manager: Arc<SessionManager>,
+    /// 共享内核装配面（LLM / 工具 / 审批枢纽 / 策略配置）。
+    assembly: Arc<KernelAssembly>,
     router: DispatchHandle,
     /// 编码后的 ChannelKey → 会话。
     sessions: Arc<Mutex<HashMap<String, NativeSession>>>,
-    /// 待决权限请求：request_id → 内核 session_id（供回填）。
+    /// 待决权限请求：request_id → 编码会话键（供回填）。
     pending: Arc<Mutex<HashMap<String, String>>>,
     /// （make-pi-the-builtin-agent 1.3）**退休的**「新会话默认执行体」开关。
-    /// 本 change 后内置 `native` 槽位改指 pi（ACP 侧），飞书新会话不再进内核
-    /// ——`[feishu] native_default` 键保留（配置兼容），但不再影响路由；内核
-    /// 仅服务 legacy `agent-*` 会话（D5）。字段保留仅为诊断日志回显。
+    /// 内置 `native` 槽位跑内核后，飞书新会话是否走内核由 key 形态决定——
+    /// `[feishu] native_default` 键保留（配置兼容），但不再影响路由；字段保留
+    /// 仅为诊断日志回显。
     #[allow(dead_code)]
     default_native: bool,
     /// （add-local-usage-statistics 3.2）native 直连回合的本地落账 sink：
@@ -48,18 +64,18 @@ pub struct DispatchNativeBridge {
 }
 
 impl DispatchNativeBridge {
-    pub fn new(manager: Arc<SessionManager>, router: DispatchHandle) -> Arc<Self> {
-        Self::with_default(manager, router, false)
+    pub fn new(assembly: Arc<KernelAssembly>, router: DispatchHandle) -> Arc<Self> {
+        Self::with_default(assembly, router, false)
     }
 
     /// 带默认执行体语义的构造（`default_native` = 新 feishu 会话是否走原生）。
     pub fn with_default(
-        manager: Arc<SessionManager>,
+        assembly: Arc<KernelAssembly>,
         router: DispatchHandle,
         default_native: bool,
     ) -> Arc<Self> {
         Arc::new(Self {
-            manager,
+            assembly,
             router,
             sessions: Arc::new(Mutex::new(HashMap::new())),
             pending: Arc::new(Mutex::new(HashMap::new())),
@@ -90,7 +106,7 @@ impl DispatchNativeBridge {
 
     /// 内核事件 → router 状态。从 pump task 调用。
     /// `key` = 飞书原生会话 key（mapping/事件广播用）；`session_id` = 内核
-    /// UUID（`turn_log` 的键，`session_turns` 按此读取）。
+    /// 会话 id（`turn_log` 的键，`session_turns` 按此读取）。
     async fn pump(
         bridge: Arc<Self>,
         key: ChannelKey,
@@ -103,7 +119,7 @@ impl DispatchNativeBridge {
         let mut last_terminal: Option<(u16, Option<String>)> = None;
         while let Ok(ev) = rx.recv().await {
             match ev {
-                AgentEvent::TextDelta { delta, .. } => {
+                AgentEvent::TextDelta { delta } => {
                     let entry = TurnEntry::markdown(0, delta.clone());
                     bridge
                         .router
@@ -112,11 +128,11 @@ impl DispatchNativeBridge {
                     // 事件驱动 Updated，让 webui/channel 看到新内容。
                     bridge.router.touch_native_session(&key).await;
                 }
+                AgentEvent::ThinkingDelta { .. } => {}
                 AgentEvent::ToolStart {
                     tool_name,
                     args,
                     tool_use_id,
-                    ..
                 } => {
                     let args_str = serde_json::to_string_pretty(&args).unwrap_or_default();
                     let rendered = format!("📖 **{tool_name}**\n```json\n{args_str}\n```");
@@ -139,7 +155,6 @@ impl DispatchNativeBridge {
                     tool_name,
                     result,
                     tool_use_id,
-                    ..
                 } => {
                     let rendered = format!("✓ **{tool_name}**\n{result}");
                     // fold-tool-calls-into-process-tree 3.1：结果条目同为一等
@@ -156,27 +171,28 @@ impl DispatchNativeBridge {
                         .await;
                     bridge.router.touch_native_session(&key).await;
                 }
+                AgentEvent::ToolProgress { .. } | AgentEvent::ToolFinish { .. } => {}
                 AgentEvent::PermissionRequest {
-                    session_id,
                     request_id,
                     tool_name,
                     args,
                     ..
                 } => {
-                    // 记录 request_id → 内核 session_id（回填用），再把权限请求
-                    // 以 DriverEvent 形状送上 router 的权限广播（webui 审查卡中继）。
+                    // 记录 request_id → 编码会话键（回填用），再把权限请求以
+                    // DriverEvent 形状送上 router 的权限广播（webui 审查卡中继）。
+                    let encoded = Self::encode(&key);
                     bridge
                         .pending
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
-                        .insert(request_id.clone(), session_id);
-                    let encoded = Self::encode(&key);
+                        .insert(request_id.clone(), encoded.clone());
                     bridge
                         .router
                         .publish_native_permission(encoded, request_id, tool_name, args)
                         .await;
                 }
-                AgentEvent::Finished { .. } => {
+                AgentEvent::ToolPolicy { .. } => {}
+                AgentEvent::Finished => {
                     last_terminal = Some((crate::usage_local::TURN_STATUS_FINISHED, None));
                     bridge.router.touch_native_session(&key).await;
                 }
@@ -201,7 +217,27 @@ impl DispatchNativeBridge {
                         bridge.router.fail_native_session(&key).await;
                     }
                 }
-                AgentEvent::SessionSummary { usage, turn_ms, .. } => {
+                AgentEvent::SessionSummary {
+                    mut usage,
+                    turn_ms,
+                    ..
+                } => {
+                    // 内核按不可变 `AgentConfig.model` 记账；会话级 override 在
+                    // 请求边界改写——落账统一以当前模型为准。
+                    if let Some(u) = usage.as_mut() {
+                        let model = bridge
+                            .sessions
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .get(&Self::encode(&key))
+                            .map(|s| {
+                                s.model_cell
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .clone()
+                            });
+                        u.model = model;
+                    }
                     // （add-local-usage-statistics 3.2/D5）native 回合结算一行：
                     // usage 如实透传（None 保 None），终态取上面观察到的收尾；
                     // sink 未装配（经 router 的装配）= 不本地记（双算规避）。
@@ -223,7 +259,6 @@ impl DispatchNativeBridge {
                     }
                     bridge.router.touch_native_session(&key).await;
                 }
-                _ => {}
             }
         }
     }
@@ -231,13 +266,8 @@ impl DispatchNativeBridge {
 
 impl NativeSessionBridge for DispatchNativeBridge {
     fn is_native(&self, key: &ChannelKey) -> bool {
-        // （make-pi-the-builtin-agent 1.3，design D5）桥只服务 **legacy** 原生
-        // 会话；新会话不再进内核——内置 `native` 槽位已改指 pi（ACP 侧），
-        // 飞书新会话按 `native_default` 路由的旧默认执行体语义**退休**
-        // （`default_native` 键保留兼容但不生效）。
-        //
-        // legacy 判定两条：①本进程内已登记的原生会话（bridge `prompt` 建过）；
-        // ②legacy `agent-*` 前缀 key（webui NativeAgentBackend 的历史内核会话，
+        // 判定两条：①本进程内已登记的原生会话（bridge `prompt` 建过）；
+        // ②`agent-*` 前缀 key（webui NativeAgentBackend 的历史内核会话，
         // 跨重启后仅凭前缀可寻址）——二者是「恢复/续聊读路径」，与新建会话
         // （web key 或普通 oc_* 飞书键）区分。
         self.is_registered(key)
@@ -253,42 +283,49 @@ impl NativeSessionBridge for DispatchNativeBridge {
                 g.get(&encoded).cloned()
             };
             if let Some(sess) = existing {
-                sess.handle.prompt(text).await;
+                // `Agent::prompt` 跑完整回合才返回——孵化，不阻塞桥的调用面。
+                tokio::spawn(async move {
+                    sess.agent.prompt(text).await;
+                });
                 return;
             }
             // 新会话：workdir 默认当前目录（飞书原生会话无 project 绑定）。
             let workdir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-            let handle = self.manager.create_session(workdir);
-            let session_id = handle.key.clone();
+            let (agent, model_cell) = self.assembly.session_agent(workdir);
+            agent.set_mode(SessionMode::Ask);
+            let session_id = next_session_id();
             {
                 let mut g = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
                 g.insert(
                     encoded.clone(),
                     NativeSession {
-                        handle: handle.clone(),
+                        agent: agent.clone(),
+                        model_cell,
                     },
                 );
             }
-            // 登记进 router（Active，session_id = 内核 key），广播 Created。
+            // 登记进 router（Active，session_id = 内核会话 id），广播 Created。
             self.router
                 .insert_mapping(key.clone(), session_id.clone())
                 .await;
             // 事件泵：内核事件 → router 状态。必须先订阅再首 prompt——
             // 内核在首个 turn 内就可能发 PermissionRequest，晚订阅会丢事件
             // （broadcast 只转发订阅后的事件）。
-            let rx = handle.subscribe();
+            let rx = agent.subscribe();
             let pump_key = key.clone();
             tokio::spawn(async move {
                 Self::pump(self, pump_key, session_id, rx).await;
             });
-            // 首条消息即首 prompt。
-            handle.prompt(text).await;
+            // 首条消息即首 prompt（同样孵化：这是同步 trait 方法）。
+            tokio::spawn(async move {
+                agent.prompt(text).await;
+            });
         });
     }
 
     fn answer_permission(&self, request_id: &str, decision: NativeApprovalDecision) -> bool {
         // 决定词汇已合一（type-session-vocabularies 3.2）：`NativeApprovalDecision` 与
-        // `ApprovalAnswer` 是**同一个**共享类型，直投即可，没有手写桥。
+        // `PermissionDecision` 是**同一个**共享类型，直投即可，没有手写桥。
         // 未知取值**不得**静默解决泊车审批（spec `agent-driver`）：如实拒绝，
         // 待决表条目保留（审批保持悬空，操作者还能重来）。
         if !decision.is_answerable() {
@@ -298,36 +335,16 @@ impl NativeSessionBridge for DispatchNativeBridge {
             );
             return false;
         }
-        // 持有锁的跨度要短：取出内核 session_id 与句柄克隆，锁外异步投递。
-        let handle = {
-            let pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
-            let Some(sid) = pending.get(request_id).cloned() else {
-                return false;
-            };
-            let sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
-            // sessions 按编码 key 索引；内核 session_id 需反查。为免引入
-            // 第二张表，这里按 value 扫描（待决请求数量小，可接受）。
-            sessions
-                .values()
-                .find(|s| s.handle.key == sid)
-                .map(|s| s.handle.clone())
-        };
-        let Some(handle) = handle else {
+        // 共享审批枢纽同步投递：无匹配请求被内核静默丢弃 → 工具调用
+        // fail-closed 不执行。
+        if !self.assembly.hub().answer(request_id, decision) {
             return false;
-        };
-        // 投递决定：SessionHandle::answer_permission → ApproverHub::answer。
-        // 无匹配请求被内核静默丢弃 → 工具调用 fail-closed 不执行。
-        let answer = decision;
-        let request_id_owned = request_id.to_string();
-        let request_id_spawn = request_id_owned.clone();
-        tokio::spawn(async move {
-            handle.answer_permission(request_id_spawn, answer).await;
-        });
+        }
         // 决定已投递：从待决表移除（重复点击不再生效）。
         self.pending
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .remove(&request_id_owned);
+            .remove(request_id);
         true
     }
 }
@@ -335,49 +352,47 @@ impl NativeSessionBridge for DispatchNativeBridge {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sebas_agent::tools::Toolset;
+    use sebas_agent::SandboxMode;
     use sebas_dispatch::state::SessionMap;
+    use sebas_llm::fake::FakeLlmClient;
+    use sebas_llm::LlmClient;
+    use std::time::Duration;
 
-    fn manager() -> Arc<SessionManager> {
-        let llm = sebas_agent::llm::fake::FakeLlmClient::scripted(vec![
-            sebas_agent::llm::fake::FakeLlmClient::call_tools(vec![(
-                "t1",
-                "bash",
-                serde_json::json!({"command": "ls"}),
-            )]),
-            sebas_agent::llm::fake::FakeLlmClient::say("done"),
-        ]);
-        Arc::new(
-            SessionManager::new(
-                Arc::new(llm),
-                sebas_agent::tools::ToolRegistry::with_sandbox(
-                    std::time::Duration::from_secs(10),
-                    sebas_agent::policy::SandboxMode::Firewall,
-                ),
-                Default::default(),
-            )
-            .with_policy(Arc::new(sebas_agent::policy::PolicyEngine::new(
-                Default::default(),
-            )))
-            .with_approver(sebas_agent::policy::ApproverHub::new()),
+    fn assembly(llm: FakeLlmClient) -> Arc<KernelAssembly> {
+        KernelAssembly::new(
+            Arc::new(llm) as Arc<dyn LlmClient>,
+            Toolset::six(Duration::from_secs(10), SandboxMode::Firewall).into_tools(),
+            Duration::from_secs(10),
+            SandboxMode::Firewall,
+            "claude-sonnet-4-5",
         )
     }
 
     #[tokio::test]
     async fn bridge_prompts_and_registers_mapping() {
+        let llm = FakeLlmClient::scripted(vec![
+            FakeLlmClient::call_tools(vec![(
+                "t1",
+                "bash",
+                serde_json::json!({"command": "ls"}),
+            )]),
+            FakeLlmClient::say("done"),
+        ]);
         let (router, mut out_rx) = DispatchHandle::new(SessionMap::new());
         tokio::spawn(async move { while out_rx.recv().await.is_some() {} });
-        let bridge = DispatchNativeBridge::new(manager(), router.clone());
+        let bridge = DispatchNativeBridge::new(assembly(llm), router.clone());
 
         let key = ChannelKey::new("feishu", "agent-f-1");
         bridge.prompt(key.clone(), "go".into());
 
         // router 应出现该原生会话的 mapping（Active + 内核 session_id）。
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 if router.session_exists(&key).await {
                     break;
                 }
-                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                tokio::time::sleep(Duration::from_millis(20)).await;
             }
         })
         .await
@@ -391,43 +406,30 @@ mod tests {
     /// 形态，复用 sebas-dispatch 的键序规则）、调用与结果携带相等 call id。
     #[tokio::test]
     async fn tool_traces_land_as_first_class_tool_entries_with_titles_and_ids() {
-        let llm = sebas_agent::llm::fake::FakeLlmClient::scripted(vec![
-            sebas_agent::llm::fake::FakeLlmClient::call_tools(vec![(
+        let llm = FakeLlmClient::scripted(vec![
+            FakeLlmClient::call_tools(vec![(
                 "tc-read-1",
                 "read",
                 serde_json::json!({"path": "src/main.rs"}),
             )]),
-            sebas_agent::llm::fake::FakeLlmClient::say("done"),
+            FakeLlmClient::say("done"),
         ]);
-        let manager = Arc::new(
-            SessionManager::new(
-                Arc::new(llm),
-                sebas_agent::tools::ToolRegistry::with_sandbox(
-                    std::time::Duration::from_secs(10),
-                    sebas_agent::policy::SandboxMode::Firewall,
-                ),
-                Default::default(),
-            )
-            .with_policy(Arc::new(sebas_agent::policy::PolicyEngine::new(
-                Default::default(),
-            ))),
-        );
         let (router, mut out_rx) = DispatchHandle::new(SessionMap::new());
         tokio::spawn(async move { while out_rx.recv().await.is_some() {} });
-        let bridge = DispatchNativeBridge::new(manager, router.clone());
+        let bridge = DispatchNativeBridge::new(assembly(llm), router.clone());
 
         let key = ChannelKey::new("feishu", "agent-f-tool");
         bridge.prompt(key.clone(), "go".into());
 
         // 等回合收尾（转录里出现正文 "done" 即内核两个 model call 都已落账）。
-        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::time::timeout(Duration::from_secs(10), async {
             loop {
                 if let Some(turns) = router.session_turns(&key, 0).await
                     && turns.iter().any(|t| t.content.contains("done"))
                 {
                     return;
                 }
-                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                tokio::time::sleep(Duration::from_millis(20)).await;
             }
         })
         .await
@@ -467,25 +469,10 @@ mod tests {
         sink: Option<crate::usage_local::LocalUsageSink>,
         db: &std::path::Path,
     ) -> Vec<crate::usage_local::LocalUsageRow> {
-        let llm = sebas_agent::llm::fake::FakeLlmClient::scripted(vec![
-            sebas_agent::llm::fake::FakeLlmClient::say_with_usage("done", 3, 9),
-        ]);
-        let manager = Arc::new(
-            SessionManager::new(
-                Arc::new(llm),
-                sebas_agent::tools::ToolRegistry::with_sandbox(
-                    std::time::Duration::from_secs(10),
-                    sebas_agent::policy::SandboxMode::Firewall,
-                ),
-                Default::default(),
-            )
-            .with_policy(Arc::new(sebas_agent::policy::PolicyEngine::new(
-                Default::default(),
-            ))),
-        );
+        let llm = FakeLlmClient::scripted(vec![FakeLlmClient::say_with_usage("done", 3, 9)]);
         let (router, mut out_rx) = DispatchHandle::new(SessionMap::new());
         tokio::spawn(async move { while out_rx.recv().await.is_some() {} });
-        let bridge = DispatchNativeBridge::new(manager, router.clone());
+        let bridge = DispatchNativeBridge::new(assembly(llm), router.clone());
         bridge.set_local_usage(sink);
 
         let key = ChannelKey::new("feishu", "agent-f-usage");
@@ -493,20 +480,20 @@ mod tests {
 
         // 等回合收尾（转录里出现正文 "done" 即 summary 已发射——落账在
         // 同一 pump 循环内先行完成）。
-        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::time::timeout(Duration::from_secs(10), async {
             loop {
                 if let Some(turns) = router.session_turns(&key, 0).await
                     && turns.iter().any(|t| t.content.contains("done"))
                 {
                     return;
                 }
-                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                tokio::time::sleep(Duration::from_millis(20)).await;
             }
         })
         .await
         .expect("turn should finish");
         // writer 是异步的：再给一点提交时间。
-        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
 
         use sebas_db::record::Record;
         let conn = sebas_db::conn::open(db).expect("open local usage db");
@@ -560,42 +547,27 @@ mod tests {
         .expect("spawn sink");
         // harness 固定用 say_with_usage；这里手工装配一轮回合（纯文本、零
         // usage）以钉「无 usage 也有一行」的另一半。
-        let llm = sebas_agent::llm::fake::FakeLlmClient::scripted(vec![
-            sebas_agent::llm::fake::FakeLlmClient::say("plain done"),
-        ]);
-        let manager = Arc::new(
-            SessionManager::new(
-                Arc::new(llm),
-                sebas_agent::tools::ToolRegistry::with_sandbox(
-                    std::time::Duration::from_secs(10),
-                    sebas_agent::policy::SandboxMode::Firewall,
-                ),
-                Default::default(),
-            )
-            .with_policy(Arc::new(sebas_agent::policy::PolicyEngine::new(
-                Default::default(),
-            ))),
-        );
+        let llm = FakeLlmClient::scripted(vec![FakeLlmClient::say("plain done")]);
         let (router, mut out_rx) = DispatchHandle::new(SessionMap::new());
         tokio::spawn(async move { while out_rx.recv().await.is_some() {} });
-        let bridge = DispatchNativeBridge::new(manager, router.clone());
+        let bridge = DispatchNativeBridge::new(assembly(llm), router.clone());
         bridge.set_local_usage(Some(sink));
 
         let key = ChannelKey::new("feishu", "agent-f-nousage");
         bridge.prompt(key.clone(), "go".into());
-        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::time::timeout(Duration::from_secs(10), async {
             loop {
                 if let Some(turns) = router.session_turns(&key, 0).await
                     && turns.iter().any(|t| t.content.contains("plain done"))
                 {
                     return;
                 }
-                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                tokio::time::sleep(Duration::from_millis(20)).await;
             }
         })
         .await
         .expect("turn should finish");
-        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
 
         use sebas_db::record::Record;
         let conn = sebas_db::conn::open(&db).expect("open local usage db");

@@ -47,18 +47,6 @@ async fn main() -> anyhow::Result<()> {
                 Ok(())
             }
         },
-        Some(Cmd::AgentBench(args)) => {
-            let record = args.record.as_deref().map(std::path::Path::new);
-            let out =
-                sebas_agent::bench::run(args.smoke, &args.tasks, record, args.debug, args.replay)
-                    .await;
-            print!("{}", out.dashboard());
-            let failed = out.results.iter().any(|r| !r.passed);
-            if failed {
-                std::process::exit(1);
-            }
-            Ok(())
-        }
         Some(Cmd::Skills(args)) => {
             // 一次性管理命令（非服务）：失败按普通错误退出 1。
             let args = sebas::skills_cmd::SkillsArgs {

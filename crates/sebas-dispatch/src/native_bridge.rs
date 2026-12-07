@@ -1,9 +1,9 @@
-//! 原生 sebas-agent 执行体桥（make-feishu-optional-webui-primary，design D2/D3）。
+//! 原生 sebas-agent 执行体桥（own-sebas-agent 5.1，design D2/D3）。
 //!
 //! `DispatchHandle` 持有一个可选的 [`NativeSessionBridge`]，把飞书/消息侧的
-//! 会话执行路由到原生内核（`sebas-agent` 的 `SessionManager`），而不是 acp
-//! 桥。桥为 `None` 时（无原生内核 / 纯映射测试），router 行为与现状完全
-//! 一致——acp 桥是默认执行体。
+//! 会话执行路由到进程内内核（`sebas-agent` 的 `Agent`），而不是 acp 桥。
+//! 桥为 `None` 时（无原生内核 / 纯映射测试），router 行为与现状完全一致
+//! ——acp 桥是默认执行体。
 //!
 //! 原生会话的 key 约定与 webui 的 `NativeAgentBackend` 一致：
 //! `chat_id = "agent-{hex}"`（`thread_id = None`）。webui 侧据此

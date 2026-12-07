@@ -35,136 +35,43 @@ use serde_json::{Map, Value};
 /// （provider 解析只产凭据键）。
 const CLAUDE_SUBAGENT_MODEL_ENV: &str = "CLAUDE_CODE_SUBAGENT_MODEL";
 
-/// （embed-pi-agent-runtime 4.1/4.3）pi 驱动装配：从 settings.db providers
-/// 注册表解析出 pi 侧条目（provider 名 + 端点 + 密钥真值），写
-/// `<SEBAS_HOME>/pi-agent/models.json` 桥（仅 provider 级 `baseUrl`，密钥
-/// **不落盘**），返回注入 `EmbeddedPiDriver` 的内存凭据快照。
-///
-/// 每次装配（启动建注册表 + 每次 spawn 的 re-registration）都重解析：
-/// provider 轮换因此只影响之后创建的会话。空注册表 → 无凭据（native 槽位如
-/// 实不可达）；桥文件仍走一次 [`write_bridge`]（空条目时它会清掉陈旧桥，
-/// 避免旧端点残留）。
-pub async fn resolve_pi_credentials() -> Vec<sebas_pi_embedded::ProviderCredential> {
-    let persisted = sebas_dispatch::state_store::load_async().await;
-    let state = ProviderRuntimeState::from(&persisted);
-    let (entries, diagnostics) = pi_bridge_entries(&state, &persisted);
-    for d in &diagnostics {
-        tracing::warn!(detail = %d, "pi bridge: provider 跳过");
-    }
-    // 总是写桥：非空 → 写 baseUrl；空 → 删除陈旧文件（provider 注销后不留旧端点）。
-    let dir = crate::pi_provider_bridge::pi_agent_dir();
-    if let Err(e) = crate::pi_provider_bridge::write_bridge(&dir, &entries) {
-        tracing::warn!(error = %e, dir = %dir.display(), "pi bridge 写入失败");
-    }
-    entries
-        .into_iter()
-        .map(|e| sebas_pi_embedded::ProviderCredential::new(e.provider, e.key_value))
-        .collect()
-}
+/// （own-sebas-agent 5.1）内置 `native` 槽位不可达时的操作者指引：只指向配置
+/// 面（Settings → Models），不提安装、二进制或 env 变量名（spec
+/// `agent-workbench`）。
+pub const NATIVE_NO_PROVIDER_CAUSE: &str = "未配置 provider — 到 Settings → Models 配置";
 
-/// （4.5）内置 PI 槽位不可达时的操作者指引：只指向配置面（Settings →
-/// Models），不提安装、二进制或 env 变量名（spec pi-embedded-runtime /
-/// agent-workbench）。
-pub const PI_NO_PROVIDER_CAUSE: &str = "未配置 provider — 到 Settings → Models 配置";
-
-/// （4.5 / 3c-fix）内置 PI 槽位可用性**纯函数**：给定已加载的 provider 注册表
-/// 判定「至少一个 provider 能解析出 endpoint + key」。core 执行体与 CLI
-/// （`sebas agent-kinds list`，无进程级 state engine）共用同一口径。
+/// （own-sebas-agent 5.1）内置 `native` 槽位可用性**纯函数**：给定已加载的
+/// provider 注册表判定「至少一个 provider 能解析出 endpoint + key」。core 执行
+/// 体与 CLI（`sebas agent-kinds list`，无进程级 state engine）共用同一口径。
 ///
-/// 纯注册表判定——不探测 `pi` 二进制、不跑 `pi auth check`。返回
-/// `(ok, cause)`；`ok=false` 时 cause 恒为 [`PI_NO_PROVIDER_CAUSE`]。
-pub fn pi_provider_ready_with(
+/// 纯注册表判定——不探测任何二进制、不 spawn 子进程。返回 `(ok, cause)`；
+/// `ok=false` 时 cause 恒为 [`NATIVE_NO_PROVIDER_CAUSE`]。
+pub fn native_provider_ready_with(
     persisted: &sebas_dispatch::state_store::PersistedState,
 ) -> (bool, Option<String>) {
-    let state = ProviderRuntimeState::from(persisted);
-    let (entries, _diagnostics) = pi_bridge_entries(&state, persisted);
-    if entries.is_empty() {
-        (false, Some(PI_NO_PROVIDER_CAUSE.to_string()))
-    } else {
+    let ready = persisted
+        .providers
+        .iter()
+        .filter(|(name, _)| !persisted.deleted.iter().any(|d| d == *name))
+        .any(|(name, item)| {
+            matches!(
+                direct_resolution_from_overlay(name, item),
+                ProviderResolution::Direct { .. }
+            )
+        });
+    if ready {
         (true, None)
-    }
-}
-
-/// （4.5）内置 PI 槽位可用性：从进程内 state engine 读注册表后按
-/// [`pi_provider_ready_with`] 判定。CLI 面没有 engine，改用只读库快照 + 纯函数。
-pub async fn pi_provider_ready() -> (bool, Option<String>) {
-    let persisted = sebas_dispatch::state_store::load_async().await;
-    pi_provider_ready_with(&persisted)
-}
-
-/// （1.2）provider 注册表 → pi 桥条目。返回 `(entries, diagnostics)`。
-///
-/// `persisted` 由调用方预先加载（async 路径用 `state_store::load_async`，
-/// 避免在 current-thread 运行时里走同步桥接 panic）；`state` 是它的
-/// mode/default_selection 投影。
-fn pi_bridge_entries(
-    state: &ProviderRuntimeState,
-    persisted: &sebas_dispatch::state_store::PersistedState,
-) -> (Vec<crate::pi_provider_bridge::BridgeEntry>, Vec<String>) {
-    use crate::pi_provider_bridge::{ProviderFamily, ResolvedProvider, bridge_entries};
-
-    let mut diagnostics: Vec<String> = Vec::new();
-
-    // Direct / 隐式 Direct：枚举注册表；默认 provider 优先占名。
-    //
-    // （pi-embedded-runtime「Availability reflects provider configuration」）
-    // Off 且**无默认**时不再直接返回空：只要注册表里有可解析 provider，pi 就该
-    // 可用。WebUI 只建 provider、没有设置默认的入口（default_selection 的唯一
-    // 写入面是 IM 卡片），首次使用者不能被卡在门外。无默认 → 纯字典序枚举，
-    // 由 `bridge_entries` 的 `unwrap_or(same_family[0])` 按族取第一个。
-    let default_provider = match &state.mode {
-        ProviderMode::Direct { provider } => Some(provider.clone()),
-        ProviderMode::Off => state.default_selection.as_ref().map(|d| d.provider.clone()),
-    };
-
-    // 枚举顺序：有默认 → 默认第一（占名），其余按名字典序（确定性）；
-    // 无默认 → 纯字典序。
-    let mut names: Vec<String> = persisted.providers.keys().cloned().collect();
-    names.sort();
-    if let Some(default_provider) = &default_provider {
-        names.retain(|n| n != default_provider);
-        names.insert(0, default_provider.clone());
     } else {
-        diagnostics.push("无默认 provider，按注册表顺序取第一个可解析项".into());
+        (false, Some(NATIVE_NO_PROVIDER_CAUSE.to_string()))
     }
+}
 
-    let mut resolved: Vec<ResolvedProvider> = Vec::new();
-    for name in names {
-        if persisted.deleted.iter().any(|d| d == &name) {
-            continue;
-        }
-        let Some(item) = persisted.providers.get(&name) else {
-            continue;
-        };
-        match direct_resolution_from_overlay(&name, item) {
-            ProviderResolution::Direct {
-                proto,
-                base_url,
-                auth_token,
-            } => {
-                let family = match proto {
-                    sebas_acp::claude::AgentProtocol::Anthropic => ProviderFamily::Anthropic,
-                    sebas_acp::claude::AgentProtocol::OpenAi => ProviderFamily::OpenAi,
-                };
-                resolved.push(ResolvedProvider {
-                    name,
-                    family,
-                    base_url,
-                    api_key: auth_token,
-                });
-            }
-            ProviderResolution::Error { reason } => {
-                diagnostics.push(format!(
-                    "provider '{name}' 无法映射为 pi 桥（{reason}），已跳过"
-                ));
-            }
-            // Off / 遗留 Router 变体不在 pi 桥的 Direct 路径上。
-            _ => continue,
-        }
-    }
-    let (entries, skipped) = bridge_entries(&resolved, default_provider.as_deref());
-    diagnostics.extend(skipped);
-    (entries, diagnostics)
+/// （own-sebas-agent 5.1）内置 `native` 槽位可用性：从进程内 state engine 读
+/// 注册表后按 [`native_provider_ready_with`] 判定。CLI 面没有 engine，改用
+/// 只读库快照 + 纯函数。
+pub async fn native_provider_ready() -> (bool, Option<String>) {
+    let persisted = sebas_dispatch::state_store::load_async().await;
+    native_provider_ready_with(&persisted)
 }
 
 /// 读单个 provider 的原始 Item（含 `default_model`）。
@@ -1866,215 +1773,24 @@ mod tests {
         }
     }
 
-    // ── make-pi-ride-sebas-provider 1.1/1.2：pi 桥文件路径 ──
+    // ── own-sebas-agent 5.1：内置 `native` 槽位可用性 = provider 注册表 ──
 
-    /// 1.1 Anthropic 协议 provider → `models.json` 的 anthropic 块（仅
-    /// baseUrl；密钥真值只留在内存凭据里，**不**落盘）。
+    /// 空注册表 → 不可达 + 指向 Settings → Models 的 cause；有可解析
+    /// endpoint+key 的 provider → 可达且无 cause。
     #[test]
-    fn pi_anthropic_provider_emits_bridge_entry() {
-        let _g = env_lock();
-        let dir = tempfile::tempdir().unwrap();
-        let _store = write_overlay(
-            dir.path(),
-            r#"{
-                "providers": {
-                    "deepseek": {
-                        "base_url_anthropic": "https://api.deepseek.com/anthropic",
-                        "api_key": "sk-ds-plain"
-                    }
-                }
-            }"#,
-        );
-        let state = direct_state("deepseek");
-        let (entries, diags) =
-            pi_bridge_entries(&state, &sebas_dispatch::state_store::load());
-        assert!(diags.is_empty(), "单 provider 无跳过: {diags:?}");
-        assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0].provider, "anthropic");
-        assert_eq!(entries[0].base_url, "https://api.deepseek.com/anthropic");
-        assert_eq!(entries[0].key_value, "sk-ds-plain");
-
-        let value = crate::pi_provider_bridge::render_models_json(&entries);
-        assert_eq!(
-            value["providers"]["anthropic"]["baseUrl"],
-            "https://api.deepseek.com/anthropic"
-        );
-        // 真值不落盘，桥里也没有任何密钥字段。
-        let bytes = serde_json::to_string(&value).unwrap();
-        assert!(!bytes.contains("sk-ds-plain"), "密钥不得进桥: {bytes}");
-        assert!(
-            value["providers"]["anthropic"].get("apiKey").is_none(),
-            "桥不再写 apiKey（密钥走内存注入）: {value}"
-        );
-    }
-
-    /// 1.1 OpenAI-chat 协议 provider → openai 块；`api_key_env` 来源（env 读值）
-    /// 同样生效。
-    #[test]
-    fn pi_openai_provider_emits_bridge_entry_from_api_key_env() {
-        let _g = env_lock();
-        let dir = tempfile::tempdir().unwrap();
-        let _store = write_overlay(
-            dir.path(),
-            r#"{
-                "providers": {
-                    "dashscope": {
-                        "base_url_openai_chat": "https://dashscope.aliyuncs.com/compatible-mode/v1",
-                        "api_key_env": "DASHSCOPE_PI_KEY"
-                    }
-                }
-            }"#,
-        );
-        // SAFETY: env_lock held。
-        unsafe {
-            std::env::set_var("DASHSCOPE_PI_KEY", "sk-dash");
-        }
-        let state = direct_state("dashscope");
-        let (entries, _diags) =
-            pi_bridge_entries(&state, &sebas_dispatch::state_store::load());
-        assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0].provider, "openai");
-        assert!(
-            entries[0].base_url.contains("dashscope"),
-            "端点来自 base_url_openai_chat: {entries:?}"
-        );
-        assert_eq!(entries[0].key_value, "sk-dash");
-        // SAFETY: env_lock held。
-        unsafe {
-            std::env::remove_var("DASHSCOPE_PI_KEY");
-        }
-    }
-
-    /// 1.1 无法映射的协议（无 base_url）跳过 + 诊断记录，不产条目。
-    #[test]
-    fn pi_unmappable_provider_is_skipped_with_diagnostic() {
-        let _g = env_lock();
-        let dir = tempfile::tempdir().unwrap();
-        let _store = write_overlay(
-            dir.path(),
-            r#"{
-                "providers": {
-                    "weird": { "api_key": "sk-x" }
-                }
-            }"#,
-        );
-        let state = direct_state("weird");
-        let (entries, diags) =
-            pi_bridge_entries(&state, &sebas_dispatch::state_store::load());
-        assert!(
-            entries.is_empty(),
-            "无 base_url 的 provider 不进桥: {entries:?}"
-        );
-        assert!(
-            diags.iter().any(|d| d.contains("weird")),
-            "跳过事实进诊断: {diags:?}"
-        );
-    }
-
-    /// 1.2 同族冲突：默认 provider 优先占名，其余同协议 provider 跳过 + 诊断。
-    #[test]
-    fn pi_default_provider_wins_bridge_family_collision() {
-        let _g = env_lock();
-        let dir = tempfile::tempdir().unwrap();
-        let _store = write_overlay(
-            dir.path(),
-            r#"{
-                "providers": {
-                    "alpha": {
-                        "base_url_anthropic": "https://alpha.example/anthropic",
-                        "api_key": "sk-alpha"
-                    },
-                    "beta": {
-                        "base_url_anthropic": "https://beta.example/anthropic",
-                        "api_key": "sk-beta"
-                    }
-                }
-            }"#,
-        );
-        // 默认 = beta（default_selection）；beta 应占 anthropic 块。
-        let state = direct_state("beta");
-        let (entries, diags) =
-            pi_bridge_entries(&state, &sebas_dispatch::state_store::load());
-        assert_eq!(entries.len(), 1, "同族只留一条: {entries:?}");
-        assert_eq!(entries[0].source_provider, "beta");
-        assert!(entries[0].base_url.contains("beta"));
-        assert_eq!(entries[0].key_value, "sk-beta");
-        assert!(
-            diags
-                .iter()
-                .any(|d| d.contains("alpha") && d.contains("跳过")),
-            "冲突跳过进诊断: {diags:?}"
-        );
-    }
-
-    /// 1.2 Router 模式：pi 经 router 走 anthropic 协议（base_url = listen）。
-    /// 1.2 Off + 空注册表（无默认）→ 空条目；仍记「无默认」诊断。
-    #[test]
-    fn pi_off_empty_registry_emits_no_bridge_entry() {
+    fn native_provider_ready_follows_registry() {
         let _g = env_lock();
         let dir = tempfile::tempdir().unwrap();
         let _store = write_overlay(dir.path(), r#"{"providers":{}}"#);
-        let state = off_state();
-        let persisted = sebas_dispatch::state_store::load();
-        let (entries, diags) = pi_bridge_entries(&state, &persisted);
-        assert!(entries.is_empty());
-        assert!(
-            diags.iter().any(|d| d.contains("无默认")),
-            "无默认的降级路径要进诊断: {diags:?}"
-        );
+        let (ok, cause) = native_provider_ready_with(&sebas_dispatch::state_store::load());
+        assert!(!ok, "空注册表 → 不可达");
+        assert_eq!(cause.as_deref(), Some(NATIVE_NO_PROVIDER_CAUSE));
     }
 
-    /// （返修 1）Off + 无 `default_selection` + 注册表有可解析 provider：不再
-    /// 返回空——按纯字典序取第一个（`bridge_entries` 的 `same_family[0]`），
-    /// 内置 PI 槽位如实可达。这是纯 WebUI 用户（只建 provider、无默认入口）
-    /// 的首次可用路径。
+    /// 有 provider 名字但解析不出 key/endpoint → 仍不可达（不能把「有
+    /// provider 条目」误判成可达）。
     #[test]
-    fn pi_off_without_default_uses_first_resolvable_provider() {
-        let _g = env_lock();
-        let dir = tempfile::tempdir().unwrap();
-        let _store = write_overlay(
-            dir.path(),
-            r#"{
-                "providers": {
-                    "alpha": {
-                        "base_url_anthropic": "https://alpha.example/anthropic",
-                        "api_key": "sk-alpha"
-                    },
-                    "beta": {
-                        "base_url_anthropic": "https://beta.example/anthropic",
-                        "api_key": "sk-beta"
-                    }
-                }
-            }"#,
-        );
-        sebas_dispatch::provider_state::update(|rs| {
-            rs.mode = ProviderMode::Off;
-            rs.default_selection = None;
-        })
-        .expect("off without default");
-
-        let persisted = sebas_dispatch::state_store::load();
-        let state = ProviderRuntimeState::from(&persisted);
-        let (entries, diags) = pi_bridge_entries(&state, &persisted);
-        assert_eq!(entries.len(), 1, "同族只留一条: {entries:?}");
-        assert_eq!(
-            entries[0].source_provider, "alpha",
-            "无默认 → 纯字典序第一个可解析项: {entries:?}"
-        );
-        assert!(
-            diags.iter().any(|d| d.contains("无默认")),
-            "降级顺序要进诊断: {diags:?}"
-        );
-
-        let (ok, cause) = pi_provider_ready_with(&persisted);
-        assert!(ok, "注册表有可解析 provider → 可达: {cause:?}");
-        assert!(cause.is_none());
-    }
-
-    /// （返修 3）有 provider 名字但解析不出 key/endpoint → 仍不可达（不能把
-    /// 「有 provider 条目」误判成可达）。
-    #[test]
-    fn pi_off_without_default_and_unresolvable_provider_stays_unreachable() {
+    fn native_provider_ready_requires_resolvable_provider() {
         let _g = env_lock();
         let dir = tempfile::tempdir().unwrap();
         let _store = write_overlay(
@@ -2085,121 +1801,9 @@ mod tests {
                 }
             }"#,
         );
-        sebas_dispatch::provider_state::update(|rs| {
-            rs.mode = ProviderMode::Off;
-            rs.default_selection = None;
-        })
-        .expect("off without default");
-
-        let persisted = sebas_dispatch::state_store::load();
-        let (entries, _diags) = pi_bridge_entries(&ProviderRuntimeState::from(&persisted), &persisted);
-        assert!(entries.is_empty(), "无 key 的条目不能进桥: {entries:?}");
-
-        let (ok, cause) = pi_provider_ready_with(&persisted);
+        let (ok, cause) = native_provider_ready_with(&sebas_dispatch::state_store::load());
         assert!(!ok, "无 key → 不可达");
-        assert_eq!(cause.as_deref(), Some(PI_NO_PROVIDER_CAUSE));
-    }
-
-    /// 4.5：内置 PI 槽位可用性 = 注册表里至少一个可解析 endpoint+key 的
-    /// provider；空注册表 → 不可达 + 指向 Settings → Models 的 cause。
-    #[tokio::test(flavor = "multi_thread")]
-    // env 锁同时序列化全局 provider 状态与 env，必须跨 await 持有；测试串行本就靠它。
-    #[allow(clippy::await_holding_lock)]
-    async fn pi_provider_ready_follows_registry() {
-        let _g = env_lock();
-        let dir = tempfile::tempdir().unwrap();
-        let empty = write_overlay(dir.path(), r#"{"providers":{}}"#);
-        sebas_dispatch::provider_state::update(|rs| {
-            rs.mode = ProviderMode::Off;
-            rs.default_selection = None;
-        })
-        .expect("reset provider state");
-        let (ok, cause) = pi_provider_ready().await;
-        assert!(!ok, "空注册表 → 不可达");
-        assert_eq!(cause.as_deref(), Some(PI_NO_PROVIDER_CAUSE));
-        drop(empty);
-
-        let with_provider = write_overlay(
-            dir.path(),
-            r#"{
-                "providers": {
-                    "deepseek": {
-                        "base_url_anthropic": "https://api.deepseek.com/anthropic",
-                        "api_key": "sk-ds-ready"
-                    }
-                }
-            }"#,
-        );
-        sebas_dispatch::provider_state::update(|rs| {
-            rs.mode = ProviderMode::Direct {
-                provider: "deepseek".into(),
-            };
-            rs.default_selection = Some(DefaultSelection::new("deepseek"));
-        })
-        .expect("install direct provider state");
-        let (ok, cause) = pi_provider_ready().await;
-        assert!(ok, "有可解析 provider → 可达: {cause:?}");
-        assert!(cause.is_none());
-        drop(with_provider);
-    }
-
-    /// 4.1：装配期凭据来自注册表真值；桥只写 baseUrl，密钥只进内存。
-    #[tokio::test(flavor = "multi_thread")]
-    // env 锁同时序列化全局 provider 状态与 env，必须跨 await 持有；测试串行本就靠它。
-    #[allow(clippy::await_holding_lock)]
-    async fn resolve_pi_credentials_returns_memory_keys_and_writes_base_url_only() {
-        let _g = env_lock();
-        let home = tempfile::tempdir().unwrap();
-        let saved_home = std::env::var_os("SEBAS_HOME");
-        // SAFETY: env_lock held; SEBAS_HOME pinned to a temp dir.
-        unsafe { std::env::set_var("SEBAS_HOME", home.path()) };
-
-        let store = write_overlay(
-            home.path(),
-            r#"{
-                "providers": {
-                    "deepseek": {
-                        "base_url_anthropic": "https://api.deepseek.com/anthropic",
-                        "api_key": "sk-ds-mem"
-                    }
-                }
-            }"#,
-        );
-        sebas_dispatch::provider_state::update(|rs| {
-            rs.mode = ProviderMode::Direct {
-                provider: "deepseek".into(),
-            };
-            rs.default_selection = Some(DefaultSelection::new("deepseek"));
-        })
-        .expect("install direct provider state");
-
-        let creds = resolve_pi_credentials().await;
-        assert_eq!(creds.len(), 1);
-        assert_eq!(creds[0].provider, "anthropic");
-        assert_eq!(creds[0].api_key, "sk-ds-mem");
-
-        let bridge = home.path().join("pi-agent").join("models.json");
-        let body = std::fs::read_to_string(&bridge).expect("bridge written");
-        assert!(body.contains("https://api.deepseek.com/anthropic"));
-        assert!(!body.contains("sk-ds-mem"), "密钥不得落盘: {body}");
-
-        // 注册表清空 → 无凭据，且陈旧桥必须被清掉（write_bridge 空条目即删）。
-        drop(store);
-        let empty = write_overlay(home.path(), r#"{"providers":{}}"#);
-        let creds = resolve_pi_credentials().await;
-        assert!(creds.is_empty(), "空注册表 → 无内存凭据: {creds:?}");
-        assert!(
-            !bridge.exists(),
-            "provider 注销后陈旧桥文件必须删除: {}",
-            bridge.display()
-        );
-        drop(empty);
-
-        // SAFETY: env_lock held.
-        match saved_home {
-            Some(v) => unsafe { std::env::set_var("SEBAS_HOME", v) },
-            None => unsafe { std::env::remove_var("SEBAS_HOME") },
-        }
+        assert_eq!(cause.as_deref(), Some(NATIVE_NO_PROVIDER_CAUSE));
     }
 
     /// 接线层：解析为 `Error` 时即使有继承变量也保持静默——spawn 会以

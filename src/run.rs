@@ -99,9 +99,6 @@ pub async fn run(
     // provider，启动时显式选定，避免 feature 混布时自动选择 panic。
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     init_tracing(&cfg);
-    // （embed-pi-agent-runtime 4.4 / 3c-fix）`main` 在 init_tracing 之前解析
-    // 配置，解析期的「已忽略」告警会被静默丢弃——subscriber 装好后补报一次。
-    cfg.warn_ignored_pi_launch_keys();
 
     // openspec/specs/cli-service/spec.md startup checks: directories writable + ACP binary reachable.
     // Friendly Config error, no panic; runs before any network/spawn work.
@@ -258,15 +255,13 @@ pub async fn run(
         build_agent_registry(&cfg).await,
     ));
     let provider_forms = crate::provider::build_form(&raw_config);
-    // 原生内核 manager（make-feishu-optional-webui-primary）：webui 与 native
-    // 直连桥共享同一个执行面（LLM 通道/工具注册表/审批 hub）。凭据缺失时
-    // manager 仍可建，spawn 时按 cause 拒绝并诚实降级。`available_models` 与
-    // `default_model` 同样在装配期确定，全 env（`SEBAS_AGENT_MODELS` /
-    // `SEBAS_AGENT_MODEL`）与内核 SessionConfig 共用同一来源。
-    let (native_mgr, native_cause, native_available_models, native_default_model) =
-        crate::agent_backend::NativeAgentBackend::build_native_manager(
-            cfg.acp.startup_timeout_for(cfg.acp.default_kind()),
-        );
+    // 原生内核装配面（own-sebas-agent 5.1）：webui 与 native 直连桥共享
+    // 同一个执行面（LLM 通道 / 工具面 / 审批 hub / 策略配置）。凭据缺失时
+    // 装配仍可建，spawn 时按 cause 拒绝并诚实降级。可用模型与默认模型同样
+    // 在装配期确定（`SEBAS_AGENT_MODELS` / `SEBAS_AGENT_MODEL`）。
+    let native_assembly = crate::agent_backend::KernelAssembly::from_env(
+        cfg.acp.startup_timeout_for(cfg.acp.default_kind()),
+    );
     // 先建 router（native = None），再构造桥（桥需要 router 句柄），最后注入——
     // 解决桥↔router 循环依赖。
     let (router, mut out_rx) = DispatchHandle::new_with_provider_form(
@@ -277,7 +272,7 @@ pub async fn run(
         Some(mgr.clone()),
     );
     let native_bridge = crate::native_dispatch_bridge::DispatchNativeBridge::new(
-        native_mgr.clone(),
+        native_assembly.clone(),
         router.clone(),
     );
     router.set_native_bridge(Some(native_bridge.clone())).await;
@@ -413,16 +408,12 @@ pub async fn run(
     }
 
     // ── web UI 后端（进程内唯一后端）──
-    // 双执行后端（Claude Code 桥 + 原生内核；sebas-agent-next 5.1/5.2）。
-    // 复用上方为 native 桥构建的同一个 `native_mgr`，webui 与 native 直连
-    // 看到的是同一个内核 manager。
+    // 双执行后端（Claude Code 桥 + 原生内核；own-sebas-agent 5.1/5.2）。
+    // 复用上方为 native 桥构建的同一个内核装配面，webui 与 native 直连看到
+    // 的是同一个执行面。
     let webui_backend: std::sync::Arc<dyn sebas_webui::SessionBackend> = {
-        let native_backend = crate::agent_backend::NativeAgentBackend::with_manager_arc(
-            native_mgr.clone(),
-            native_cause.clone(),
-            native_available_models,
-            native_default_model,
-        );
+        let native_backend =
+            crate::agent_backend::NativeAgentBackend::with_assembly(native_assembly.clone());
         // （add-local-usage-statistics 3.2）webui 面原生会话与 native 桥同一
         // 双算规避门控：直连装配才本地记。
         native_backend.set_local_usage(native_local_sink.clone());

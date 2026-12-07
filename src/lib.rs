@@ -28,9 +28,6 @@ mod dispatch;
 pub mod error;
 pub mod fake_provider_cmd;
 pub mod native_dispatch_bridge;
-/// pi provider 桥（make-pi-ride-sebas-provider）：把 sebas provider 注册表
-/// 映射成 pi 的 `models.json`，写在 sebas 私有 `<SEBAS_HOME>/pi-agent/`。
-pub mod pi_provider_bridge;
 pub mod provider;
 pub mod run;
 pub mod sebas_state;

@@ -75,9 +75,6 @@ pub enum Cmd {
     /// Report reachability of the configured third-party agents.
     #[command(name = "agent-kinds")]
     AgentKinds(AgentKindsArgs),
-    /// Run the sebas-agent capability benchmark (agent-bench spec).
-    #[command(name = "agent-bench")]
-    AgentBench(AgentBenchArgs),
     /// 操作者级 skill 仓（agentskills 格式，add-agent-skills 4.1–4.4）：
     /// list / add / remove / sync。add 是社区流程的薄封装（本地目录 /
     /// git URL / npx skills add 三形态分派）；sync 把仓投影到 configured
@@ -133,7 +130,6 @@ impl Cmd {
         match self {
             Cmd::FakeProvider(_) => "fake-provider",
             Cmd::AgentKinds(_) => "agent-kinds",
-            Cmd::AgentBench(_) => "agent-bench",
             Cmd::Skills(_) => "skills",
             Cmd::Run(_) => "run",
             Cmd::Ctl(_) => "ctl",
@@ -201,26 +197,6 @@ pub enum SkillsCmd {
     /// 上次投影过、这次仓里已无的条目随删；名外条目是私产，不碰）。
     /// 无落点约定的 backend 如实报告 no placement。
     Sync,
-}
-
-/// `sebas agent-bench` — scripted-client capability benchmark.
-#[derive(Parser)]
-pub struct AgentBenchArgs {
-    /// Run only the smoke subset (error_recovery + static_processing).
-    #[arg(long)]
-    pub smoke: bool,
-    /// Print each tool call/result as it runs.
-    #[arg(long)]
-    pub debug: bool,
-    /// Run twice and assert identical event-key sequences.
-    #[arg(long)]
-    pub replay: bool,
-    /// Record per-task event traces to this JSONL file.
-    #[arg(long)]
-    pub record: Option<String>,
-    /// Comma-separated task-id filter (default: all tasks).
-    #[arg(long, value_delimiter = ',')]
-    pub tasks: Vec<String>,
 }
 
 /// `sebas fake-provider` — 本地 Anthropic 线协议假上游（fake-provider-upstream）。
@@ -381,12 +357,6 @@ mod tests {
         let AgentKindsCmd::List(list) = args.cmd;
         assert_eq!(list.config.as_deref(), Some("x.toml"));
         assert!(!list.json);
-
-        let cli = Cli::try_parse_from(["sebas", "agent-bench", "--smoke"]).expect("must parse");
-        let Some(Cmd::AgentBench(args)) = cli.cmd else {
-            panic!("expected AgentBench subcommand");
-        };
-        assert!(args.smoke);
 
         let cli = Cli::try_parse_from(["sebas", "skills", "list"]).expect("must parse");
         let Some(Cmd::Skills(args)) = cli.cmd else {
