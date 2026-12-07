@@ -1,18 +1,32 @@
-//! LLM 客户端抽象（design N5）：trait + 请求/响应类型。
+//! LLM 客户端抽象：**唯一定义**在 `sebas-llm`（own-sebas-agent D3），本模块
+//! 只做再导出与叶子类型换算，不另持一份 wire。
 //!
 //! 生产实现 [`anthropic::AnthropicMessagesClient`] 面向任意 Anthropic Messages
-//! 流式端点——直连 provider（默认）或经可选 router；测试实现 [`fake::FakeLlmClient`]。
+//! 流式端点；测试实现 [`fake::FakeLlmClient`]。
 
-pub mod anthropic;
+pub use sebas_llm::{
+    AnthropicMessagesClient, Auth, LlmClient, LlmError, LlmErrorKind, LlmEvent, LlmRequest,
+    LlmTurn, StopReason, ToolSchema, Usage,
+};
+pub use sebas_llm::{anthropic, fake};
 
-pub use anthropic::AnthropicMessagesClient;
-pub mod fake;
-
-use crate::message::{ContentBlock, Message};
 use sebas_domain::usage::TurnTokenUsage;
 
-/// 协议咨询常量（task 4.3，design N6 的「LlmConsult 常量组」）：注册面与
-/// 预算收尾的硬边界。常量必须被请求组装与预算逻辑真正消费，不做摆设。
+/// `sebas_llm::Usage` → 领域层 [`TurnTokenUsage`]（字段同名同义；纯计算）。
+///
+/// 叶子纪律使 `sebas-llm` 不能依赖域层，换算落在消费方的边界（本函数）。
+pub fn turn_usage(usage: &Usage) -> TurnTokenUsage {
+    TurnTokenUsage {
+        model: None,
+        input_tokens: usage.input_tokens,
+        output_tokens: usage.output_tokens,
+        cache_read_input_tokens: usage.cache_read_input_tokens,
+        cache_creation_input_tokens: usage.cache_creation_input_tokens,
+    }
+}
+
+/// 协议咨询常量：注册面与预算收尾的硬边界。常量必须被请求组装与预算逻辑
+/// 真正消费，不做摆设。
 pub mod consult {
     use crate::message::BudgetConfig;
 
@@ -36,105 +50,6 @@ pub mod consult {
     }
 }
 
-/// 流式增量事件：从 SSE 流解析出来就立刻回调（checklist C2）。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum StreamEvent {
-    TextDelta(String),
-    ThinkingDelta(String),
-}
-
-/// 暴露给模型的工具声明（映射 Anthropic `tools` 数组条目）。
-#[derive(Debug, Clone)]
-pub struct ToolSchema {
-    pub name: String,
-    pub description: String,
-    pub parameters: serde_json::Value,
-}
-
-/// 一次 LLM 请求。
-#[derive(Debug, Clone)]
-pub struct LlmRequest {
-    pub model: String,
-    pub system: String,
-    pub messages: Vec<Message>,
-    pub tools: Vec<ToolSchema>,
-    pub max_tokens: u32,
-}
-
-/// 停止原因（Anthropic stop_reason 映射）。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum StopReason {
-    EndTurn,
-    ToolUse,
-    MaxTokens,
-    Other(String),
-}
-
-/// 一轮装配完成的模型响应。
-#[derive(Debug, Clone)]
-pub struct LlmTurn {
-    pub content: Vec<ContentBlock>,
-    pub stop_reason: StopReason,
-    /// 上游响应的 usage（add-local-usage-statistics 3.1）：Anthropic/OpenAI
-    /// 形状解析为中立类型（`sebas_domain::usage::TurnTokenUsage`）。全 `None`
-    /// = 上游未带 usage（调用方按「只计请求数」处理，不冒充零）。
-    pub usage: TurnTokenUsage,
-}
-
-impl LlmTurn {
-    /// 无 usage 的响应（fake 桩 / 未携带 usage 的上游）。
-    pub fn without_usage(content: Vec<ContentBlock>, stop_reason: StopReason) -> Self {
-        LlmTurn {
-            content,
-            stop_reason,
-            usage: TurnTokenUsage::default(),
-        }
-    }
-}
-
-/// LLM 错误。`terminal=true` 表示会话不可恢复（进程/协议层崩坏），
-/// `terminal=false` 表示可重试（网络、429、5xx、provider 上报的流内错误）。
-#[derive(Debug, Clone)]
-pub struct LlmError {
-    pub terminal: bool,
-    pub message: String,
-}
-
-impl LlmError {
-    pub fn retryable(message: impl Into<String>) -> Self {
-        Self {
-            terminal: false,
-            message: message.into(),
-        }
-    }
-
-    pub fn terminal(message: impl Into<String>) -> Self {
-        Self {
-            terminal: true,
-            message: message.into(),
-        }
-    }
-}
-
-impl std::fmt::Display for LlmError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}llm error: {}", if self.terminal { "[terminal] " } else { "" }, self.message)
-    }
-}
-
-impl std::error::Error for LlmError {}
-
-/// LLM 客户端。`sink` 在流式解析过程中被同步回调（delta 尽快到达界面），
-/// future resolve 时整轮内容已装配完成。
-#[async_trait::async_trait]
-pub trait LlmClient: Send + Sync {
-    async fn stream_turn(
-        &self,
-        req: &LlmRequest,
-        sink: &(dyn Fn(StreamEvent) + Send + Sync),
-    ) -> Result<LlmTurn, LlmError>;
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -154,5 +69,23 @@ mod tests {
         // 常量本身即语义来源：90% 比率，工具声明上限 128
         assert_eq!(consult::CONTEXT_FINISH_RATIO, 0.9);
         assert_eq!(consult::MAX_TOOL_DECLARATIONS, 128);
+    }
+
+    /// 叶子类型换算：字段逐一透传，未观测字段保持 `None`。
+    #[test]
+    fn turn_usage_converts_field_for_field() {
+        let usage = Usage {
+            input_tokens: Some(5),
+            output_tokens: Some(8),
+            cache_read_input_tokens: Some(2),
+            cache_creation_input_tokens: None,
+        };
+        let turn = turn_usage(&usage);
+        assert_eq!(turn.input_tokens, Some(5));
+        assert_eq!(turn.output_tokens, Some(8));
+        assert_eq!(turn.cache_read_input_tokens, Some(2));
+        assert_eq!(turn.cache_creation_input_tokens, None);
+        assert_eq!(turn.model, None);
+        assert_eq!(turn_usage(&Usage::default()), TurnTokenUsage::default());
     }
 }

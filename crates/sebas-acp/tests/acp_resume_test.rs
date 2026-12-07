@@ -11,7 +11,7 @@
 //! - `--hang-init` → never answers `initialize` (handshake timeout)
 
 use sebas_acp::claude::manager::SessionManager;
-use sebas_acp::session::AcpEvent;
+use sebas_acp::session::DriverEvent;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -19,8 +19,7 @@ use std::time::Duration;
 
 fn fake_acp() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .expect("workspace root")
+        .join("../..")
         .join("target/debug/fake-acp-agent")
 }
 
@@ -50,7 +49,7 @@ async fn wait_for_text(mgr: &SessionManager, id: &str, needle: &str) -> String {
             .await
             .expect("timeout waiting for event")
             .expect("event stream closed");
-        if let AcpEvent::TextDelta { delta, .. } = evt
+        if let DriverEvent::TextDelta { delta, .. } = evt
             && delta.contains(needle)
         {
             return delta;
@@ -76,7 +75,7 @@ async fn acp_resume_succeeds_keeps_id_and_resumed_true() {
     // The loaded session answers prompts under the preserved id.
     mgr.send(
         &outcome.session_id,
-        sebas_acp::session::AcpCommand::ContinueSession {
+        sebas_acp::session::DriverCommand::ContinueSession {
             session_id: outcome.session_id.clone(),
             prompt: "hi".into(),
         },
@@ -122,7 +121,7 @@ async fn acp_resume_load_failed_falls_back_to_fresh() {
     // The fresh session is fully functional under the new id.
     mgr.send(
         &outcome.session_id,
-        sebas_acp::session::AcpCommand::ContinueSession {
+        sebas_acp::session::DriverCommand::ContinueSession {
             session_id: outcome.session_id.clone(),
             prompt: "hi".into(),
         },
@@ -164,7 +163,7 @@ async fn acp_resume_without_load_capability_falls_back_to_fresh() {
 
     mgr.send(
         &outcome.session_id,
-        sebas_acp::session::AcpCommand::ContinueSession {
+        sebas_acp::session::DriverCommand::ContinueSession {
             session_id: outcome.session_id.clone(),
             prompt: "hi".into(),
         },
@@ -192,7 +191,7 @@ async fn acp_fresh_spawn_mints_id_and_reports_not_resumed() {
 
     mgr.send(
         &outcome,
-        sebas_acp::session::AcpCommand::CreateSession {
+        sebas_acp::session::DriverCommand::CreateSession {
             session_id: outcome.clone(),
             prompt: "hi".into(),
         },
@@ -338,7 +337,7 @@ async fn acp_resume_loads_by_provided_acp_session_id() {
     // The loaded session answers prompts under the preserved routing id.
     mgr.send(
         &outcome.session_id,
-        sebas_acp::session::AcpCommand::ContinueSession {
+        sebas_acp::session::DriverCommand::ContinueSession {
             session_id: outcome.session_id.clone(),
             prompt: "hi".into(),
         },
@@ -458,15 +457,15 @@ async fn spawn_without_model_option_reports_none() {
 // ---------------------------------------------------------------------------
 
 /// Drain events until a `ModelChanged` or non-terminal `Error` arrives.
-async fn wait_for_model_event(mgr: &SessionManager, id: &str) -> AcpEvent {
+async fn wait_for_model_event(mgr: &SessionManager, id: &str) -> DriverEvent {
     for _ in 0..20 {
         let evt = tokio::time::timeout(Duration::from_secs(3), mgr.next_event(id))
             .await
             .expect("timeout waiting for model event")
             .expect("event stream closed");
         match &evt {
-            AcpEvent::ModelChanged { .. } | AcpEvent::Error { terminal: false, .. } => return evt,
-            AcpEvent::Error { terminal: true, .. } => {
+            DriverEvent::ModelChanged { .. } | DriverEvent::Error { terminal: false, .. } => return evt,
+            DriverEvent::Error { terminal: true, .. } => {
                 panic!("unexpected terminal error before model event: {evt:?}")
             }
             _ => {}
@@ -499,7 +498,7 @@ async fn set_model_succeeds_and_emits_model_changed() {
         .expect("set model on a mong-model agent");
     let evt = wait_for_model_event(&mgr, &sid).await;
     match evt {
-        AcpEvent::ModelChanged { model_id, .. } => {
+        DriverEvent::ModelChanged { model_id, .. } => {
             assert_eq!(model_id, "pro-model", "ModelChanged carries the accepted model");
         }
         other => panic!("expected ModelChanged, got {other:?}"),
@@ -546,7 +545,7 @@ async fn set_model_rejected_leaves_current_unchanged() {
         .expect("send-side must accept the command (the agent rejects it)");
     let evt = wait_for_model_event(&mgr, &sid).await;
     match evt {
-        AcpEvent::Error {
+        DriverEvent::Error {
             message,
             terminal: false,
             ..

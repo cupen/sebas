@@ -3,7 +3,7 @@
 //! 引擎负责全部条件裁决，钩子只被调用（这里用一个记录型假钩子断言调用面）：
 //! 终态 Closed/Exited、最后一轮正常完成（200）、任务的最新推进会话、有 task_id。
 
-use sebas_acp::AcpEvent;
+use sebas_acp::DriverEvent;
 use sebas_channels::ChannelKey;
 use sebas_dispatch::{
     DispatchHandle, Mapping, SessionMap, SessionTerminalHook, SessionTerminalTask,
@@ -47,7 +47,7 @@ async fn closed_after_successful_turn_advances_task() {
 
     // 正常完成回合 → 结算 200。
     router
-        .dispatch_acp_event(AcpEvent::Finished {
+        .dispatch_acp_event(DriverEvent::Finished {
             session_id: "sid-a".into(),
         })
         .await;
@@ -98,7 +98,7 @@ async fn older_session_terminal_does_not_advance() {
     router.set_session_terminal_hook(hook);
 
     router
-        .dispatch_acp_event(AcpEvent::Finished {
+        .dispatch_acp_event(DriverEvent::Finished {
             session_id: "sid-old".into(),
         })
         .await;
@@ -122,7 +122,7 @@ async fn failed_terminal_does_not_advance() {
 
     // terminal Error = Failed 终态：不触发联动（也把最后一轮结算成 500）。
     router
-        .dispatch_acp_event(AcpEvent::Error {
+        .dispatch_acp_event(DriverEvent::Error {
             session_id: "sid-c".into(),
             message: "agent crashed".into(),
             terminal: true,
@@ -156,7 +156,7 @@ async fn cancelled_last_turn_does_not_advance() {
         "前置：取消已派发"
     );
     router
-        .dispatch_acp_event(AcpEvent::Finished {
+        .dispatch_acp_event(DriverEvent::Finished {
             session_id: "sid-d".into(),
         })
         .await;

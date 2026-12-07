@@ -21,7 +21,7 @@
 use sebas::spawn_env::resolve_spawn_overrides;
 use sebas_acp::claude::ClaudeCodeDriver;
 use sebas_acp::claude::manager::SessionManager;
-use sebas_acp::claude::session::{AcpCommand, AcpEvent};
+use sebas_acp::claude::session::{DriverCommand, DriverEvent};
 use sebas_dispatch::provider_state::{ProviderMode, ProviderRuntimeState};
 use sebas_dispatch::state_store::{DefaultSelection, PersistedState};
 use sebas_dispatch::test_engine;
@@ -127,11 +127,11 @@ impl Drop for FixtureGuard {
     }
 }
 
-async fn drain_until<F: Fn(&AcpEvent) -> bool>(
+async fn drain_until<F: Fn(&DriverEvent) -> bool>(
     mgr: &SessionManager,
     id: &str,
     pred: F,
-) -> AcpEvent {
+) -> DriverEvent {
     for _ in 0..20 {
         let evt = tokio::time::timeout(Duration::from_secs(5), mgr.next_event(id))
             .await
@@ -410,7 +410,7 @@ async fn set_model_after_slot_env_takes_effect_from_next_turn() {
     // 1) First turn: init 帧 model = "fake" → ModelChanged("fake").
     mgr.send(
         &session_id,
-        AcpCommand::CreateSession {
+        DriverCommand::CreateSession {
             session_id: session_id.clone(),
             prompt: "hello".into(),
         },
@@ -418,15 +418,15 @@ async fn set_model_after_slot_env_takes_effect_from_next_turn() {
     .await
     .expect("first prompt");
     let evt = drain_until(&mgr, &session_id, |e| {
-        matches!(e, AcpEvent::ModelChanged { .. })
+        matches!(e, DriverEvent::ModelChanged { .. })
     })
     .await;
     assert!(
-        matches!(evt, AcpEvent::ModelChanged { ref model_id, .. } if model_id == "fake"),
+        matches!(evt, DriverEvent::ModelChanged { ref model_id, .. } if model_id == "fake"),
         "first turn's init frame must observe the agent's actual model 'fake', got {evt:?}"
     );
     drain_until(&mgr, &session_id, |e| {
-        matches!(e, AcpEvent::Finished { .. })
+        matches!(e, DriverEvent::Finished { .. })
     })
     .await;
 
@@ -434,11 +434,11 @@ async fn set_model_after_slot_env_takes_effect_from_next_turn() {
     //    frame next turn reports "opus".
     mgr.set_model(&session_id, "opus").await.expect("set opus");
     let evt = drain_until(&mgr, &session_id, |e| {
-        matches!(e, AcpEvent::ModelChanged { .. })
+        matches!(e, DriverEvent::ModelChanged { .. })
     })
     .await;
     assert!(
-        matches!(evt, AcpEvent::ModelChanged { ref model_id, .. } if model_id == "opus"),
+        matches!(evt, DriverEvent::ModelChanged { ref model_id, .. } if model_id == "opus"),
         "optimistic update must announce the requested model, got {evt:?}"
     );
 
@@ -451,17 +451,17 @@ async fn set_model_after_slot_env_takes_effect_from_next_turn() {
         .await
         .expect("set default");
     let evt = drain_until(&mgr, &session_id, |e| {
-        matches!(e, AcpEvent::ModelChanged { .. })
+        matches!(e, DriverEvent::ModelChanged { .. })
     })
     .await;
     assert!(
-        matches!(evt, AcpEvent::ModelChanged { ref model_id, .. } if model_id == "default"),
+        matches!(evt, DriverEvent::ModelChanged { ref model_id, .. } if model_id == "default"),
         "switching to default first emits optimistic default, got {evt:?}"
     );
 
     mgr.send(
         &session_id,
-        AcpCommand::CreateSession {
+        DriverCommand::CreateSession {
             session_id: session_id.clone(),
             prompt: "hello".into(),
         },
@@ -469,16 +469,16 @@ async fn set_model_after_slot_env_takes_effect_from_next_turn() {
     .await
     .expect("third prompt");
     let evt = drain_until(&mgr, &session_id, |e| {
-        matches!(e, AcpEvent::ModelChanged { .. })
+        matches!(e, DriverEvent::ModelChanged { .. })
     })
     .await;
     assert!(
-        matches!(evt, AcpEvent::ModelChanged { ref model_id, .. } if model_id == "fake"),
+        matches!(evt, DriverEvent::ModelChanged { ref model_id, .. } if model_id == "fake"),
         "frame observation must overwrite optimistic 'default' with the agent's real model; \
          cover env does not change fake's reported model, got {evt:?}"
     );
     drain_until(&mgr, &session_id, |e| {
-        matches!(e, AcpEvent::Finished { .. })
+        matches!(e, DriverEvent::Finished { .. })
     })
     .await;
 

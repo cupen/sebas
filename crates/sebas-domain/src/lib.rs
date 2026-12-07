@@ -30,6 +30,8 @@
 //! # 模块
 //!
 //! - [`session`]：会话身份、状态与事件流形状（SessionInfo 及其同伴）；
+//! - [`driver`]：第三方 agent 驱动的事件词表与命令词表（名字中立；内置
+//!   agent 不经由它）；
 //! - [`provider`]：provider 状态词表（仍是词表的部分）+ providers.json
 //!   overlay 的读取器；
 //! - [`node`]：执行节点的管理面视图（NodeView，core 通道与 webui 共用）；
@@ -55,6 +57,7 @@
 //! 独立的显式 breaking change，不经由本 crate 的搬迁顺手发生。
 
 pub mod node;
+pub mod driver;
 pub mod prim;
 pub mod provider;
 pub mod session;

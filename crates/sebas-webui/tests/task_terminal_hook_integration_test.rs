@@ -10,7 +10,7 @@
 //! - `exited`：子进程死亡确认（`finalize_dead_child`）；
 //! - `failed` / 在飞回合 / 非任务会话 / 老会话：全部不触发。
 
-use sebas_acp::AcpEvent;
+use sebas_acp::DriverEvent;
 use sebas_channels::ChannelKey;
 use sebas_dispatch::engine::{CancelOutcome, CloseOutcome};
 use sebas_dispatch::{DispatchHandle, Mapping, SessionMap};
@@ -88,7 +88,7 @@ async fn normal_turn_then_close_runs_bd_update_end_to_end() {
     let (router, _rx) = router_with_hook(map, bin).await;
 
     router
-        .dispatch_acp_event(AcpEvent::Finished {
+        .dispatch_acp_event(DriverEvent::Finished {
             session_id: "sid-a".into(),
         })
         .await;
@@ -124,7 +124,7 @@ async fn child_death_after_normal_turn_runs_bd_update() {
     let (router, _rx) = router_with_hook(map, bin).await;
 
     router
-        .dispatch_acp_event(AcpEvent::Finished {
+        .dispatch_acp_event(DriverEvent::Finished {
             session_id: "sid-b".into(),
         })
         .await;
@@ -151,7 +151,7 @@ async fn failed_terminal_never_runs_bd() {
     let (router, _rx) = router_with_hook(map, bin).await;
 
     router
-        .dispatch_acp_event(AcpEvent::Error {
+        .dispatch_acp_event(DriverEvent::Error {
             session_id: "sid-c".into(),
             message: "agent crashed".into(),
             terminal: true,
@@ -208,7 +208,7 @@ async fn older_session_terminal_never_runs_bd() {
     let (router, _rx) = router_with_hook(map, bin).await;
 
     router
-        .dispatch_acp_event(AcpEvent::Finished {
+        .dispatch_acp_event(DriverEvent::Finished {
             session_id: "sid-old".into(),
         })
         .await;
@@ -234,7 +234,7 @@ async fn session_without_task_id_never_runs_bd() {
     let (router, _rx) = router_with_hook(map, bin).await;
 
     router
-        .dispatch_acp_event(AcpEvent::Finished {
+        .dispatch_acp_event(DriverEvent::Finished {
             session_id: "sid-e".into(),
         })
         .await;
@@ -265,7 +265,7 @@ async fn cancelled_last_turn_never_runs_bd() {
         CancelOutcome::Dispatched
     ));
     router
-        .dispatch_acp_event(AcpEvent::Finished {
+        .dispatch_acp_event(DriverEvent::Finished {
             session_id: "sid-f".into(),
         })
         .await;

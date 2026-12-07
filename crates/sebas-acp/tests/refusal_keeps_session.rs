@@ -4,22 +4,21 @@
 //! terminal error and killed the session.
 
 use sebas_acp::claude::manager::SessionManager;
-use sebas_acp::claude::session::{AcpCommand, AcpEvent};
+use sebas_acp::claude::session::{DriverCommand, DriverEvent};
 use std::path::PathBuf;
 use std::time::Duration;
 
 fn fake() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .expect("workspace root")
+        .join("../..")
         .join("target/debug/fake-claude-cli")
 }
 
-async fn drain_until<F: Fn(&AcpEvent) -> bool>(
+async fn drain_until<F: Fn(&DriverEvent) -> bool>(
     mgr: &SessionManager,
     id: &str,
     pred: F,
-) -> AcpEvent {
+) -> DriverEvent {
     for _ in 0..10 {
         let evt = tokio::time::timeout(Duration::from_secs(3), mgr.next_event(id))
             .await
@@ -43,16 +42,16 @@ async fn refusal_is_non_terminal_and_session_survives() {
     // First turn: the agent refuses. Expect a NON-terminal error.
     mgr.send(
         &id,
-        AcpCommand::CreateSession {
+        DriverCommand::CreateSession {
             session_id: id.clone(),
             prompt: "refuse".into(),
         },
     )
     .await
     .expect("refusal prompt");
-    let evt = drain_until(&mgr, &id, |e| matches!(e, AcpEvent::Error { .. })).await;
+    let evt = drain_until(&mgr, &id, |e| matches!(e, DriverEvent::Error { .. })).await;
     match evt {
-        AcpEvent::Error {
+        DriverEvent::Error {
             terminal, message, ..
         } => {
             assert!(
@@ -70,16 +69,16 @@ async fn refusal_is_non_terminal_and_session_survives() {
     // The session must still be usable: a second prompt gets answered.
     mgr.send(
         &id,
-        AcpCommand::ContinueSession {
+        DriverCommand::ContinueSession {
             session_id: id.clone(),
             prompt: "again".into(),
         },
     )
     .await
     .expect("follow-up prompt");
-    let evt = drain_until(&mgr, &id, |e| matches!(e, AcpEvent::Finished { .. })).await;
+    let evt = drain_until(&mgr, &id, |e| matches!(e, DriverEvent::Finished { .. })).await;
     assert!(
-        matches!(evt, AcpEvent::Finished { .. }),
+        matches!(evt, DriverEvent::Finished { .. }),
         "session survived the refusal"
     );
 }

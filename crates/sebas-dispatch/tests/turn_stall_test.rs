@@ -10,7 +10,7 @@
 //! 纯引擎路径（不拉子进程）：映射直插 + seed_card / apply_event 驱动相位，
 //! 时钟经 `rewind_last_event_for_test` 回拨模拟长停滞。
 
-use sebas_acp::claude::session::AcpEvent;
+use sebas_acp::claude::session::DriverEvent;
 use sebas_channels::{ChannelEvent, ChannelKey};
 use sebas_dispatch::card_state::phase;
 use sebas_dispatch::engine::{DispatchHandle, Out, SessionEvent};
@@ -29,7 +29,7 @@ async fn seed_working_session(router: &DispatchHandle, key: &ChannelKey, sid: &s
         .unwrap();
     router.seed_card(sid.to_string(), "run".into()).await;
     router
-        .dispatch_acp_event(AcpEvent::TextDelta {
+        .dispatch_acp_event(DriverEvent::TextDelta {
             session_id: sid.to_string(),
             delta: "streaming...".into(),
         })
@@ -95,7 +95,7 @@ async fn stalled_turn_force_settles_drains_and_notifies() {
         match out {
             Some(Out::SendCard { .. }) => saw_card = true,
             Some(Out::SendAcp {
-                cmd: sebas_acp::claude::session::AcpCommand::ContinueSession { prompt, .. },
+                cmd: sebas_acp::claude::session::DriverCommand::ContinueSession { prompt, .. },
                 ..
             }) => {
                 continue_prompt = Some(prompt);
@@ -176,7 +176,7 @@ async fn parked_permission_is_exempt_until_it_resolves() {
     seed_working_session(&router, &key, "s-parked").await;
     // 权限请求到达：泊车登记（同时该事件刷新时钟，再手动回拨）。
     router
-        .dispatch_acp_event(AcpEvent::PermissionRequest {
+        .dispatch_acp_event(DriverEvent::PermissionRequest {
             session_id: "s-parked".into(),
             request_id: "req-1".into(),
             tool_name: "Bash".into(),
@@ -203,7 +203,7 @@ async fn parked_permission_is_exempt_until_it_resolves() {
     router
         .emit(Out::SendAcp {
             session_id: "s-parked".into(),
-            cmd: sebas_acp::claude::session::AcpCommand::PermissionReply {
+            cmd: sebas_acp::claude::session::DriverCommand::PermissionReply {
                 session_id: "s-parked".into(),
                 request_id: "req-1".into(),
                 decision: sebas_acp::Decision::AllowOnce,
@@ -261,7 +261,7 @@ async fn streaming_events_keep_resetting_the_clock() {
         .rewind_last_event_for_test("s-stream", 3600)
         .await;
     router
-        .dispatch_acp_event(AcpEvent::TextDelta {
+        .dispatch_acp_event(DriverEvent::TextDelta {
             session_id: "s-stream".into(),
             delta: "still going".into(),
         })
@@ -304,7 +304,7 @@ async fn turn_engaged_reflects_working_parked_and_spawn_window() {
         .await
         .unwrap();
     router
-        .dispatch_acp_event(AcpEvent::PermissionRequest {
+        .dispatch_acp_event(DriverEvent::PermissionRequest {
             session_id: "s-parked-2".into(),
             request_id: "req-2".into(),
             tool_name: "Read".into(),
@@ -319,7 +319,7 @@ async fn turn_engaged_reflects_working_parked_and_spawn_window() {
 
     // 终态不占用。
     router
-        .dispatch_acp_event(AcpEvent::Finished {
+        .dispatch_acp_event(DriverEvent::Finished {
             session_id: "s-engaged".into(),
         })
         .await;
@@ -331,7 +331,7 @@ async fn turn_engaged_reflects_working_parked_and_spawn_window() {
 }
 
 /// SEED 相位的停滞同样被收尾（「开轮后一帧内容都没出就沉默」类——如子进程
-/// 秒死、refusal 帧丢失）：收尾锚定含 SEED（与 `AcpEvent::Error {
+/// 秒死、refusal 帧丢失）：收尾锚定含 SEED（与 `DriverEvent::Error {
 /// terminal: false }` 臂的收尾契约同款），drain 照常开轮队头。
 #[tokio::test]
 async fn seed_phase_stall_is_also_force_settled_and_drains() {
@@ -384,7 +384,7 @@ async fn seed_phase_stall_is_also_force_settled_and_drains() {
             .ok()
             .flatten();
         if let Some(Out::SendAcp {
-            cmd: sebas_acp::claude::session::AcpCommand::ContinueSession { prompt, .. },
+            cmd: sebas_acp::claude::session::DriverCommand::ContinueSession { prompt, .. },
             ..
         }) = out
         {
@@ -438,7 +438,7 @@ async fn seed_to_working_transition_publishes_updated_with_turn_engaged() {
         .unwrap();
     router.seed_card("s-wire".to_string(), "run".into()).await;
     router
-        .dispatch_acp_event(AcpEvent::TextDelta {
+        .dispatch_acp_event(DriverEvent::TextDelta {
             session_id: "s-wire".into(),
             delta: "first frame".into(),
         })
@@ -472,7 +472,7 @@ async fn terminal_error_drops_the_stall_facts() {
 
     seed_working_session(&router, &key, "s-dead").await;
     router
-        .dispatch_acp_event(AcpEvent::Error {
+        .dispatch_acp_event(DriverEvent::Error {
             session_id: "s-dead".into(),
             message: "boom".into(),
             terminal: true,
@@ -520,7 +520,7 @@ async fn idle_placeholder_with_flag_is_never_stall_settled() {
         .await;
     let sid = "sid-placeholder";
     router
-        .dispatch_acp_event(AcpEvent::UsageUpdate {
+        .dispatch_acp_event(DriverEvent::UsageUpdate {
             session_id: sid.into(),
             usage: sebas_acp::TurnUsage {
                 model: None,
@@ -574,7 +574,7 @@ async fn activated_never_prompted_session_is_not_stall_settled() {
         .await
         .unwrap();
     router
-        .dispatch_acp_event(AcpEvent::UsageUpdate {
+        .dispatch_acp_event(DriverEvent::UsageUpdate {
             session_id: "sid-idle".into(),
             usage: sebas_acp::TurnUsage {
                 model: None,
@@ -696,7 +696,7 @@ async fn parked_entry_and_exit_each_publish_updated_with_parked_count() {
 
     // 泊车登记 → 一条 Updated，且 parked_approvals = 1。
     router
-        .dispatch_acp_event(AcpEvent::PermissionRequest {
+        .dispatch_acp_event(DriverEvent::PermissionRequest {
             session_id: "s-parked-flip".into(),
             request_id: "req-flip-1".into(),
             tool_name: "Bash".into(),
@@ -720,7 +720,7 @@ async fn parked_entry_and_exit_each_publish_updated_with_parked_count() {
     router
         .emit(Out::SendAcp {
             session_id: "s-parked-flip".into(),
-            cmd: sebas_acp::claude::session::AcpCommand::PermissionReply {
+            cmd: sebas_acp::claude::session::DriverCommand::PermissionReply {
                 session_id: "s-parked-flip".into(),
                 request_id: "req-flip-1".into(),
                 decision: sebas_acp::Decision::AllowOnce,

@@ -8,7 +8,7 @@
 //! - [`loop_`]：turn 状态机（三重预算 / 取消安全 / 策略门控 / 事件发射）
 //! - [`session`]：SessionManager（多会话、mpsc 命令、broadcast 事件流、提示词装配）
 //!
-//! 事件词汇沿 `AcpEvent` 形状（`type` tag + snake_case）；Phase 2 启用
+//! 事件词汇沿 `DriverEvent` 形状（`type` tag + snake_case）；Phase 2 启用
 //! `PermissionRequest`（策略审批面）并新增 `ToolPolicy`（策略结果事件）。
 
 pub mod bench;

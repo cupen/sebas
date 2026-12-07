@@ -1,6 +1,7 @@
 //! 会话自动标题（add-agent-settings-and-session-titles 6.1）：一次性
-//! one-shot LLM 调用的小型模块，模式照抄 `sebas_router::probe`——
-//! reqwest 直连 provider、5s 超时、无重试、失败静默。
+//! one-shot LLM 调用的小型模块——出网经 `sebas-llm` 的
+//! [`CompletionClient`] 契约（供应商协议只在 `sebas-llm` 内实现），
+//! 本模块只做目标解析与标题清洗；5s 超时、无重试、失败静默。
 //!
 //! - 目标解析（[`resolve_title_target`]）：URL 槽位 `base_url_anthropic`
 //!   优先（Anthropic 协议）、`base_url_openai_chat` 兜底（OpenAI chat
@@ -8,16 +9,18 @@
 //!   provider 与 model 取 providers 域 `default_selection`（调用方解析，
 //!   本模块只吃单条 provider 条目）。
 //! - 生成（[`generate_title`]）：`max_tokens` 压小（64）、单轮 prompt
-//!   「只返回标题原文」；响应解析只认 Anthropic `content[].text` 与
-//!   OpenAI `choices[].message.content`。任何失败（未配 URL / 网络 /
-//!   4xx5xx / 超时 / 空答）→ `None`，调用方静默回退首条消息预览。
+//!   「只返回标题原文」；应答形状由 `sebas-llm` 的两种协议族各自解析。
+//!   任何失败（未配 URL / 网络 / 4xx5xx / 超时 / 空答）→ `None`，调用方
+//!   静默回退首条消息预览。
 //! - 清洗（[`sanitize_title`]）：换行折叠为空格、掐头去尾、≤40 codepoints
 //!   截断；空串 → `None`。
 //!
 //! 本模块**不**新增对 sebas-agent / sebas-router 的依赖（决策 6），也不
 //! 阻塞回合路径——调用方在 `tokio::spawn` 里跑它。
 
-use serde_json::{json, Value};
+use sebas_llm::{Auth, CompletionClient, CompletionRequest};
+use serde_json::Value;
+use std::sync::Arc;
 use std::time::Duration;
 
 /// 单次标题调用的超时上限（与 probe 的 5s 同一初值）。
@@ -27,14 +30,8 @@ pub const TITLE_MAX_TOKENS: u32 = 64;
 /// 标题长度上限（codepoints；design 初值，行为合同只要求「有上限」）。
 pub const TITLE_MAX_CODEPOINTS: usize = 40;
 
-/// URL 槽位的协议族（决定请求形状与路径拼接）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TitleProtocol {
-    /// Anthropic：`POST {base}/v1/messages`，`x-api-key` 头。
-    Anthropic,
-    /// OpenAI chat completions：`POST {base}/chat/completions`，bearer。
-    OpenAiChat,
-}
+/// URL 槽位的协议族（决定请求形状与路径拼接）——唯一定义在 `sebas-llm`。
+pub use sebas_llm::ProviderProtocol as TitleProtocol;
 
 /// 一次标题调用的目标：URL、凭据、模型与协议族。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -45,22 +42,22 @@ pub struct TitleTarget {
     pub model: String,
 }
 
-/// 标题生成专用客户端（5s 上界由 builder + 调用层 `tokio::time::timeout`
-/// 双保险）。
-pub fn title_client() -> reqwest::Client {
-    reqwest::Client::builder()
-        .timeout(TITLE_TIMEOUT)
-        .build()
-        .unwrap_or_default()
+impl TitleTarget {
+    /// 凭据只经内存注入（`Auth` 的 `Debug` 脱敏）；匿名时 Anthropic 仍带
+    /// 空的 `x-api-key`、OpenAI 不带鉴权头（既有行为）。
+    fn auth(&self) -> Option<Auth> {
+        match self.protocol {
+            TitleProtocol::Anthropic => Some(Auth::ApiKey(self.key.clone().unwrap_or_default())),
+            TitleProtocol::OpenAiChat => self.key.clone().map(Auth::Bearer),
+        }
+    }
 }
 
-/// 去掉末尾 `/`（与 probe 同规则）。
-fn trim_trailing_slash(s: &str) -> &str {
-    let mut end = s.len();
-    while end > 0 && s.as_bytes()[end - 1] == b'/' {
-        end -= 1;
-    }
-    &s[..end]
+/// 标题生成专用客户端（5s 总超时由 `sebas-llm` 的客户端装配）。
+pub fn title_client(target: &TitleTarget) -> Arc<dyn CompletionClient> {
+    target
+        .protocol
+        .completion_client(target.url.clone(), target.auth(), TITLE_TIMEOUT)
 }
 
 fn nonempty(s: Option<&str>) -> Option<&str> {
@@ -71,29 +68,22 @@ fn nonempty(s: Option<&str>) -> Option<&str> {
 /// openai_chat；两者皆未配 → `None`（调用方静默回退，不发请求）。
 pub fn resolve_title_target(item: &crate::state_store::Item, model: &str) -> Option<TitleTarget> {
     let model = nonempty(Some(model))?.to_string();
-    let url_slots = (
-        nonempty(item.get("base_url_anthropic").and_then(Value::as_str)),
-        nonempty(item.get("base_url_openai_chat").and_then(Value::as_str)),
-    );
-    let (url, protocol) = match url_slots.0 {
-        Some(base) => (format!("{}/v1/messages", trim_trailing_slash(base)), TitleProtocol::Anthropic),
-        None => (
-            format!(
-                "{}/chat/completions",
-                trim_trailing_slash(url_slots.1?)
-            ),
-            TitleProtocol::OpenAiChat,
-        ),
+    let anthropic = nonempty(item.get("base_url_anthropic").and_then(Value::as_str));
+    let openai = nonempty(item.get("base_url_openai_chat").and_then(Value::as_str));
+    let (base, protocol) = match anthropic {
+        Some(base) => (base, TitleProtocol::Anthropic),
+        None => (openai?, TitleProtocol::OpenAiChat),
     };
     // 凭据：明文 api_key → api_key_env 环境变量 → None（匿名请求）。
     let plain = nonempty(item.get("api_key").and_then(Value::as_str)).map(str::to_string);
     let key = plain.or_else(|| {
-        let env_name =
-            nonempty(item.get("api_key_env").and_then(Value::as_str))?;
-        std::env::var(env_name).ok().filter(|v| !v.trim().is_empty())
+        let env_name = nonempty(item.get("api_key_env").and_then(Value::as_str))?;
+        std::env::var(env_name)
+            .ok()
+            .filter(|v| !v.trim().is_empty())
     });
     Some(TitleTarget {
-        url,
+        url: protocol.endpoint(base),
         protocol,
         key,
         model,
@@ -118,66 +108,26 @@ pub fn title_prompt(first_message: &str) -> String {
     )
 }
 
-/// 一次性标题调用。任何失败 → `None`（错误串只进 debug 日志，不上界面
+/// 一次性标题调用。任何失败 → `None`（具名错误只进 debug 日志，不上界面
 /// ——spec「fall back silently … no error is surfaced to the operator」）。
 pub async fn generate_title(
-    client: &reqwest::Client,
+    client: &Arc<dyn CompletionClient>,
     target: &TitleTarget,
     first_message: &str,
 ) -> Option<String> {
-    let body = match target.protocol {
-        TitleProtocol::Anthropic => json!({
-            "model": target.model,
-            "max_tokens": TITLE_MAX_TOKENS,
-            "messages": [{"role": "user", "content": title_prompt(first_message)}],
-        }),
-        TitleProtocol::OpenAiChat => json!({
-            "model": target.model,
-            "max_tokens": TITLE_MAX_TOKENS,
-            "messages": [{"role": "user", "content": title_prompt(first_message)}],
-        }),
+    let request = CompletionRequest {
+        model: target.model.clone(),
+        prompt: title_prompt(first_message),
+        max_tokens: TITLE_MAX_TOKENS,
     };
-    let mut req = client.post(&target.url).json(&body);
-    req = match target.protocol {
-        TitleProtocol::Anthropic => req
-            .header("x-api-key", target.key.as_deref().unwrap_or(""))
-            .header("anthropic-version", "2023-06-01"),
-        TitleProtocol::OpenAiChat => match target.key.as_deref() {
-            Some(k) => req.bearer_auth(k),
-            None => req,
-        },
-    };
-    let resp = match tokio::time::timeout(TITLE_TIMEOUT, req.send()).await {
-        Ok(Ok(resp)) => resp,
-        Ok(Err(e)) => {
-            tracing::debug!(error = %e, "auto-title: request failed");
-            return None;
+    match client.complete(&request).await {
+        Ok(text) => sanitize_title(&text),
+        Err(error) => {
+            // 按 `sebas-llm` 的具名类别记录，不解析文案。
+            tracing::debug!(kind = ?error.kind, error = %error, "auto-title: generation failed");
+            None
         }
-        Err(_) => {
-            tracing::debug!("auto-title: timed out");
-            return None;
-        }
-    };
-    if !resp.status().is_success() {
-        tracing::debug!(status = %resp.status(), "auto-title: upstream error");
-        return None;
     }
-    let parsed = resp.json::<Value>().await.ok()?;
-    let text = match target.protocol {
-        TitleProtocol::Anthropic => parsed
-            .get("content")
-            .and_then(Value::as_array)
-            .and_then(|blocks| {
-                blocks
-                    .iter()
-                    .filter_map(|b| b.get("text").and_then(Value::as_str))
-                    .next()
-            }),
-        TitleProtocol::OpenAiChat => parsed
-            .pointer("/choices/0/message/content")
-            .and_then(Value::as_str),
-    }?;
-    sanitize_title(text)
 }
 
 #[cfg(test)]
@@ -192,12 +142,18 @@ mod tests {
         let mut item = crate::state_store::Item::new();
         assert!(resolve_title_target(&item, "m").is_none(), "无槽位 → None");
 
-        item.insert("base_url_openai_chat".into(), Value::String("https://chat.example/v1".into()));
+        item.insert(
+            "base_url_openai_chat".into(),
+            Value::String("https://chat.example/v1".into()),
+        );
         let t = resolve_title_target(&item, "deepseek-chat").unwrap();
         assert_eq!(t.url, "https://chat.example/v1/chat/completions");
         assert_eq!(t.protocol, TitleProtocol::OpenAiChat);
 
-        item.insert("base_url_anthropic".into(), Value::String("https://anth.example/".into()));
+        item.insert(
+            "base_url_anthropic".into(),
+            Value::String("https://anth.example/".into()),
+        );
         let t = resolve_title_target(&item, "claude-x").unwrap();
         assert_eq!(t.url, "https://anth.example/v1/messages");
         assert_eq!(t.protocol, TitleProtocol::Anthropic);
@@ -206,7 +162,10 @@ mod tests {
         let t = resolve_title_target(&item, "m").unwrap();
         assert_eq!(t.key.as_deref(), Some("sk-plain"));
         item.remove("api_key");
-        item.insert("api_key_env".into(), Value::String("SEBAS_TITLE_TEST_KEY".into()));
+        item.insert(
+            "api_key_env".into(),
+            Value::String("SEBAS_TITLE_TEST_KEY".into()),
+        );
         // env 未设置 → None（匿名）；设置了 → 跟随。
         let t = resolve_title_target(&item, "m").unwrap();
         assert_eq!(t.key, None);
@@ -217,7 +176,10 @@ mod tests {
     #[test]
     fn blank_model_yields_no_target() {
         let mut item = crate::state_store::Item::new();
-        item.insert("base_url_anthropic".into(), Value::String("https://x".into()));
+        item.insert(
+            "base_url_anthropic".into(),
+            Value::String("https://x".into()),
+        );
         assert!(resolve_title_target(&item, "").is_none());
         assert!(resolve_title_target(&item, "   ").is_none());
     }
@@ -260,7 +222,12 @@ mod tests {
             key: Some("sk-x".into()),
             model: "test-model".into(),
         };
-        let title = generate_title(&title_client(), &target, "帮我把这段话翻译成英文，谢谢").await;
+        let title = generate_title(
+            &title_client(&target),
+            &target,
+            "帮我把这段话翻译成英文，谢谢",
+        )
+        .await;
         assert_eq!(title.as_deref(), Some("会话 标题"), "解析 + 清洗一步到位");
     }
 
@@ -289,7 +256,7 @@ mod tests {
             key: None,
             model: "test-model".into(),
         };
-        let title = generate_title(&title_client(), &target, "hello").await;
+        let title = generate_title(&title_client(&target), &target, "hello").await;
         assert_eq!(title.as_deref(), Some("翻译请求"));
     }
 
@@ -313,7 +280,11 @@ mod tests {
             key: None,
             model: "m".into(),
         };
-        assert!(generate_title(&title_client(), &target, "x").await.is_none());
+        assert!(
+            generate_title(&title_client(&target), &target, "x")
+                .await
+                .is_none()
+        );
 
         // 连接被拒（端口 1 无监听者）。
         let target = TitleTarget {
@@ -322,7 +293,11 @@ mod tests {
             key: None,
             model: "m".into(),
         };
-        assert!(generate_title(&title_client(), &target, "x").await.is_none());
+        assert!(
+            generate_title(&title_client(&target), &target, "x")
+                .await
+                .is_none()
+        );
 
         // 200 但形状不对 → None。
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -347,6 +322,10 @@ mod tests {
             key: None,
             model: "m".into(),
         };
-        assert!(generate_title(&title_client(), &target, "x").await.is_none());
+        assert!(
+            generate_title(&title_client(&target), &target, "x")
+                .await
+                .is_none()
+        );
     }
 }

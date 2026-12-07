@@ -16,7 +16,7 @@ pub use acp_driver::AcpDriver;
 pub use agent_driver::{AgentDriver, DriverConfig, DriverError, DriverHandle};
 pub use claude::{ClaudeDriver, DEFAULT_CLAUDE_MODEL, builtin_claude_models};
 pub use session::{
-    AcpCommand, AcpEvent, AcpModelInfo, AcpSessionHandle, AvailableCommand, Decision, SessionMeta,
-    TurnUsage,
+    AcpModelInfo, AcpSessionHandle, AvailableCommand, Decision, DriverCommand, DriverEvent,
+    SessionMeta, TurnUsage,
 };
 pub use win_exe::resolve_windows_executable;

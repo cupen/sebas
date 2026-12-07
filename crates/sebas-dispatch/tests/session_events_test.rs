@@ -96,11 +96,11 @@ async fn phase_transition_publishes_updated_with_phase() {
     // TextDelta does not transition the FSM (SEED → WORKING only on... actually
     // TextDelta moves SEED → WORKING per next_emoji). Drive one TextDelta and
     // assert an Updated event carrying the WORKING phase arrives.
-    use sebas_acp::claude::session::AcpEvent;
+    use sebas_acp::claude::session::DriverEvent;
     router
         .apply_event(
             "s-b",
-            &AcpEvent::TextDelta {
+            &DriverEvent::TextDelta {
                 session_id: "s-b".into(),
                 delta: "working on it".into(),
             },
@@ -195,7 +195,7 @@ async fn applying_events_to_snapshot_reproduces_router_state() {
 /// returns only entries at or after the requested position.
 #[tokio::test]
 async fn turns_are_incremental_by_position() {
-    use sebas_acp::claude::session::AcpEvent;
+    use sebas_acp::claude::session::DriverEvent;
     let map = SessionMap::new();
     let (router, _rx) = DispatchHandle::new(map);
     let k = key("t");
@@ -206,7 +206,7 @@ async fn turns_are_incremental_by_position() {
         .unwrap();
     router.seed_card("s-t".into(), "do things".into()).await;
 
-    let delta = |d: &str| AcpEvent::TextDelta {
+    let delta = |d: &str| DriverEvent::TextDelta {
         session_id: "s-t".into(),
         delta: d.into(),
     };
@@ -234,7 +234,7 @@ async fn turns_are_incremental_by_position() {
 /// 的正文另起一段。徽标口径（段）与 seam 口径（轮）在此分别钉住。
 #[tokio::test]
 async fn session_info_projects_visible_reply_segment_count() {
-    use sebas_acp::claude::session::AcpEvent;
+    use sebas_acp::claude::session::DriverEvent;
     let map = SessionMap::new();
     let (router, _rx) = DispatchHandle::new(map);
     let k = key("cnt");
@@ -256,7 +256,7 @@ async fn session_info_projects_visible_reply_segment_count() {
     assert_eq!(count_of().await, 0);
 
     // 一段流式回复：3 个 delta = 1 段。
-    let delta = |d: &str| AcpEvent::TextDelta {
+    let delta = |d: &str| DriverEvent::TextDelta {
         session_id: "s-cnt".into(),
         delta: d.into(),
     };
@@ -274,7 +274,7 @@ async fn session_info_projects_visible_reply_segment_count() {
     router
         .apply_event(
             "s-cnt",
-            &AcpEvent::ToolStart {
+            &DriverEvent::ToolStart {
                 session_id: "s-cnt".into(),
                 tool_name: "read_file".into(),
                 args: serde_json::json!({ "path": "/tmp/x" }),
@@ -288,7 +288,7 @@ async fn session_info_projects_visible_reply_segment_count() {
     router
         .apply_event(
             "s-cnt",
-            &AcpEvent::ThinkingDelta {
+            &DriverEvent::ThinkingDelta {
                 session_id: "s-cnt".into(),
                 delta: "hmm".into(),
             },
@@ -306,7 +306,7 @@ async fn session_info_projects_visible_reply_segment_count() {
 /// 检索结果里工具与正文可区分——不再靠内容前缀当契约。
 #[tokio::test]
 async fn tool_events_are_labelled_tool_in_turn_content() {
-    use sebas_acp::claude::session::AcpEvent;
+    use sebas_acp::claude::session::DriverEvent;
     let map = SessionMap::new();
     let (router, _rx) = DispatchHandle::new(map);
     let k = key("tool");
@@ -320,7 +320,7 @@ async fn tool_events_are_labelled_tool_in_turn_content() {
     router
         .apply_event(
             "s-tool",
-            &AcpEvent::TextDelta {
+            &DriverEvent::TextDelta {
                 session_id: "s-tool".into(),
                 delta: "let me check.".into(),
             },
@@ -329,7 +329,7 @@ async fn tool_events_are_labelled_tool_in_turn_content() {
     router
         .apply_event(
             "s-tool",
-            &AcpEvent::ToolStart {
+            &DriverEvent::ToolStart {
                 session_id: "s-tool".into(),
                 tool_name: "read_file".into(),
                 args: serde_json::json!({ "path": "/tmp/x" }),
@@ -340,7 +340,7 @@ async fn tool_events_are_labelled_tool_in_turn_content() {
     router
         .apply_event(
             "s-tool",
-            &AcpEvent::ToolEnd {
+            &DriverEvent::ToolEnd {
                 session_id: "s-tool".into(),
                 tool_name: "read_file".into(),
                 result: "file body".into(),
@@ -351,7 +351,7 @@ async fn tool_events_are_labelled_tool_in_turn_content() {
     router
         .apply_event(
             "s-tool",
-            &AcpEvent::TextDelta {
+            &DriverEvent::TextDelta {
                 session_id: "s-tool".into(),
                 delta: "done.".into(),
             },
@@ -390,7 +390,7 @@ async fn tool_events_are_labelled_tool_in_turn_content() {
 #[tokio::test]
 async fn available_commands_materializes_into_snapshot_and_reread_overwrites() {
     use sebas_acp::AvailableCommand;
-    use sebas_acp::claude::session::AcpEvent;
+    use sebas_acp::claude::session::DriverEvent;
 
     let map = SessionMap::new();
     let (router, _rx) = DispatchHandle::new(map);
@@ -421,7 +421,7 @@ async fn available_commands_materializes_into_snapshot_and_reread_overwrites() {
     router
         .apply_event(
             "s-slash",
-            &AcpEvent::AvailableCommands {
+            &DriverEvent::AvailableCommands {
                 session_id: "s-slash".into(),
                 commands: vec![cmd("goal", Some("<condition>"))],
             },
@@ -436,7 +436,7 @@ async fn available_commands_materializes_into_snapshot_and_reread_overwrites() {
     router
         .apply_event(
             "s-slash",
-            &AcpEvent::AvailableCommands {
+            &DriverEvent::AvailableCommands {
                 session_id: "s-slash".into(),
                 commands: vec![cmd("compact", None), cmd("review", None)],
             },
@@ -453,7 +453,7 @@ async fn available_commands_materializes_into_snapshot_and_reread_overwrites() {
     router
         .apply_event(
             "s-slash",
-            &AcpEvent::AvailableCommands {
+            &DriverEvent::AvailableCommands {
                 session_id: "s-slash".into(),
                 commands: Vec::new(),
             },
@@ -471,7 +471,7 @@ async fn available_commands_materializes_into_snapshot_and_reread_overwrites() {
 /// 这里钉住 Updated 事件携带新表——WS `session.updated` 的载荷数据源）。
 #[tokio::test]
 async fn available_commands_rides_the_updated_event() {
-    use sebas_acp::claude::session::AcpEvent;
+    use sebas_acp::claude::session::DriverEvent;
 
     let map = SessionMap::new();
     let (router, _rx) = DispatchHandle::new(map);
@@ -486,7 +486,7 @@ async fn available_commands_rides_the_updated_event() {
     // 即时路径（dispatch_acp_event → apply_event_to_out 的 `_` 臂）驱动
     // 物化：与 pump 路径（上一用例的 apply_event）殊途同归。
     router
-        .dispatch_acp_event(AcpEvent::AvailableCommands {
+        .dispatch_acp_event(DriverEvent::AvailableCommands {
             session_id: "s-slash-ev".into(),
             commands: vec![
                 sebas_acp::AvailableCommand {

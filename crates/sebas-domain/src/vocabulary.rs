@@ -711,4 +711,60 @@ mod tests {
             serde_json::json!({"decision": "sudo_always"})
         );
     }
+
+    /// spec「One decision type, not five」：工作区内**恰好一份**决策定义。
+    ///
+    /// 机械扫描 `src/` 与 `crates/` 的 Rust 源：任何新长出的并行决策枚举
+    /// （`enum PermissionDecision` / `enum ApprovalAnswer` / `enum Decision`）
+    /// 都会让本测试变红——各边界只允许 `pub use` 再导出。
+    #[test]
+    fn permission_decision_has_exactly_one_definition() {
+        fn rs_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                return;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                    if !matches!(name, "target" | "vendor" | "drafts" | ".git") {
+                        rs_files(&path, out);
+                    }
+                } else if path.extension().is_some_and(|e| e == "rs") {
+                    out.push(path);
+                }
+            }
+        }
+
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let mut files = Vec::new();
+        rs_files(&root.join("src"), &mut files);
+        rs_files(&root.join("crates"), &mut files);
+        assert!(!files.is_empty(), "应扫到工作区源码");
+
+        let mut definitions = Vec::new();
+        for file in files {
+            let src = std::fs::read_to_string(&file).expect("read source");
+            // 只看**定义**（`enum X {`）；文档里提到类型名不算定义。
+            for needle in [
+                concat!("enum ", "PermissionDecision {"),
+                concat!("enum ", "ApprovalAnswer {"),
+                concat!("enum ", "Decision {"),
+            ] {
+                if src.contains(needle) {
+                    definitions.push(file.clone());
+                }
+            }
+        }
+        definitions.dedup();
+        assert_eq!(
+            definitions.len(),
+            1,
+            "审批决定必须只有一份共享定义，实际: {definitions:?}"
+        );
+        assert_eq!(
+            definitions[0].file_name().and_then(|n| n.to_str()),
+            Some("vocabulary.rs")
+        );
+    }
 }

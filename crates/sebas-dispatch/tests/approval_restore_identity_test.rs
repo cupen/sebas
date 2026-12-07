@@ -22,7 +22,7 @@ async fn card_phase(router: &DispatchHandle, session_id: &str) -> Option<String>
         .map(|st| st.status_emoji)
 }
 
-use sebas_acp::claude::session::{AcpCommand, AcpEvent, Decision};
+use sebas_acp::claude::session::{DriverCommand, DriverEvent, Decision};
 use sebas_channels::ChannelKey;
 use sebas_dispatch::card_state::phase;
 use sebas_dispatch::engine::{DispatchHandle, Out};
@@ -42,7 +42,7 @@ async fn parked_session(router: &DispatchHandle, tag: &str, sid: &str, req_id: &
         .await
         .unwrap();
     router
-        .dispatch_acp_event(AcpEvent::PermissionRequest {
+        .dispatch_acp_event(DriverEvent::PermissionRequest {
             session_id: sid.to_string(),
             request_id: req_id.to_string(),
             tool_name: "Bash".into(),
@@ -73,7 +73,7 @@ async fn parked_requests_are_listed_and_clear_after_the_reply() {
     router
         .emit(Out::SendAcp {
             session_id: "s-read".into(),
-            cmd: AcpCommand::PermissionReply {
+            cmd: DriverCommand::PermissionReply {
                 session_id: "s-read".into(),
                 request_id: "claude:tc-1".into(),
                 decision: Decision::AllowOnce,
@@ -92,7 +92,7 @@ async fn parked_requests_are_listed_and_clear_after_the_reply() {
     for _ in 0..4 {
         match out_rx.recv().await {
             Some(Out::SendAcp {
-                cmd: AcpCommand::PermissionReply { request_id, .. },
+                cmd: DriverCommand::PermissionReply { request_id, .. },
                 ..
             }) => {
                 assert_eq!(request_id, "claude:tc-1");
@@ -126,7 +126,7 @@ async fn pending_permission_requests_enumerate_in_a_stable_sorted_order() {
         ("claude:tc-par-1", "Bash"),
     ] {
         router
-            .dispatch_acp_event(AcpEvent::PermissionRequest {
+            .dispatch_acp_event(DriverEvent::PermissionRequest {
                 session_id: "s-order".into(),
                 request_id: req_id.to_string(),
                 tool_name: tool.into(),
@@ -159,7 +159,7 @@ async fn pending_permission_requests_enumerate_in_a_stable_sorted_order() {
     router
         .emit(Out::SendAcp {
             session_id: "s-order".into(),
-            cmd: AcpCommand::PermissionReply {
+            cmd: DriverCommand::PermissionReply {
                 session_id: "s-order".into(),
                 request_id: "claude:tc-par-1".into(),
                 decision: Decision::Deny,
@@ -312,7 +312,7 @@ async fn submission_during_receipt_phase_queues_instead_of_interleaving() {
         if matches!(
             o,
             Out::SendAcp {
-                cmd: AcpCommand::ContinueSession { .. },
+                cmd: DriverCommand::ContinueSession { .. },
                 ..
             }
         ) {
@@ -372,7 +372,7 @@ async fn cancelled_turn_appends_a_stop_entry_and_normal_finish_does_not() {
 
     // 让回合 A 真正进入在飞（SEED→WORKING）再取消。
     router
-        .dispatch_acp_event(AcpEvent::TextDelta {
+        .dispatch_acp_event(DriverEvent::TextDelta {
             session_id: "s-a".into(),
             delta: "streaming".into(),
         })
@@ -389,7 +389,7 @@ async fn cancelled_turn_appends_a_stop_entry_and_normal_finish_does_not() {
     router
         .apply_event(
             "s-a",
-            &AcpEvent::Finished {
+            &DriverEvent::Finished {
                 session_id: "s-a".into(),
             },
         )
@@ -420,7 +420,7 @@ async fn cancelled_turn_appends_a_stop_entry_and_normal_finish_does_not() {
         .unwrap();
     router.seed_card("s-b".to_string(), "run".into()).await;
     router
-        .dispatch_acp_event(AcpEvent::TextDelta {
+        .dispatch_acp_event(DriverEvent::TextDelta {
             session_id: "s-b".into(),
             delta: "streaming".into(),
         })
@@ -428,7 +428,7 @@ async fn cancelled_turn_appends_a_stop_entry_and_normal_finish_does_not() {
     router
         .apply_event(
             "s-b",
-            &AcpEvent::Finished {
+            &DriverEvent::Finished {
                 session_id: "s-b".into(),
             },
         )
@@ -473,7 +473,7 @@ async fn model_change_lands_a_transcript_entry_only_for_operator_switches() {
     router
         .emit(sebas_dispatch::Out::SendAcp {
             session_id: "s-model".into(),
-            cmd: sebas_acp::AcpCommand::SetModel {
+            cmd: sebas_acp::DriverCommand::SetModel {
                 session_id: "s-model".into(),
                 model_id: "model-c".into(),
             },
@@ -507,7 +507,7 @@ async fn model_change_lands_a_transcript_entry_only_for_operator_switches() {
     router
         .emit(sebas_dispatch::Out::SendAcp {
             session_id: "s-model".into(),
-            cmd: sebas_acp::AcpCommand::SetModel {
+            cmd: sebas_acp::DriverCommand::SetModel {
                 session_id: "s-model".into(),
                 model_id: "model-e".into(),
             },
@@ -516,7 +516,7 @@ async fn model_change_lands_a_transcript_entry_only_for_operator_switches() {
     router
         .apply_event(
             "s-model",
-            &AcpEvent::Error {
+            &DriverEvent::Error {
                 session_id: "s-model".into(),
                 message: format!(
                     "set model \"model-e\" 被拒绝（会话仍使用原模型），{}",
@@ -709,7 +709,7 @@ async fn restored_dormant_session_still_lists_its_replayed_parked_approval() {
     router
         .emit(Out::SendAcp {
             session_id: "s-dormant".into(),
-            cmd: AcpCommand::PermissionReply {
+            cmd: DriverCommand::PermissionReply {
                 session_id: "s-dormant".into(),
                 request_id: "claude:tc-9".into(),
                 decision: Decision::AllowOnce,

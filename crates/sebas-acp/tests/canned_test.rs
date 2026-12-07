@@ -1,5 +1,5 @@
 use sebas_acp::claude::manager::SessionManager;
-use sebas_acp::claude::session::{AcpCommand, AcpEvent};
+use sebas_acp::claude::session::{DriverCommand, DriverEvent};
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -9,8 +9,7 @@ async fn fake_claude_emits_finished() {
     // `cargo test` runs from the package dir (sebas-acp/), so resolve the
     // workspace-root target/ via CARGO_MANIFEST_DIR's parent.
     let fake = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .expect("workspace root")
+        .join("../..")
         .join("target/debug/fake-claude-cli");
     let id = mgr
         .create_claude_session(fake.to_str().unwrap(), vec![], None, vec![], "".into())
@@ -19,7 +18,7 @@ async fn fake_claude_emits_finished() {
     // Send create_session command
     mgr.send(
         &id,
-        AcpCommand::CreateSession {
+        DriverCommand::CreateSession {
             session_id: id.clone(),
             prompt: "hi".into(),
         },
@@ -41,8 +40,8 @@ async fn fake_claude_emits_finished() {
             .expect("timeout")
             .expect("event");
         match evt {
-            AcpEvent::AvailableCommands { .. } | AcpEvent::ModelChanged { .. } => continue,
-            AcpEvent::TextDelta { .. } | AcpEvent::Finished { .. } => {
+            DriverEvent::AvailableCommands { .. } | DriverEvent::ModelChanged { .. } => continue,
+            DriverEvent::TextDelta { .. } | DriverEvent::Finished { .. } => {
                 saw_content = true;
                 break;
             }

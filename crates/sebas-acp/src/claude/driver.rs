@@ -1,6 +1,6 @@
 //! Engine adapter: drives a real `claude` CLI via `cc-agent-sdk`
 //! (stream-json + control protocol) and surfaces the unchanged
-//! `AcpEvent`/`AcpCommand` vocabulary the router consumes.
+//! `DriverEvent`/`DriverCommand` vocabulary the router consumes.
 //!
 //! Post-ACP design (see openspec/specs/acp-driver/spec.md; rationale in
 //! docs/design-history.md ADR-1):
@@ -18,7 +18,7 @@
 //!   the host user's settings/hooks (spike §8b).
 
 use crate::claude::session::{
-    AcpCommand, AcpEvent, AvailableCommand, Decision, ResponderSlot, TurnUsage,
+    DriverCommand, DriverEvent, AvailableCommand, Decision, ResponderSlot, TurnUsage,
 };
 use crate::session::AcpModelInfo;
 use claude_agent_sdk::{
@@ -75,7 +75,7 @@ pub struct ConnectConfig {
     /// 握手成功时拼装 `AcpModelInfo.options` 上报（D4）。
     pub models: Vec<String>,
     pub startup_timeout: Duration,
-    pub evt_tx: mpsc::Sender<AcpEvent>,
+    pub evt_tx: mpsc::Sender<DriverEvent>,
     pub pending_perms: Arc<Mutex<HashMap<String, ResponderSlot>>>,
     /// Set when the driver itself emits a terminal Error, so the manager's
     /// wrapper doesn't synthesize a second one ("agent process exited").
@@ -87,7 +87,7 @@ pub struct CcDriver {
     session_id: String,
     cfg: DriverCfg,
     extra_env: Vec<(String, String)>,
-    evt_tx: mpsc::Sender<AcpEvent>,
+    evt_tx: mpsc::Sender<DriverEvent>,
     pending_perms: Arc<Mutex<HashMap<String, ResponderSlot>>>,
     /// （workbench-composer-input-polish D4）模型别名表（配置覆盖或内置）。
     /// `SetModel` 的可选词汇与 `AcpModelInfo.options` 的唯一出处。
@@ -382,7 +382,7 @@ impl CcDriver {
         if let Some(info) = client.get_server_info().await {
             let commands = map_server_info_commands(&info);
             let _ = evt_tx
-                .send(AcpEvent::AvailableCommands {
+                .send(DriverEvent::AvailableCommands {
                     session_id: session_id.clone(),
                     commands,
                 })
@@ -437,14 +437,14 @@ impl CcDriver {
     /// terminal Error.
     pub async fn run(
         mut self,
-        mut cmd_rx: mpsc::Receiver<AcpCommand>,
+        mut cmd_rx: mpsc::Receiver<DriverCommand>,
         mut cancel_rx: oneshot::Receiver<()>,
     ) {
         // Transient per-iteration select tag; not on a hot path, so the
         // large Message payload inside Msg is fine.
         #[allow(clippy::large_enum_variant)]
         enum Sel {
-            Cmd(Option<AcpCommand>),
+            Cmd(Option<DriverCommand>),
             Kill,
             Msg(Option<Result<Message, claude_agent_sdk::ClaudeError>>),
             Tick,
@@ -549,25 +549,25 @@ impl CcDriver {
                         return;
                     }
                 }
-                Sel::Cmd(Some(AcpCommand::Cancel { .. })) => {
+                Sel::Cmd(Some(DriverCommand::Cancel { .. })) => {
                     if !self.handle_cancel().await {
                         return;
                     }
                 }
-                Sel::Cmd(Some(AcpCommand::CreateSession { prompt, .. }))
-                | Sel::Cmd(Some(AcpCommand::ContinueSession { prompt, .. })) => {
+                Sel::Cmd(Some(DriverCommand::CreateSession { prompt, .. }))
+                | Sel::Cmd(Some(DriverCommand::ContinueSession { prompt, .. })) => {
                     self.turn_active = true;
                     if let Err(e) = self.client.query(prompt).await {
                         self.terminal(&format!("session/prompt failed: {e}")).await;
                         return;
                     }
                 }
-                Sel::Cmd(Some(AcpCommand::PermissionReply { .. })) => {
+                Sel::Cmd(Some(DriverCommand::PermissionReply { .. })) => {
                     // Replies travel via the pending map (manager.send
                     // intercepts before the channel); never expected here.
                     tracing::debug!("ignoring unexpected PermissionReply on session channel");
                 }
-                Sel::Cmd(Some(AcpCommand::SetMode { mode, .. })) => {
+                Sel::Cmd(Some(DriverCommand::SetMode { mode, .. })) => {
                     // （add-agent-mode-selection）运行时权限模式切换：控制面
                     // 词汇 → SDK PermissionMode，经 control request 下发。
                     // 接受 → 更新当前模式 + ModeChanged；拒绝/失败 → 非终态
@@ -585,7 +585,7 @@ impl CcDriver {
                                     .unwrap_or_else(|p| p.into_inner()) = target;
                                 let _ = self
                                     .evt_tx
-                                    .send(AcpEvent::ModeChanged {
+                                    .send(DriverEvent::ModeChanged {
                                         session_id: self.session_id.clone(),
                                         mode: mode.clone(),
                                     })
@@ -594,7 +594,7 @@ impl CcDriver {
                             Err(e) => {
                                 let _ = self
                                     .evt_tx
-                                    .send(AcpEvent::Error {
+                                    .send(DriverEvent::Error {
                                         session_id: self.session_id.clone(),
                                         message: format!(
                                             "set mode {mode:?} 被拒绝或未送达（{e}），模式未变"
@@ -607,7 +607,7 @@ impl CcDriver {
                         None => {
                             let _ = self
                                 .evt_tx
-                                .send(AcpEvent::Error {
+                                .send(DriverEvent::Error {
                                     session_id: self.session_id.clone(),
                                     message: format!("未知 mode {mode:?}，模式未变"),
                                     terminal: false,
@@ -616,7 +616,7 @@ impl CcDriver {
                         }
                     }
                 }
-                Sel::Cmd(Some(AcpCommand::SetModel { model_id, .. })) => {
+                Sel::Cmd(Some(DriverCommand::SetModel { model_id, .. })) => {
                     // （workbench-composer-input-polish 2.3/D6）模型选择接线：
                     // 控制面词汇 → SDK `set_model`（control 协议），替换旧
                     // 「驱动不支持」拒绝分支。`"default"` 特判为 `None`（= 用
@@ -630,7 +630,7 @@ impl CcDriver {
                             self.observed_model = Some(model_id.clone());
                             let _ = self
                                 .evt_tx
-                                .send(AcpEvent::ModelChanged {
+                                .send(DriverEvent::ModelChanged {
                                     session_id: self.session_id.clone(),
                                     model_id,
                                 })
@@ -639,7 +639,7 @@ impl CcDriver {
                         Err(e) => {
                             let _ = self
                                 .evt_tx
-                                .send(AcpEvent::Error {
+                                .send(DriverEvent::Error {
                                     session_id: self.session_id.clone(),
                                     message: format!(
                                         "set model {model_id:?} 未送达（{e}），{}",
@@ -666,7 +666,7 @@ impl CcDriver {
                         self.turn_active = false;
                     }
                     for evt in map_message(&self.session_id, &mut self.tool_names, &m) {
-                        let is_terminal = matches!(evt, AcpEvent::Error { terminal: true, .. });
+                        let is_terminal = matches!(evt, DriverEvent::Error { terminal: true, .. });
                         if self.evt_tx.send(evt).await.is_err() || is_terminal {
                             return;
                         }
@@ -681,7 +681,7 @@ impl CcDriver {
                         && self.observed_model.as_deref() != Some(observed.as_str())
                     {
                         self.observed_model = Some(observed.clone());
-                        let evt = AcpEvent::ModelChanged {
+                        let evt = DriverEvent::ModelChanged {
                             session_id: self.session_id.clone(),
                             model_id: observed,
                         };
@@ -768,7 +768,7 @@ impl CcDriver {
                 // Turn aborted; card goes ✅ and the queue may drain.
                 let _ = self
                     .evt_tx
-                    .send(AcpEvent::Finished {
+                    .send(DriverEvent::Finished {
                         session_id: self.session_id.clone(),
                     })
                     .await;
@@ -786,7 +786,7 @@ impl CcDriver {
             .store(true, std::sync::atomic::Ordering::SeqCst);
         let _ = self
             .evt_tx
-            .send(AcpEvent::Error {
+            .send(DriverEvent::Error {
                 session_id: self.session_id.clone(),
                 message: format!("{message}{}", stderr_suffix(&self.stderr_tail)),
                 terminal: true,
@@ -808,7 +808,7 @@ fn stderr_suffix(tail: &Arc<std::sync::Mutex<String>>) -> String {
 }
 
 /// Build the PreToolUse hook callback that bridges a claude permission
-/// prompt into `AcpEvent::PermissionRequest` and parks the decision oneshot.
+/// prompt into `DriverEvent::PermissionRequest` and parks the decision oneshot.
 /// The manager's `send(PermissionReply)` resolves the oneshot.
 /// （permission-mode-auto-gate 1.1）回调最前置先查会话当前生效 mode
 /// （`mode` 共享单元）：bypass 档（allow/auto）直接构造 allow 输出返回——
@@ -816,7 +816,7 @@ fn stderr_suffix(tail: &Arc<std::sync::Mutex<String>>) -> String {
 /// webui 等 surface 共用同一驱动路径，天然跨面一致静默。
 fn permission_hook(
     session_id: String,
-    evt_tx: mpsc::Sender<AcpEvent>,
+    evt_tx: mpsc::Sender<DriverEvent>,
     pending: Arc<Mutex<HashMap<String, ResponderSlot>>>,
     waiting_permission: Arc<std::sync::atomic::AtomicBool>,
     mode: SharedPermissionMode,
@@ -865,7 +865,7 @@ fn permission_hook(
             waiting.store(true, Ordering::SeqCst);
             // Fire-and-forget: if the router is gone, deny (fail closed).
             let _ = evt_tx
-                .send(AcpEvent::PermissionRequest {
+                .send(DriverEvent::PermissionRequest {
                     session_id,
                     request_id,
                     tool_name: pre.tool_name,
@@ -1069,7 +1069,7 @@ pub(crate) fn map_server_info_commands(info: &serde_json::Value) -> Vec<Availabl
         .collect()
 }
 
-/// Translate one SDK `Message` into zero or more `AcpEvent`s.
+/// Translate one SDK `Message` into zero or more `DriverEvent`s.
 /// Pure except for `tool_names` bookkeeping (tool_use id → name so
 /// User(tool_result) frames can name the tool in `ToolEnd`).
 ///
@@ -1132,11 +1132,11 @@ pub(crate) fn map_message(
     session_id: &str,
     tool_names: &mut HashMap<String, String>,
     msg: &Message,
-) -> Vec<AcpEvent> {
+) -> Vec<DriverEvent> {
     let sid = || session_id.to_string();
     match msg {
         Message::Assistant(a) => {
-            let mut events: Vec<AcpEvent> = a
+            let mut events: Vec<DriverEvent> = a
                 .message
                 .content
                 .iter()
@@ -1147,7 +1147,7 @@ pub(crate) fn map_message(
                     ContentBlock::Text(_) | ContentBlock::Thinking(_) => None,
                     ContentBlock::ToolUse(t) => {
                         tool_names.insert(t.id.clone(), t.name.clone());
-                        Some(AcpEvent::ToolStart {
+                        Some(DriverEvent::ToolStart {
                             session_id: sid(),
                             tool_name: t.name.clone(),
                             args: t.input.clone(),
@@ -1170,7 +1170,7 @@ pub(crate) fn map_message(
                 let cache_creation = usage
                     .get("cache_creation_input_tokens")
                     .and_then(|v| v.as_u64());
-                events.push(AcpEvent::UsageUpdate {
+                events.push(DriverEvent::UsageUpdate {
                     session_id: sid(),
                     usage: TurnUsage {
                         model: a.message.model.clone(),
@@ -1207,7 +1207,7 @@ pub(crate) fn map_message(
                         Some(other) => other.to_string(),
                         None => String::new(),
                     };
-                    out.push(AcpEvent::ToolEnd {
+                    out.push(DriverEvent::ToolEnd {
                         session_id: sid(),
                         tool_name,
                         result,
@@ -1247,15 +1247,15 @@ pub(crate) fn map_message(
                     // ——事件流本身无法按内容区分二者，只有驱动的回合边界
                     // 能锚定「本回合的失败事件」。
                     vec![
-                        AcpEvent::Error {
+                        DriverEvent::Error {
                             session_id: sid(),
                             message: text,
                             terminal: false,
                         },
-                        AcpEvent::Finished { session_id: sid() },
+                        DriverEvent::Finished { session_id: sid() },
                     ]
                 } else {
-                    vec![AcpEvent::Error {
+                    vec![DriverEvent::Error {
                         session_id: sid(),
                         message: text,
                         terminal: true,
@@ -1269,7 +1269,7 @@ pub(crate) fn map_message(
                 if let Some(usage) = &r.usage {
                     let input = usage.get("input_tokens").and_then(|v| v.as_u64());
                     let output = usage.get("output_tokens").and_then(|v| v.as_u64());
-                    events.push(AcpEvent::UsageUpdate {
+                    events.push(DriverEvent::UsageUpdate {
                         session_id: sid(),
                         usage: TurnUsage {
                             model: None,
@@ -1280,7 +1280,7 @@ pub(crate) fn map_message(
                         },
                     });
                 }
-                events.push(AcpEvent::Finished { session_id: sid() });
+                events.push(DriverEvent::Finished { session_id: sid() });
                 events
             }
         }
@@ -1288,7 +1288,7 @@ pub(crate) fn map_message(
         Message::System(s) => {
             if s.subtype == "session_start" {
                 if let Some(model) = &s.model {
-                    vec![AcpEvent::UsageUpdate {
+                    vec![DriverEvent::UsageUpdate {
                         session_id: sid(),
                         usage: TurnUsage {
                             model: Some(model.clone()),
@@ -1313,7 +1313,7 @@ pub(crate) fn map_message(
 }
 
 /// Map one SDK `StreamEvent` (the raw Anthropic streaming payload rides in
-/// `event` as JSON) into zero or more `AcpEvent`s (1.2).
+/// `event` as JSON) into zero or more `DriverEvent`s (1.2).
 ///
 /// Vocabulary (Anthropic streaming dialect):
 /// - `content_block_delta` + `delta.type = text_delta`     → TextDelta
@@ -1325,7 +1325,7 @@ pub(crate) fn map_message(
 ///   boundary event would have no consumer in the engine's log-append model);
 /// - `message_start` / `message_delta` / `message_stop` and unknown
 ///   sub-types → nothing (forward-compatible silence).
-pub(crate) fn map_stream_event(session_id: &str, se: &claude_agent_sdk::StreamEvent) -> Vec<AcpEvent> {
+pub(crate) fn map_stream_event(session_id: &str, se: &claude_agent_sdk::StreamEvent) -> Vec<DriverEvent> {
     if se.event.get("type").and_then(|t| t.as_str()) != Some("content_block_delta") {
         return vec![];
     }
@@ -1339,7 +1339,7 @@ pub(crate) fn map_stream_event(session_id: &str, se: &claude_agent_sdk::StreamEv
             if text.is_empty() {
                 return vec![];
             }
-            vec![AcpEvent::TextDelta {
+            vec![DriverEvent::TextDelta {
                 session_id: session_id.to_string(),
                 delta: text.to_string(),
             }]
@@ -1349,7 +1349,7 @@ pub(crate) fn map_stream_event(session_id: &str, se: &claude_agent_sdk::StreamEv
             if thinking.is_empty() {
                 return vec![];
             }
-            vec![AcpEvent::ThinkingDelta {
+            vec![DriverEvent::ThinkingDelta {
                 session_id: session_id.to_string(),
                 delta: thinking.to_string(),
             }]
@@ -1675,7 +1675,7 @@ mod tests {
     /// mode 共享单元——正是 `connect()` 里组装的那几件（client 除外）。
     struct HookRig {
         hook: HookCallback,
-        evt_rx: mpsc::Receiver<AcpEvent>,
+        evt_rx: mpsc::Receiver<DriverEvent>,
         pending: Arc<Mutex<HashMap<String, ResponderSlot>>>,
         waiting: Arc<std::sync::atomic::AtomicBool>,
         mode: SharedPermissionMode,
@@ -1754,7 +1754,7 @@ mod tests {
                 .await
                 .expect("event timeout")
                 .expect("event channel open");
-            let AcpEvent::PermissionRequest { request_id, tool_name, .. } = evt else {
+            let DriverEvent::PermissionRequest { request_id, tool_name, .. } = evt else {
                 panic!("non-bypass tier {tier:?} must produce PermissionRequest, got {evt:?}");
             };
             assert_eq!(tool_name, "Bash");
@@ -1790,7 +1790,7 @@ mod tests {
             .await
             .expect("event timeout")
             .expect("event channel open");
-        let AcpEvent::PermissionRequest { request_id, .. } = evt else {
+        let DriverEvent::PermissionRequest { request_id, .. } = evt else {
             panic!("ask tier must produce PermissionRequest, got {evt:?}");
         };
         let responder = rig
@@ -1849,7 +1849,7 @@ mod tests {
                 .await
                 .expect("event timeout")
                 .expect("event channel open");
-            let AcpEvent::PermissionRequest { request_id, tool_name, .. } = evt else {
+            let DriverEvent::PermissionRequest { request_id, tool_name, .. } = evt else {
                 panic!("parallel consult must produce PermissionRequest");
             };
             assert_eq!(tool_name, tool, "requests arrive parked in order {tool}");
@@ -2035,7 +2035,7 @@ mod tests {
         let evts = map_message("s1", &mut names, &m);
         assert!(matches!(
             &evts[..],
-            [AcpEvent::TextDelta { delta, .. }] if delta == "hel"
+            [DriverEvent::TextDelta { delta, .. }] if delta == "hel"
         ));
     }
 
@@ -2049,7 +2049,7 @@ mod tests {
         let evts = map_message("s1", &mut names, &m);
         assert!(matches!(
             &evts[..],
-            [AcpEvent::ThinkingDelta { delta, .. }] if delta == "hmm"
+            [DriverEvent::ThinkingDelta { delta, .. }] if delta == "hmm"
         ));
     }
 
@@ -2133,13 +2133,13 @@ mod tests {
         let joined: String = evts
             .iter()
             .filter_map(|e| match e {
-                AcpEvent::TextDelta { delta, .. } => Some(delta.clone()),
+                DriverEvent::TextDelta { delta, .. } => Some(delta.clone()),
                 _ => None,
             })
             .collect();
         assert_eq!(joined, "hello world", "exactly one copy of the text");
         assert!(
-            evts.iter().all(|e| matches!(e, AcpEvent::TextDelta { .. })),
+            evts.iter().all(|e| matches!(e, DriverEvent::TextDelta { .. })),
             "no duplicate-carrying events: {evts:?}"
         );
     }
@@ -2153,7 +2153,7 @@ mod tests {
         let evts = map_message("s1", &mut names, &m);
         assert!(matches!(
             &evts[..],
-            [AcpEvent::ToolStart { tool_name, args, .. }]
+            [DriverEvent::ToolStart { tool_name, args, .. }]
                 if tool_name == "Bash" && args == &serde_json::json!({"command": "ls"})
         ));
         assert_eq!(names.get("toolu_1"), Some(&"Bash".to_string()));
@@ -2173,7 +2173,7 @@ mod tests {
         let evts = map_message("s1", &mut names, &m);
         assert!(matches!(
             &evts[..],
-            [AcpEvent::ToolEnd { tool_name, result, .. }]
+            [DriverEvent::ToolEnd { tool_name, result, .. }]
                 if tool_name == "Bash" && result == "ok\n"
         ));
     }
@@ -2191,7 +2191,7 @@ mod tests {
         let evts = map_message("s1", &mut names, &m);
         assert!(matches!(
             &evts[..],
-            [AcpEvent::ToolEnd { tool_name, .. }] if tool_name == "unknown"
+            [DriverEvent::ToolEnd { tool_name, .. }] if tool_name == "unknown"
         ));
     }
 
@@ -2209,7 +2209,7 @@ mod tests {
         let start = map_message("s1", &mut names, &m);
         assert!(matches!(
             &start[..],
-            [AcpEvent::ToolStart { tool_use_id: Some(id), .. }] if id == "tc-par-1"
+            [DriverEvent::ToolStart { tool_use_id: Some(id), .. }] if id == "tc-par-1"
         ));
 
         let v = serde_json::json!({
@@ -2222,7 +2222,7 @@ mod tests {
         let end = map_message("s1", &mut names, &m);
         assert!(matches!(
             &end[..],
-            [AcpEvent::ToolEnd { tool_use_id: Some(id), .. }] if id == "tc-par-1"
+            [DriverEvent::ToolEnd { tool_use_id: Some(id), .. }] if id == "tc-par-1"
         ));
     }
 
@@ -2239,7 +2239,7 @@ mod tests {
         let ids: Vec<&String> = evts
             .iter()
             .filter_map(|e| match e {
-                AcpEvent::ToolStart { tool_use_id, .. } => tool_use_id.as_ref(),
+                DriverEvent::ToolStart { tool_use_id, .. } => tool_use_id.as_ref(),
                 _ => None,
             })
             .collect();
@@ -2257,14 +2257,14 @@ mod tests {
             "tool_name": "Bash",
             "result": "ok"
         });
-        let back: AcpEvent = serde_json::from_value(old).expect("legacy tool_end parses");
+        let back: DriverEvent = serde_json::from_value(old).expect("legacy tool_end parses");
         assert!(matches!(
             back,
-            AcpEvent::ToolEnd { tool_use_id: None, .. }
+            DriverEvent::ToolEnd { tool_use_id: None, .. }
         ));
 
         // 序列化姿态：None 不产生键（旧字节形状零变化）。
-        let ev = AcpEvent::ToolStart {
+        let ev = DriverEvent::ToolStart {
             session_id: "s1".into(),
             tool_name: "Bash".into(),
             args: serde_json::json!({"command": "ls"}),
@@ -2273,7 +2273,7 @@ mod tests {
         let j = serde_json::to_value(&ev).unwrap();
         assert!(j.get("tool_use_id").is_none(), "{j}");
         // 带值时键在且值正确。
-        let ev = AcpEvent::ToolEnd {
+        let ev = DriverEvent::ToolEnd {
             session_id: "s1".into(),
             tool_name: "Bash".into(),
             result: "ok".into(),
@@ -2292,7 +2292,7 @@ mod tests {
         });
         let m: Message = serde_json::from_value(v).expect("result parses");
         let evts = map_message("s1", &mut names, &m);
-        assert!(matches!(&evts[..], [AcpEvent::Finished { .. }]));
+        assert!(matches!(&evts[..], [DriverEvent::Finished { .. }]));
     }
 
     #[test]
@@ -2306,7 +2306,7 @@ mod tests {
         let evts = map_message("s1", &mut names, &m);
         assert!(matches!(
             &evts[..],
-            [AcpEvent::Error { terminal: true, message, .. }] if message.contains("error_during_execution")
+            [DriverEvent::Error { terminal: true, message, .. }] if message.contains("error_during_execution")
         ));
     }
 
@@ -2324,10 +2324,10 @@ mod tests {
         assert!(
             matches!(
                 &evts[..],
-                [AcpEvent::Error {
+                [DriverEvent::Error {
                     terminal: false,
                     ..
-                }, AcpEvent::Finished { .. }]
+                }, DriverEvent::Finished { .. }]
             ),
             "refusal must be non-terminal AND close the turn with Finished, got {evts:?}"
         );
@@ -2348,7 +2348,7 @@ mod tests {
         assert!(
             matches!(
                 &evts[..],
-                [AcpEvent::Error { terminal: false, message, .. }, AcpEvent::Finished { .. }] if message.contains("refusal")
+                [DriverEvent::Error { terminal: false, message, .. }, DriverEvent::Finished { .. }] if message.contains("refusal")
             ),
             "refusal in result text must be non-terminal AND close the turn, got {evts:?}"
         );
@@ -2376,7 +2376,7 @@ mod tests {
         // Text blocks are skipped (partials carry the text); usage still lands.
         assert_eq!(evts.len(), 1);
         match &evts[0] {
-            AcpEvent::UsageUpdate { session_id, usage } => {
+            DriverEvent::UsageUpdate { session_id, usage } => {
                 assert_eq!(session_id, "s1");
                 assert_eq!(usage.model.as_deref(), Some("claude-sonnet-4-20250514"));
                 assert_eq!(usage.input_tokens, Some(123));
@@ -2407,7 +2407,7 @@ mod tests {
         // usage 必须先于 Finished：引擎在 Finished 臂结算本地账本行，
         // 后到的 usage 会落进孤儿累计器被丢弃。
         match &evts[0] {
-            AcpEvent::UsageUpdate { session_id, usage } => {
+            DriverEvent::UsageUpdate { session_id, usage } => {
                 assert_eq!(session_id, "s1");
                 assert_eq!(usage.input_tokens, Some(200));
                 assert_eq!(usage.output_tokens, Some(300));
@@ -2415,7 +2415,7 @@ mod tests {
             }
             _ => panic!("expected UsageUpdate"),
         }
-        assert!(matches!(&evts[1], AcpEvent::Finished { .. }));
+        assert!(matches!(&evts[1], DriverEvent::Finished { .. }));
     }
 
     #[test]
@@ -2429,7 +2429,7 @@ mod tests {
         let evts = map_message("s1", &mut names, &m);
         assert_eq!(evts.len(), 1);
         match &evts[0] {
-            AcpEvent::UsageUpdate { session_id, usage } => {
+            DriverEvent::UsageUpdate { session_id, usage } => {
                 assert_eq!(session_id, "s1");
                 assert_eq!(usage.model.as_deref(), Some("claude-opus-4-20250514"));
                 assert!(usage.input_tokens.is_none());

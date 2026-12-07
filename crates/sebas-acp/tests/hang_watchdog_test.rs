@@ -7,14 +7,13 @@
 //! only the hang detector can fire.
 
 use sebas_acp::claude::manager::SessionManager;
-use sebas_acp::claude::session::{AcpCommand, AcpEvent};
+use sebas_acp::claude::session::{DriverCommand, DriverEvent};
 use std::path::PathBuf;
 use std::time::Duration;
 
 fn fake() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .expect("workspace root")
+        .join("../..")
         .join("target/debug/fake-claude-cli")
 }
 
@@ -47,7 +46,7 @@ async fn silent_child_is_detected_as_hung_and_torn_down() {
     // A prompt that makes the fake child stop responding forever.
     mgr.send(
         &id,
-        AcpCommand::CreateSession {
+        DriverCommand::CreateSession {
             session_id: id.clone(),
             prompt: "hang".into(),
         },
@@ -68,7 +67,7 @@ async fn silent_child_is_detected_as_hung_and_torn_down() {
         );
         let evt = mgr.next_event(&id).await.expect("stream open");
         match evt {
-            AcpEvent::Error {
+            DriverEvent::Error {
                 terminal: true,
                 message,
                 ..

@@ -1,9 +1,9 @@
-use sebas_acp::claude::session::AcpEvent;
+use sebas_acp::claude::session::DriverEvent;
 
 #[test]
 fn parses_full_session_stream() {
     let raw = include_str!("../../../tests/fixtures/acp/basic_session.jsonl");
-    let events: Vec<AcpEvent> = raw
+    let events: Vec<DriverEvent> = raw
         .lines()
         .filter(|l| !l.is_empty())
         .map(|l| serde_json::from_str(l).expect("parse"))
@@ -11,7 +11,7 @@ fn parses_full_session_stream() {
     assert_eq!(events.len(), 7);
 
     match &events[0] {
-        AcpEvent::TextDelta { session_id, delta } => {
+        DriverEvent::TextDelta { session_id, delta } => {
             assert_eq!(session_id, "s1");
             assert_eq!(delta, "hello ");
         }
@@ -19,12 +19,12 @@ fn parses_full_session_stream() {
     }
 
     match &events[2] {
-        AcpEvent::ToolStart { tool_name, .. } => assert_eq!(tool_name, "Read"),
+        DriverEvent::ToolStart { tool_name, .. } => assert_eq!(tool_name, "Read"),
         _ => panic!("expected tool_start"),
     }
 
     match &events[4] {
-        AcpEvent::PermissionRequest {
+        DriverEvent::PermissionRequest {
             request_id,
             tool_name,
             ..
@@ -35,16 +35,16 @@ fn parses_full_session_stream() {
         _ => panic!("expected permission_request"),
     }
 
-    matches!(events.last(), Some(AcpEvent::Finished { .. }));
+    matches!(events.last(), Some(DriverEvent::Finished { .. }));
 }
 
 #[test]
 fn error_terminal_defaults_to_false_and_round_trips() {
     // Legacy shape (no terminal field) still parses, defaulting to false.
     let legacy = r#"{"type":"error","session_id":"s1","message":"boom"}"#;
-    let evt: AcpEvent = serde_json::from_str(legacy).expect("legacy parses");
+    let evt: DriverEvent = serde_json::from_str(legacy).expect("legacy parses");
     match evt {
-        AcpEvent::Error {
+        DriverEvent::Error {
             session_id,
             message,
             terminal,
@@ -56,13 +56,13 @@ fn error_terminal_defaults_to_false_and_round_trips() {
         other => panic!("expected Error, got {other:?}"),
     }
     // New shape round-trips.
-    let evt = AcpEvent::Error {
+    let evt = DriverEvent::Error {
         session_id: "s2".into(),
         message: "dead".into(),
         terminal: true,
     };
     let s = serde_json::to_string(&evt).unwrap();
     assert!(s.contains("\"terminal\":true"));
-    let back: AcpEvent = serde_json::from_str(&s).unwrap();
-    assert!(matches!(back, AcpEvent::Error { terminal: true, .. }));
+    let back: DriverEvent = serde_json::from_str(&s).unwrap();
+    assert!(matches!(back, DriverEvent::Error { terminal: true, .. }));
 }

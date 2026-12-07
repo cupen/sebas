@@ -5189,6 +5189,7 @@ dependencies = [
  "regex",
  "reqwest 0.13.5",
  "sebas-domain",
+ "sebas-llm",
  "serde",
  "serde_json",
  "tempfile",
@@ -5227,10 +5228,10 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
- "reqwest 0.13.5",
  "sebas-acp",
  "sebas-channels",
  "sebas-domain",
+ "sebas-llm",
  "sebas-models",
  "sebas-provider",
  "serde",
@@ -5251,6 +5252,21 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
+]
+
+[[package]]
+name = "sebas-llm"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "axum",
+ "bytes",
+ "eventsource-stream",
+ "futures-util",
+ "reqwest 0.13.5",
+ "serde",
+ "serde_json",
+ "tokio",
 ]
 
 [[package]]
@@ -5293,6 +5309,7 @@ dependencies = [
  "axum",
  "futures-util",
  "reqwest 0.13.5",
+ "sebas-llm",
  "serde",
  "serde_json",
  "tempfile",

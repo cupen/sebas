@@ -1,6 +1,6 @@
 //! CardStateMap 存储语义单测（FSM/累积在 card_state_test 的后续测试 + Task 5 覆盖）。
 
-use sebas_acp::claude::session::AcpEvent;
+use sebas_acp::claude::session::DriverEvent;
 use sebas_channels::card::ChannelElement as CardElement;
 use sebas_dispatch::card_state::{CardState, CardStateMap};
 use sebas_dispatch::cards::CardConfig;
@@ -73,7 +73,7 @@ async fn apply_event_accumulates_without_emitting_out() {
     let _ = router
         .apply_event(
             "s1",
-            &AcpEvent::TextDelta {
+            &DriverEvent::TextDelta {
                 session_id: "s1".into(),
                 delta: "a".into(),
             },
@@ -82,7 +82,7 @@ async fn apply_event_accumulates_without_emitting_out() {
     let _ = router
         .apply_event(
             "s1",
-            &AcpEvent::ThinkingDelta {
+            &DriverEvent::ThinkingDelta {
                 session_id: "s1".into(),
                 delta: "think".into(),
             },
@@ -91,7 +91,7 @@ async fn apply_event_accumulates_without_emitting_out() {
     let _ = router
         .apply_event(
             "s1",
-            &AcpEvent::ToolStart {
+            &DriverEvent::ToolStart {
                 session_id: "s1".into(),
                 tool_name: "Bash".into(),
                 args: serde_json::json!({}),
@@ -102,7 +102,7 @@ async fn apply_event_accumulates_without_emitting_out() {
     let _ = router
         .apply_event(
             "s1",
-            &AcpEvent::ToolEnd {
+            &DriverEvent::ToolEnd {
                 session_id: "s1".into(),
                 tool_name: "Bash".into(),
                 result: "ok".into(),
@@ -154,7 +154,7 @@ async fn fsm_eyes_to_construction_to_done() {
     let _ = router
         .apply_event(
             "s2",
-            &AcpEvent::TextDelta {
+            &DriverEvent::TextDelta {
                 session_id: "s2".into(),
                 delta: "x".into(),
             },
@@ -167,7 +167,7 @@ async fn fsm_eyes_to_construction_to_done() {
     let _ = router2
         .apply_event(
             "s2",
-            &AcpEvent::TextDelta {
+            &DriverEvent::TextDelta {
                 session_id: "s2".into(),
                 delta: "x".into(),
             },
@@ -196,7 +196,7 @@ async fn fsm_eyes_to_construction_to_done() {
     router3
         .apply_event_to_out(
             "s3".into(),
-            &AcpEvent::Finished {
+            &DriverEvent::Finished {
                 session_id: "s3".into(),
             },
         )
@@ -227,7 +227,7 @@ async fn fsm_terminal_error_marks_red() {
     let new_emoji = router
         .apply_event(
             "s4",
-            &AcpEvent::Error {
+            &DriverEvent::Error {
                 session_id: "s4".into(),
                 message: "dead".into(),
                 terminal: true,
@@ -243,7 +243,7 @@ async fn fsm_terminal_error_marks_red() {
     router
         .apply_event_to_out(
             "s4".into(),
-            &AcpEvent::Error {
+            &DriverEvent::Error {
                 session_id: "s4".into(),
                 message: "dead".into(),
                 terminal: true,
@@ -277,7 +277,7 @@ async fn new_with_card_config_uses_theme() {
     router
         .apply_event_to_out(
             "s5".into(),
-            &AcpEvent::TextDelta {
+            &DriverEvent::TextDelta {
                 session_id: "s5".into(),
                 delta: "x".into(),
             },
@@ -322,7 +322,7 @@ async fn phase_transitions_emit_reactions_card_first() {
     router
         .apply_event_to_out(
             "r1".into(),
-            &AcpEvent::ToolStart {
+            &DriverEvent::ToolStart {
                 session_id: "r1".into(),
                 tool_name: "Read".into(),
                 args: serde_json::json!({"path": "a"}),
@@ -342,7 +342,7 @@ async fn phase_transitions_emit_reactions_card_first() {
     router
         .apply_event_to_out(
             "r1".into(),
-            &AcpEvent::ToolProgress {
+            &DriverEvent::ToolProgress {
                 session_id: "r1".into(),
                 tool_name: "Read".into(),
                 progress: "50%".into(),
@@ -358,7 +358,7 @@ async fn phase_transitions_emit_reactions_card_first() {
     router
         .apply_event_to_out(
             "r1".into(),
-            &AcpEvent::Finished {
+            &DriverEvent::Finished {
                 session_id: "r1".into(),
             },
         )
@@ -381,7 +381,7 @@ async fn terminal_error_does_not_emit_reaction() {
     router
         .apply_event_to_out(
             "r2".into(),
-            &AcpEvent::Error {
+            &DriverEvent::Error {
                 session_id: "r2".into(),
                 message: "boom".into(),
                 terminal: true,
@@ -409,7 +409,7 @@ async fn continue_after_done_flips_reaction_back_to_working() {
     let react = router
         .apply_event(
             "r3",
-            &AcpEvent::Finished {
+            &DriverEvent::Finished {
                 session_id: "r3".into(),
             },
         )
@@ -515,7 +515,7 @@ async fn permission_card_click_emits_resolved_card_flip() {
     match &o1 {
         Out::SendAcp {
             cmd:
-                sebas_acp::claude::session::AcpCommand::PermissionReply {
+                sebas_acp::claude::session::DriverCommand::PermissionReply {
                     request_id,
                     decision,
                     ..
@@ -611,12 +611,12 @@ fn render_resolved_card_includes_label() {
 // （聊天级 allowlist 已退役：签名匹配/grant_all 存储与「命中即放行」路径
 // 全部删除，自动放行一律由 driver 层 mode 门控执法。）
 
-use sebas_acp::claude::session::{AcpCommand, Decision};
+use sebas_acp::claude::session::{DriverCommand, Decision};
 use serde_json::json;
 
 #[tokio::test]
 async fn allow_session_click_replies_then_switches_mode_to_auto() {
-    use sebas_acp::claude::session::AcpEvent;
+    use sebas_acp::claude::session::DriverEvent;
     use sebas_channels::{ChannelAction, ChannelEvent, ChannelKey};
     use sebas_dispatch::engine::{DispatchHandle, Out};
     use sebas_dispatch::state::{Mapping, SessionMap};
@@ -633,7 +633,7 @@ async fn allow_session_click_replies_then_switches_mode_to_auto() {
     router
         .apply_event_to_out(
             "s1".into(),
-            &AcpEvent::PermissionRequest {
+            &DriverEvent::PermissionRequest {
                 session_id: "s1".into(),
                 request_id: "r1".into(),
                 tool_name: "Bash".into(),
@@ -689,7 +689,7 @@ async fn allow_session_click_replies_then_switches_mode_to_auto() {
         {
             Out::SendAcp {
                 session_id,
-                cmd: AcpCommand::PermissionReply { decision, .. },
+                cmd: DriverCommand::PermissionReply { decision, .. },
             } => {
                 assert_eq!(session_id, "s1");
                 assert!(matches!(decision, Decision::AllowSession));
@@ -699,7 +699,7 @@ async fn allow_session_click_replies_then_switches_mode_to_auto() {
             Out::SendAcp {
                 session_id,
                 cmd:
-                    AcpCommand::SetMode {
+                    DriverCommand::SetMode {
                         session_id: sid,
                         mode,
                     },
@@ -734,7 +734,7 @@ async fn allow_session_click_replies_then_switches_mode_to_auto() {
     router
         .apply_event_to_out(
             "s1".into(),
-            &AcpEvent::ModeChanged {
+            &DriverEvent::ModeChanged {
                 session_id: "s1".into(),
                 mode: "auto".into(),
             },
@@ -743,7 +743,7 @@ async fn allow_session_click_replies_then_switches_mode_to_auto() {
     router
         .apply_event_to_out(
             "s1".into(),
-            &AcpEvent::Error {
+            &DriverEvent::Error {
                 session_id: "s1".into(),
                 message: "set mode \"auto\" 被拒绝或未送达（boom），模式未变".into(),
                 terminal: false,
@@ -781,7 +781,7 @@ async fn allow_session_click_replies_then_switches_mode_to_auto() {
 
 #[tokio::test]
 async fn allow_session_click_failure_keeps_allow_and_reports_honestly() {
-    use sebas_acp::claude::session::AcpEvent;
+    use sebas_acp::claude::session::DriverEvent;
     use sebas_channels::{ChannelAction, ChannelEvent, ChannelKey};
     use sebas_dispatch::engine::{DispatchHandle, Out};
     use sebas_dispatch::state::{Mapping, SessionMap};
@@ -827,7 +827,7 @@ async fn allow_session_click_failure_keeps_allow_and_reports_honestly() {
     router
         .apply_event_to_out(
             "s1".into(),
-            &AcpEvent::Error {
+            &DriverEvent::Error {
                 session_id: "s1".into(),
                 message: "set mode \"auto\" 被拒绝或未送达（rejected），模式未变".into(),
                 terminal: false,
@@ -866,7 +866,7 @@ async fn allow_session_click_failure_keeps_allow_and_reports_honestly() {
     router
         .apply_event_to_out(
             "s1".into(),
-            &AcpEvent::Error {
+            &DriverEvent::Error {
                 session_id: "s1".into(),
                 message: "set mode \"auto\" 被拒绝或未送达（rejected），模式未变".into(),
                 terminal: false,
@@ -897,7 +897,7 @@ async fn later_requests_still_render_cards_after_allow_session() {
     // allowlist 路径不复存在：点击「本会话不再询问」后，dispatch 侧不再
     // 自动放行任何请求——后续 PermissionRequest 照常出卡（自动放行由
     // driver 层 mode 门控在 hook 里执法，根本不产生请求）。
-    use sebas_acp::claude::session::AcpEvent;
+    use sebas_acp::claude::session::DriverEvent;
     use sebas_channels::{ChannelAction, ChannelEvent, ChannelKey};
     use sebas_dispatch::engine::{DispatchHandle, Out};
     use sebas_dispatch::state::{Mapping, SessionMap};
@@ -942,7 +942,7 @@ async fn later_requests_still_render_cards_after_allow_session() {
     router
         .apply_event_to_out(
             "s1".into(),
-            &AcpEvent::PermissionRequest {
+            &DriverEvent::PermissionRequest {
                 session_id: "s1".into(),
                 request_id: "r2".into(),
                 tool_name: "Write".into(),
@@ -1030,7 +1030,7 @@ async fn permission_request_without_grant_still_renders_card() {
         .await;
 
     router
-        .dispatch_acp_event(AcpEvent::PermissionRequest {
+        .dispatch_acp_event(DriverEvent::PermissionRequest {
             session_id: session_id.clone(),
             request_id: "req-fresh".into(),
             tool_name: "Bash".into(),
@@ -1064,7 +1064,7 @@ async fn permission_request_without_grant_still_renders_card() {
 // （浏览器旅程 slash-commands 的 +2 断言稳定失败即此根因）。
 #[tokio::test]
 async fn webui_compact_flips_card_state_so_followup_enqueues() {
-    use sebas_acp::claude::session::AcpCommand;
+    use sebas_acp::claude::session::DriverCommand;
     use sebas_dispatch::state::Mapping;
 
     let map = SessionMap::new();
@@ -1079,7 +1079,7 @@ async fn webui_compact_flips_card_state_so_followup_enqueues() {
     let react = router
         .apply_event(
             "sess-c",
-            &AcpEvent::Finished {
+            &DriverEvent::Finished {
                 session_id: "sess-c".into(),
             },
         )
@@ -1099,7 +1099,7 @@ async fn webui_compact_flips_card_state_so_followup_enqueues() {
     match recv(&mut out_rx).await {
         Out::SendAcp {
             session_id,
-            cmd: AcpCommand::ContinueSession { prompt, .. },
+            cmd: DriverCommand::ContinueSession { prompt, .. },
         } => {
             assert_eq!(session_id, "sess-c");
             assert_eq!(prompt, "/compact");
@@ -1125,7 +1125,7 @@ async fn webui_compact_flips_card_state_so_followup_enqueues() {
     // drain 挂在 settle 路径（dispatch_acp_event→apply_event_to_out）上，
     // 纯 FSM 的 apply_event 不触发——这里走完整到达线。
     router
-        .dispatch_acp_event(AcpEvent::Finished {
+        .dispatch_acp_event(DriverEvent::Finished {
             session_id: "sess-c".into(),
         })
         .await;
@@ -1146,7 +1146,7 @@ async fn webui_compact_flips_card_state_so_followup_enqueues() {
     match recv(&mut out_rx).await {
         Out::SendAcp {
             session_id,
-            cmd: AcpCommand::ContinueSession { prompt, .. },
+            cmd: DriverCommand::ContinueSession { prompt, .. },
         } => {
             assert_eq!(session_id, "sess-c");
             assert_eq!(prompt, "/goal some-condition");

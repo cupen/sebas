@@ -127,7 +127,7 @@ fn truncate_chars(s: &str, max: usize) -> String {
 /// （workbench-agent-identity-and-process-folds 1.2）工具条目的结构化标题：
 /// `done=false` 为调用开始（`{tool} · {key_arg}`），`done=true` 带完成前缀
 /// （`✓ {tool} · {key_arg}`）；提取不到关键参数就只有工具名（带/不带 ✓）。
-/// 注意：`AcpEvent::ToolEnd` 不携带 args，完成态调用方传 `None`，标题即
+/// 注意：`DriverEvent::ToolEnd` 不携带 args，完成态调用方传 `None`，标题即
 /// `✓ {tool}`。
 ///
 /// （fold-tool-calls-into-process-tree 3.1）公开为**可复用入口**：native

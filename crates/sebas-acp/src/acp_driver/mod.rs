@@ -1,6 +1,6 @@
 //! The generic ACP driver: spawns a native Agent-Client-Protocol agent
 //! (`gemini --acp`, `codex-acp`, …) and drives it through
-//! `agent-client-protocol` v1, emitting the crate-level `AcpEvent` vocabulary.
+//! `agent-client-protocol` v1, emitting the crate-level `DriverEvent` vocabulary.
 //!
 //! `AcpAgent` owns the child process (dropping the connection terminates its
 //! process group), so cancel = dropping the run loop, which the manager's
@@ -9,7 +9,7 @@
 mod codec;
 
 use crate::agent_driver::{AgentDriver, DriverConfig, DriverError, DriverHandle};
-use crate::session::{AcpCommand, AcpEvent, AcpModelInfo, Decision};
+use crate::session::{DriverCommand, DriverEvent, AcpModelInfo, Decision};
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::schema::v1::{
     CancelNotification, ClientCapabilities, ClientSessionCapabilities,
@@ -135,7 +135,7 @@ impl AgentDriver for AcpDriver {
                             let (tx, rx) = oneshot::channel();
                             pending_perms.lock().await.insert(request_id.clone(), tx);
                             let _ = evt_tx
-                                .send(AcpEvent::PermissionRequest {
+                                .send(DriverEvent::PermissionRequest {
                                     session_id: sid,
                                     request_id: request_id.clone(),
                                     tool_name,
@@ -317,8 +317,8 @@ impl AgentDriver for AcpDriver {
                         tokio::select! {
                             _ = &mut cancel_rx => break,
                             cmd = cmd_rx.recv() => match cmd {
-                                Some(AcpCommand::CreateSession { prompt, .. })
-                                | Some(AcpCommand::ContinueSession { prompt, .. }) => {
+                                Some(DriverCommand::CreateSession { prompt, .. })
+                                | Some(DriverCommand::ContinueSession { prompt, .. }) => {
                                     cx.send_request(PromptRequest::new(
                                         acp_session_id.clone(),
                                         vec![ContentBlock::Text(TextContent::new(prompt))],
@@ -328,12 +328,12 @@ impl AgentDriver for AcpDriver {
                                     // prompt 响应即 turn 边界：不发 Finished 会话
                                     // 永远停在 working（与 claude 驱动同词汇表）。
                                     let _ = connect_evt_tx
-                                        .send(AcpEvent::Finished {
+                                        .send(DriverEvent::Finished {
                                             session_id: final_routing.clone(),
                                         })
                                         .await;
                                 }
-                                Some(AcpCommand::SetModel { model_id, .. }) => {
+                                Some(DriverCommand::SetModel { model_id, .. }) => {
                                     match set_model(
                                         &cx,
                                         acp_session_id.clone(),
@@ -345,7 +345,7 @@ impl AgentDriver for AcpDriver {
                                         Ok(new_current) => {
                                             current_model = Some(new_current.clone());
                                             let _ = connect_evt_tx
-                                                .send(AcpEvent::ModelChanged {
+                                                .send(DriverEvent::ModelChanged {
                                                     session_id: final_routing.clone(),
                                                     model_id: new_current,
                                                 })
@@ -367,7 +367,7 @@ impl AgentDriver for AcpDriver {
                                                 "ACP session/set_config_option(model) rejected",
                                             );
                                             let _ = connect_evt_tx
-                                                .send(AcpEvent::Error {
+                                                .send(DriverEvent::Error {
                                                     session_id: final_routing.clone(),
                                                     message: format!(
                                                         "set model {model_id:?} 被拒绝（{e}），{}",
@@ -379,7 +379,7 @@ impl AgentDriver for AcpDriver {
                                         }
                                     }
                                 }
-                                Some(AcpCommand::SetMode { mode, .. }) => {
+                                Some(DriverCommand::SetMode { mode, .. }) => {
                                     // （add-agent-mode-selection）通用 ACP 协议
                                     // 没有 permission-mode 词汇（codec 明确不
                                     // 收 agent 的 mode updates），如实报不支持
@@ -391,7 +391,7 @@ impl AgentDriver for AcpDriver {
                                         "ACP agent cannot enforce session mode",
                                     );
                                     let _ = connect_evt_tx
-                                        .send(AcpEvent::Error {
+                                        .send(DriverEvent::Error {
                                             session_id: final_routing.clone(),
                                             message: format!(
                                                 "set mode {mode:?} 需要支持权限模式的执行体；当前 ACP agent 不支持，模式未变"
@@ -400,11 +400,11 @@ impl AgentDriver for AcpDriver {
                                         })
                                         .await;
                                 }
-                                Some(AcpCommand::Cancel { .. }) => {
+                                Some(DriverCommand::Cancel { .. }) => {
                                     let _ = cx
                                         .send_notification(CancelNotification::new(acp_session_id.clone()));
                                 }
-                                Some(AcpCommand::PermissionReply { .. }) => {
+                                Some(DriverCommand::PermissionReply { .. }) => {
                                     // Replies ride the pending map, not the
                                     // command channel.
                                 }
@@ -423,7 +423,7 @@ impl AgentDriver for AcpDriver {
                 terminal_sent.store(true, std::sync::atomic::Ordering::SeqCst);
                 let sid = current_id_outer.lock().unwrap().clone();
                 let _ = evt_tx
-                    .send(AcpEvent::Error {
+                    .send(DriverEvent::Error {
                         session_id: sid,
                         message: format!("acp driver error: {e:#}"),
                         terminal: true,

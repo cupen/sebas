@@ -7,11 +7,11 @@
 //! - [`crate::acp_driver::AcpDriver`] — the generic ACP driver, speaking Agent
 //!   Client Protocol v1 to any native-ACP agent (`gemini --acp`, etc.).
 //!
-//! Both emit the crate-level [`crate::session::AcpEvent`]/[`AcpCommand`]
+//! Both emit the crate-level [`crate::session::DriverEvent`]/[`DriverCommand`]
 //! vocabulary, so nothing downstream branches on which driver is bound to a
 //! session.
 
-use crate::session::{AcpCommand, AcpEvent, AcpModelInfo, ResponderSlot};
+use crate::session::{DriverCommand, DriverEvent, AcpModelInfo, ResponderSlot};
 use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::{Mutex, mpsc, oneshot};
@@ -39,10 +39,10 @@ pub struct DriverConfig {
     pub resume: bool,
     /// Timeout for the spawn + initialize handshake.
     pub startup_timeout: std::time::Duration,
-    /// Event sink; the driver sends `AcpEvent`s here as they occur.
-    pub evt_tx: mpsc::Sender<AcpEvent>,
+    /// Event sink; the driver sends `DriverEvent`s here as they occur.
+    pub evt_tx: mpsc::Sender<DriverEvent>,
     /// Command channel the driver consumes to receive prompts/cancels.
-    pub cmd_rx: mpsc::Receiver<AcpCommand>,
+    pub cmd_rx: mpsc::Receiver<DriverCommand>,
     /// Fires on kill(); the driver loop exits when it does.
     pub cancel_rx: oneshot::Receiver<()>,
     /// Shared responder map: the driver parks permission oneshots here keyed

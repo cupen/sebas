@@ -9,7 +9,7 @@
 //! 跨运行时桥：
 //! - 命令：tokio 侧 `cmd_rx` → `futures::channel::mpsc::UnboundedSender`
 //!   （任意运行时同步 send）→ 线程内 async 接收。
-//! - 事件：线程 → `tokio::sync::mpsc::UnboundedSender<AcpEvent>`
+//! - 事件：线程 → `tokio::sync::mpsc::UnboundedSender<DriverEvent>`
 //!   （同步 send，不依赖 tokio context）→ `DriverHandle::run` 转发到
 //!   `DriverConfig::evt_tx`。
 //! - 启动握手：std mpsc（spawn 侧用 `spawn_blocking` 等，带 startup timeout）。
@@ -29,7 +29,7 @@ use pi::auth::{AuthCredential, AuthStorage};
 use pi::sdk::{AbortHandle, AgentEvent, AgentSessionHandle, ModelRegistry, SessionOptions};
 use pi::workspace_trust::{TrustInputs, WorkspaceTrustGuard, establish};
 use sebas_acp::agent_driver::{AgentDriver, DriverConfig, DriverError, DriverHandle};
-use sebas_acp::{AcpCommand, AcpEvent, AcpModelInfo};
+use sebas_acp::{DriverCommand, DriverEvent, AcpModelInfo};
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -195,7 +195,7 @@ impl AgentDriver for EmbeddedPiDriver {
         };
 
         let (init_tx, init_rx) = std::sync::mpsc::channel::<Result<InitOutcome, String>>();
-        let (evt_unbounded_tx, evt_unbounded_rx) = mpsc::unbounded_channel::<AcpEvent>();
+        let (evt_unbounded_tx, evt_unbounded_rx) = mpsc::unbounded_channel::<DriverEvent>();
         let (bridge_tx, bridge_rx) = futures::channel::mpsc::unbounded::<BridgeMsg>();
         let (exit_tx, exit_rx) = tokio::sync::oneshot::channel::<()>();
         let terminal_sent = cfg.terminal_sent.clone();
@@ -287,14 +287,14 @@ struct InitOutcome {
 }
 
 enum BridgeMsg {
-    Command(AcpCommand),
+    Command(DriverCommand),
     Shutdown,
 }
 
 fn thread_entry(
     request: SessionRequest,
     init_tx: std::sync::mpsc::Sender<Result<InitOutcome, String>>,
-    evt_tx: mpsc::UnboundedSender<AcpEvent>,
+    evt_tx: mpsc::UnboundedSender<DriverEvent>,
     terminal_sent: Arc<AtomicBool>,
     bridge_rx: futures::channel::mpsc::UnboundedReceiver<BridgeMsg>,
     exit_tx: tokio::sync::oneshot::Sender<()>,
@@ -343,7 +343,7 @@ fn thread_entry(
             );
             let _ = panic_init_tx.send(Err(format!("pi session panicked: {message}")));
             panic_terminal.store(true, Ordering::SeqCst);
-            let _ = panic_evt_tx.send(AcpEvent::Error {
+            let _ = panic_evt_tx.send(DriverEvent::Error {
                 session_id: panic_session_id.clone(),
                 message: format!("pi 会话 panic: {message}"),
                 terminal: true,
@@ -366,7 +366,7 @@ fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
 async fn thread_main(
     request: SessionRequest,
     init_tx: std::sync::mpsc::Sender<Result<InitOutcome, String>>,
-    evt_tx: mpsc::UnboundedSender<AcpEvent>,
+    evt_tx: mpsc::UnboundedSender<DriverEvent>,
     terminal_sent: Arc<AtomicBool>,
     bridge_rx: futures::channel::mpsc::UnboundedReceiver<BridgeMsg>,
 ) -> Result<(), String> {
@@ -571,18 +571,18 @@ fn pick_model(
 
 struct LoopContext {
     session_id: String,
-    evt_tx: mpsc::UnboundedSender<AcpEvent>,
+    evt_tx: mpsc::UnboundedSender<DriverEvent>,
     terminal_sent: Arc<AtomicBool>,
     translator: Arc<Mutex<Translator>>,
     model_index: HashMap<String, String>,
 }
 
 fn send_event(
-    evt_tx: &mpsc::UnboundedSender<AcpEvent>,
+    evt_tx: &mpsc::UnboundedSender<DriverEvent>,
     terminal_sent: &AtomicBool,
-    event: AcpEvent,
+    event: DriverEvent,
 ) -> bool {
-    if matches!(&event, AcpEvent::Error { terminal: true, .. }) {
+    if matches!(&event, DriverEvent::Error { terminal: true, .. }) {
         terminal_sent.store(true, Ordering::SeqCst);
     }
     evt_tx.send(event).is_ok()
@@ -598,7 +598,7 @@ async fn command_loop(
     mut bridge_rx: futures::channel::mpsc::UnboundedReceiver<BridgeMsg>,
     context: &mut LoopContext,
 ) -> Result<(), String> {
-    let mut queued: VecDeque<AcpCommand> = VecDeque::new();
+    let mut queued: VecDeque<DriverCommand> = VecDeque::new();
     loop {
         while let Some(command) = queued.pop_front() {
             match handle_idle_command(handle, command, context).await {
@@ -618,18 +618,18 @@ async fn command_loop(
 
 async fn handle_idle_command(
     handle: &mut AgentSessionHandle,
-    command: AcpCommand,
+    command: DriverCommand,
     context: &mut LoopContext,
 ) -> IdleAction {
     match command {
-        AcpCommand::CreateSession { prompt, .. } | AcpCommand::ContinueSession { prompt, .. } => {
+        DriverCommand::CreateSession { prompt, .. } | DriverCommand::ContinueSession { prompt, .. } => {
             IdleAction::Prompt(prompt)
         }
-        AcpCommand::Cancel { .. } => {
+        DriverCommand::Cancel { .. } => {
             // 空闲期取消没有在飞回合：不发 Finished（没有回合可收尾），会话可用。
             IdleAction::Continue
         }
-        AcpCommand::SetModel { model_id, .. } => {
+        DriverCommand::SetModel { model_id, .. } => {
             let Some((provider, bare)) = resolve_model_ref(&model_id, &context.model_index) else {
                 let _ = send_event(
                     &context.evt_tx,
@@ -648,7 +648,7 @@ async fn handle_idle_command(
                     let _ = send_event(
                         &context.evt_tx,
                         &context.terminal_sent,
-                        AcpEvent::ModelChanged {
+                        DriverEvent::ModelChanged {
                             session_id: context.session_id.clone(),
                             model_id,
                         },
@@ -664,12 +664,12 @@ async fn handle_idle_command(
             }
             IdleAction::Continue
         }
-        AcpCommand::SetMode { mode, .. } => {
+        DriverCommand::SetMode { mode, .. } => {
             // pi 无权限系统：非终态「不支持」，会话存活（看门狗周期探针容忍）。
             let _ = send_event(
                 &context.evt_tx,
                 &context.terminal_sent,
-                AcpEvent::Error {
+                DriverEvent::Error {
                     session_id: context.session_id.clone(),
                     message: format!(
                         "set mode {mode:?} 需要支持权限模式的执行体；pi agent 无权限系统，不支持，模式未变"
@@ -679,7 +679,7 @@ async fn handle_idle_command(
             );
             IdleAction::Continue
         }
-        AcpCommand::PermissionReply { .. } => {
+        DriverCommand::PermissionReply { .. } => {
             tracing::debug!("ignoring unexpected PermissionReply on pi session");
             IdleAction::Continue
         }
@@ -690,7 +690,7 @@ async fn run_turn(
     handle: &mut AgentSessionHandle,
     prompt: String,
     bridge_rx: &mut futures::channel::mpsc::UnboundedReceiver<BridgeMsg>,
-    queued: &mut VecDeque<AcpCommand>,
+    queued: &mut VecDeque<DriverCommand>,
     context: &mut LoopContext,
 ) {
     // （3.4 单测钩子）注入 panic：验证会话级 catch_unwind 隔离。
@@ -736,7 +736,7 @@ async fn run_turn(
                         // 关机路径不再等 pi 收尾（run 侧有线程退出超时兜底）。
                         return;
                     }
-                    Some(BridgeMsg::Command(AcpCommand::Cancel { .. })) => {
+                    Some(BridgeMsg::Command(DriverCommand::Cancel { .. })) => {
                         cancelled = true;
                         abort.abort();
                     }
@@ -752,7 +752,7 @@ async fn run_turn(
         let _ = send_event(
             &context.evt_tx,
             &context.terminal_sent,
-            AcpEvent::Error {
+            DriverEvent::Error {
                 session_id: context.session_id.clone(),
                 message: format!("pi prompt 失败: {error}"),
                 terminal: false,
@@ -763,7 +763,7 @@ async fn run_turn(
     let _ = send_event(
         &context.evt_tx,
         &context.terminal_sent,
-        AcpEvent::Finished {
+        DriverEvent::Finished {
             session_id: context.session_id.clone(),
         },
     );
@@ -771,9 +771,9 @@ async fn run_turn(
 
 #[allow(clippy::too_many_arguments)]
 async fn run_loop(
-    mut evt_rx: mpsc::UnboundedReceiver<AcpEvent>,
-    evt_tx: mpsc::Sender<AcpEvent>,
-    mut cmd_rx: mpsc::Receiver<AcpCommand>,
+    mut evt_rx: mpsc::UnboundedReceiver<DriverEvent>,
+    evt_tx: mpsc::Sender<DriverEvent>,
+    mut cmd_rx: mpsc::Receiver<DriverCommand>,
     bridge_tx: futures::channel::mpsc::UnboundedSender<BridgeMsg>,
     mut cancel_rx: tokio::sync::oneshot::Receiver<()>,
     mut exit_rx: tokio::sync::oneshot::Receiver<()>,
@@ -791,7 +791,7 @@ async fn run_loop(
                     let _ = bridge_tx.unbounded_send(BridgeMsg::Shutdown);
                     break;
                 };
-                let terminal = matches!(event, AcpEvent::Error { terminal: true, .. });
+                let terminal = matches!(event, DriverEvent::Error { terminal: true, .. });
                 if evt_tx.send(event).await.is_err() {
                     break;
                 }
@@ -831,29 +831,29 @@ async fn run_loop(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sebas_acp::{AcpCommand, AcpEvent};
+    use sebas_acp::{DriverCommand, DriverEvent};
 
     /// 测试会话：与 `SessionManager` 同形的接线（cmd/evt/cancel/run）。
     struct TestSession {
-        cmd_tx: mpsc::Sender<AcpCommand>,
-        evt_rx: mpsc::Receiver<AcpEvent>,
+        cmd_tx: mpsc::Sender<DriverCommand>,
+        evt_rx: mpsc::Receiver<DriverEvent>,
         cancel_tx: Option<tokio::sync::oneshot::Sender<()>>,
         run_task: Option<tokio::task::JoinHandle<()>>,
     }
 
     impl TestSession {
-        async fn send(&self, command: AcpCommand) {
+        async fn send(&self, command: DriverCommand) {
             self.cmd_tx.send(command).await.expect("cmd channel");
         }
 
-        async fn next_event(&mut self, timeout: Duration) -> Option<AcpEvent> {
+        async fn next_event(&mut self, timeout: Duration) -> Option<DriverEvent> {
             tokio::time::timeout(timeout, self.evt_rx.recv())
                 .await
                 .ok()
                 .flatten()
         }
 
-        async fn collect_until_terminal(&mut self, timeout: Duration) -> Vec<AcpEvent> {
+        async fn collect_until_terminal(&mut self, timeout: Duration) -> Vec<DriverEvent> {
             let mut events = Vec::new();
             let deadline = tokio::time::Instant::now() + timeout;
             loop {
@@ -861,7 +861,7 @@ mod tests {
                 let Some(event) = self.next_event(left).await else {
                     return events;
                 };
-                let terminal = matches!(event, AcpEvent::Error { terminal: true, .. });
+                let terminal = matches!(event, DriverEvent::Error { terminal: true, .. });
                 events.push(event);
                 if terminal {
                     return events;
@@ -985,7 +985,7 @@ mod tests {
         let mut survivor = spawn_test_session(&driver, work, "route-survivor").await;
 
         panicking
-            .send(AcpCommand::CreateSession {
+            .send(DriverCommand::CreateSession {
                 session_id: "route-panic".into(),
                 prompt: crate::TEST_PANIC_PROMPT.into(),
             })
@@ -994,7 +994,7 @@ mod tests {
             .collect_until_terminal(Duration::from_secs(60))
             .await;
         let terminal = events.iter().find_map(|event| match event {
-            AcpEvent::Error {
+            DriverEvent::Error {
                 message,
                 terminal: true,
                 ..
@@ -1013,7 +1013,7 @@ mod tests {
 
         // 宿主与另一个会话不受影响：SetMode 仍能收到非终态回执。
         survivor
-            .send(AcpCommand::SetMode {
+            .send(DriverCommand::SetMode {
                 session_id: "route-survivor".into(),
                 mode: "allow".into(),
             })
@@ -1023,7 +1023,7 @@ mod tests {
             .await
             .expect("survivor session still responds");
         assert!(
-            matches!(&event, AcpEvent::Error { terminal: false, message, .. } if message.contains("不支持")),
+            matches!(&event, DriverEvent::Error { terminal: false, message, .. } if message.contains("不支持")),
             "survivor session must be alive: {event:?}"
         );
         assert!(

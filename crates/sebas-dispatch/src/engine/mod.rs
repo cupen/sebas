@@ -37,7 +37,7 @@ use crate::commands::{Command, RouterAction};
 use crate::crud::ProviderForms;
 use crate::state::{Mapping, SessionMap};
 use sebas_acp::claude::manager::SessionManager;
-use sebas_acp::claude::session::{AcpCommand, AcpEvent};
+use sebas_acp::claude::session::{DriverCommand, DriverEvent};
 use sebas_channels::card::{AppUsage, ChannelCard, TurnChrome};
 use sebas_channels::key::ChannelKey;
 use sebas_domain::session::{CardPhase, SessionMode, TurnElementType, TurnKind};
@@ -84,7 +84,7 @@ pub enum Out {
     },
     SendAcp {
         session_id: String,
-        cmd: AcpCommand,
+        cmd: DriverCommand,
     },
     /// Send a neutral presentation instance (the router's accumulated
     /// [`ChannelCard`]). The channel adapter renders it into its native
@@ -317,11 +317,11 @@ pub struct DispatchHandle {
     /// Bounded; lagging subscribers read `RecvError::Lagged` and must
     /// re-snapshot (events are a notification, never a gap-free log).
     events: broadcast::Sender<SessionEvent>,
-    /// ACP 权限事件广播（design D6, OQ1）：`AcpEvent::PermissionRequest` 的
+    /// ACP 权限事件广播（design D6, OQ1）：`DriverEvent::PermissionRequest` 的
     /// 独立并行通道，与 session 事件广播分开，避免权限噪声冲刷 session 订阅者。
     /// `InProcessBackend` 订阅它把 Claude/ACP 会话的权限请求转成 webui 审查卡。
     /// 只广播 `PermissionRequest`；其余变体不上这条通道。
-    perm_events: broadcast::Sender<AcpEvent>,
+    perm_events: broadcast::Sender<DriverEvent>,
     /// 实时回合内容广播（workbench-live-conversation-flow 1.1）：
     /// transcript 每批追加 → TurnStreamEvent，core 通道订阅转发。
     turn_events: broadcast::Sender<crate::engine::events::TurnStreamEvent>,
@@ -999,11 +999,11 @@ impl DispatchHandle {
     }
 
     /// Subscribe to the ACP permission broadcast (design D6): every
-    /// `AcpEvent::PermissionRequest` the router applies is forwarded here as
+    /// `DriverEvent::PermissionRequest` the router applies is forwarded here as
     /// an independent side-channel, parallel to the Feishu card path. Lagging
     /// subscribers see `RecvError::Lagged` (advisory — a missed card can be
     /// recovered from the session transcript, never a correctness loss).
-    pub fn subscribe_acp_permission_requests(&self) -> broadcast::Receiver<AcpEvent> {
+    pub fn subscribe_acp_permission_requests(&self) -> broadcast::Receiver<DriverEvent> {
         self.perm_events.subscribe()
     }
 
@@ -1085,7 +1085,7 @@ impl DispatchHandle {
 
     /// Publish a native-kernel permission request onto the same ACP permission
     /// broadcast (make-feishu-optional-webui-primary, design D3). The webui
-    /// `InProcessBackend` relays `AcpEvent::PermissionRequest` into its
+    /// `InProcessBackend` relays `DriverEvent::PermissionRequest` into its
     /// review-card feed already — reusing the shape means feishu-originated
     /// native sessions surface permission cards for free, encoded key lookup
     /// included. `session_id` is the URL-safe encoded `ChannelKey`.
@@ -1112,7 +1112,7 @@ impl DispatchHandle {
             // 同一触发点语义，见 acp_events 的 PermissionRequest 臂）。
             self.checkpoint_spawn(sid.to_string());
         }
-        let _ = self.perm_events.send(AcpEvent::PermissionRequest {
+        let _ = self.perm_events.send(DriverEvent::PermissionRequest {
             session_id,
             request_id,
             tool_name,
@@ -1298,7 +1298,7 @@ impl DispatchHandle {
     /// 飞书点击两条路径都经 `emit`），泊车解除后看门狗对回合重新计时。
     pub async fn emit(&self, out: Out) {
         if let Out::SendAcp {
-            cmd: AcpCommand::PermissionReply { request_id, .. },
+            cmd: DriverCommand::PermissionReply { request_id, .. },
             ..
         } = &out
         {
@@ -1320,7 +1320,7 @@ impl DispatchHandle {
         // agent 自发的模型重报（无标记）一律静默（见 apply_model_changed）。
         if let Out::SendAcp {
             session_id,
-            cmd: AcpCommand::SetModel { model_id, .. },
+            cmd: DriverCommand::SetModel { model_id, .. },
         } = &out
         {
             self.pending_model_switches
@@ -1467,7 +1467,7 @@ impl DispatchHandle {
     ///
     /// 返回 `Some(新 emoji)` 表示 FSM 发生转移 —— 由调用方决定是否发
     /// `Out::React`（本方法保持纯状态契约），见 `emit_reaction`。
-    pub async fn apply_event(&self, session_id: &str, event: &AcpEvent) -> Option<&'static str> {
+    pub async fn apply_event(&self, session_id: &str, event: &DriverEvent) -> Option<&'static str> {
         // fix-pending-queue-liveness 2.1：事件时钟单点写入（流式漏斗臂）——
         // 任何事件到达都会重置该会话的停滞计时。
         self.stall.touch(session_id).await;
@@ -1479,7 +1479,7 @@ impl DispatchHandle {
         // 与即时路径（apply_event_to_out）两条到达线都经它，绝不重复入账。
         // （fix-webui-qa-round8 5.2 review 修正：泵线此前只翻映射不落条目，
         // 活会话中程切模型无痕。）
-        if let AcpEvent::ModelChanged { model_id, .. } = event {
+        if let DriverEvent::ModelChanged { model_id, .. } = event {
             self.apply_model_changed(session_id, model_id).await;
         }
         // ModeChanged（add-agent-mode-selection）：运行时权限模式切换被
@@ -1492,7 +1492,7 @@ impl DispatchHandle {
         // 空串 = 操作者显式切换、无权限请求关联）。失败路径不写成功条目
         // （MODE_UNCHANGED_MARKER 错误由 report_auto_mode_switch_failed /
         // typed 错误面承载）。
-        if let AcpEvent::ModeChanged { mode, .. } = event
+        if let DriverEvent::ModeChanged { mode, .. } = event
             && let Some(key) = self.map.lookup_key_by_session(session_id).await
         {
             self.map
@@ -1517,7 +1517,7 @@ impl DispatchHandle {
         // 表物化进映射并发布 Updated，快照立即反映。全量覆盖——二次通知
         // （重新广告）天然刷新旧表；pump（apply_event）与即时路径
         // （apply_event_to_out 的 `_` 臂）两条到达线都经过这里。
-        if let AcpEvent::AvailableCommands { commands, .. } = event
+        if let DriverEvent::AvailableCommands { commands, .. } = event
             && let Some(key) = self.map.lookup_key_by_session(session_id).await
         {
             self.map
@@ -1528,7 +1528,7 @@ impl DispatchHandle {
         // permission-mode-auto-gate：「本会话不再询问」发起的 auto 切换被
         // 接受 → 取走在飞记录（成功静默——卡片在点击时已翻「已切换自动
         // 模式」，无需二次上报）。
-        if let AcpEvent::ModeChanged { mode, .. } = event
+        if let DriverEvent::ModeChanged { mode, .. } = event
             && mode == AUTO_MODE
         {
             let _ = self.auto_mode_switches.take(session_id).await;
@@ -1537,7 +1537,7 @@ impl DispatchHandle {
         // 带驱动「模式未变」标记）→ 放行不回滚、失败如实上报：写 turn 流
         // 事件契约条目（im 等 detached 前端翻出失败态）+ 就地翻卡（卡归
         // 本进程跟踪时）。
-        if let AcpEvent::Error {
+        if let DriverEvent::Error {
             terminal: false,
             message,
             ..
@@ -1552,7 +1552,7 @@ impl DispatchHandle {
         // Error，带驱动「模型未变」标记）→ 取走在途操作者切换标记：拒绝不产
         // 生成功回执（spec「rejected switch SHALL NOT produce a success
         // receipt」），后续 ModelChanged（若有）按 agent 自发观察静默入快照。
-        if let AcpEvent::Error {
+        if let DriverEvent::Error {
             terminal: false,
             message,
             ..
@@ -1562,7 +1562,7 @@ impl DispatchHandle {
             self.pending_model_switches.write().await.remove(session_id);
         }
         match event {
-            AcpEvent::TextDelta { delta, .. } => {
+            DriverEvent::TextDelta { delta, .. } => {
                 self.transcript_push(session_id, TurnEntry::markdown(0, delta.clone()))
                     .await;
             }
@@ -1572,7 +1572,7 @@ impl DispatchHandle {
             // error 条目（与 spawn-failure 条目同通道），前端必有可见气泡。
             // SetMode 失败的「模式未变」标记错误已由 permission_mode_result
             // 契约条目上报，不重复合成。
-            AcpEvent::Error { message, .. } => {
+            DriverEvent::Error { message, .. } => {
                 if !message.contains(MODE_UNCHANGED_MARKER) {
                     let entry = TurnEntry::error(0, message.clone())
                         .with_failure_class(failure_class::GENERIC);
@@ -1596,13 +1596,13 @@ impl DispatchHandle {
                     .await;
                 }
             }
-            AcpEvent::ThinkingDelta { delta, .. } => {
+            DriverEvent::ThinkingDelta { delta, .. } => {
                 if cfg.thinking != crate::cards::ThinkingDisplay::Hide {
                     self.transcript_push(session_id, TurnEntry::thinking(0, delta.clone()))
                         .await;
                 }
             }
-            AcpEvent::ToolStart {
+            DriverEvent::ToolStart {
                 tool_name,
                 args,
                 tool_use_id,
@@ -1625,7 +1625,7 @@ impl DispatchHandle {
                 }
                 self.transcript_push(session_id, entry).await;
             }
-            AcpEvent::ToolEnd {
+            DriverEvent::ToolEnd {
                 tool_name,
                 result,
                 tool_use_id,
@@ -1642,7 +1642,7 @@ impl DispatchHandle {
                 }
                 self.transcript_push(session_id, entry).await;
             }
-            AcpEvent::Finished { session_id } => {
+            DriverEvent::Finished { session_id } => {
                 // （2.2，design D2）被取消的回合在此收尾：cancel 命令发出的
                 // 打标在 Finished 到达时消费——append 一条收尾条目，transcript
                 // 不再让被停回合无声消失。正常完成回合无标、无条目。
@@ -1702,10 +1702,10 @@ impl DispatchHandle {
         // （add-local-usage-statistics 2.3）本回合 usage 累计：与卡片累计
         // （usage_survivor / st.usage）并行——本地账本按「逐回合一行」在结算
         // 时取这里。累计是纯内存旁路，绝不影响 FSM/卡片/事件流。
-        if let AcpEvent::UsageUpdate { usage, .. } = event {
+        if let DriverEvent::UsageUpdate { usage, .. } = event {
             self.accumulate_turn_usage(session_id, usage).await;
         }
-        let usage_survivor = if matches!(event, AcpEvent::UsageUpdate { .. }) {
+        let usage_survivor = if matches!(event, DriverEvent::UsageUpdate { .. }) {
             match self.map.lookup_key_by_session(session_id).await {
                 Some(key) => self
                     .usage_survivors
@@ -1722,7 +1722,7 @@ impl DispatchHandle {
             .apply(session_id, |st| {
                 // Handle usage updates separately — they don't affect the FSM
                 // or the card body, but update accumulated token counts.
-                if let AcpEvent::UsageUpdate { usage, .. } = event {
+                if let DriverEvent::UsageUpdate { usage, .. } = event {
                     if let Some((_, total, reported)) = &usage_survivor {
                         st.usage_total.total_input =
                             st.usage_total.total_input.max(total.total_input);
@@ -1768,7 +1768,7 @@ impl DispatchHandle {
                     *next_cell.lock().unwrap() = Some(e);
                 }
                 // On Finished, reset round counters for the next turn.
-                if matches!(event, AcpEvent::Finished { .. }) {
+                if matches!(event, DriverEvent::Finished { .. }) {
                     st.usage.total_input = 0;
                     st.usage.total_output = 0;
                 }
@@ -1780,7 +1780,7 @@ impl DispatchHandle {
         // 卡片 emoji 相位转移 = 外部可见的 phase 变化，对外发 Updated。
         // extract-im-service 2.3：UsageUpdate 也发布 —— usage 随 SessionInfo
         // 到达通道订阅端（detached im 的 footer 数据源，design D3）。
-        let usage_changed = matches!(event, AcpEvent::UsageUpdate { .. });
+        let usage_changed = matches!(event, DriverEvent::UsageUpdate { .. });
         if (next.is_some() || usage_changed)
             && let Some(key) = self.map.lookup_key_by_session(session_id).await
         {
@@ -2159,7 +2159,7 @@ impl DispatchHandle {
         }
     }
 
-    /// 会话模型切换成功（AcpEvent::ModelChanged）后更新映射的 current model，
+    /// 会话模型切换成功（DriverEvent::ModelChanged）后更新映射的 current model，
     /// 并发布 Updated 让快照/订阅者立即反映新模型。
     ///
     /// （fix-webui-qa-round12 4.1，design D4）`model_change` 留痕条目的产生点
@@ -2480,7 +2480,7 @@ impl DispatchHandle {
         self.mark_cancelled_turn(&sid).await;
         self.emit(Out::SendAcp {
             session_id: sid.clone(),
-            cmd: AcpCommand::Cancel {
+            cmd: DriverCommand::Cancel {
                 session_id: sid.clone(),
             },
         })
@@ -2555,11 +2555,11 @@ impl DispatchHandle {
                     .and_then(|m| m.session_id().map(str::to_owned));
                 if let Some(sid) = sid {
                     let cmd = match crate::commands::parse_command(&message) {
-                        Command::Cost => AcpCommand::ContinueSession {
+                        Command::Cost => DriverCommand::ContinueSession {
                             session_id: sid.clone(),
                             prompt: "/cost".into(),
                         },
-                        Command::Status => AcpCommand::ContinueSession {
+                        Command::Status => DriverCommand::ContinueSession {
                             session_id: sid.clone(),
                             prompt: "/status".into(),
                         },
@@ -2569,7 +2569,7 @@ impl DispatchHandle {
                             // 分支）。
                             self.mark_cancelled_turn(&sid).await;
                             self.release_parked_approvals(&sid).await;
-                            AcpCommand::Cancel {
+                            DriverCommand::Cancel {
                                 session_id: sid.clone(),
                             }
                         }
@@ -2628,7 +2628,7 @@ impl DispatchHandle {
                         .await;
                     self.emit(Out::SendAcp {
                         session_id: sid.clone(),
-                        cmd: AcpCommand::ContinueSession {
+                        cmd: DriverCommand::ContinueSession {
                             session_id: sid,
                             prompt: "/compact".into(),
                         },
@@ -2919,7 +2919,7 @@ impl DispatchHandle {
         .await;
         self.emit(Out::SendAcp {
             session_id: session_id.to_string(),
-            cmd: AcpCommand::ContinueSession {
+            cmd: DriverCommand::ContinueSession {
                 session_id: session_id.to_string(),
                 prompt,
             },
@@ -3199,7 +3199,7 @@ impl DispatchHandle {
     ///
     /// 对每个「WORKING/SEED 相位、无泊车审批、超过 `turn_stall_timeout` 无
     /// 任何事件」的活跃会话，把停滞回合按「回合异常结束、会话存活」收尾
-    /// （对齐 `AcpEvent::Error { terminal: false }` 臂的既有语义：SEED/
+    /// （对齐 `DriverEvent::Error { terminal: false }` 臂的既有语义：SEED/
     /// WORKING → DONE + drain），随后发 [`SessionEvent::TurnStalled`] 点名
     /// 会话与释放的搁浅条目数。不引入新事件类型、不拆会话。
     ///
@@ -3387,20 +3387,20 @@ pub fn decode_key(encoded: &str) -> Option<ChannelKey> {
     })
 }
 
-fn extract_session_id(event: &AcpEvent) -> &str {
+fn extract_session_id(event: &DriverEvent) -> &str {
     match event {
-        AcpEvent::TextDelta { session_id, .. }
-        | AcpEvent::ThinkingDelta { session_id, .. }
-        | AcpEvent::ToolStart { session_id, .. }
-        | AcpEvent::ToolProgress { session_id, .. }
-        | AcpEvent::ToolEnd { session_id, .. }
-        | AcpEvent::PermissionRequest { session_id, .. }
-        | AcpEvent::Finished { session_id }
-        | AcpEvent::Error { session_id, .. }
-        | AcpEvent::UsageUpdate { session_id, .. }
-        | AcpEvent::ModelChanged { session_id, .. }
-        | AcpEvent::ModeChanged { session_id, .. }
-        | AcpEvent::AvailableCommands { session_id, .. } => session_id,
+        DriverEvent::TextDelta { session_id, .. }
+        | DriverEvent::ThinkingDelta { session_id, .. }
+        | DriverEvent::ToolStart { session_id, .. }
+        | DriverEvent::ToolProgress { session_id, .. }
+        | DriverEvent::ToolEnd { session_id, .. }
+        | DriverEvent::PermissionRequest { session_id, .. }
+        | DriverEvent::Finished { session_id }
+        | DriverEvent::Error { session_id, .. }
+        | DriverEvent::UsageUpdate { session_id, .. }
+        | DriverEvent::ModelChanged { session_id, .. }
+        | DriverEvent::ModeChanged { session_id, .. }
+        | DriverEvent::AvailableCommands { session_id, .. } => session_id,
     }
 }
 
@@ -3412,17 +3412,17 @@ fn extract_session_id(event: &AcpEvent) -> &str {
 /// 这些字符串是 Feishu reaction API 的合法 emoji_type（unicode 👀/🚧/✅/❌
 /// 会被 Feishu 拒绝 231001）。它们以 root 卡上的 reaction 呈现会话状态；
 /// 卡 header 标题则只显示主题（`cards::derive_topic`）。
-fn next_emoji(current: &str, event: &AcpEvent) -> Option<&'static str> {
+fn next_emoji(current: &str, event: &DriverEvent) -> Option<&'static str> {
     use crate::card_state::phase::{DONE, FAILED, SEED, WORKING};
     match event {
-        AcpEvent::Finished { .. } => Some(DONE),
-        AcpEvent::Error { terminal: true, .. } => Some(FAILED),
-        AcpEvent::TextDelta { .. }
-        | AcpEvent::ThinkingDelta { .. }
-        | AcpEvent::ToolStart { .. }
-        | AcpEvent::ToolProgress { .. }
-        | AcpEvent::ToolEnd { .. }
-        | AcpEvent::Error {
+        DriverEvent::Finished { .. } => Some(DONE),
+        DriverEvent::Error { terminal: true, .. } => Some(FAILED),
+        DriverEvent::TextDelta { .. }
+        | DriverEvent::ThinkingDelta { .. }
+        | DriverEvent::ToolStart { .. }
+        | DriverEvent::ToolProgress { .. }
+        | DriverEvent::ToolEnd { .. }
+        | DriverEvent::Error {
             terminal: false, ..
         } => {
             if current == SEED {
@@ -3431,11 +3431,11 @@ fn next_emoji(current: &str, event: &AcpEvent) -> Option<&'static str> {
                 None
             }
         }
-        AcpEvent::PermissionRequest { .. } => None,
-        AcpEvent::UsageUpdate { .. } => None,
-        AcpEvent::ModelChanged { .. } => None,
-        AcpEvent::ModeChanged { .. } => None,
+        DriverEvent::PermissionRequest { .. } => None,
+        DriverEvent::UsageUpdate { .. } => None,
+        DriverEvent::ModelChanged { .. } => None,
+        DriverEvent::ModeChanged { .. } => None,
         // （session-slash-commands）命令表刷新不是回合内容，FSM 不转移。
-        AcpEvent::AvailableCommands { .. } => None,
+        DriverEvent::AvailableCommands { .. } => None,
     }
 }

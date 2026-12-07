@@ -10,7 +10,7 @@
 //! 纯引擎路径（不拉子进程）：映射直插 + seed_card / dispatch_acp_event
 //! 驱动，与 turn_stall_test.rs 同一 harness。
 
-use sebas_acp::claude::session::AcpEvent;
+use sebas_acp::claude::session::DriverEvent;
 use sebas_channels::ChannelKey;
 use sebas_dispatch::engine::{DispatchHandle, TurnStreamEvent};
 use sebas_dispatch::state::{Mapping, SessionMap};
@@ -45,7 +45,7 @@ async fn empty_turn_appends_exactly_one_notice() {
     seed_turn(&router, &key, "s-empty", "say nothing").await;
 
     router
-        .dispatch_acp_event(AcpEvent::Finished {
+        .dispatch_acp_event(DriverEvent::Finished {
             session_id: "s-empty".into(),
         })
         .await;
@@ -83,7 +83,7 @@ async fn empty_turn_appends_exactly_one_notice() {
 
     // 防御：异常的重复 Finished 不重复追加。
     router
-        .dispatch_acp_event(AcpEvent::Finished {
+        .dispatch_acp_event(DriverEvent::Finished {
             session_id: "s-empty".into(),
         })
         .await;
@@ -103,13 +103,13 @@ async fn text_turn_does_not_append_notice() {
     let (router, _out_rx) = DispatchHandle::new(map);
     seed_turn(&router, &key, "s-text", "hello").await;
     router
-        .dispatch_acp_event(AcpEvent::TextDelta {
+        .dispatch_acp_event(DriverEvent::TextDelta {
             session_id: "s-text".into(),
             delta: "hi there".into(),
         })
         .await;
     router
-        .dispatch_acp_event(AcpEvent::Finished {
+        .dispatch_acp_event(DriverEvent::Finished {
             session_id: "s-text".into(),
         })
         .await;
@@ -131,13 +131,13 @@ async fn process_only_turn_does_not_append_notice() {
     // thinking-only（默认 ThinkingDisplay::Show，thinking 条目落账）。
     seed_turn(&router, &key, "s-think", "think silently").await;
     router
-        .dispatch_acp_event(AcpEvent::ThinkingDelta {
+        .dispatch_acp_event(DriverEvent::ThinkingDelta {
             session_id: "s-think".into(),
             delta: "hmm".into(),
         })
         .await;
     router
-        .dispatch_acp_event(AcpEvent::Finished {
+        .dispatch_acp_event(DriverEvent::Finished {
             session_id: "s-think".into(),
         })
         .await;
@@ -146,7 +146,7 @@ async fn process_only_turn_does_not_append_notice() {
     let tool_key = web_key("tool");
     seed_turn(&router, &tool_key, "s-tool", "use a tool").await;
     router
-        .dispatch_acp_event(AcpEvent::ToolStart {
+        .dispatch_acp_event(DriverEvent::ToolStart {
             session_id: "s-tool".into(),
             tool_name: "Bash".into(),
             args: serde_json::json!({"command": "ls"}),
@@ -154,7 +154,7 @@ async fn process_only_turn_does_not_append_notice() {
         })
         .await;
     router
-        .dispatch_acp_event(AcpEvent::Finished {
+        .dispatch_acp_event(DriverEvent::Finished {
             session_id: "s-tool".into(),
         })
         .await;
@@ -186,14 +186,14 @@ async fn refusal_error_turn_does_not_append_notice() {
     seed_turn(&router, &key, "s-refusal", "do the thing").await;
     // 驱动的拒绝映射：非终态 Error（拒绝正文）+ Finished 配对。
     router
-        .dispatch_acp_event(AcpEvent::Error {
+        .dispatch_acp_event(DriverEvent::Error {
             session_id: "s-refusal".into(),
             message: "I cannot help with that".into(),
             terminal: false,
         })
         .await;
     router
-        .dispatch_acp_event(AcpEvent::Finished {
+        .dispatch_acp_event(DriverEvent::Finished {
             session_id: "s-refusal".into(),
         })
         .await;
@@ -224,7 +224,7 @@ async fn finished_without_a_seeded_turn_appends_nothing() {
         .unwrap();
 
     router
-        .dispatch_acp_event(AcpEvent::Finished {
+        .dispatch_acp_event(DriverEvent::Finished {
             session_id: "sid-ghost".into(),
         })
         .await;

@@ -1,6 +1,6 @@
 //! Permission card ↔ button callback round-trip.
 //!
-//! feishu user → AcpEvent::PermissionRequest → router Out::SendCard
+//! feishu user → DriverEvent::PermissionRequest → router Out::SendCard
 //! → (fake) button click → FeishuIn::ButtonCb → router Out::SendAcp
 //! → (real) bridge receives AllowOnce via mgr.send.
 //!
@@ -10,7 +10,7 @@
 //! SessionManager actually receives.
 
 use sebas_acp::claude::manager::SessionManager;
-use sebas_acp::claude::session::{AcpCommand, AcpEvent};
+use sebas_acp::claude::session::{DriverCommand, DriverEvent};
 use sebas_channels::{ChannelAction, ChannelEvent, ChannelKey};
 use sebas_dispatch::cards::CardConfig;
 use sebas_dispatch::engine::{DispatchHandle, Out};
@@ -88,7 +88,7 @@ async fn permission_request_emits_sendcard_and_button_reply_sends_acp() {
     //    bridge hands these out via `apply_event_to_out` (the immediate
     //    PermissionRequest branch), bypassing the debouncer.
     let request_id = "req-perm-1".to_string();
-    let perm_event = AcpEvent::PermissionRequest {
+    let perm_event = DriverEvent::PermissionRequest {
         session_id: session_id.clone(),
         request_id: request_id.clone(),
         tool_name: "Bash".into(),
@@ -162,7 +162,7 @@ async fn permission_request_emits_sendcard_and_button_reply_sends_acp() {
             Out::UpdateCard { .. } | Out::React { .. } => continue,
             Out::SendAcp {
                 cmd:
-                    AcpCommand::PermissionReply {
+                    DriverCommand::PermissionReply {
                         session_id: sid,
                         request_id: rid,
                         decision,

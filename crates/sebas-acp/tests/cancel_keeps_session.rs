@@ -3,14 +3,13 @@
 //! dropping the connection and SIGKILL-ing the child.
 
 use sebas_acp::claude::manager::SessionManager;
-use sebas_acp::claude::session::{AcpCommand, AcpEvent};
+use sebas_acp::claude::session::{DriverCommand, DriverEvent};
 use std::path::PathBuf;
 use std::time::Duration;
 
 fn fake() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .expect("workspace root")
+        .join("../..")
         .join("target/debug/fake-claude-cli")
 }
 
@@ -20,7 +19,7 @@ async fn drain_until_finished(mgr: &SessionManager, id: &str) {
             .await
             .expect("event timeout")
             .expect("stream open");
-        if matches!(evt, AcpEvent::Finished { .. }) {
+        if matches!(evt, DriverEvent::Finished { .. }) {
             return;
         }
     }
@@ -39,7 +38,7 @@ async fn drain_cancel_fallout(mgr: &SessionManager, id: &str) {
     tokio::task::yield_now().await;
     loop {
         match tokio::time::timeout(Duration::from_millis(500), mgr.next_event(id)).await {
-            Ok(Some(AcpEvent::Finished { .. })) => return, // synthetic Finished consumed
+            Ok(Some(DriverEvent::Finished { .. })) => return, // synthetic Finished consumed
             Ok(Some(_)) => continue,                       // other events
             Ok(None) => panic!("session closed unexpectedly after cancel"),
             Err(_) => return, // timeout — session is idle
@@ -57,7 +56,7 @@ async fn session_survives_cancel() {
 
     mgr.send(
         &id,
-        AcpCommand::CreateSession {
+        DriverCommand::CreateSession {
             session_id: id.clone(),
             prompt: "hi".into(),
         },
@@ -69,7 +68,7 @@ async fn session_survives_cancel() {
     // Cancel (no turn in flight — agent ignores it, which is fine).
     mgr.send(
         &id,
-        AcpCommand::Cancel {
+        DriverCommand::Cancel {
             session_id: id.clone(),
         },
     )
@@ -82,7 +81,7 @@ async fn session_survives_cancel() {
     // The session must still accept and answer a follow-up prompt.
     mgr.send(
         &id,
-        AcpCommand::ContinueSession {
+        DriverCommand::ContinueSession {
             session_id: id.clone(),
             prompt: "again".into(),
         },

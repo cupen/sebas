@@ -4,11 +4,11 @@
 //! keyed by an open kind slug, and routes each session to the driver bound to
 //! its kind. The dedicated Claude driver lives in `crate::claude::driver`; the
 //! generic ACP driver in `crate::acp_driver`. The public surface
-//! (`SessionManager`, `SessionStart`, `SpawnOutcome`, `AcpCommand`/`AcpEvent`)
+//! (`SessionManager`, `SessionStart`, `SpawnOutcome`, `DriverCommand`/`DriverEvent`)
 //! keeps its semantics — only the spawn entry points gain a `kind` argument.
 
 use crate::agent_driver::{AgentDriver, DriverConfig};
-use crate::session::{AcpCommand, AcpEvent, AcpModelInfo, AcpSessionHandle, SessionMeta};
+use crate::session::{DriverCommand, DriverEvent, AcpModelInfo, AcpSessionHandle, SessionMeta};
 use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::{Mutex, mpsc, oneshot};
@@ -165,7 +165,7 @@ impl SessionManager {
     }
 
     /// `prompt` is part of the public API surface but is **not** sent here —
-    /// the prompt is forwarded exactly once via `AcpCommand::CreateSession`
+    /// the prompt is forwarded exactly once via `DriverCommand::CreateSession`
     /// (or `ContinueSession`) through `send`. (Unchanged contract.)
     ///
     /// `command` is the full argv (executable + args, including any
@@ -238,8 +238,8 @@ impl SessionManager {
             } => (routing_id.clone(), true, acp_session_id.clone()),
         };
 
-        let (cmd_tx, cmd_rx) = mpsc::channel::<AcpCommand>(64);
-        let (evt_tx, evt_rx) = mpsc::channel::<AcpEvent>(256);
+        let (cmd_tx, cmd_rx) = mpsc::channel::<DriverCommand>(64);
+        let (evt_tx, evt_rx) = mpsc::channel::<DriverEvent>(256);
         let (cancel_tx, cancel_rx) = oneshot::channel::<()>();
         let pending_responders: Arc<Mutex<HashMap<String, crate::session::ResponderSlot>>> =
             Arc::new(Mutex::new(HashMap::new()));
@@ -303,7 +303,7 @@ impl SessionManager {
                 && !wrapper_terminal_sent.load(std::sync::atomic::Ordering::SeqCst)
             {
                 let _ = wrapper_evt_tx
-                    .send(AcpEvent::Error {
+                    .send(DriverEvent::Error {
                         session_id: sid.clone(),
                         message: "agent process exited".into(),
                         terminal: true,
@@ -392,16 +392,16 @@ impl SessionManager {
         }
     }
 
-    /// Dispatch an `AcpCommand`.
+    /// Dispatch an `DriverCommand`.
     ///
     /// - `PermissionReply` resolves the oneshot parked by the driver's
     ///   permission hook. Does not touch the command channel.
     /// - `Cancel` cancels the current turn; the driver heals the session.
     /// - Everything else (CreateSession, ContinueSession) is forwarded to
     ///   the command channel for the driver to handle.
-    pub async fn send(&self, session_id: &str, cmd: AcpCommand) -> anyhow::Result<()> {
+    pub async fn send(&self, session_id: &str, cmd: DriverCommand) -> anyhow::Result<()> {
         match &cmd {
-            AcpCommand::PermissionReply {
+            DriverCommand::PermissionReply {
                 request_id,
                 decision,
                 ..
@@ -447,7 +447,7 @@ impl SessionManager {
         }
     }
 
-    pub async fn next_event(&self, session_id: &str) -> Option<AcpEvent> {
+    pub async fn next_event(&self, session_id: &str) -> Option<DriverEvent> {
         let rx = {
             let g = self.inner.lock().await;
             g.get(session_id)?.handle.evt_rx.clone()
@@ -474,7 +474,7 @@ impl SessionManager {
         self.inner.lock().await.get(session_id)?.model.clone()
     }
 
-    /// Issue `AcpCommand::SetModel` for a live session（走命令通道，driver
+    /// Issue `DriverCommand::SetModel` for a live session（走命令通道，driver
     /// 发标准 `session/set_config_option`）。失败（无效模型 / agent 无此
     /// 能力 / 会话已终止）以显式错误返回，调用方应呈现给用户。
     pub async fn set_model(
@@ -482,14 +482,14 @@ impl SessionManager {
         session_id: &str,
         model_id: impl Into<String>,
     ) -> anyhow::Result<()> {
-        let cmd = AcpCommand::SetModel {
+        let cmd = DriverCommand::SetModel {
             session_id: session_id.to_string(),
             model_id: model_id.into(),
         };
         self.send(session_id, cmd).await
     }
 
-    pub async fn event_rx(&self, session_id: &str) -> Option<Arc<Mutex<mpsc::Receiver<AcpEvent>>>> {
+    pub async fn event_rx(&self, session_id: &str) -> Option<Arc<Mutex<mpsc::Receiver<DriverEvent>>>> {
         self.inner
             .lock()
             .await

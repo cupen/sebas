@@ -4,14 +4,13 @@
 //! CLI works on (every frame it emits carries the same session_id).
 
 use sebas_acp::claude::manager::SessionManager;
-use sebas_acp::claude::session::{AcpCommand, AcpEvent};
+use sebas_acp::claude::session::{DriverCommand, DriverEvent};
 use std::path::PathBuf;
 use std::time::Duration;
 
 fn fake() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .expect("workspace root")
+        .join("../..")
         .join("target/debug/fake-claude-cli")
 }
 
@@ -55,7 +54,7 @@ async fn exactly_one_initialize_one_user_message_and_routing_id_matches() {
         .expect("spawn");
     mgr.send(
         &id,
-        AcpCommand::CreateSession {
+        DriverCommand::CreateSession {
             session_id: id.clone(),
             prompt: "hi".into(),
         },
@@ -69,7 +68,7 @@ async fn exactly_one_initialize_one_user_message_and_routing_id_matches() {
             .await
             .expect("event timeout")
             .expect("stream open");
-        if matches!(evt, AcpEvent::Finished { .. }) {
+        if matches!(evt, DriverEvent::Finished { .. }) {
             break;
         }
     }

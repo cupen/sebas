@@ -170,7 +170,7 @@ pub struct Mapping {
     pub available_models: Option<Vec<String>>,
     /// （session-slash-commands 2.1）agent 自广告的会话命令表：claude 的
     /// `get_server_info()` 握手 / 通用 ACP 的 `available_commands_update`，
-    /// 经 `AcpEvent::AvailableCommands` 物化到此（二次通知覆盖旧表）。空表
+    /// 经 `DriverEvent::AvailableCommands` 物化到此（二次通知覆盖旧表）。空表
     /// = 无命令面板（native 等无发现能力的会话恒空，诚实退化非错误）。
     /// 内存层字段，不落盘——重连后 agent 重新广告即可重建。
     pub available_commands: Vec<sebas_acp::AvailableCommand>,
@@ -1001,7 +1001,7 @@ impl SessionMap {
     }
 
     /// （session-slash-commands 2.1）物化 agent 广告的会话命令表：
-    /// `AcpEvent::AvailableCommands` 到达时全量覆盖（二次通知 = 刷新旧表，
+    /// `DriverEvent::AvailableCommands` 到达时全量覆盖（二次通知 = 刷新旧表，
     /// 与 model/mode 同一到达线）。无映射时 no-op。空表同样写入——agent 撤
     /// 回广告也是事实，快照如实呈现。
     pub async fn set_available_commands(

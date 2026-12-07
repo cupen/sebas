@@ -6,7 +6,7 @@
 //! - 上报过的会话投影**会话累计量**：随 UsageUpdate 落账、不随 Finished
 //!   清零（回合缓冲 `st.usage` 的 feishu footer 语义不动）。
 
-use sebas_acp::claude::session::AcpEvent;
+use sebas_acp::claude::session::DriverEvent;
 use sebas_channels::ChannelKey;
 use sebas_dispatch::engine::DispatchHandle;
 use sebas_dispatch::state::{Mapping, SessionMap};
@@ -40,7 +40,7 @@ async fn sessions_that_never_report_tokens_project_none_not_zero() {
     spawn_session(&router, &key, "s-none").await;
     // 非 usage 事件 lazy seed 卡态：该会话从未上报任何 token 计数。
     router
-        .dispatch_acp_event(AcpEvent::Finished {
+        .dispatch_acp_event(DriverEvent::Finished {
             session_id: "s-none".into(),
         })
         .await;
@@ -48,7 +48,7 @@ async fn sessions_that_never_report_tokens_project_none_not_zero() {
     assert_eq!(info.usage, None, "unreported session must project None");
     // 全 None 的 usage 帧（lazy seed 形态）同样不算「已上报」。
     router
-        .dispatch_acp_event(AcpEvent::UsageUpdate {
+        .dispatch_acp_event(DriverEvent::UsageUpdate {
             session_id: "s-none".into(),
             usage: turn_usage(None, None, None),
         })
@@ -65,20 +65,20 @@ async fn reported_usage_accumulates_across_turns_and_survives_finish() {
 
     // 第一回合：in 100 / out 10 → Finished（回合缓冲清零，累计量保留）。
     router
-        .dispatch_acp_event(AcpEvent::UsageUpdate {
+        .dispatch_acp_event(DriverEvent::UsageUpdate {
             session_id: "s-total".into(),
             usage: turn_usage(Some("claude-x"), Some(100), Some(10)),
         })
         .await;
     router
-        .dispatch_acp_event(AcpEvent::Finished {
+        .dispatch_acp_event(DriverEvent::Finished {
             session_id: "s-total".into(),
         })
         .await;
 
     // 第二回合：in 150 / out 25 → 快照 = 两回合累计（不是本回合终值）。
     router
-        .dispatch_acp_event(AcpEvent::UsageUpdate {
+        .dispatch_acp_event(DriverEvent::UsageUpdate {
             session_id: "s-total".into(),
             usage: turn_usage(Some("claude-x"), Some(150), Some(25)),
         })
@@ -103,7 +103,7 @@ async fn crash_then_recovered_child_accumulates_on_top_of_the_preserved_total() 
 
     // 已完成回合累计到 600·60。
     router
-        .dispatch_acp_event(AcpEvent::UsageUpdate {
+        .dispatch_acp_event(DriverEvent::UsageUpdate {
             session_id: "s-crash".into(),
             usage: turn_usage(Some("claude-x"), Some(600), Some(60)),
         })
@@ -113,7 +113,7 @@ async fn crash_then_recovered_child_accumulates_on_top_of_the_preserved_total() 
     router
         .apply_event_to_out(
             "s-crash".to_string(),
-            &AcpEvent::Error {
+            &DriverEvent::Error {
                 session_id: "s-crash".into(),
                 message: "agent process exited or hung (watchdog)".into(),
                 terminal: true,
@@ -136,7 +136,7 @@ async fn crash_then_recovered_child_accumulates_on_top_of_the_preserved_total() 
 
     // 恢复后的第一个回合：新子进程重报 100·10 —— 在保留值之上续增。
     router
-        .dispatch_acp_event(AcpEvent::UsageUpdate {
+        .dispatch_acp_event(DriverEvent::UsageUpdate {
             session_id: "s-new".into(),
             usage: turn_usage(Some("claude-x"), Some(100), Some(10)),
         })
@@ -151,7 +151,7 @@ async fn crash_then_recovered_child_accumulates_on_top_of_the_preserved_total() 
 
     // 卡态是唯一的后续记账基线：下一回合继续累加（幸存者已一次性并入）。
     router
-        .dispatch_acp_event(AcpEvent::UsageUpdate {
+        .dispatch_acp_event(DriverEvent::UsageUpdate {
             session_id: "s-new".into(),
             usage: turn_usage(None, Some(10), Some(1)),
         })
@@ -169,7 +169,7 @@ async fn explicit_close_clears_the_survivor_for_the_key() {
     let key = web_key("close");
     spawn_session(&router, &key, "s-old").await;
     router
-        .dispatch_acp_event(AcpEvent::UsageUpdate {
+        .dispatch_acp_event(DriverEvent::UsageUpdate {
             session_id: "s-old".into(),
             usage: turn_usage(Some("claude-x"), Some(600), Some(60)),
         })
@@ -177,7 +177,7 @@ async fn explicit_close_clears_the_survivor_for_the_key() {
     router
         .apply_event_to_out(
             "s-old".to_string(),
-            &AcpEvent::Error {
+            &DriverEvent::Error {
                 session_id: "s-old".into(),
                 message: "crashed".into(),
                 terminal: true,
@@ -195,7 +195,7 @@ async fn explicit_close_clears_the_survivor_for_the_key() {
         .await
         .unwrap();
     router
-        .dispatch_acp_event(AcpEvent::UsageUpdate {
+        .dispatch_acp_event(DriverEvent::UsageUpdate {
             session_id: "s-fresh".into(),
             usage: turn_usage(None, Some(5), Some(1)),
         })

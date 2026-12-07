@@ -5,7 +5,7 @@
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use http_body_util::BodyExt;
-use sebas_acp::claude::AcpEvent;
+use sebas_acp::claude::DriverEvent;
 use sebas_channels::ChannelKey;
 use sebas_dispatch::engine::DispatchHandle;
 use sebas_dispatch::state::{Mapping, SessionMap};
@@ -336,7 +336,7 @@ async fn cancel_working_session_returns_200() {
     router
         .apply_event(
             "s1",
-            &AcpEvent::TextDelta {
+            &DriverEvent::TextDelta {
                 session_id: "s1".into(),
                 delta: "streaming".into(),
             },
@@ -358,7 +358,7 @@ async fn cancel_working_session_returns_200() {
     // The Out::SendAcp Cancel instruction was emitted toward the driver.
     match rx.try_recv() {
         Ok(sebas_dispatch::engine::Out::SendAcp {
-            cmd: sebas_acp::claude::session::AcpCommand::Cancel { session_id },
+            cmd: sebas_acp::claude::session::DriverCommand::Cancel { session_id },
             ..
         }) => assert_eq!(session_id, "s1"),
         other => panic!("expected SendAcp Cancel, got {other:?}"),
@@ -1334,7 +1334,7 @@ async fn create_session_with_model_threads_spawn_and_mid_session_model_switch_wo
     match out {
         sebas_dispatch::engine::Out::SendAcp {
             session_id,
-            cmd: sebas_acp::AcpCommand::SetModel { model_id, .. },
+            cmd: sebas_acp::DriverCommand::SetModel { model_id, .. },
         } => {
             assert_eq!(session_id, "route-s1");
             assert_eq!(model_id, "gemini-2.5");
@@ -1415,7 +1415,7 @@ async fn create_session_with_mode_threads_spawn_and_mid_session_mode_switch_work
         .expect("out channel open");
     match out {
         sebas_dispatch::engine::Out::SendAcp {
-            cmd: sebas_acp::AcpCommand::SetMode { mode, .. },
+            cmd: sebas_acp::DriverCommand::SetMode { mode, .. },
             ..
         } => {
             assert_eq!(mode, "edit");
@@ -1665,7 +1665,7 @@ async fn spawn_and_drive_project_session(
     router
         .apply_event(
             acp_session_id,
-            &AcpEvent::TextDelta {
+            &DriverEvent::TextDelta {
                 session_id: acp_session_id.to_string(),
                 delta: content.to_string(),
             },
@@ -2654,7 +2654,7 @@ async fn tq_get(app: &axum::Router, uri: &str) -> (StatusCode, serde_json::Value
 async fn make_working(router: &DispatchHandle) {
     router.seed_card("s1".into(), "run".into()).await;
     router
-        .dispatch_acp_event(AcpEvent::TextDelta {
+        .dispatch_acp_event(DriverEvent::TextDelta {
             session_id: "s1".into(),
             delta: "streaming...".into(),
         })
@@ -2741,7 +2741,7 @@ async fn session_payloads_carry_turn_engaged_fact() {
     // WORKING 相位 → true；终态后不再占用、键不上 wire。
     router.seed_card("s1".into(), "run".into()).await;
     router
-        .dispatch_acp_event(AcpEvent::TextDelta {
+        .dispatch_acp_event(DriverEvent::TextDelta {
             session_id: "s1".into(),
             delta: "streaming".into(),
         })
@@ -2750,7 +2750,7 @@ async fn session_payloads_carry_turn_engaged_fact() {
     let (_, detail) = tq_get(&app, &format!("/api/sessions/{encoded_s1}")).await;
     assert_eq!(detail["turn_engaged"], true, "WORKING is engaged");
     router
-        .dispatch_acp_event(AcpEvent::Finished {
+        .dispatch_acp_event(DriverEvent::Finished {
             session_id: "s1".into(),
         })
         .await;
@@ -2931,7 +2931,7 @@ async fn sessions_list_rows_carry_msg_count() {
     router
         .apply_event(
             "s1",
-            &AcpEvent::TextDelta {
+            &DriverEvent::TextDelta {
                 session_id: "s1".into(),
                 delta: "first ".into(),
             },
@@ -2940,7 +2940,7 @@ async fn sessions_list_rows_carry_msg_count() {
     router
         .apply_event(
             "s1",
-            &AcpEvent::TextDelta {
+            &DriverEvent::TextDelta {
                 session_id: "s1".into(),
                 delta: "second".into(),
             },

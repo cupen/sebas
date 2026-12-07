@@ -15,7 +15,7 @@
 //!   operator decisions round-trip through the kernel's [`ApproverHub`].
 
 use sebas_agent::llm::{
-    AnthropicMessagesClient, LlmClient, LlmError, LlmRequest, LlmTurn, StreamEvent,
+    AnthropicMessagesClient, LlmClient, LlmError, LlmRequest, LlmTurn, LlmEvent,
 };
 use sebas_agent::policy::SandboxMode;
 use sebas_agent::policy::{Approver, ApproverHub, PolicyConfig, PolicyEngine};
@@ -305,7 +305,7 @@ impl LlmClient for DeadLlmClient {
     async fn stream_turn(
         &self,
         _req: &LlmRequest,
-        _sink: &(dyn Fn(StreamEvent) + Send + Sync),
+        _sink: &(dyn Fn(LlmEvent) + Send + Sync),
     ) -> Result<LlmTurn, LlmError> {
         Err(LlmError::terminal(
             "native backend has no LLM credentials \
@@ -1989,7 +1989,7 @@ fn agent_sandbox_mode() -> SandboxMode {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sebas_acp::claude::session::{AcpCommand, AcpEvent, Decision};
+    use sebas_acp::claude::session::{DriverCommand, DriverEvent, Decision};
     use sebas_agent::llm::fake::FakeLlmClient;
     use sebas_agent::policy::NetworkMode;
     use sebas_channels::ChannelKey;
@@ -2696,7 +2696,7 @@ mod tests {
         // 订阅 acp 后端审查卡流，再触发权限请求。
         let mut notices = acp.permission_requests().expect("acp has notices");
         router
-            .dispatch_acp_event(AcpEvent::PermissionRequest {
+            .dispatch_acp_event(DriverEvent::PermissionRequest {
                 session_id: "s1".into(),
                 request_id: "claude:toolu_dual".into(),
                 tool_name: "Bash".into(),
@@ -2730,7 +2730,7 @@ mod tests {
         match reply {
             Out::SendAcp {
                 cmd:
-                    AcpCommand::PermissionReply {
+                    DriverCommand::PermissionReply {
                         request_id,
                         decision,
                         ..

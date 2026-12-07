@@ -5,14 +5,13 @@
 //!   the fallback is FAST (stderr watch, not the startup-timeout path)
 
 use sebas_acp::claude::manager::SessionManager;
-use sebas_acp::claude::session::{AcpCommand, AcpEvent};
+use sebas_acp::claude::session::{DriverCommand, DriverEvent};
 use std::path::PathBuf;
 use std::time::Duration;
 
 fn fake() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .expect("workspace root")
+        .join("../..")
         .join("target/debug/fake-claude-cli")
 }
 
@@ -25,8 +24,8 @@ async fn drain_until_finished(mgr: &SessionManager, id: &str) -> Vec<String> {
             .expect("timeout waiting for event")
             .expect("event stream closed");
         match evt {
-            AcpEvent::TextDelta { delta, .. } => deltas.push(delta),
-            AcpEvent::Finished { .. } => return deltas,
+            DriverEvent::TextDelta { delta, .. } => deltas.push(delta),
+            DriverEvent::Finished { .. } => return deltas,
             _ => {}
         }
     }
@@ -47,7 +46,7 @@ async fn resume_keeps_old_id_and_answers() {
     // The resumed session answers prompts under the OLD id.
     mgr.send(
         &outcome.session_id,
-        AcpCommand::ContinueSession {
+        DriverCommand::ContinueSession {
             session_id: outcome.session_id.clone(),
             prompt: "hi".into(),
         },
@@ -89,7 +88,7 @@ async fn resume_rejected_falls_back_to_fresh_session() {
     // The fresh session is fully functional under the new id.
     mgr.send(
         &outcome.session_id,
-        AcpCommand::ContinueSession {
+        DriverCommand::ContinueSession {
             session_id: outcome.session_id.clone(),
             prompt: "hi".into(),
         },

@@ -2,10 +2,10 @@
 //!
 //! 验证 design D6 补上的权限半场：router 的 ACP 权限广播 → InProcessBackend
 //! 转发为 `PermissionNotice`（session_id = URL-safe encoded key），
-//! `answer_permission` 把决策映射回 `AcpCommand::PermissionReply` 并经
+//! `answer_permission` 把决策映射回 `DriverCommand::PermissionReply` 并经
 //! `Out::SendAcp` 回路由（`Escalate` 降级 `AllowOnce`）。
 
-use sebas_acp::claude::session::{AcpCommand, AcpEvent, Decision};
+use sebas_acp::claude::session::{DriverCommand, DriverEvent, Decision};
 use sebas_channels::ChannelKey;
 use sebas_dispatch::engine::Out;
 use sebas_dispatch::state::{Mapping, SessionMap};
@@ -38,7 +38,7 @@ async fn acp_permission_round_trips_through_in_process_backend() {
         .expect("in-process backend has permission notices");
 
     router
-        .dispatch_acp_event(AcpEvent::PermissionRequest {
+        .dispatch_acp_event(DriverEvent::PermissionRequest {
             session_id: "s1".into(),
             request_id: "claude:toolu_1".into(),
             tool_name: "Bash".into(),
@@ -73,7 +73,7 @@ async fn acp_permission_round_trips_through_in_process_backend() {
         Out::SendAcp {
             session_id,
             cmd:
-                AcpCommand::PermissionReply {
+                DriverCommand::PermissionReply {
                     session_id: sid,
                     request_id,
                     decision,
@@ -100,7 +100,7 @@ async fn escalate_decision_downgrades_to_allow_once() {
 
     let mut notices = backend.permission_requests().expect("notices");
     router
-        .dispatch_acp_event(AcpEvent::PermissionRequest {
+        .dispatch_acp_event(DriverEvent::PermissionRequest {
             session_id: "s2".into(),
             request_id: "acp:gemini:tool_9".into(),
             tool_name: "Edit".into(),
@@ -126,7 +126,7 @@ async fn escalate_decision_downgrades_to_allow_once() {
     );
     match drain_permission_reply(&mut out_rx).await {
         Out::SendAcp {
-            cmd: AcpCommand::PermissionReply { decision, .. },
+            cmd: DriverCommand::PermissionReply { decision, .. },
             ..
         } => assert!(
             matches!(decision, Decision::AllowOnce),

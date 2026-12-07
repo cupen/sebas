@@ -8,7 +8,7 @@
 //!   Finished），陈旧标记不得注入后续无关回合的呈现（虚假「操作者中断」）；
 //! - 无回合可标（从未开轮）的 `/cancel` 不打标。
 
-use sebas_acp::claude::session::AcpEvent;
+use sebas_acp::claude::session::DriverEvent;
 use sebas_acp::MODEL_UNCHANGED_MARKER;
 use sebas_channels::ChannelKey;
 use sebas_dispatch::card_state::phase;
@@ -54,7 +54,7 @@ async fn model_rejection_settles_the_engaged_turn_immediately() {
     router
         .apply_event_to_out(
             "s-settle".into(),
-            &AcpEvent::Error {
+            &DriverEvent::Error {
                 session_id: "s-settle".into(),
                 message: rejection_message("bad-model"),
                 terminal: false,
@@ -98,7 +98,7 @@ async fn model_rejection_never_pushes_a_placeholder_into_working() {
     router
         .apply_event_to_out(
             "s-ghost".into(),
-            &AcpEvent::Error {
+            &DriverEvent::Error {
                 session_id: "s-ghost".into(),
                 message: rejection_message("bad-model"),
                 terminal: false,
@@ -130,7 +130,7 @@ async fn stale_cancel_marker_never_annotates_a_later_turn() {
     // 回合 1：开轮 → 流式中 → 操作者点停止（打标，锚 = prompt p1）。
     router.seed_card("s-stale".to_string(), "first".into()).await;
     router
-        .dispatch_acp_event(AcpEvent::TextDelta {
+        .dispatch_acp_event(DriverEvent::TextDelta {
             session_id: "s-stale".into(),
             delta: "streaming".into(),
         })
@@ -152,7 +152,7 @@ async fn stale_cancel_marker_never_annotates_a_later_turn() {
     router
         .apply_event_to_out(
             "s-stale".into(),
-            &AcpEvent::Error {
+            &DriverEvent::Error {
                 session_id: "s-stale".into(),
                 message: rejection_message("bad-model"),
                 terminal: false,
@@ -167,7 +167,7 @@ async fn stale_cancel_marker_never_annotates_a_later_turn() {
         .await
         .expect("accepted");
     router
-        .dispatch_acp_event(AcpEvent::TextDelta {
+        .dispatch_acp_event(DriverEvent::TextDelta {
             session_id: "s-stale".into(),
             delta: "turn two output".into(),
         })
@@ -175,7 +175,7 @@ async fn stale_cancel_marker_never_annotates_a_later_turn() {
     router
         .apply_event(
             "s-stale",
-            &AcpEvent::Finished {
+            &DriverEvent::Finished {
                 session_id: "s-stale".into(),
             },
         )
@@ -220,7 +220,7 @@ async fn cancel_without_a_started_turn_leaves_no_marker() {
     // 之后的首个真实回合正常完成。
     router.seed_card("s-idle".to_string(), "hello".into()).await;
     router
-        .dispatch_acp_event(AcpEvent::TextDelta {
+        .dispatch_acp_event(DriverEvent::TextDelta {
             session_id: "s-idle".into(),
             delta: "answer".into(),
         })
@@ -228,7 +228,7 @@ async fn cancel_without_a_started_turn_leaves_no_marker() {
     router
         .apply_event(
             "s-idle",
-            &AcpEvent::Finished {
+            &DriverEvent::Finished {
                 session_id: "s-idle".into(),
             },
         )
@@ -254,7 +254,7 @@ async fn a_marked_turn_still_annotates_its_own_finish() {
         .unwrap();
     router.seed_card("s-real".to_string(), "run".into()).await;
     router
-        .dispatch_acp_event(AcpEvent::TextDelta {
+        .dispatch_acp_event(DriverEvent::TextDelta {
             session_id: "s-real".into(),
             delta: "streaming".into(),
         })
@@ -266,7 +266,7 @@ async fn a_marked_turn_still_annotates_its_own_finish() {
     router
         .apply_event(
             "s-real",
-            &AcpEvent::Finished {
+            &DriverEvent::Finished {
                 session_id: "s-real".into(),
             },
         )

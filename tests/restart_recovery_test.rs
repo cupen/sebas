@@ -113,7 +113,7 @@ async fn restored_mapping_lazily_resumes_with_load_capable_agent() {
     let guard = tokio::time::timeout(Duration::from_secs(5), async {
         let mut rx = rx.lock().await;
         while let Some(evt) = rx.recv().await {
-            if matches!(evt, sebas_acp::claude::session::AcpEvent::Finished { .. }) {
+            if matches!(evt, sebas_acp::claude::session::DriverEvent::Finished { .. }) {
                 got_finished = true;
                 break;
             }
@@ -192,7 +192,7 @@ async fn restored_mapping_resume_rejected_falls_back_to_fresh() {
     let guard = tokio::time::timeout(Duration::from_secs(5), async {
         let mut rx = rx.lock().await;
         while let Some(evt) = rx.recv().await {
-            if matches!(evt, sebas_acp::claude::session::AcpEvent::Finished { .. }) {
+            if matches!(evt, sebas_acp::claude::session::DriverEvent::Finished { .. }) {
                 got_finished = true;
                 break;
             }

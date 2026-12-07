@@ -1,11 +1,11 @@
 //! End-to-end permission chain (post-ACP): prompt → fake CLI tool_use →
 //! control hook_callback → driver's PreToolUse callback →
-//! AcpEvent::PermissionRequest (carrying the ROUTING session id) →
+//! DriverEvent::PermissionRequest (carrying the ROUTING session id) →
 //! PermissionReply resolves the parked oneshot → hook returns allow →
 //! tool_result flows → turn completes. Journal asserts the protocol facts.
 
 use sebas_acp::claude::manager::SessionManager;
-use sebas_acp::claude::session::{AcpCommand, AcpEvent, Decision};
+use sebas_acp::claude::session::{DriverCommand, DriverEvent, Decision};
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -43,7 +43,7 @@ async fn permission_round_trip() {
         .expect("spawn");
     mgr.send(
         &id,
-        AcpCommand::CreateSession {
+        DriverCommand::CreateSession {
             session_id: id.clone(),
             prompt: "please run bash".into(),
         },
@@ -59,7 +59,7 @@ async fn permission_round_trip() {
             .expect("event timeout")
             .expect("stream open");
         match evt {
-            AcpEvent::PermissionRequest {
+            DriverEvent::PermissionRequest {
                 session_id,
                 request_id: rid,
                 tool_name,
@@ -81,7 +81,7 @@ async fn permission_round_trip() {
     // Reply allow; the turn must then complete with a ToolEnd + Finished.
     mgr.send(
         &id,
-        AcpCommand::PermissionReply {
+        DriverCommand::PermissionReply {
             session_id: id.clone(),
             request_id,
             decision: Decision::AllowOnce,
@@ -98,14 +98,14 @@ async fn permission_round_trip() {
             .expect("event timeout")
             .expect("stream open");
         match evt {
-            AcpEvent::ToolEnd {
+            DriverEvent::ToolEnd {
                 tool_name, result, ..
             } => {
                 assert_eq!(tool_name, "Bash");
                 assert!(result.contains("hi"), "tool result: {result}");
                 saw_tool_end = true;
             }
-            AcpEvent::Finished { .. } => {
+            DriverEvent::Finished { .. } => {
                 finished = true;
                 break;
             }
@@ -131,7 +131,7 @@ async fn permission_round_trip() {
 
 /// fix-webui-qa-round6 1.2（permission-flow「第二轮审批不丢」）：同一会话两轮
 /// `perm`——首轮经 PermissionReply 决策落定后，第二轮 `perm` 的 hook_callback
-/// 必须再次产生 `AcpEvent::PermissionRequest` 并可经同一 Reply 路径解锁。
+/// 必须再次产生 `DriverEvent::PermissionRequest` 并可经同一 Reply 路径解锁。
 /// 回归钉：第二轮 hook_callback 悬空（SDK 不应答 control_request、决策面
 /// 空表、回合永久 Waiting）在这里当场爆——本测试只钉 driver 层（无 pump、
 /// 无 dispatch），进程级 journey 在 tests/testsuite_e2e_test.rs。
@@ -166,7 +166,7 @@ async fn second_perm_turn_parks_again_and_completes() {
     for turn in 1..=2 {
         mgr.send(
             &id,
-            AcpCommand::ContinueSession {
+            DriverCommand::ContinueSession {
                 session_id: id.clone(),
                 prompt: "perm".into(),
             },
@@ -184,7 +184,7 @@ async fn second_perm_turn_parks_again_and_completes() {
                 .await
                 .unwrap_or_else(|_| panic!("turn {turn}: timeout waiting for PermissionRequest"))
                 .expect("event stream open");
-            if let AcpEvent::PermissionRequest {
+            if let DriverEvent::PermissionRequest {
                 session_id,
                 request_id: rid,
                 tool_name,
@@ -210,7 +210,7 @@ async fn second_perm_turn_parks_again_and_completes() {
 
         mgr.send(
             &id,
-            AcpCommand::PermissionReply {
+            DriverCommand::PermissionReply {
                 session_id: id.clone(),
                 request_id,
                 decision: Decision::AllowOnce,
@@ -228,11 +228,11 @@ async fn second_perm_turn_parks_again_and_completes() {
                 .unwrap_or_else(|_| panic!("turn {turn}: timeout waiting for turn close"))
                 .expect("event stream open");
             match evt {
-                AcpEvent::ToolEnd { result, .. } => {
+                DriverEvent::ToolEnd { result, .. } => {
                     assert!(result.contains("perm done"), "turn {turn} result: {result}");
                     saw_tool_end = true;
                 }
-                AcpEvent::Finished { .. } => {
+                DriverEvent::Finished { .. } => {
                     finished = true;
                     break;
                 }

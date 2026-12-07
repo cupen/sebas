@@ -2,7 +2,7 @@
 //! 缺 rid/未知 decision，slash 转发臂，Media 组合 prompt，dispatch_acp_event
 //! 全事件类型，MsgIdMap 存取，terminal error 清理。
 
-use sebas_acp::claude::session::{AcpCommand, AcpEvent};
+use sebas_acp::claude::session::{DriverCommand, DriverEvent};
 use sebas_channels::{ChannelAction, ChannelEvent, ChannelKey};
 use sebas_dispatch::engine::{DispatchHandle, Out, compose_media_prompt};
 use sebas_dispatch::state::{Mapping, SessionMap};
@@ -199,7 +199,7 @@ async fn slash_compact_cost_cancel_forward_to_live_session() {
 
         match next_out(&mut out_rx).await {
             Out::SendAcp {
-                cmd: AcpCommand::ContinueSession { session_id, prompt },
+                cmd: DriverCommand::ContinueSession { session_id, prompt },
                 ..
             } => {
                 assert_eq!(session_id, "s1");
@@ -212,7 +212,7 @@ async fn slash_compact_cost_cancel_forward_to_live_session() {
     router.dispatch(text(key(), "/cancel", None)).await;
     match next_out(&mut out_rx).await {
         Out::SendAcp {
-            cmd: AcpCommand::Cancel { session_id },
+            cmd: DriverCommand::Cancel { session_id },
             ..
         } => assert_eq!(session_id, "s1"),
         other => panic!("expected Cancel, got {other:?}"),
@@ -278,7 +278,7 @@ async fn slash_status_forwards_continue_session() {
 
     match next_out(&mut out_rx).await {
         Out::SendAcp {
-            cmd: AcpCommand::ContinueSession { session_id, prompt },
+            cmd: DriverCommand::ContinueSession { session_id, prompt },
             ..
         } => {
             assert_eq!(session_id, "s1");
@@ -362,32 +362,32 @@ async fn dispatch_acp_event_routes_every_variant() {
     router.seed_card("s1".into(), "p".into()).await;
 
     let events = vec![
-        AcpEvent::TextDelta {
+        DriverEvent::TextDelta {
             session_id: "s1".into(),
             delta: "d".into(),
         },
-        AcpEvent::ThinkingDelta {
+        DriverEvent::ThinkingDelta {
             session_id: "s1".into(),
             delta: "t".into(),
         },
-        AcpEvent::ToolStart {
+        DriverEvent::ToolStart {
             session_id: "s1".into(),
             tool_name: "Bash".into(),
             args: serde_json::Value::Null,
             tool_use_id: None,
         },
-        AcpEvent::ToolProgress {
+        DriverEvent::ToolProgress {
             session_id: "s1".into(),
             tool_name: "Bash".into(),
             progress: "p".into(),
         },
-        AcpEvent::ToolEnd {
+        DriverEvent::ToolEnd {
             session_id: "s1".into(),
             tool_name: "Bash".into(),
             result: "r".into(),
             tool_use_id: None,
         },
-        AcpEvent::Error {
+        DriverEvent::Error {
             session_id: "s1".into(),
             message: "warn".into(),
             terminal: false,
@@ -409,7 +409,7 @@ async fn dispatch_acp_event_permission_request_sends_card() {
     map.insert(key(), Mapping::active("s1")).await.unwrap();
     let (router, mut out_rx) = DispatchHandle::new(map);
     router
-        .dispatch_acp_event(AcpEvent::PermissionRequest {
+        .dispatch_acp_event(DriverEvent::PermissionRequest {
             session_id: "s1".into(),
             request_id: "r1".into(),
             tool_name: "Write".into(),
@@ -425,7 +425,7 @@ async fn permission_request_without_key_is_dropped() {
     let map = SessionMap::new();
     let (router, mut out_rx) = DispatchHandle::new(map);
     router
-        .dispatch_acp_event(AcpEvent::PermissionRequest {
+        .dispatch_acp_event(DriverEvent::PermissionRequest {
             session_id: "ghost".into(),
             request_id: "r1".into(),
             tool_name: "Write".into(),
@@ -443,7 +443,7 @@ async fn terminal_error_retires_mapping_and_drops_card() {
     let (router, mut out_rx) = DispatchHandle::new(map.clone());
     router.seed_card("s1".into(), "p".into()).await;
     router
-        .dispatch_acp_event(AcpEvent::Error {
+        .dispatch_acp_event(DriverEvent::Error {
             session_id: "s1".into(),
             message: "boom".into(),
             terminal: true,

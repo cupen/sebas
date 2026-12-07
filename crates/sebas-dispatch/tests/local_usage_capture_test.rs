@@ -7,7 +7,7 @@
 //!   （不以全零冒充「已上报 0」）；
 //! - 钩子未装配（im-only router / 单测）时结算静默零动作。
 
-use sebas_acp::claude::session::AcpEvent;
+use sebas_acp::claude::session::DriverEvent;
 use sebas_dispatch::engine::DispatchHandle;
 use sebas_dispatch::state::SessionMap;
 use sebas_domain::usage::UsageRecord;
@@ -47,19 +47,19 @@ async fn harness(
 async fn usage_updates_settle_into_exactly_one_local_row() {
     let (router, captured, _rx) = harness("settle").await;
     router
-        .dispatch_acp_event(AcpEvent::UsageUpdate {
+        .dispatch_acp_event(DriverEvent::UsageUpdate {
             session_id: "s-settle".into(),
             usage: turn_usage(Some("claude-sonnet"), Some(10), Some(50)),
         })
         .await;
     router
-        .dispatch_acp_event(AcpEvent::UsageUpdate {
+        .dispatch_acp_event(DriverEvent::UsageUpdate {
             session_id: "s-settle".into(),
             usage: turn_usage(None, Some(1), None),
         })
         .await;
     router
-        .dispatch_acp_event(AcpEvent::Finished {
+        .dispatch_acp_event(DriverEvent::Finished {
             session_id: "s-settle".into(),
         })
         .await;
@@ -82,20 +82,20 @@ async fn usage_updates_settle_into_exactly_one_local_row() {
 async fn error_finished_pair_lands_one_failure_row() {
     let (router, captured, _rx) = harness("pair").await;
     router
-        .dispatch_acp_event(AcpEvent::UsageUpdate {
+        .dispatch_acp_event(DriverEvent::UsageUpdate {
             session_id: "s-pair".into(),
             usage: turn_usage(Some("m"), Some(3), Some(4)),
         })
         .await;
     router
-        .dispatch_acp_event(AcpEvent::Error {
+        .dispatch_acp_event(DriverEvent::Error {
             session_id: "s-pair".into(),
             message: "refused".into(),
             terminal: false,
         })
         .await;
     router
-        .dispatch_acp_event(AcpEvent::Finished {
+        .dispatch_acp_event(DriverEvent::Finished {
             session_id: "s-pair".into(),
         })
         .await;
@@ -113,20 +113,20 @@ async fn error_finished_pair_lands_one_failure_row() {
 async fn mode_unchanged_contract_errors_do_not_settle() {
     let (router, captured, _rx) = harness("mode").await;
     router
-        .dispatch_acp_event(AcpEvent::UsageUpdate {
+        .dispatch_acp_event(DriverEvent::UsageUpdate {
             session_id: "s-mode".into(),
             usage: turn_usage(Some("m"), Some(7), None),
         })
         .await;
     router
-        .dispatch_acp_event(AcpEvent::Error {
+        .dispatch_acp_event(DriverEvent::Error {
             session_id: "s-mode".into(),
             message: format!("mode unchanged ({})", sebas_dispatch::engine::MODE_UNCHANGED_MARKER),
             terminal: false,
         })
         .await;
     router
-        .dispatch_acp_event(AcpEvent::Finished {
+        .dispatch_acp_event(DriverEvent::Finished {
             session_id: "s-mode".into(),
         })
         .await;
@@ -141,7 +141,7 @@ async fn mode_unchanged_contract_errors_do_not_settle() {
 async fn unreported_turn_still_counts_a_request_with_null_tokens() {
     let (router, captured, _rx) = harness("unreported").await;
     router
-        .dispatch_acp_event(AcpEvent::Finished {
+        .dispatch_acp_event(DriverEvent::Finished {
             session_id: "s-unreported".into(),
         })
         .await;
@@ -160,7 +160,7 @@ async fn finished_without_a_turn_open_lands_no_row() {
     let (router, captured, _rx) = harness("lazy").await;
     // 第二个从未 seed 的会话直接 Finished。
     router
-        .dispatch_acp_event(AcpEvent::Finished {
+        .dispatch_acp_event(DriverEvent::Finished {
             session_id: "s-ghost".into(),
         })
         .await;
@@ -171,7 +171,7 @@ async fn finished_without_a_turn_open_lands_no_row() {
     }
     // s-lazy 自己 Finished → 一行。
     router
-        .dispatch_acp_event(AcpEvent::Finished {
+        .dispatch_acp_event(DriverEvent::Finished {
             session_id: "s-lazy".into(),
         })
         .await;
@@ -184,13 +184,13 @@ async fn missing_recorder_settles_silently() {
     let (router, _out_rx) = DispatchHandle::new(SessionMap::new());
     router.seed_card("s-quiet".into(), "go".into()).await;
     router
-        .dispatch_acp_event(AcpEvent::UsageUpdate {
+        .dispatch_acp_event(DriverEvent::UsageUpdate {
             session_id: "s-quiet".into(),
             usage: turn_usage(Some("m"), Some(1), Some(1)),
         })
         .await;
     router
-        .dispatch_acp_event(AcpEvent::Finished {
+        .dispatch_acp_event(DriverEvent::Finished {
             session_id: "s-quiet".into(),
         })
         .await;
@@ -210,13 +210,13 @@ async fn real_driver_order_finished_before_usage_still_lands_reported_tokens() {
     let (router, captured, _rx) = harness("realorder").await;
     // 真实顺序：UsageUpdate 先到（进累计器），Finished 随后（结算落行）。
     router
-        .dispatch_acp_event(AcpEvent::UsageUpdate {
+        .dispatch_acp_event(DriverEvent::UsageUpdate {
             session_id: "s-realorder".into(),
             usage: turn_usage(Some("claude-sonnet"), Some(100), Some(10)),
         })
         .await;
     router
-        .dispatch_acp_event(AcpEvent::Finished {
+        .dispatch_acp_event(DriverEvent::Finished {
             session_id: "s-realorder".into(),
         })
         .await;

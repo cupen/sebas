@@ -8,14 +8,13 @@
 //! buffered terminal event survives for the consumer to observe.
 
 use sebas_acp::claude::manager::SessionManager;
-use sebas_acp::claude::session::{AcpCommand, AcpEvent};
+use sebas_acp::claude::session::{DriverCommand, DriverEvent};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 fn fake() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .expect("workspace root")
+        .join("../..")
         .join("target/debug/fake-claude-cli")
 }
 
@@ -32,7 +31,7 @@ async fn crash_yields_terminal_error_and_cleanup() {
     let rx = mgr.event_rx(&id).await.expect("rx");
     mgr.send(
         &id,
-        AcpCommand::CreateSession {
+        DriverCommand::CreateSession {
             session_id: id.clone(),
             prompt: "crash".into(),
         },
@@ -50,7 +49,7 @@ async fn crash_yields_terminal_error_and_cleanup() {
             .expect("event timeout — no terminal event synthesized");
         match evt {
             None => break, // stream closed
-            Some(AcpEvent::Error {
+            Some(DriverEvent::Error {
                 session_id,
                 terminal: true,
                 ..
@@ -59,7 +58,7 @@ async fn crash_yields_terminal_error_and_cleanup() {
                 assert!(!saw_terminal, "duplicate terminal event");
                 saw_terminal = true;
             }
-            Some(AcpEvent::Error {
+            Some(DriverEvent::Error {
                 terminal: false, ..
             }) => {
                 panic!("non-terminal Error from a crash path");
@@ -73,7 +72,7 @@ async fn crash_yields_terminal_error_and_cleanup() {
     let res = mgr
         .send(
             &id,
-            AcpCommand::ContinueSession {
+            DriverCommand::ContinueSession {
                 session_id: id.clone(),
                 prompt: "anyone there?".into(),
             },
@@ -101,7 +100,7 @@ async fn explicit_kill_produces_no_terminal_error() {
     let deadline = Instant::now() + Duration::from_secs(3);
     loop {
         match tokio::time::timeout(Duration::from_millis(300), rx.recv()).await {
-            Ok(Some(AcpEvent::Error { terminal: true, .. })) => {
+            Ok(Some(DriverEvent::Error { terminal: true, .. })) => {
                 panic!("terminal Error synthesized for explicit kill")
             }
             Ok(Some(_)) => continue,

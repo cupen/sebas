@@ -1,18 +1,18 @@
-//! `FakeLlmClient`（task 2.1，design N10）：测试替身，双模式。
+//! `FakeLlmClient`：测试替身，双模式（自 `sebas-agent` 上移）。
 //!
 //! - **脚本式（scripted）**：按序回放预设的 `Vec<LlmTurn>`——验证多步循环、
 //!   事件序、预算上限。
 //! - **有状态式（stateful）**：闭包按上一轮 tool result 动态生成下一轮——
 //!   验证自愈场景（第一轮让 bash 失败，第二轮看到失败结果后改发成功命令）。
 
-use crate::llm::{LlmError, LlmRequest, LlmTurn, StreamEvent};
-use crate::message::ContentBlock;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use crate::{
+    ContentBlock, LlmClient, LlmError, LlmEvent, LlmRequest, LlmTurn, Message, StopReason, Usage,
+};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// 有状态模式：按请求历史（最近一条 user 消息里的 tool_result）生成响应。
-pub type StatefulFn =
-    Box<dyn Fn(&[crate::message::Message]) -> Vec<ContentBlock> + Send + Sync>;
+pub type StatefulFn = Box<dyn Fn(&[Message]) -> Vec<ContentBlock> + Send + Sync>;
 
 enum Mode {
     /// 按序回放；耗尽后返回 terminal 错误（测试断言不应走到这里）。
@@ -22,7 +22,7 @@ enum Mode {
 
 pub struct FakeLlmClient {
     mode: Mutex<Mode>,
-    /// 每次调用经由 sink 发出的 StreamEvent 序列（脚本式按 LlmTurn 内容生成）。
+    /// 每次调用经由 sink 发出的 `LlmEvent` 序列（脚本式按 `LlmTurn` 内容生成）。
     emit_deltas: bool,
 }
 
@@ -56,7 +56,7 @@ impl FakeLlmClient {
             vec![ContentBlock::Text {
                 text: text.to_string(),
             }],
-            crate::llm::StopReason::EndTurn,
+            StopReason::EndTurn,
         )
     }
 
@@ -65,11 +65,10 @@ impl FakeLlmClient {
         Self::text_turn(text)
     }
 
-    /// 便捷构造：一段文本 turn + 上报的 usage（add-local-usage-statistics
-    /// 3.1 的会话级测试数据源）。
+    /// 便捷构造：一段文本 turn + 上报的 usage（会话级测试数据源）。
     pub fn say_with_usage(text: &str, input: u64, output: u64) -> LlmTurn {
         LlmTurn {
-            usage: sebas_domain::usage::TurnTokenUsage {
+            usage: Usage {
                 input_tokens: Some(input),
                 output_tokens: Some(output),
                 ..Default::default()
@@ -89,17 +88,17 @@ impl FakeLlmClient {
                     input,
                 })
                 .collect(),
-            crate::llm::StopReason::ToolUse,
+            StopReason::ToolUse,
         )
     }
 }
 
 #[async_trait::async_trait]
-impl crate::llm::LlmClient for FakeLlmClient {
+impl LlmClient for FakeLlmClient {
     async fn stream_turn(
         &self,
         req: &LlmRequest,
-        sink: &(dyn Fn(StreamEvent) + Send + Sync),
+        sink: &(dyn Fn(LlmEvent) + Send + Sync),
     ) -> Result<LlmTurn, LlmError> {
         let turn = {
             let mut mode = self.mode.lock().expect("fake llm poisoned");
@@ -112,24 +111,34 @@ impl crate::llm::LlmClient for FakeLlmClient {
                         ))
                     })?
                 }
-                Mode::Stateful(f) => {
-                    LlmTurn::without_usage(f(&req.messages), crate::llm::StopReason::EndTurn)
-                }
+                Mode::Stateful(f) => LlmTurn::without_usage(f(&req.messages), StopReason::EndTurn),
             }
         };
         if self.emit_deltas {
-            // 按 Anthropic 流语义回放 delta：Text/Thinking 块逐段回调。
+            // 按流语义回放 delta：Text/Thinking 块逐段回调，工具调用成对发
+            // 开始/结束事件。
             for block in &turn.content {
                 match block {
                     ContentBlock::Text { text } => {
-                        sink(StreamEvent::TextDelta(text.clone()));
+                        sink(LlmEvent::TextDelta(text.clone()));
                     }
                     ContentBlock::Thinking { thinking } => {
-                        sink(StreamEvent::ThinkingDelta(thinking.clone()));
+                        sink(LlmEvent::ThinkingDelta(thinking.clone()));
+                    }
+                    ContentBlock::ToolUse { id, name, input } => {
+                        sink(LlmEvent::ToolCallStart {
+                            id: id.clone(),
+                            name: name.clone(),
+                        });
+                        sink(LlmEvent::ToolCallEnd {
+                            id: id.clone(),
+                            input: input.clone(),
+                        });
                     }
                     _ => {}
                 }
             }
+            sink(LlmEvent::Stop(turn.stop_reason.clone()));
         }
         Ok(turn)
     }
@@ -138,8 +147,6 @@ impl crate::llm::LlmClient for FakeLlmClient {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::llm::{LlmClient, StopReason};
-    use crate::message::Message;
     use std::sync::Arc;
 
     #[tokio::test]
@@ -157,7 +164,7 @@ mod tests {
         ]);
         let events = Arc::new(std::sync::Mutex::new(Vec::new()));
         let e2 = events.clone();
-        let sink = move |ev: StreamEvent| e2.lock().unwrap().push(ev);
+        let sink = move |ev: LlmEvent| e2.lock().unwrap().push(ev);
 
         let r1 = client
             .stream_turn(
@@ -173,10 +180,13 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(r1.stop_reason, StopReason::EndTurn);
-        assert!(matches!(
-            events.lock().unwrap().pop(),
-            Some(StreamEvent::TextDelta(t)) if t == "checking"
-        ));
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec![
+                LlmEvent::TextDelta("checking".into()),
+                LlmEvent::Stop(StopReason::EndTurn),
+            ]
+        );
 
         let r2 = client
             .stream_turn(
@@ -206,7 +216,7 @@ mod tests {
                 &sink,
             )
             .await;
-        assert!(r3.unwrap_err().terminal);
+        assert!(r3.unwrap_err().is_terminal());
     }
 
     #[tokio::test]
@@ -234,7 +244,7 @@ mod tests {
                 }]
             }
         }));
-        let sink =|_: StreamEvent| {};
+        let sink = |_: LlmEvent| {};
         let req = |messages: Vec<Message>| LlmRequest {
             model: "m".into(),
             system: String::new(),
@@ -251,7 +261,7 @@ mod tests {
         let r2 = client
             .stream_turn(
                 &req(vec![Message {
-                    role: crate::message::Role::User,
+                    role: crate::Role::User,
                     content: vec![ContentBlock::ToolResult {
                         tool_use_id: "t1".into(),
                         content: "exit 1".into(),

@@ -11,7 +11,7 @@
 //! the fake CLI serves multi-turn prompts in streaming mode by default.
 
 use sebas_acp::claude::manager::SessionManager;
-use sebas_acp::claude::session::AcpCommand;
+use sebas_acp::claude::session::DriverCommand;
 use sebas_channels::{ChannelEvent, ChannelKey};
 use sebas_dispatch::cards::CardConfig;
 use sebas_dispatch::engine::{DispatchHandle, Out};
@@ -126,7 +126,7 @@ async fn second_text_flips_fsm_and_forwards_continue() {
                 saw_react_working = true
             }
             Out::SendAcp {
-                cmd: AcpCommand::ContinueSession { prompt, .. },
+                cmd: DriverCommand::ContinueSession { prompt, .. },
                 ..
             } => cmd_prompt = Some(prompt),
             _ => {}
@@ -158,7 +158,7 @@ async fn web_and_feishu_paths_both_enqueue_while_working_without_sendacp() {
     router.seed_card("s1".into(), "first".into()).await;
     // SEED → WORKING：卡片进入在飞状态。
     router
-        .dispatch_acp_event(sebas_acp::claude::session::AcpEvent::TextDelta {
+        .dispatch_acp_event(sebas_acp::claude::session::DriverEvent::TextDelta {
             session_id: "s1".into(),
             delta: "streaming...".into(),
         })
@@ -189,7 +189,7 @@ async fn web_and_feishu_paths_both_enqueue_while_working_without_sendacp() {
     while std::time::Instant::now() < deadline {
         match tokio::time::timeout(Duration::from_millis(100), out_rx.recv()).await {
             Ok(Some(Out::SendAcp {
-                cmd: AcpCommand::ContinueSession { prompt, .. },
+                cmd: DriverCommand::ContinueSession { prompt, .. },
                 ..
             })) => panic!("SendAcp must not fire while WORKING, got prompt {prompt:?}"),
             Ok(Some(_)) => continue,
@@ -208,7 +208,7 @@ async fn queued_submission_enters_transcript_only_when_its_turn_starts() {
     router.insert_mapping(key.clone(), "s1".into()).await;
     router.seed_card("s1".into(), "first".into()).await;
     router
-        .dispatch_acp_event(sebas_acp::claude::session::AcpEvent::TextDelta {
+        .dispatch_acp_event(sebas_acp::claude::session::DriverEvent::TextDelta {
             session_id: "s1".into(),
             delta: "streaming...".into(),
         })
@@ -230,7 +230,7 @@ async fn queued_submission_enters_transcript_only_when_its_turn_starts() {
 
     // 本轮结束（Finished）→ drain 开轮：prompt 落在队尾。
     router
-        .dispatch_acp_event(sebas_acp::claude::session::AcpEvent::Finished {
+        .dispatch_acp_event(sebas_acp::claude::session::DriverEvent::Finished {
             session_id: "s1".into(),
         })
         .await;

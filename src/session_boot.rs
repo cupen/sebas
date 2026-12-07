@@ -12,7 +12,7 @@
 use crate::spawn_env::resolve_spawn_overrides;
 use sebas_acp::claude::ClaudeCodeDriver;
 use sebas_acp::claude::manager::SessionManager;
-use sebas_acp::claude::session::{AcpCommand, AcpEvent};
+use sebas_acp::claude::session::{DriverCommand, DriverEvent};
 use sebas_channels::ChannelKey;
 use sebas_dispatch::engine::DispatchHandle;
 use std::sync::Arc;
@@ -146,7 +146,7 @@ pub async fn acp_spawn_and_activate(
     String,
     Vec<String>,
     std::sync::Arc<
-        tokio::sync::Mutex<tokio::sync::mpsc::Receiver<sebas_acp::claude::session::AcpEvent>>,
+        tokio::sync::Mutex<tokio::sync::mpsc::Receiver<sebas_acp::claude::session::DriverEvent>>,
     >,
     Option<sebas_acp::AcpModelInfo>,
 )> {
@@ -183,7 +183,7 @@ pub async fn acp_spawn_and_activate(
     if !prompt.is_empty() {
         mgr.send(
             &session_id,
-            AcpCommand::CreateSession {
+            DriverCommand::CreateSession {
                 session_id: session_id.clone(),
                 prompt: prompt.to_string(),
             },
@@ -235,7 +235,7 @@ pub async fn acp_resume_and_activate(
     String,
     Vec<String>,
     std::sync::Arc<
-        tokio::sync::Mutex<tokio::sync::mpsc::Receiver<sebas_acp::claude::session::AcpEvent>>,
+        tokio::sync::Mutex<tokio::sync::mpsc::Receiver<sebas_acp::claude::session::DriverEvent>>,
     >,
     bool,
 )> {
@@ -292,7 +292,7 @@ pub async fn acp_resume_and_activate(
     if !prompt.is_empty() {
         mgr.send(
             &session_id,
-            AcpCommand::ContinueSession {
+            DriverCommand::ContinueSession {
                 session_id: session_id.clone(),
                 prompt: prompt.to_string(),
             },
@@ -322,7 +322,7 @@ pub async fn flush_pending_prompts(
     }
     mgr.send(
         session_id,
-        AcpCommand::ContinueSession {
+        DriverCommand::ContinueSession {
             session_id: session_id.to_string(),
             prompt: pending.join("\n"),
         },
@@ -354,7 +354,7 @@ pub async fn flush_pending_prompts(
 /// `pub` for integration tests (tests/full_e2e_test.rs)；经 `crate::run` re-export。
 pub fn spawn_acp_pump(
     rx: std::sync::Arc<
-        tokio::sync::Mutex<tokio::sync::mpsc::Receiver<sebas_acp::claude::session::AcpEvent>>,
+        tokio::sync::Mutex<tokio::sync::mpsc::Receiver<sebas_acp::claude::session::DriverEvent>>,
     >,
     router: DispatchHandle,
     session_id: String,
@@ -374,7 +374,7 @@ pub fn spawn_acp_pump(
 /// `mgr` 用于杀进程；`None` 时只撤卡不杀（供测试与旧调用点）。
 pub fn spawn_acp_pump_with_idle(
     rx: std::sync::Arc<
-        tokio::sync::Mutex<tokio::sync::mpsc::Receiver<sebas_acp::claude::session::AcpEvent>>,
+        tokio::sync::Mutex<tokio::sync::mpsc::Receiver<sebas_acp::claude::session::DriverEvent>>,
     >,
     router: DispatchHandle,
     session_id: String,
@@ -405,7 +405,7 @@ pub fn spawn_acp_pump_with_idle(
                     };
                     // 任意事件重置 idle 计时。
                     last_activity = tokio::time::Instant::now();
-                    let is_terminal = matches!(evt, AcpEvent::Error { terminal: true, .. });
+                    let is_terminal = matches!(evt, DriverEvent::Error { terminal: true, .. });
                     // （fix-webui-qa-round7 2.2，acp-model-selection D2）模型切换
                     // 拒绝（非终态 Error + sebas_acp::MODEL_UNCHANGED_MARKER）也
                     // 走即时路径：它不是回合内容——pump 若按流式臂处理，只会把
@@ -417,7 +417,7 @@ pub fn spawn_acp_pump_with_idle(
                     // 配对不带标记，仍走原配对语义，不受影响。
                     let is_model_rejection = matches!(
                         &evt,
-                        AcpEvent::Error {
+                        DriverEvent::Error {
                             terminal: false,
                             message,
                             ..
@@ -425,9 +425,9 @@ pub fn spawn_acp_pump_with_idle(
                     );
                     let is_immediate = matches!(
                         evt,
-                        AcpEvent::Finished { .. }
-                            | AcpEvent::Error { terminal: true, .. }
-                            | AcpEvent::PermissionRequest { .. }
+                        DriverEvent::Finished { .. }
+                            | DriverEvent::Error { terminal: true, .. }
+                            | DriverEvent::PermissionRequest { .. }
                     ) || is_model_rejection;
                     if is_immediate {
                         // 即时路径：取消待发 debounce，同步出最终态。

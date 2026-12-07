@@ -1,4 +1,4 @@
-use sebas_acp::claude::session::AcpEvent;
+use sebas_acp::claude::session::DriverEvent;
 use sebas_channels::{ChannelEvent, ChannelKey};
 use sebas_dispatch::engine::{DispatchHandle, Out};
 use sebas_dispatch::state::{Mapping, SessionMap};
@@ -125,7 +125,7 @@ async fn apply_event_to_out_renders_update_card() {
     let map = SessionMap::new();
     let (router, mut out_rx) = DispatchHandle::new(map.clone());
 
-    let evt = AcpEvent::TextDelta {
+    let evt = DriverEvent::TextDelta {
         session_id: "s1".into(),
         delta: "hi".into(),
     };
@@ -164,19 +164,19 @@ async fn assistant_text_after_tool_result_lands_in_order() {
 
     let sid = "s-posttool";
     for evt in [
-        AcpEvent::ToolStart {
+        DriverEvent::ToolStart {
             session_id: sid.into(),
             tool_name: "Bash".into(),
             args: serde_json::json!({"command": "rm -rf /"}),
             tool_use_id: None,
         },
-        AcpEvent::ToolEnd {
+        DriverEvent::ToolEnd {
             session_id: sid.into(),
             tool_name: "Bash".into(),
             result: "perm done\n".into(),
             tool_use_id: None,
         },
-        AcpEvent::TextDelta {
+        DriverEvent::TextDelta {
             session_id: sid.into(),
             delta: "perm turn finished".into(),
         },
@@ -225,13 +225,13 @@ async fn tool_entries_carry_tool_use_id_and_structured_titles() {
 
     let sid = "s-toolid";
     for evt in [
-        AcpEvent::ToolStart {
+        DriverEvent::ToolStart {
             session_id: sid.into(),
             tool_name: "Read".into(),
             args: serde_json::json!({"file_path": "src/main.rs"}),
             tool_use_id: Some("tc-1".into()),
         },
-        AcpEvent::ToolEnd {
+        DriverEvent::ToolEnd {
             session_id: sid.into(),
             tool_name: "Read".into(),
             result: "contents".into(),
@@ -263,7 +263,7 @@ async fn tool_entries_carry_tool_use_id_and_structured_titles() {
 // 回合，命令产出自然独立成段。
 #[tokio::test]
 async fn compact_command_leaves_a_transcript_receipt_before_forwarding() {
-    use sebas_acp::claude::session::AcpCommand;
+    use sebas_acp::claude::session::DriverCommand;
 
     let (router, mut out_rx) = DispatchHandle::new(SessionMap::new());
     let key = ChannelKey::new("web", "compact-receipt");
@@ -301,7 +301,7 @@ async fn compact_command_leaves_a_transcript_receipt_before_forwarding() {
         } => {
             assert_eq!(session_id, "s-compact");
             match cmd {
-                AcpCommand::ContinueSession { prompt, .. } => {
+                DriverCommand::ContinueSession { prompt, .. } => {
                     assert_eq!(prompt, "/compact", "the command text is forwarded verbatim");
                 }
                 other => panic!("expected ContinueSession, got {other:?}"),

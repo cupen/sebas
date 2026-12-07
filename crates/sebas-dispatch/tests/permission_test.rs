@@ -1,4 +1,4 @@
-use sebas_acp::claude::session::{AcpCommand, AcpEvent, Decision};
+use sebas_acp::claude::session::{DriverCommand, DriverEvent, Decision};
 use sebas_channels::{ChannelAction, ChannelEvent, ChannelKey};
 use sebas_dispatch::engine::{DispatchHandle, Out};
 use sebas_dispatch::state::Mapping;
@@ -15,7 +15,7 @@ async fn permission_request_emits_card_with_buttons() {
         .unwrap();
     let (router, mut out_rx) = DispatchHandle::new(map.clone());
 
-    let event = AcpEvent::PermissionRequest {
+    let event = DriverEvent::PermissionRequest {
         session_id: "s1".into(),
         request_id: "r1".into(),
         tool_name: "Bash".into(),
@@ -59,7 +59,7 @@ async fn permission_card_in_topic_leaves_root_id_none() {
         })
         .await;
 
-    let event = AcpEvent::PermissionRequest {
+    let event = DriverEvent::PermissionRequest {
         session_id: "s1".into(),
         request_id: "r1".into(),
         tool_name: "Bash".into(),
@@ -109,7 +109,7 @@ async fn permission_card_mainline_keeps_root_id_none() {
         })
         .await;
 
-    let event = AcpEvent::PermissionRequest {
+    let event = DriverEvent::PermissionRequest {
         session_id: "s1".into(),
         request_id: "r1".into(),
         tool_name: "Bash".into(),
@@ -181,7 +181,7 @@ async fn button_callback_emits_permission_reply() {
         Out::SendAcp {
             session_id,
             cmd:
-                AcpCommand::PermissionReply {
+                DriverCommand::PermissionReply {
                     session_id: sid,
                     request_id: rid,
                     decision,
@@ -243,7 +243,7 @@ async fn unwired_form_callback_with_acp_markers_falls_back_to_button_path() {
         Out::SendAcp {
             session_id,
             cmd:
-                AcpCommand::PermissionReply {
+                DriverCommand::PermissionReply {
                     request_id: rid,
                     decision,
                     ..
@@ -327,7 +327,7 @@ async fn button_callback_unknown_decision_defaults_to_deny() {
     };
     match out {
         Out::SendAcp {
-            cmd: AcpCommand::PermissionReply { decision, .. },
+            cmd: DriverCommand::PermissionReply { decision, .. },
             ..
         } => assert!(matches!(decision, Decision::Deny)),
         other => panic!("expected SendAcp PermissionReply, got {other:?}"),

@@ -3,7 +3,7 @@
 //! (the second being the drained pending queue, joined).
 
 use sebas_acp::claude::manager::SessionManager;
-use sebas_acp::claude::session::{AcpCommand, AcpEvent};
+use sebas_acp::claude::session::{DriverCommand, DriverEvent};
 use sebas_channels::{ChannelEvent, ChannelKey};
 use sebas_dispatch::engine::{DispatchHandle, Out};
 use sebas_dispatch::state::SessionMap;
@@ -97,7 +97,7 @@ async fn racing_texts_yield_one_spawn_and_joined_pending() {
         let mut rx = rx.lock().await;
         while finished < 2 {
             match rx.recv().await {
-                Some(sebas_acp::claude::session::AcpEvent::Finished { .. }) => finished += 1,
+                Some(sebas_acp::claude::session::DriverEvent::Finished { .. }) => finished += 1,
                 Some(_) => {}
                 None => break,
             }
@@ -186,7 +186,7 @@ async fn crash_on_first_prompt_reaches_pump_despite_slow_sendcard() {
         loop {
             match tokio::time::timeout(Duration::from_secs(2), rx.recv()).await {
                 Ok(Some(evt)) => {
-                    if matches!(evt, AcpEvent::Error { terminal: true, .. }) {
+                    if matches!(evt, DriverEvent::Error { terminal: true, .. }) {
                         terminal_errors += 1;
                     }
                 }
@@ -210,7 +210,7 @@ async fn crash_on_first_prompt_reaches_pump_despite_slow_sendcard() {
     let send_result = mgr
         .send(
             &session_id,
-            AcpCommand::ContinueSession {
+            DriverCommand::ContinueSession {
                 session_id: session_id.clone(),
                 prompt: "after crash".into(),
             },

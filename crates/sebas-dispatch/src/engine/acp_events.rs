@@ -4,12 +4,12 @@
 
 use super::{DispatchHandle, Out, SessionEvent, extract_session_id};
 use crate::cards_ui;
-use sebas_acp::claude::session::AcpEvent;
+use sebas_acp::claude::session::DriverEvent;
 
 impl DispatchHandle {
-    /// Dispatch an inbound `AcpEvent`, extracting the session_id from the
+    /// Dispatch an inbound `DriverEvent`, extracting the session_id from the
     /// event payload and forwarding to `apply_event_to_out`.
-    pub async fn dispatch_acp_event(&self, event: AcpEvent) {
+    pub async fn dispatch_acp_event(&self, event: DriverEvent) {
         let session_id = extract_session_id(&event).to_owned();
         self.apply_event_to_out(session_id, &event).await;
     }
@@ -22,13 +22,13 @@ impl DispatchHandle {
     /// —— 这些测试调 dispatch_acp_event 并断言立即收到 UpdateCard。故保留
     /// dispatch_acp_event → apply_event_to_out（同步 flush），仅把 **pump** 从
     /// dispatch_acp_event 改为 apply_event + debounce + flush_card。
-    pub async fn apply_event_to_out(&self, session_id: String, event: &AcpEvent) {
+    pub async fn apply_event_to_out(&self, session_id: String, event: &DriverEvent) {
         // fix-pending-queue-liveness 2.1：事件时钟单点写入（即时漏斗臂——
         // Finished / terminal Error / PermissionRequest 与 dispatch_acp_event
         // 直达路径都经这里）。流式事件由 apply_event 的对称钩子覆盖。
         self.stall.touch(&session_id).await;
         match event {
-            AcpEvent::PermissionRequest {
+            DriverEvent::PermissionRequest {
                 session_id,
                 request_id,
                 tool_name,
@@ -87,7 +87,7 @@ impl DispatchHandle {
                 })
                 .await;
             }
-            AcpEvent::ModelChanged { .. } => {
+            DriverEvent::ModelChanged { .. } => {
                 // 模型切换成功：映射 current model + `model_change` 条目 +
                 // Updated 发布——单点在 apply_event 的 ModelChanged 分支
                 // （fix-webui-qa-round8 5.2 收敛后它内部即调
@@ -100,7 +100,7 @@ impl DispatchHandle {
                     self.emit_reaction(session_id.as_str(), emoji).await;
                 }
             }
-            AcpEvent::Error { terminal: true, .. } => {
+            DriverEvent::Error { terminal: true, .. } => {
                 // terminal Error 并入累积模型（openspec/specs/feishu-cards/spec.md）：apply_event（置 ❌ + append
                 // 错误正文，保留死前 transcript）→ flush_card → retire_to_record
                 // → drop_card。**不** emit_reaction —— 终态视觉由 card body 表达
@@ -161,7 +161,7 @@ impl DispatchHandle {
                 // 会话消亡清空（复用 id 不继承 stale 事实）。
                 self.stall.drop_session(sid).await;
             }
-            AcpEvent::Error {
+            DriverEvent::Error {
                 terminal: false, ..
             } => {
                 // workbench-turn-queue：非终端错误 = 回合异常结束（子进程存

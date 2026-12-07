@@ -5,7 +5,7 @@
 //! `~/.sebas` / `~/.pi`；需要 LLM 上游的用例起 `sebas fake-provider`。
 
 use sebas_acp::agent_driver::{AgentDriver, DriverConfig, DriverHandle};
-use sebas_acp::{AcpCommand, AcpEvent, AcpModelInfo};
+use sebas_acp::{DriverCommand, DriverEvent, AcpModelInfo};
 use sebas_pi_embedded::{EmbeddedPiDriver, ProviderCredential};
 use std::collections::HashMap;
 use std::io::BufRead;
@@ -88,14 +88,14 @@ impl Fixture {
 
 struct Spawned {
     handle: DriverHandle,
-    cmd_tx: mpsc::Sender<AcpCommand>,
-    evt_rx: mpsc::Receiver<AcpEvent>,
+    cmd_tx: mpsc::Sender<DriverCommand>,
+    evt_rx: mpsc::Receiver<DriverEvent>,
     cancel_tx: Option<oneshot::Sender<()>>,
     run_task: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl Spawned {
-    async fn send(&self, command: AcpCommand) {
+    async fn send(&self, command: DriverCommand) {
         self.cmd_tx.send(command).await.expect("command channel");
     }
 
@@ -105,7 +105,7 @@ impl Spawned {
         }
     }
 
-    async fn next_event(&mut self, timeout: Duration) -> Option<AcpEvent> {
+    async fn next_event(&mut self, timeout: Duration) -> Option<DriverEvent> {
         tokio::time::timeout(timeout, self.evt_rx.recv())
             .await
             .ok()
@@ -113,7 +113,7 @@ impl Spawned {
     }
 
     /// 收事件直到 `Finished` / 终态 `Error` / 通道关闭（超时 panic）。
-    async fn collect_turn(&mut self, timeout: Duration) -> Vec<AcpEvent> {
+    async fn collect_turn(&mut self, timeout: Duration) -> Vec<DriverEvent> {
         let mut events = Vec::new();
         let deadline = tokio::time::Instant::now() + timeout;
         loop {
@@ -121,8 +121,8 @@ impl Spawned {
             let next = tokio::time::timeout(left, self.evt_rx.recv()).await;
             match next {
                 Ok(Some(event)) => {
-                    let terminal = matches!(event, AcpEvent::Error { terminal: true, .. });
-                    let finished = matches!(event, AcpEvent::Finished { .. });
+                    let terminal = matches!(event, DriverEvent::Error { terminal: true, .. });
+                    let finished = matches!(event, DriverEvent::Finished { .. });
                     events.push(event);
                     if terminal || finished {
                         return events;
@@ -321,7 +321,7 @@ async fn prompt_runs_turn_with_fake_provider_and_keeps_secrets_in_memory() {
     .expect("spawn");
 
     spawned
-        .send(AcpCommand::CreateSession {
+        .send(DriverCommand::CreateSession {
             session_id: "route-prompt".into(),
             prompt: "hello".into(),
         })
@@ -330,19 +330,19 @@ async fn prompt_runs_turn_with_fake_provider_and_keeps_secrets_in_memory() {
     assert!(
         events
             .iter()
-            .any(|e| matches!(e, AcpEvent::Finished { .. })),
+            .any(|e| matches!(e, DriverEvent::Finished { .. })),
         "turn must finish: {events:?}"
     );
     assert!(
         !events
             .iter()
-            .any(|e| matches!(e, AcpEvent::Error { terminal: true, .. })),
+            .any(|e| matches!(e, DriverEvent::Error { terminal: true, .. })),
         "turn must not end terminal"
     );
     assert!(
         events
             .iter()
-            .any(|e| matches!(e, AcpEvent::TextDelta { .. })),
+            .any(|e| matches!(e, DriverEvent::TextDelta { .. })),
         "streamed text expected: {events:?}"
     );
 
@@ -432,7 +432,7 @@ async fn set_model_success_and_failure_follow_the_marker_contract() {
         .expect("at least two models");
 
     spawned
-        .send(AcpCommand::SetModel {
+        .send(DriverCommand::SetModel {
             session_id: "route-model-switch".into(),
             model_id: target.clone(),
         })
@@ -443,11 +443,11 @@ async fn set_model_success_and_failure_follow_the_marker_contract() {
         .expect("set_model response");
     let changed = matches!(
         &outcome,
-        AcpEvent::ModelChanged { model_id, .. } if model_id == &target
+        DriverEvent::ModelChanged { model_id, .. } if model_id == &target
     );
     let rejected = matches!(
         &outcome,
-        AcpEvent::Error { message, .. } if message.contains(sebas_acp::MODEL_UNCHANGED_MARKER)
+        DriverEvent::Error { message, .. } if message.contains(sebas_acp::MODEL_UNCHANGED_MARKER)
     );
     assert!(
         changed ^ rejected,
@@ -456,7 +456,7 @@ async fn set_model_success_and_failure_follow_the_marker_contract() {
 
     // 失败路径必须带稳定标记且非终态（会话仍可用）。
     spawned
-        .send(AcpCommand::SetModel {
+        .send(DriverCommand::SetModel {
             session_id: "route-model-switch".into(),
             model_id: "does-not-exist".into(),
         })
@@ -468,7 +468,7 @@ async fn set_model_success_and_failure_follow_the_marker_contract() {
     assert!(
         matches!(
             &outcome,
-            AcpEvent::Error { message, terminal: false, .. } if message.contains(sebas_acp::MODEL_UNCHANGED_MARKER)
+            DriverEvent::Error { message, terminal: false, .. } if message.contains(sebas_acp::MODEL_UNCHANGED_MARKER)
         ),
         "unknown model must be a non-terminal marker error: {outcome:?}"
     );
@@ -491,7 +491,7 @@ async fn set_mode_is_reported_unsupported_without_ending_the_session() {
     .await
     .expect("spawn");
     spawned
-        .send(AcpCommand::SetMode {
+        .send(DriverCommand::SetMode {
             session_id: "route-mode".into(),
             mode: "allow".into(),
         })
@@ -503,7 +503,7 @@ async fn set_mode_is_reported_unsupported_without_ending_the_session() {
     assert!(
         matches!(
             &outcome,
-            AcpEvent::Error { message, terminal: false, .. } if message.contains("不支持")
+            DriverEvent::Error { message, terminal: false, .. } if message.contains("不支持")
         ),
         "mode change reports unsupported non-terminal: {outcome:?}"
     );
@@ -527,13 +527,13 @@ async fn cancel_settles_the_turn_and_session_stays_reusable() {
     .expect("spawn");
 
     spawned
-        .send(AcpCommand::CreateSession {
+        .send(DriverCommand::CreateSession {
             session_id: "route-cancel".into(),
             prompt: "hello".into(),
         })
         .await;
     spawned
-        .send(AcpCommand::Cancel {
+        .send(DriverCommand::Cancel {
             session_id: "route-cancel".into(),
         })
         .await;
@@ -541,13 +541,13 @@ async fn cancel_settles_the_turn_and_session_stays_reusable() {
     assert!(
         events
             .iter()
-            .any(|e| matches!(e, AcpEvent::Finished { .. })),
+            .any(|e| matches!(e, DriverEvent::Finished { .. })),
         "cancel still settles the turn: {events:?}"
     );
 
     // 会话可复用：紧接着再跑一回合。
     spawned
-        .send(AcpCommand::ContinueSession {
+        .send(DriverCommand::ContinueSession {
             session_id: "route-cancel".into(),
             prompt: "again".into(),
         })
@@ -556,7 +556,7 @@ async fn cancel_settles_the_turn_and_session_stays_reusable() {
     assert!(
         events
             .iter()
-            .any(|e| matches!(e, AcpEvent::Finished { .. })),
+            .any(|e| matches!(e, DriverEvent::Finished { .. })),
         "session reusable after cancel: {events:?}"
     );
 
@@ -595,7 +595,7 @@ async fn resume_locates_the_previous_pi_session_or_falls_back_fresh() {
         .await
         .expect("spawn first");
     first
-        .send(AcpCommand::CreateSession {
+        .send(DriverCommand::CreateSession {
             session_id: "route-resume".into(),
             prompt: "hello".into(),
         })
@@ -604,7 +604,7 @@ async fn resume_locates_the_previous_pi_session_or_falls_back_fresh() {
     assert!(
         events
             .iter()
-            .any(|e| matches!(e, AcpEvent::Finished { .. }))
+            .any(|e| matches!(e, DriverEvent::Finished { .. }))
     );
     let pi_id = first
         .handle
@@ -648,7 +648,7 @@ async fn resume_locates_the_previous_pi_session_or_falls_back_fresh() {
         "resume keeps the pi session id"
     );
     resumed
-        .send(AcpCommand::ContinueSession {
+        .send(DriverCommand::ContinueSession {
             session_id: "route-resume".into(),
             prompt: "again".into(),
         })
@@ -657,7 +657,7 @@ async fn resume_locates_the_previous_pi_session_or_falls_back_fresh() {
     assert!(
         events
             .iter()
-            .any(|e| matches!(e, AcpEvent::Finished { .. })),
+            .any(|e| matches!(e, DriverEvent::Finished { .. })),
         "resumed session can continue: {events:?}"
     );
     resumed.cancel().await;
@@ -790,7 +790,7 @@ async fn tool_turn_runs_without_permission_request() {
     .expect("spawn");
 
     spawned
-        .send(AcpCommand::CreateSession {
+        .send(DriverCommand::CreateSession {
             session_id: "tool-noappr".into(),
             prompt: "please inspect the workspace".into(),
         })
@@ -799,29 +799,29 @@ async fn tool_turn_runs_without_permission_request() {
     assert!(
         events
             .iter()
-            .any(|e| matches!(e, AcpEvent::Finished { .. })),
+            .any(|e| matches!(e, DriverEvent::Finished { .. })),
         "tool turn must finish: {events:?}"
     );
     assert!(
         !events
             .iter()
-            .any(|e| matches!(e, AcpEvent::Error { terminal: true, .. })),
+            .any(|e| matches!(e, DriverEvent::Error { terminal: true, .. })),
         "tool turn must not end terminal: {events:?}"
     );
     assert!(
         !events
             .iter()
-            .any(|e| matches!(e, AcpEvent::PermissionRequest { .. })),
+            .any(|e| matches!(e, DriverEvent::PermissionRequest { .. })),
         "pi sessions must never emit permission requests: {events:?}"
     );
     assert!(
         events
             .iter()
-            .any(|e| matches!(e, AcpEvent::ToolStart { .. })),
+            .any(|e| matches!(e, DriverEvent::ToolStart { .. })),
         "a tool call should reach the event stream: {events:?}"
     );
     assert!(
-        events.iter().any(|e| matches!(e, AcpEvent::ToolEnd { .. })),
+        events.iter().any(|e| matches!(e, DriverEvent::ToolEnd { .. })),
         "the tool result should stream back: {events:?}"
     );
 
@@ -894,7 +894,7 @@ async fn injected_key_stays_out_of_disk_env_and_argv() {
     .expect("spawn");
 
     spawned
-        .send(AcpCommand::CreateSession {
+        .send(DriverCommand::CreateSession {
             session_id: "key-secrecy".into(),
             prompt: "hello".into(),
         })
@@ -903,7 +903,7 @@ async fn injected_key_stays_out_of_disk_env_and_argv() {
     assert!(
         events
             .iter()
-            .any(|e| matches!(e, AcpEvent::Finished { .. })),
+            .any(|e| matches!(e, DriverEvent::Finished { .. })),
         "turn must finish: {events:?}"
     );
 
@@ -980,18 +980,18 @@ async fn concurrent_sessions_are_isolated_and_cancel_is_per_session() {
     let b_pi = b.handle.acp_session_id.clone().expect("B pi id");
     assert_ne!(a_pi, b_pi, "sessions must not share a pi session id");
 
-    a.send(AcpCommand::CreateSession {
+    a.send(DriverCommand::CreateSession {
         session_id: "iso-a".into(),
         prompt: "one".into(),
     })
     .await;
-    b.send(AcpCommand::CreateSession {
+    b.send(DriverCommand::CreateSession {
         session_id: "iso-b".into(),
         prompt: "two".into(),
     })
     .await;
     // 只取消 A；B 的在飞回合不受影响。
-    a.send(AcpCommand::Cancel {
+    a.send(DriverCommand::Cancel {
         session_id: "iso-a".into(),
     })
     .await;
@@ -1002,13 +1002,13 @@ async fn concurrent_sessions_are_isolated_and_cancel_is_per_session() {
         assert!(
             events
                 .iter()
-                .any(|e| matches!(e, AcpEvent::Finished { .. })),
+                .any(|e| matches!(e, DriverEvent::Finished { .. })),
             "session {label} must settle its turn: {events:?}"
         );
         assert!(
             !events
                 .iter()
-                .any(|e| matches!(e, AcpEvent::Error { terminal: true, .. })),
+                .any(|e| matches!(e, DriverEvent::Error { terminal: true, .. })),
             "session {label} must stay alive: {events:?}"
         );
     }
@@ -1016,7 +1016,7 @@ async fn concurrent_sessions_are_isolated_and_cancel_is_per_session() {
     // A 收掉后 B 仍可继续跑新回合。
     a.cancel().await;
     assert!(a.wait_exit(Duration::from_secs(20)).await);
-    b.send(AcpCommand::ContinueSession {
+    b.send(DriverCommand::ContinueSession {
         session_id: "iso-b".into(),
         prompt: "three".into(),
     })
@@ -1025,7 +1025,7 @@ async fn concurrent_sessions_are_isolated_and_cancel_is_per_session() {
     assert!(
         b_events
             .iter()
-            .any(|e| matches!(e, AcpEvent::Finished { .. })),
+            .any(|e| matches!(e, DriverEvent::Finished { .. })),
         "B must remain reusable after A is gone: {b_events:?}"
     );
 
@@ -1100,7 +1100,7 @@ async fn package_dir_probe_child() {
         .await
         .expect("spawn with foreign PI_CODING_AGENT_DIR");
     spawned
-        .send(AcpCommand::CreateSession {
+        .send(DriverCommand::CreateSession {
             session_id: "route-pkg-dir".into(),
             prompt: "hello".into(),
         })
@@ -1109,7 +1109,7 @@ async fn package_dir_probe_child() {
     assert!(
         events
             .iter()
-            .any(|e| matches!(e, AcpEvent::Finished { .. })),
+            .any(|e| matches!(e, DriverEvent::Finished { .. })),
         "turn must finish: {events:?}"
     );
     spawned.cancel().await;

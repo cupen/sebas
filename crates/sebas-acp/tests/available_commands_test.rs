@@ -6,12 +6,12 @@
 //! the mock sends `session/update` notifications carrying
 //! `available_commands_update` right after `session/new` / `session/load` and
 //! again on every prompt (re-advertisement). The driver must surface each
-//! notification as an `AcpEvent::AvailableCommands` stamped with the routing
+//! notification as an `DriverEvent::AvailableCommands` stamped with the routing
 //! id — no dedup, no dropped second notification (the engine overwrites the
 //! old table per event).
 
 use sebas_acp::claude::manager::SessionManager;
-use sebas_acp::session::{AcpCommand, AcpEvent};
+use sebas_acp::session::{DriverCommand, DriverEvent};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -19,8 +19,7 @@ use std::time::Duration;
 
 fn fake_acp() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .expect("workspace root")
+        .join("../..")
         .join("target/debug/fake-acp-agent")
 }
 
@@ -52,14 +51,14 @@ fn mock_args(scenario: &str, extra: &[&str]) -> Vec<String> {
 async fn next_commands_event(
     mgr: &SessionManager,
     id: &str,
-) -> (Vec<AcpEvent>, Vec<sebas_acp::session::AvailableCommand>) {
+) -> (Vec<DriverEvent>, Vec<sebas_acp::session::AvailableCommand>) {
     let mut seen = Vec::new();
     for _ in 0..30 {
         let evt = tokio::time::timeout(Duration::from_secs(5), mgr.next_event(id))
             .await
             .expect("timeout waiting for event")
             .expect("event stream closed");
-        if let AcpEvent::AvailableCommands { commands, .. } = &evt {
+        if let DriverEvent::AvailableCommands { commands, .. } = &evt {
             return (seen, commands.clone());
         }
         seen.push(evt);
@@ -123,7 +122,7 @@ async fn acp_second_commands_update_arrives_on_re_advertisement() {
     // A prompt makes the mock re-advertise before echoing.
     mgr.send(
         &sid,
-        AcpCommand::ContinueSession {
+        DriverCommand::ContinueSession {
             session_id: sid.clone(),
             prompt: "hi".into(),
         },
@@ -152,7 +151,7 @@ async fn acp_without_commands_flag_no_command_event_is_emitted() {
 
     mgr.send(
         &sid,
-        AcpCommand::ContinueSession {
+        DriverCommand::ContinueSession {
             session_id: sid.clone(),
             prompt: "hi".into(),
         },
@@ -168,10 +167,10 @@ async fn acp_without_commands_flag_no_command_event_is_emitted() {
             .expect("timeout waiting for echo")
             .expect("event stream closed");
         match &evt {
-            AcpEvent::AvailableCommands { .. } => {
+            DriverEvent::AvailableCommands { .. } => {
                 panic!("no command advertisement was expected, got {evt:?}")
             }
-            AcpEvent::TextDelta { delta, .. } if delta.contains("echo:") => return,
+            DriverEvent::TextDelta { delta, .. } if delta.contains("echo:") => return,
             _ => {}
         }
     }

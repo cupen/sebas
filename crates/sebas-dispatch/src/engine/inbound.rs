@@ -11,7 +11,7 @@ use super::{DispatchHandle, Out, TurnEntry, compose_media_prompt, text_from_capt
 use crate::cards::{CardConfig, ThinkingDisplay};
 use crate::cards_ui;
 use crate::commands::{Command, RouterAction, parse_command};
-use sebas_acp::claude::session::{AcpCommand, Decision};
+use sebas_acp::claude::session::{DriverCommand, Decision};
 use sebas_channels::card::ChannelCard;
 use sebas_channels::{ChannelAction, ChannelEvent, ChannelKey};
 use sebas_domain::session::{SessionMode, SessionPhase};
@@ -684,7 +684,7 @@ impl DispatchHandle {
             (sid, Some(rid)) => {
                 self.emit(Out::SendAcp {
                     session_id: sid.clone(),
-                    cmd: AcpCommand::PermissionReply {
+                    cmd: DriverCommand::PermissionReply {
                         session_id: sid,
                         request_id: rid,
                         decision: decision.clone(),
@@ -783,7 +783,7 @@ impl DispatchHandle {
             .await;
         self.emit(Out::SendAcp {
             session_id: sid.clone(),
-            cmd: AcpCommand::SetMode {
+            cmd: DriverCommand::SetMode {
                 session_id: sid,
                 mode: super::AUTO_MODE.to_string(),
             },
@@ -857,15 +857,15 @@ impl DispatchHandle {
 
     async fn forward_to_session(&self, session_id: &str, text: String) {
         let cmd = match parse_command(&text) {
-            Command::Cost => AcpCommand::ContinueSession {
+            Command::Cost => DriverCommand::ContinueSession {
                 session_id: session_id.into(),
                 prompt: "/cost".into(),
             },
-            Command::Status => AcpCommand::ContinueSession {
+            Command::Status => DriverCommand::ContinueSession {
                 session_id: session_id.into(),
                 prompt: "/status".into(),
             },
-            Command::Cancel => AcpCommand::Cancel {
+            Command::Cancel => DriverCommand::Cancel {
                 session_id: session_id.into(),
             },
             _ => return,
@@ -944,7 +944,7 @@ impl DispatchHandle {
         // Send compact command to the CLI
         self.emit(Out::SendAcp {
             session_id: session_id.to_string(),
-            cmd: AcpCommand::ContinueSession {
+            cmd: DriverCommand::ContinueSession {
                 session_id: session_id.to_string(),
                 prompt: "/compact".into(),
             },

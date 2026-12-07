@@ -1,29 +1,44 @@
-//! Anthropic Messages 流式客户端（task 2.2/2.3，design N5）。
+//! Anthropic Messages 流式客户端（工作区内唯一的供应商协议实现）。
 //!
-//! 端点可配置（D3 修订）：直连 provider（默认，[`AnthropicMessagesClient::direct_provider`]）
-//! 或本地 router（[`AnthropicMessagesClient::router`]）。两者都是"Anthropic Messages
-//! 流式 HTTP 端点"，对内核只是端点与凭证不同，wire protocol 完全一致。
-//! 不内嵌任何 provider SDK（spec：LLM channel）。
+//! 端点可配置：直连 provider（[`AnthropicMessagesClient::direct_provider`]）或
+//! 本地兼容端点（[`AnthropicMessagesClient::router`]）——两者都是
+//! "Anthropic Messages 流式 HTTP 端点"，对调用方只是端点与凭据不同。不内嵌
+//! 任何 provider SDK。
 
-use super::{LlmClient, LlmError, LlmRequest, LlmTurn, StopReason, StreamEvent};
-use crate::message::{strip_thinking, ContentBlock, Message};
+use crate::protocol::{completion_http, network_error, status_error};
+use crate::{CompletionClient, CompletionRequest};
+use crate::{
+    ContentBlock, LlmClient, LlmError, LlmErrorKind, LlmEvent, LlmRequest, LlmTurn, Message,
+    StopReason, Usage, strip_thinking,
+};
 use async_trait::async_trait;
 use bytes::Bytes;
 use eventsource_stream::Eventsource;
 use futures_util::{Stream, StreamExt};
+use serde_json::Value;
 use std::collections::HashMap;
+use std::time::Duration;
 
-/// 鉴权风格。
-#[derive(Debug, Clone)]
+/// 鉴权风格。凭据只经构造注入内存；`Debug` 输出对原文脱敏。
+#[derive(Clone)]
 pub enum Auth {
-    /// Anthropic 风格 `x-api-key` 头（直连 provider 与 router 的 claude 兼容入口均用此）。
+    /// Anthropic 风格 `x-api-key` 头。
     ApiKey(String),
     /// `Authorization: Bearer` 头。
     Bearer(String),
 }
 
+impl std::fmt::Debug for Auth {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Auth::ApiKey(_) => f.write_str("Auth::ApiKey(<redacted>)"),
+            Auth::Bearer(_) => f.write_str("Auth::Bearer(<redacted>)"),
+        }
+    }
+}
+
 impl Auth {
-    fn header(self) -> (String, String) {
+    pub(crate) fn header(self) -> (String, String) {
         match self {
             Auth::ApiKey(k) => ("x-api-key".to_string(), k),
             Auth::Bearer(t) => ("authorization".to_string(), format!("Bearer {t}")),
@@ -45,11 +60,12 @@ impl AnthropicMessagesClient {
         Self::with_auth(base_url, Auth::ApiKey(api_key.into()))
     }
 
-    /// 经可选 router：端点为本地 router（如 `http://127.0.0.1:8787`）。
+    /// 经本地兼容端点（如 `http://127.0.0.1:8787`）。
     pub fn router(url: impl Into<String>, auth_token: impl Into<String>) -> Self {
         Self::with_auth(url, Auth::ApiKey(auth_token.into()))
     }
 
+    /// 构造期以内存中的凭据装配（凭据不落盘、不进 argv / 子进程 env）。
     pub fn with_auth(endpoint: impl Into<String>, auth: Auth) -> Self {
         Self {
             http: reqwest::Client::new(),
@@ -59,7 +75,7 @@ impl AnthropicMessagesClient {
         }
     }
 
-    fn request_body(&self, req: &LlmRequest) -> serde_json::Value {
+    pub(crate) fn request_body(&self, req: &LlmRequest) -> serde_json::Value {
         serde_json::json!({
             "model": req.model,
             "max_tokens": req.max_tokens,
@@ -83,7 +99,7 @@ impl LlmClient for AnthropicMessagesClient {
     async fn stream_turn(
         &self,
         req: &LlmRequest,
-        sink: &(dyn Fn(StreamEvent) + Send + Sync),
+        sink: &(dyn Fn(LlmEvent) + Send + Sync),
     ) -> Result<LlmTurn, LlmError> {
         let url = format!("{}/v1/messages", self.endpoint.trim_end_matches('/'));
         let (hname, hval) = self.auth.clone().header();
@@ -96,22 +112,82 @@ impl LlmClient for AnthropicMessagesClient {
             .json(&self.request_body(req))
             .send()
             .await
-            .map_err(|e| LlmError::retryable(format!("request to {url} failed: {e}")))?;
-        let status = resp.status();
-        if !status.is_success() {
-            let body = resp.text().await.unwrap_or_default();
-            let code = status.as_u16();
-            // 鉴权/端点配置错 → 换配置也没用，terminal；429/5xx → 可重试
-            let terminal = code == 401 || code == 403 || code == 404;
-            return Err(LlmError {
-                terminal,
-                message: format!(
-                    "HTTP {status}: {}",
-                    body.chars().take(500).collect::<String>()
-                ),
-            });
+            .map_err(|e| network_error(&url, &e))?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            return Err(status_error(status, resp.text().await.unwrap_or_default()));
         }
         consume_sse(resp.bytes_stream(), sink).await
+    }
+}
+
+/// 一次性（非流式）Anthropic Messages 客户端：自动标题等旁路调用。
+pub struct AnthropicCompletionClient {
+    http: reqwest::Client,
+    endpoint: String,
+    auth: Option<Auth>,
+}
+
+impl AnthropicCompletionClient {
+    /// 构造期以内存中的凭据装配；`None` 表示匿名（仍带空的 `x-api-key`，
+    /// 与既有标题调用逐字节一致）。
+    pub fn new(endpoint: impl Into<String>, auth: Option<Auth>, timeout: Duration) -> Self {
+        Self {
+            http: completion_http(timeout),
+            endpoint: endpoint.into(),
+            auth,
+        }
+    }
+}
+
+#[async_trait]
+impl CompletionClient for AnthropicCompletionClient {
+    async fn complete(&self, req: &CompletionRequest) -> Result<String, LlmError> {
+        let (hname, hval) = self
+            .auth
+            .clone()
+            .map(Auth::header)
+            .unwrap_or_else(|| ("x-api-key".to_string(), String::new()));
+        let body = serde_json::json!({
+            "model": req.model,
+            "max_tokens": req.max_tokens,
+            "messages": [{"role": "user", "content": req.prompt}],
+        });
+        let resp = self
+            .http
+            .post(&self.endpoint)
+            .header(&hname, hval)
+            .header("anthropic-version", "2023-06-01")
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| network_error(&self.endpoint, &e))?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            return Err(status_error(status, resp.text().await.unwrap_or_default()));
+        }
+        let parsed: Value = resp.json().await.map_err(|e| {
+            LlmError::new(
+                LlmErrorKind::ProtocolViolation,
+                format!("malformed completion response: {e}"),
+            )
+        })?;
+        parsed
+            .get("content")
+            .and_then(Value::as_array)
+            .and_then(|blocks| {
+                blocks
+                    .iter()
+                    .filter_map(|b| b.get("text").and_then(Value::as_str))
+                    .next()
+            })
+            .map(str::to_string)
+            .ok_or_else(|| {
+                LlmError::new(
+                    LlmErrorKind::ProtocolViolation,
+                    "completion response has no text block",
+                )
+            })
     }
 }
 
@@ -124,13 +200,13 @@ fn map_stop(s: &str) -> StopReason {
     }
 }
 
-/// SSE 字节流 →（增量事件回调，装配完成的 LlmTurn）。
-/// 独立函数以便帧 fixture 直测（task 2.2），不经过 HTTP 层。
+/// SSE 字节流 →（增量事件回调，装配完成的 [`LlmTurn`]）。
+/// 独立函数以便帧 fixture 直测，不经过 HTTP 层。
 pub async fn consume_sse<S, F, E>(bytes: S, sink: &F) -> Result<LlmTurn, LlmError>
 where
     S: Stream<Item = Result<Bytes, E>>,
     E: std::error::Error + Send + Sync + 'static,
-    F: Fn(StreamEvent) + Sync + ?Sized,
+    F: Fn(LlmEvent) + Sync + ?Sized,
 {
     // bytes_stream() 未固定：eventsource 内部 pin 投影要求 Unpin——先 Box::pin。
     let mut es = std::pin::pin!(bytes.eventsource());
@@ -144,25 +220,29 @@ where
     let mut cur_text: Option<String> = None;
     let mut cur_think: Option<String> = None;
     let mut stop_reason: Option<StopReason> = None;
-    // （add-local-usage-statistics 3.1）上游 usage 解析：`message_start` 带输入
-    // 侧计数（`message.usage`），`message_delta` 带累计输出（`usage`）——同一
-    // 消息的累计读数按「后帧覆盖」合并（merge_latest），不是增量求和。
-    let mut usage = sebas_domain::usage::TurnTokenUsage::default();
+    let mut usage = Usage::default();
 
     while let Some(ev) = es.next().await {
-        let ev = ev.map_err(|e| LlmError::terminal(format!("sse stream error: {e}")))?;
+        // 网络中断：保留既有终态语义（流被截断 = 会话不可恢复）。
+        let ev = ev.map_err(|e| {
+            LlmError::new(LlmErrorKind::Network, format!("sse stream error: {e}"))
+                .with_terminal(true)
+        })?;
         if ev.data.is_empty() {
             continue;
         }
-        let v: serde_json::Value = serde_json::from_str(&ev.data)
-            .map_err(|e| LlmError::terminal(format!("malformed sse json: {e}")))?;
+        let v: serde_json::Value = serde_json::from_str(&ev.data).map_err(|e| {
+            LlmError::new(
+                LlmErrorKind::ProtocolViolation,
+                format!("malformed sse json: {e}"),
+            )
+        })?;
         match v.get("type").and_then(|t| t.as_str()).unwrap_or("") {
             "message_start" => {
-                // message.usage（Anthropic 形状：input/cache 计数在此）。解析
-                // 面吃的是 **usage 对象本身**（`message.usage`），不是 message
-                // 外壳——外壳上没有 token 键，误传外壳会解析出全 None。
+                // usage 解析面吃的是 **usage 对象本身**（`message.usage`）。
                 if let Some(u) = v.pointer("/message/usage") {
-                    usage.merge_latest(&sebas_domain::usage::TurnTokenUsage::from_response_json(u));
+                    usage.merge_latest(&Usage::from_response_json(u));
+                    sink(LlmEvent::Usage(usage.clone()));
                 }
             }
             "content_block_start" => {
@@ -170,37 +250,39 @@ where
                 let block = v.get("content_block").cloned().unwrap_or_default();
                 match block.get("type").and_then(|t| t.as_str()).unwrap_or("") {
                     "tool_use" => {
-                        tool_bufs.insert(
-                            idx,
-                            ToolBuf {
-                                id: block
-                                    .get("id")
-                                    .and_then(|x| x.as_str())
-                                    .unwrap_or_default()
-                                    .to_string(),
-                                name: block
-                                    .get("name")
-                                    .and_then(|x| x.as_str())
-                                    .unwrap_or_default()
-                                    .to_string(),
-                                // input_json_delta 分片是完整参数的增量；start 里的
-                                // input 仅在流未分片（一次性完整）时非空——空对象
-                                // 不预置，否则会拼成 `{}{...}` 非法 JSON。
-                                json: block
-                                    .get("input")
-                                    .filter(|i| i.as_object().map(|o| !o.is_empty()).unwrap_or(false))
-                                    .map(|i| i.to_string())
-                                    .unwrap_or_default(),
-                            },
-                        );
+                        let id = block
+                            .get("id")
+                            .and_then(|x| x.as_str())
+                            .unwrap_or_default()
+                            .to_string();
+                        let name = block
+                            .get("name")
+                            .and_then(|x| x.as_str())
+                            .unwrap_or_default()
+                            .to_string();
+                        // input_json_delta 分片是完整参数的增量；start 里的 input
+                        // 仅在流未分片（一次性完整）时非空——空对象不预置，否则
+                        // 会拼成 `{}{...}` 非法 JSON。
+                        let json = block
+                            .get("input")
+                            .filter(|i| i.as_object().map(|o| !o.is_empty()).unwrap_or(false))
+                            .map(|i| i.to_string())
+                            .unwrap_or_default();
+                        sink(LlmEvent::ToolCallStart {
+                            id: id.clone(),
+                            name: name.clone(),
+                        });
+                        tool_bufs.insert(idx, ToolBuf { id, name, json });
                     }
-                    "text" => {
-                        cur_text = Some(String::new());
+                    "text" => cur_text = Some(String::new()),
+                    "thinking" => cur_think = Some(String::new()),
+                    // 未知块类型：以类型化协议错误收尾，不静默丢弃。
+                    other => {
+                        return Err(LlmError::new(
+                            LlmErrorKind::ProtocolViolation,
+                            format!("unknown content block type: {other:?}"),
+                        ));
                     }
-                    "thinking" => {
-                        cur_think = Some(String::new());
-                    }
-                    _ => {}
                 }
             }
             "content_block_delta" => {
@@ -212,27 +294,36 @@ where
                         if let Some(b) = cur_text.as_mut() {
                             b.push_str(t);
                         }
-                        sink(StreamEvent::TextDelta(t.to_string()));
+                        sink(LlmEvent::TextDelta(t.to_string()));
                     }
                     "thinking_delta" => {
                         let t = delta.get("thinking").and_then(|x| x.as_str()).unwrap_or("");
                         if let Some(b) = cur_think.as_mut() {
                             b.push_str(t);
                         }
-                        sink(StreamEvent::ThinkingDelta(t.to_string()));
+                        sink(LlmEvent::ThinkingDelta(t.to_string()));
                     }
                     "input_json_delta" => {
-                        // 不发事件：工具参数只有到 content_block_stop 才完整
+                        let piece = delta
+                            .get("partial_json")
+                            .and_then(|x| x.as_str())
+                            .unwrap_or("");
                         if let Some(b) = tool_bufs.get_mut(&idx) {
-                            b.json.push_str(
-                                delta
-                                    .get("partial_json")
-                                    .and_then(|x| x.as_str())
-                                    .unwrap_or(""),
-                            );
+                            b.json.push_str(piece);
+                            sink(LlmEvent::ToolCallArgs {
+                                id: b.id.clone(),
+                                delta: piece.to_string(),
+                            });
                         }
                     }
-                    _ => {}
+                    // 思考块的签名是合法但本实现不消费的增量。
+                    "signature_delta" => {}
+                    other => {
+                        return Err(LlmError::new(
+                            LlmErrorKind::ProtocolViolation,
+                            format!("unknown delta type: {other:?}"),
+                        ));
+                    }
                 }
             }
             "content_block_stop" => {
@@ -241,9 +332,17 @@ where
                     let input: serde_json::Value = if b.json.trim().is_empty() {
                         serde_json::Value::Object(serde_json::Map::new())
                     } else {
-                        serde_json::from_str(&b.json)
-                            .map_err(|e| LlmError::terminal(format!("tool args invalid json: {e}")))?
+                        serde_json::from_str(&b.json).map_err(|e| {
+                            LlmError::new(
+                                LlmErrorKind::ProtocolViolation,
+                                format!("tool args invalid json: {e}"),
+                            )
+                        })?
                     };
+                    sink(LlmEvent::ToolCallEnd {
+                        id: b.id.clone(),
+                        input: input.clone(),
+                    });
                     content.push(ContentBlock::ToolUse {
                         id: b.id,
                         name: b.name,
@@ -263,27 +362,30 @@ where
                 {
                     stop_reason = Some(map_stop(sr));
                 }
-                // usage（累计输出；较新 API 也带累计输入——merge_latest 覆盖）。
                 if let Some(u) = v.get("usage") {
-                    usage.merge_latest(&sebas_domain::usage::TurnTokenUsage::from_response_json(u));
+                    usage.merge_latest(&Usage::from_response_json(u));
+                    sink(LlmEvent::Usage(usage.clone()));
                 }
             }
             "message_stop" => break,
             "error" => {
-                // provider 在流内上报的错误：重试有意义 → 非 terminal
+                // provider 在流内上报的错误：可重试（与既有语义一致）。
                 let m = v
                     .pointer("/error/message")
                     .and_then(|x| x.as_str())
                     .unwrap_or("provider reported stream error");
-                return Err(LlmError::retryable(m.to_string()));
+                return Err(LlmError::new(LlmErrorKind::UpstreamServer, m.to_string()));
             }
-            _ => {} // ping 等
+            // ping 等未知**事件**类型按上游扩展处理（不是未知块类型）。
+            _ => {}
         }
     }
 
+    let stop_reason = stop_reason.unwrap_or(StopReason::EndTurn);
+    sink(LlmEvent::Stop(stop_reason.clone()));
     Ok(LlmTurn {
         content,
-        stop_reason: stop_reason.unwrap_or(StopReason::EndTurn),
+        stop_reason,
         usage,
     })
 }
@@ -291,6 +393,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Role;
     use futures_util::stream;
     use std::sync::{Arc, Mutex};
 
@@ -341,16 +444,13 @@ mod tests {
                 "message_delta",
                 serde_json::json!({"type":"message_delta","delta":{"stop_reason":"tool_use"}}),
             ),
-            frame(
-                "message_stop",
-                serde_json::json!({"type":"message_stop"}),
-            ),
+            frame("message_stop", serde_json::json!({"type":"message_stop"})),
         ]
     }
 
     #[tokio::test]
     async fn fragments_assemble_and_deltas_arrive_in_order() {
-        // 跨 chunk 边界：把字节流从中间切开，帧被劈成两半
+        // 跨 chunk 边界：把字节流从中间切开，帧被劈成两半。
         let all = fixture_frames().join("");
         let cut = all.len() / 2;
         let s = stream::iter(vec![
@@ -360,22 +460,28 @@ mod tests {
             Ok(Bytes::copy_from_slice(all.as_bytes()[cut..].as_ref())),
         ]);
 
-        let seen: Arc<Mutex<Vec<StreamEvent>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen: Arc<Mutex<Vec<LlmEvent>>> = Arc::new(Mutex::new(Vec::new()));
         let seen2 = seen.clone();
-        let sink = move |e: StreamEvent| {
+        let sink = move |e: LlmEvent| {
             seen2.lock().unwrap().push(e);
         };
         let turn = consume_sse(s, &sink).await.unwrap();
 
-        // 增量在流中被回调（先于 consume_sse 返回），顺序保持
-        assert_eq!(
-            *seen.lock().unwrap(),
-            vec![
-                StreamEvent::TextDelta("Hello ".into()),
-                StreamEvent::TextDelta("world".into())
-            ]
+        let events = seen.lock().unwrap();
+        assert!(
+            matches!(&events[0], LlmEvent::TextDelta(t) if t == "Hello ")
+                && matches!(&events[1], LlmEvent::TextDelta(t) if t == "world"),
+            "text deltas stream in order: {events:?}"
         );
-        // input_json_delta 不发事件：参数在 content_block_stop 才装配（无过早执行的可能）
+        assert!(
+            matches!(&events[2], LlmEvent::ToolCallStart { id, name } if id == "toolu_1" && name == "bash")
+        );
+        assert!(matches!(&events[3], LlmEvent::ToolCallArgs { id, .. } if id == "toolu_1"));
+        assert!(matches!(
+            events.last(),
+            Some(LlmEvent::Stop(StopReason::ToolUse))
+        ));
+
         assert_eq!(turn.stop_reason, StopReason::ToolUse);
         assert_eq!(turn.content.len(), 2);
         assert!(
@@ -394,8 +500,6 @@ mod tests {
 
     #[tokio::test]
     async fn direct_provider_endpoint_receives_the_request() {
-        // spec「Direct provider endpoint without a router」：配置 provider
-        // base URL + 凭证 → 请求发往该端点，全程无 router。
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let (hit_tx, hit_rx) = std::sync::mpsc::channel::<String>();
@@ -404,7 +508,6 @@ mod tests {
                 use std::io::{Read, Write};
                 let mut buf = [0u8; 4096];
                 let n = s.read(&mut buf).unwrap_or(0);
-                let _ = String::from_utf8_lossy(&buf[..n]).to_string();
                 let _ = hit_tx.send(String::from_utf8_lossy(&buf[..n]).into_owned());
                 let body = concat!(
                     "event: message_start\ndata: {\"type\":\"message_start\"}\n\n",
@@ -416,7 +519,8 @@ mod tests {
                 );
             }
         });
-        let client = AnthropicMessagesClient::direct_provider(format!("http://{addr}"), "sk-direct");
+        let client =
+            AnthropicMessagesClient::direct_provider(format!("http://{addr}"), "sk-direct");
         let req = LlmRequest {
             model: "m".into(),
             system: "sys".into(),
@@ -424,42 +528,59 @@ mod tests {
             tools: vec![],
             max_tokens: 64,
         };
-        let turn = client
-            .stream_turn(&req, &|_: StreamEvent| {})
-            .await
-            .unwrap();
+        let turn = client.stream_turn(&req, &|_: LlmEvent| {}).await.unwrap();
         assert_eq!(turn.stop_reason, StopReason::EndTurn);
         let http = hit_rx.recv().unwrap();
-        // 请求确实打到了直连端点（POST /v1/messages + x-api-key）。
         assert!(http.starts_with("POST /v1/messages"), "{http}");
         assert!(http.contains("x-api-key: sk-direct"), "{http}");
     }
 
     #[tokio::test]
     async fn thinking_deltas_stream_immediately() {
-        // spec「Deltas arrive during streaming」：thinking delta 与 text delta
-        // 一样在流内即时回调（sink 先于 turn 完成被调用）。
         let frames = [
             frame("message_start", serde_json::json!({"type":"message_start"})),
-            frame("content_block_start", serde_json::json!({"type":"content_block_start","index":0,"content_block":{"type":"thinking"}})),
-            frame("content_block_delta", serde_json::json!({"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"hmm "}})),
-            frame("content_block_delta", serde_json::json!({"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"ok"}})),
-            frame("content_block_stop", serde_json::json!({"type":"content_block_stop","index":0})),
-            frame("message_delta", serde_json::json!({"type":"message_delta","delta":{"stop_reason":"end_turn"}})),
+            frame(
+                "content_block_start",
+                serde_json::json!({"type":"content_block_start","index":0,"content_block":{"type":"thinking"}}),
+            ),
+            frame(
+                "content_block_delta",
+                serde_json::json!({"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"hmm "}}),
+            ),
+            frame(
+                "content_block_delta",
+                serde_json::json!({"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"ok"}}),
+            ),
+            frame(
+                "content_block_delta",
+                serde_json::json!({"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"sig"}}),
+            ),
+            frame(
+                "content_block_stop",
+                serde_json::json!({"type":"content_block_stop","index":0}),
+            ),
+            frame(
+                "message_delta",
+                serde_json::json!({"type":"message_delta","delta":{"stop_reason":"end_turn"}}),
+            ),
             frame("message_stop", serde_json::json!({"type":"message_stop"})),
         ];
         let all = frames.join("");
-        let s = stream::iter(vec![Ok::<Bytes, std::convert::Infallible>(Bytes::from(all))]);
-        let got: Arc<Mutex<Vec<StreamEvent>>> = Arc::new(Mutex::new(Vec::new()));
+        let s = stream::iter(vec![Ok::<Bytes, std::convert::Infallible>(Bytes::from(
+            all,
+        ))]);
+        let got: Arc<Mutex<Vec<LlmEvent>>> = Arc::new(Mutex::new(Vec::new()));
         let g2 = got.clone();
-        let sink = move |e: StreamEvent| g2.lock().unwrap().push(e);
+        let sink = move |e: LlmEvent| g2.lock().unwrap().push(e);
         let turn = consume_sse(s, &sink).await.unwrap();
 
         let evs = got.lock().unwrap();
-        assert_eq!(evs.len(), 2);
-        assert!(matches!(&evs[0], StreamEvent::ThinkingDelta(t) if t == "hmm "));
-        assert!(matches!(&evs[1], StreamEvent::ThinkingDelta(t) if t == "ok"));
-        // 装配完成的块保留 thinking 内容。
+        let thinking: Vec<&LlmEvent> = evs
+            .iter()
+            .filter(|e| matches!(e, LlmEvent::ThinkingDelta(_)))
+            .collect();
+        assert_eq!(thinking.len(), 2);
+        assert!(matches!(thinking[0], LlmEvent::ThinkingDelta(t) if t == "hmm "));
         assert!(matches!(
             &turn.content[0],
             ContentBlock::Thinking { thinking } if thinking == "hmm ok"
@@ -467,21 +588,37 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn stream_error_event_is_retryable() {
-        let s: stream::Iter<std::vec::IntoIter<Result<Bytes, std::io::Error>>> =
-            stream::iter(vec![Ok(Bytes::from(frame(
+    async fn stream_error_event_is_retryable_and_named() {
+        let s: stream::Iter<std::vec::IntoIter<Result<Bytes, std::io::Error>>> = stream::iter(
+            vec![Ok(Bytes::from(frame(
                 "error",
                 serde_json::json!({"type":"error","error":{"type":"overloaded_error","message":"overloaded"}}),
-            )))]);
+            )))],
+        );
         let err = consume_sse(s, &|_| {}).await.unwrap_err();
-        assert!(!err.terminal, "provider stream errors are retryable");
+        assert!(!err.is_terminal(), "provider stream errors are retryable");
+        assert_eq!(err.kind, LlmErrorKind::UpstreamServer);
         assert!(err.message.contains("overloaded"));
     }
 
-    // ---- add-local-usage-statistics 3.1：上游 usage 解析 ----
+    /// spec「未知块类型不静默丢弃」：上游送出本实现不认识的块类型 → 回合以
+    /// 类型化协议错误收尾。
+    #[tokio::test]
+    async fn unknown_block_type_is_a_protocol_violation() {
+        let s = stream::iter(vec![Ok::<Bytes, std::convert::Infallible>(Bytes::from(
+            frame(
+                "content_block_start",
+                serde_json::json!({"type":"content_block_start","index":0,"content_block":{"type":"mystery","blob":1}}),
+            ),
+        ))]);
+        let err = consume_sse(s, &|_| {}).await.unwrap_err();
+        assert_eq!(err.kind, LlmErrorKind::ProtocolViolation);
+        assert!(err.is_terminal());
+        assert!(err.message.contains("mystery"), "{}", err.message);
+    }
 
-    /// Anthropic 两帧形状：`message_start.message.usage`（输入侧）+ 
-    /// `message_delta.usage`（累计输出）→ 中立类型逐字段如实携带。
+    // ---- 上游 usage 解析 ----
+
     #[tokio::test]
     async fn anthropic_usage_frames_are_parsed_into_the_neutral_type() {
         let frames = [
@@ -511,22 +648,6 @@ mod tests {
         assert_eq!(turn.usage.cache_creation_input_tokens, Some(1));
     }
 
-    /// OpenAI 形状（`prompt_tokens` / `completion_tokens` + 缓存命中明细）
-    /// 由同一解析面识别（域层 `from_response_json`）。
-    #[test]
-    fn openai_usage_shape_is_parsed_into_the_neutral_type() {
-        let u = sebas_domain::usage::TurnTokenUsage::from_response_json(&serde_json::json!({
-            "prompt_tokens": 12,
-            "completion_tokens": 34,
-            "prompt_tokens_details": {"cached_tokens": 6}
-        }));
-        assert_eq!(u.input_tokens, Some(12));
-        assert_eq!(u.output_tokens, Some(34));
-        assert_eq!(u.cache_read_input_tokens, Some(6), "cached_tokens → cache_read");
-        assert_eq!(u.cache_creation_input_tokens, None);
-    }
-
-    /// 无 usage 的响应：全 None（「只计请求数」，不冒充零）。
     #[tokio::test]
     async fn responses_without_usage_stay_all_none() {
         let frames = [
@@ -541,13 +662,8 @@ mod tests {
             frames.join(""),
         ))]);
         let turn = consume_sse(s, &|_| {}).await.unwrap();
-        assert_eq!(turn.usage, sebas_domain::usage::TurnTokenUsage::default());
+        assert_eq!(turn.usage, Usage::default());
         assert!(!turn.usage.reports_any_tokens());
-        // 非 JSON 对象 / 缺 usage 键同样全 None。
-        assert_eq!(
-            sebas_domain::usage::TurnTokenUsage::from_response_json(&serde_json::json!(null)),
-            sebas_domain::usage::TurnTokenUsage::default()
-        );
     }
 
     #[tokio::test]
@@ -557,7 +673,7 @@ mod tests {
             model: "m".into(),
             system: "sys".into(),
             messages: vec![Message {
-                role: crate::message::Role::Assistant,
+                role: Role::Assistant,
                 content: vec![
                     ContentBlock::Thinking {
                         thinking: "secret".into(),
@@ -567,7 +683,7 @@ mod tests {
                     },
                 ],
             }],
-            tools: vec![ToolSchema {
+            tools: vec![crate::ToolSchema {
                 name: "bash".into(),
                 description: "run".into(),
                 parameters: serde_json::json!({"type":"object","properties":{}}),
@@ -587,20 +703,18 @@ mod tests {
 
     #[test]
     fn request_body_carries_image_blocks_for_multimodal() {
-        // task 4.1（design N6）：ContentBlock::Image 按 Anthropic wire 形状
-        // 直接进请求体（serde 直通，无需客户端特判）。
         let client = AnthropicMessagesClient::direct_provider("http://x", "k");
         let req = LlmRequest {
             model: "m".into(),
             system: "sys".into(),
             messages: vec![Message {
-                role: crate::message::Role::User,
+                role: Role::User,
                 content: vec![
                     ContentBlock::Text {
                         text: "describe this".into(),
                     },
                     ContentBlock::Image {
-                        source: crate::message::ImageSource::Base64 {
+                        source: crate::ImageSource::Base64 {
                             media_type: "image/png".into(),
                             data: "aGVsbG8=".into(),
                         },
@@ -619,5 +733,15 @@ mod tests {
         assert_eq!(content[1]["source"]["data"], "aGVsbG8=");
     }
 
-    use crate::llm::ToolSchema;
+    /// spec「凭据不外泄」：`Debug` 层对凭据原文脱敏。
+    #[test]
+    fn auth_debug_redacts_credentials() {
+        let debug = format!("{:?}", Auth::ApiKey("sk-super-secret".into()));
+        assert!(!debug.contains("sk-super-secret"), "{debug}");
+        let debug = format!(
+            "{:?}",
+            AnthropicMessagesClient::with_auth("http://x", Auth::Bearer("tok-secret".into())).auth
+        );
+        assert!(!debug.contains("tok-secret"), "{debug}");
+    }
 }

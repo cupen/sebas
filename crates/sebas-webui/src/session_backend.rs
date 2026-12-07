@@ -522,7 +522,7 @@ impl InProcessBackend {
             tokio::spawn(async move {
                 loop {
                     match rx.recv().await {
-                        Ok(sebas_acp::AcpEvent::PermissionRequest {
+                        Ok(sebas_acp::DriverEvent::PermissionRequest {
                             session_id,
                             request_id,
                             tool_name,
@@ -746,7 +746,7 @@ impl SessionBackend for InProcessBackend {
         self.router
             .emit(sebas_dispatch::Out::SendAcp {
                 session_id: sid.clone(),
-                cmd: sebas_acp::AcpCommand::SetModel {
+                cmd: sebas_acp::DriverCommand::SetModel {
                     session_id: sid,
                     model_id,
                 },
@@ -786,7 +786,7 @@ impl SessionBackend for InProcessBackend {
         self.router
             .emit(sebas_dispatch::Out::SendAcp {
                 session_id: sid.clone(),
-                cmd: sebas_acp::AcpCommand::SetMode {
+                cmd: sebas_acp::DriverCommand::SetMode {
                     session_id: sid,
                     mode,
                 },
@@ -1078,7 +1078,7 @@ impl SessionBackend for InProcessBackend {
         self.router
             .emit(sebas_dispatch::Out::SendAcp {
                 session_id: session_id.clone(),
-                cmd: sebas_acp::AcpCommand::PermissionReply {
+                cmd: sebas_acp::DriverCommand::PermissionReply {
                     session_id: session_id.clone(),
                     request_id: request_id.to_string(),
                     decision: decision.clone(),
@@ -1953,7 +1953,7 @@ mod tests {
 
         // 泊车一条权限请求（引擎直达路径：泊车登记 + 权限广播）。
         router
-            .dispatch_acp_event(sebas_acp::AcpEvent::PermissionRequest {
+            .dispatch_acp_event(sebas_acp::DriverEvent::PermissionRequest {
                 session_id: "sid-esc-1".into(),
                 request_id: "req-esc-1".into(),
                 tool_name: "Bash".into(),
@@ -2005,7 +2005,7 @@ mod tests {
         for _ in 0..8 {
             match out_rx.recv().await {
                 Some(sebas_dispatch::Out::SendAcp {
-                    cmd: sebas_acp::AcpCommand::PermissionReply { decision, .. },
+                    cmd: sebas_acp::DriverCommand::PermissionReply { decision, .. },
                     ..
                 }) => {
                     assert_eq!(
@@ -2425,7 +2425,7 @@ mod tests {
         match recv_out(&mut out_rx).await {
             sebas_dispatch::Out::SendAcp {
                 session_id,
-                cmd: sebas_acp::AcpCommand::PermissionReply { decision, .. },
+                cmd: sebas_acp::DriverCommand::PermissionReply { decision, .. },
             } => {
                 assert_eq!(session_id, "s-mode");
                 assert!(matches!(decision, sebas_acp::Decision::AllowSession));
@@ -2436,7 +2436,7 @@ mod tests {
             sebas_dispatch::Out::SendAcp {
                 session_id,
                 cmd:
-                    sebas_acp::AcpCommand::SetMode {
+                    sebas_acp::DriverCommand::SetMode {
                         session_id: sid,
                         mode,
                     },
@@ -2492,7 +2492,7 @@ mod tests {
             assert!(backend.answer_permission(req, d).await);
             match recv_out(&mut out_rx).await {
                 sebas_dispatch::Out::SendAcp {
-                    cmd: sebas_acp::AcpCommand::PermissionReply { decision, .. },
+                    cmd: sebas_acp::DriverCommand::PermissionReply { decision, .. },
                     ..
                 } => {
                     assert_eq!(

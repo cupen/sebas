@@ -1,4 +1,4 @@
-//! Pure ACP → `AcpEvent` translation (no I/O; unit-testable).
+//! Pure ACP → `DriverEvent` translation (no I/O; unit-testable).
 //!
 //! The generic ACP driver only understands a subset of the ACP v1
 //! `SessionUpdate` surface that maps onto sebas's vocabulary: text/thinking
@@ -7,7 +7,7 @@
 //! (forward-compatible), as is ACP's `UsageUpdate` (which reports context
 //! window/cost, not Anthropic-style token counts — see design R1).
 
-use crate::session::{AcpEvent, AvailableCommand};
+use crate::session::{DriverEvent, AvailableCommand};
 use agent_client_protocol::schema::v1::{
     AvailableCommandInput, ContentBlock, SessionNotification, SessionUpdate, ToolCallStatus,
     ToolCallUpdate,
@@ -15,7 +15,7 @@ use agent_client_protocol::schema::v1::{
 use serde_json::Value;
 use std::collections::HashMap;
 
-/// Translate one ACP session notification into zero or more `AcpEvent`s,
+/// Translate one ACP session notification into zero or more `DriverEvent`s,
 /// stamped with the sebas routing `session_id` (NOT the ACP session id).
 ///
 /// `tool_names` tracks `tool_call_id → title` so a later `ToolCallUpdate`
@@ -24,14 +24,14 @@ pub fn translate_notification(
     session_id: &str,
     tool_names: &mut HashMap<String, String>,
     n: &SessionNotification,
-) -> Vec<AcpEvent> {
+) -> Vec<DriverEvent> {
     let sid = || session_id.to_string();
     match &n.update {
         SessionUpdate::AgentMessageChunk(chunk) => text_delta(sid(), chunk, false),
         SessionUpdate::AgentThoughtChunk(chunk) => text_delta(sid(), chunk, true),
         SessionUpdate::ToolCall(tc) => {
             tool_names.insert(tc.tool_call_id.to_string(), tc.title.clone());
-            vec![AcpEvent::ToolStart {
+            vec![DriverEvent::ToolStart {
                 session_id: sid(),
                 tool_name: tc.title.clone(),
                 args: tc.raw_input.clone().unwrap_or(Value::Null),
@@ -46,7 +46,7 @@ pub fn translate_notification(
         // 事件（与 claude 路径同一事件词汇）；二次通知原样再发——引擎侧覆盖
         // 旧表，本层不去重不丢帧（重新广告刷新，1.4）。
         SessionUpdate::AvailableCommandsUpdate(upd) => {
-            vec![AcpEvent::AvailableCommands {
+            vec![DriverEvent::AvailableCommands {
                 session_id: sid(),
                 commands: upd
                     .available_commands
@@ -69,17 +69,17 @@ pub fn translate_notification(
     }
 }
 
-fn text_delta(session_id: String, chunk: &agent_client_protocol::schema::v1::ContentChunk, thinking: bool) -> Vec<AcpEvent> {
+fn text_delta(session_id: String, chunk: &agent_client_protocol::schema::v1::ContentChunk, thinking: bool) -> Vec<DriverEvent> {
     let ContentBlock::Text(t) = &chunk.content else {
         return vec![];
     };
     if thinking {
-        vec![AcpEvent::ThinkingDelta {
+        vec![DriverEvent::ThinkingDelta {
             session_id,
             delta: t.text.clone(),
         }]
     } else {
-        vec![AcpEvent::TextDelta {
+        vec![DriverEvent::TextDelta {
             session_id,
             delta: t.text.clone(),
         }]
@@ -90,7 +90,7 @@ fn tool_update(
     session_id: &str,
     tool_names: &HashMap<String, String>,
     upd: &ToolCallUpdate,
-) -> Vec<AcpEvent> {
+) -> Vec<DriverEvent> {
     let Some(status) = &upd.fields.status else {
         return vec![];
     };
@@ -101,20 +101,20 @@ fn tool_update(
         .unwrap_or_else(|| "tool".to_string());
     let result = tool_result(upd);
     match status {
-        ToolCallStatus::Completed => vec![AcpEvent::ToolEnd {
+        ToolCallStatus::Completed => vec![DriverEvent::ToolEnd {
             session_id: session_id.to_string(),
             tool_name: name,
             result,
             // fold-tool-calls-into-process-tree 1.1：与 ToolStart 同源 id。
             tool_use_id: Some(upd.tool_call_id.to_string()),
         }],
-        ToolCallStatus::Failed => vec![AcpEvent::ToolEnd {
+        ToolCallStatus::Failed => vec![DriverEvent::ToolEnd {
             session_id: session_id.to_string(),
             tool_name: name,
             result,
             tool_use_id: Some(upd.tool_call_id.to_string()),
         }],
-        ToolCallStatus::InProgress => vec![AcpEvent::ToolProgress {
+        ToolCallStatus::InProgress => vec![DriverEvent::ToolProgress {
             session_id: session_id.to_string(),
             tool_name: name,
             progress: result,
@@ -169,7 +169,7 @@ mod tests {
         let evts = translate_notification("route-1", &mut names, &chunk_text("hello"));
         assert_eq!(evts.len(), 1);
         match &evts[0] {
-            AcpEvent::TextDelta { session_id, delta } => {
+            DriverEvent::TextDelta { session_id, delta } => {
                 assert_eq!(session_id, "route-1");
                 assert_eq!(delta, "hello");
             }
@@ -187,7 +187,7 @@ mod tests {
             ))),
         );
         let evts = translate_notification("route-1", &mut names, &n);
-        assert!(matches!(evts[0], AcpEvent::ThinkingDelta { .. }));
+        assert!(matches!(evts[0], DriverEvent::ThinkingDelta { .. }));
     }
 
     #[test]
@@ -200,7 +200,7 @@ mod tests {
             ),
         );
         let evts = translate_notification("route-1", &mut names, &start);
-        assert!(matches!(evts[0], AcpEvent::ToolStart { ref tool_name, .. } if tool_name == "run_bash"));
+        assert!(matches!(evts[0], DriverEvent::ToolStart { ref tool_name, .. } if tool_name == "run_bash"));
         assert_eq!(names.get("tc-1").map(String::as_str), Some("run_bash"));
 
         let end = SessionNotification::new(
@@ -213,7 +213,7 @@ mod tests {
             )),
         );
         let evts = translate_notification("route-1", &mut names, &end);
-        assert!(matches!(evts[0], AcpEvent::ToolEnd { ref tool_name, .. } if tool_name == "run_bash"));
+        assert!(matches!(evts[0], DriverEvent::ToolEnd { ref tool_name, .. } if tool_name == "run_bash"));
     }
 
     // ---- session-slash-commands 1.3：AvailableCommandsUpdate → 事件 ----
@@ -241,7 +241,7 @@ mod tests {
         let evts = translate_notification("route-1", &mut names, &n);
         assert_eq!(evts.len(), 1);
         match &evts[0] {
-            AcpEvent::AvailableCommands {
+            DriverEvent::AvailableCommands {
                 session_id,
                 commands,
             } => {
@@ -280,7 +280,7 @@ mod tests {
         let n = commands_notification(Vec::new());
         let evts = translate_notification("route-1", &mut names, &n);
         match &evts[0] {
-            AcpEvent::AvailableCommands { commands, .. } => assert!(commands.is_empty()),
+            DriverEvent::AvailableCommands { commands, .. } => assert!(commands.is_empty()),
             other => panic!("expected AvailableCommands, got {other:?}"),
         }
     }

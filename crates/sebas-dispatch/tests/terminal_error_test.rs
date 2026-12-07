@@ -1,7 +1,7 @@
-//! Terminal AcpEvent::Error: the router must remove the session mapping and
+//! Terminal DriverEvent::Error: the router must remove the session mapping and
 //! emit an ❌ UpdateCard. Non-terminal errors keep the existing behaviour.
 
-use sebas_acp::claude::session::AcpEvent;
+use sebas_acp::claude::session::DriverEvent;
 use sebas_channels::ChannelKey;
 use sebas_dispatch::cards::CardConfig;
 use sebas_dispatch::engine::{DispatchHandle, Out};
@@ -28,7 +28,7 @@ async fn terminal_error_retires_binding_and_marks_card() {
     let (router, mut out_rx) = DispatchHandle::new(map.clone());
 
     router
-        .dispatch_acp_event(AcpEvent::Error {
+        .dispatch_acp_event(DriverEvent::Error {
             session_id: "s1".into(),
             message: "agent process exited".into(),
             terminal: true,
@@ -74,7 +74,7 @@ async fn non_terminal_error_keeps_mapping() {
     let (router, mut out_rx) = DispatchHandle::new(map.clone());
 
     router
-        .dispatch_acp_event(AcpEvent::Error {
+        .dispatch_acp_event(DriverEvent::Error {
             session_id: "s1".into(),
             message: "minor".into(),
             terminal: false,
@@ -112,7 +112,7 @@ async fn terminal_error_preserves_pre_death_transcript() {
     router
         .apply_event_to_out(
             "s1".into(),
-            &AcpEvent::TextDelta {
+            &DriverEvent::TextDelta {
                 session_id: "s1".into(),
                 delta: "step1".into(),
             },
@@ -122,7 +122,7 @@ async fn terminal_error_preserves_pre_death_transcript() {
     router
         .apply_event_to_out(
             "s1".into(),
-            &AcpEvent::ToolStart {
+            &DriverEvent::ToolStart {
                 session_id: "s1".into(),
                 tool_name: "Bash".into(),
                 args: serde_json::json!({}),
@@ -134,7 +134,7 @@ async fn terminal_error_preserves_pre_death_transcript() {
     router
         .apply_event_to_out(
             "s1".into(),
-            &AcpEvent::ToolEnd {
+            &DriverEvent::ToolEnd {
                 session_id: "s1".into(),
                 tool_name: "Bash".into(),
                 result: "step2".into(),
@@ -146,7 +146,7 @@ async fn terminal_error_preserves_pre_death_transcript() {
 
     // terminal Error：死前 transcript 必须保留 + 错误正文。
     router
-        .dispatch_acp_event(AcpEvent::Error {
+        .dispatch_acp_event(DriverEvent::Error {
             session_id: "s1".into(),
             message: "agent crashed".into(),
             terminal: true,
@@ -211,14 +211,14 @@ async fn refusal_error_synthesizes_a_classified_transcript_entry() {
 
     // refusal result 帧的映射产物：Error{terminal:false} + Finished。
     router
-        .dispatch_acp_event(AcpEvent::Error {
+        .dispatch_acp_event(DriverEvent::Error {
             session_id: "s-refuse".into(),
             message: "I cannot help with that request.".into(),
             terminal: false,
         })
         .await;
     router
-        .dispatch_acp_event(AcpEvent::Finished {
+        .dispatch_acp_event(DriverEvent::Finished {
             session_id: "s-refuse".into(),
         })
         .await;
@@ -256,7 +256,7 @@ async fn mode_unchanged_error_does_not_duplicate_an_error_entry() {
     let (router, mut out_rx) = DispatchHandle::new(map.clone());
 
     router
-        .dispatch_acp_event(AcpEvent::Error {
+        .dispatch_acp_event(DriverEvent::Error {
             session_id: "s-mode-err".into(),
             message: "permission mode 未变（模式未变）".into(),
             terminal: false,
@@ -287,7 +287,7 @@ async fn terminal_error_also_lands_a_classified_entry() {
     router
         .apply_event(
             "s-term",
-            &AcpEvent::Error {
+            &DriverEvent::Error {
                 session_id: "s-term".into(),
                 message: "agent process exited".into(),
                 terminal: true,
@@ -323,7 +323,7 @@ async fn escalation_kill_keeps_the_session_browsable() {
     let mut events = router.subscribe_session_events();
 
     router
-        .dispatch_acp_event(AcpEvent::Error {
+        .dispatch_acp_event(DriverEvent::Error {
             session_id: "s-hang".into(),
             message: "agent hung (no activity for 5m; 3 cancels failed)".into(),
             terminal: true,
@@ -386,7 +386,7 @@ async fn escalation_kill_releases_queued_submissions_with_reporting() {
     let mut events = router.subscribe_session_events();
 
     router
-        .dispatch_acp_event(AcpEvent::Error {
+        .dispatch_acp_event(DriverEvent::Error {
             session_id: "s-hang-q".into(),
             message: "agent hung".into(),
             terminal: true,
@@ -431,7 +431,7 @@ async fn escalation_kill_keeps_the_row_named_by_the_first_prompt() {
     router.seed_card("s-hang-name".into(), "跑一下命令".into()).await;
 
     router
-        .dispatch_acp_event(AcpEvent::Error {
+        .dispatch_acp_event(DriverEvent::Error {
             session_id: "s-hang-name".into(),
             message: "agent hung".into(),
             terminal: true,

@@ -24,13 +24,13 @@
 
 ## 2. `sebas-llm` 抽离
 
-- [ ] 2.1 建叶子 crate `crates/sebas-llm`：合并 `sebas-provider/src/anthropic_wire.rs` 与 `sebas-agent/src/llm/anthropic.rs`（`Message`/`ContentBlock`/`Usage`/`LlmRequest`/`LlmEvent`/`trait LlmClient`/`AnthropicClient`/SSE 解析/脚本化 fake）；验证新增的叶子断言测试通过（`cargo tree -p sebas-llm` 不含 `sebas-*`）且 wire 单测全绿
-- [ ] 2.2 `sebas-provider` 改为依赖 `sebas-llm`（目录、preset、探测、模型表、`fake-provider` 上游保留）；验证 `cargo test -p sebas-provider` 通过，且 `sebas fake-provider` 各 `test/<scenario>` 应答形状不变
+- [x] 2.1 建叶子 crate `crates/sebas-llm`：合并 `sebas-provider/src/anthropic_wire.rs` 与 `sebas-agent/src/llm/anthropic.rs`（`Message`/`ContentBlock`/`Usage`/`LlmRequest`/`LlmEvent`/`trait LlmClient`/`AnthropicClient`/SSE 解析/脚本化 fake）；验证新增的叶子断言测试通过（`cargo tree -p sebas-llm` 不含 `sebas-*`）且 wire 单测全绿
+- [x] 2.2 `sebas-provider` 改为依赖 `sebas-llm`（目录、preset、探测、模型表、`fake-provider` 上游保留）；验证 `cargo test -p sebas-provider` 通过，且 `sebas fake-provider` 各 `test/<scenario>` 应答形状不变
 
 ## 3. 驱动词表归 `sebas-domain`
 
-- [ ] 3.1 `AcpEvent`/`AcpCommand` → `sebas-domain::driver::{DriverEvent, DriverCommand}`，`sebas-acp` 只依赖 domain 实现词表；验证 `cargo tree -p sebas-acp` 不含其它驱动 crate，且「协议类型不外泄」单测通过
-- [ ] 3.2 消费点改名（根 crate、webui、dispatch）并删除并行枚举；验证 `cargo check --workspace` 通过、决策词汇单一定义的单测通过
+- [x] 3.1 `AcpEvent`/`AcpCommand` → `sebas-domain::driver::{DriverEvent, DriverCommand}`，`sebas-acp` 只依赖 domain 实现词表；验证 `cargo tree -p sebas-acp` 不含其它驱动 crate，且「协议类型不外泄」单测通过
+- [x] 3.2 消费点改名（根 crate、webui、dispatch）并删除并行枚举；验证 `cargo check --workspace` 通过、决策词汇单一定义的单测通过
 
 ## 4. 新内核（pi 形状 + object style）
 

@@ -1,7 +1,7 @@
 //! WebUI session-payload surfacing for the agent-advertised command table
 //! (openspec/changes/session-slash-commands task 2.2).
 //!
-//! The engine materializes `AcpEvent::AvailableCommands` into the session
+//! The engine materializes `DriverEvent::AvailableCommands` into the session
 //! snapshot; these tests pin the webui wire behavior around it:
 //! - a session with a command table → the row (`recent_sessions`) and the
 //!   detail/summary payload carry `available_commands`;
@@ -16,7 +16,7 @@
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use http_body_util::BodyExt;
-use sebas_acp::claude::AcpEvent;
+use sebas_acp::claude::DriverEvent;
 use sebas_channels::ChannelKey;
 use sebas_dispatch::engine::DispatchHandle;
 use sebas_dispatch::state::{Mapping, SessionMap};
@@ -136,7 +136,7 @@ async fn available_commands_event_reaches_http_payloads() {
     // 广告两个命令（即时路径 dispatch_acp_event；pump 路径 apply_event 的
     // 物化等价性已在 sebas-dispatch 用例钉住）。
     router
-        .dispatch_acp_event(AcpEvent::AvailableCommands {
+        .dispatch_acp_event(DriverEvent::AvailableCommands {
             session_id: "s-live".into(),
             commands: vec![
                 goal_command(),

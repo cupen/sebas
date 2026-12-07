@@ -85,7 +85,7 @@ async fn dispatch_text_drives_bridge_to_finished_emoji() {
         .record_root_msg_id(session_id.clone(), "om_fake_e2e".into())
         .await;
 
-    // 4) Production event pump: drains AcpEvent for the session,
+    // 4) Production event pump: drains DriverEvent for the session,
     //    flushes UpdateCard on debounce, fires React on FSM transitions.
     sebas::run::spawn_acp_pump(rx.clone(), router.clone(), session_id.clone());
 
@@ -342,7 +342,7 @@ async fn second_perm_turn_parks_in_the_engine_read_model() {
         router
             .emit(Out::SendAcp {
                 session_id: session_id.clone(),
-                cmd: sebas_acp::claude::session::AcpCommand::PermissionReply {
+                cmd: sebas_acp::claude::session::DriverCommand::PermissionReply {
                     session_id: session_id.clone(),
                     request_id,
                     decision: sebas_acp::claude::session::Decision::AllowOnce,

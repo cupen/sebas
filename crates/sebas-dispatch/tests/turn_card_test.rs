@@ -7,7 +7,7 @@
 
 use std::time::Duration;
 
-use sebas_acp::claude::session::AcpEvent;
+use sebas_acp::claude::session::DriverEvent;
 use sebas_channels::{ChannelEvent, ChannelKey};
 use sebas_dispatch::engine::{DispatchHandle, Out};
 use sebas_dispatch::state::{Mapping, SessionMap};
@@ -26,7 +26,7 @@ async fn continue_session_emits_per_turn_send_card_with_root_id() {
     let _ = router
         .apply_event(
             "sess-1",
-            &AcpEvent::Finished {
+            &DriverEvent::Finished {
                 session_id: "sess-1".into(),
             },
         )
@@ -85,7 +85,7 @@ async fn terminal_error_clears_queued_turns() {
     router
         .apply_event_to_out(
             "s1".into(),
-            &AcpEvent::TextDelta {
+            &DriverEvent::TextDelta {
                 session_id: "s1".into(),
                 delta: "x".into(),
             },
@@ -109,7 +109,7 @@ async fn terminal_error_clears_queued_turns() {
     router
         .apply_event_to_out(
             "s1".into(),
-            &AcpEvent::Error {
+            &DriverEvent::Error {
                 session_id: "s1".into(),
                 message: "dead".into(),
                 terminal: true,
@@ -144,7 +144,7 @@ async fn continue_while_in_flight_enqueues_no_card_no_sendacp_only_queue_react()
     router
         .apply_event_to_out(
             "s1".into(),
-            &AcpEvent::TextDelta {
+            &DriverEvent::TextDelta {
                 session_id: "s1".into(),
                 delta: "x".into(),
             },
@@ -191,7 +191,7 @@ async fn drain_queue_emits_next_turn_card_and_sendacp_after_finished() {
     router
         .apply_event_to_out(
             "s1".into(),
-            &AcpEvent::TextDelta {
+            &DriverEvent::TextDelta {
                 session_id: "s1".into(),
                 delta: "x".into(),
             },
@@ -224,7 +224,7 @@ async fn drain_queue_emits_next_turn_card_and_sendacp_after_finished() {
     router
         .apply_event_to_out(
             "s1".into(),
-            &AcpEvent::Finished {
+            &DriverEvent::Finished {
                 session_id: "s1".into(),
             },
         )
@@ -252,7 +252,7 @@ async fn drain_queue_emits_next_turn_card_and_sendacp_after_finished() {
     router
         .apply_event_to_out(
             "s1".into(),
-            &AcpEvent::Finished {
+            &DriverEvent::Finished {
                 session_id: "s1".into(),
             },
         )
@@ -283,7 +283,7 @@ async fn terminal_error_abandons_queued_turns() {
     router
         .apply_event_to_out(
             "s1".into(),
-            &AcpEvent::TextDelta {
+            &DriverEvent::TextDelta {
                 session_id: "s1".into(),
                 delta: "x".into(),
             },
@@ -304,7 +304,7 @@ async fn terminal_error_abandons_queued_turns() {
     router
         .apply_event_to_out(
             "s1".into(),
-            &AcpEvent::Error {
+            &DriverEvent::Error {
                 session_id: "s1".into(),
                 message: "dead".into(),
                 terminal: true,
@@ -337,7 +337,7 @@ async fn btw_command_queues_with_priority_ahead_of_existing_fifo() {
     router
         .apply_event_to_out(
             "s1".into(),
-            &AcpEvent::TextDelta {
+            &DriverEvent::TextDelta {
                 session_id: "s1".into(),
                 delta: "x".into(),
             },
@@ -371,7 +371,7 @@ async fn btw_command_queues_with_priority_ahead_of_existing_fifo() {
     router
         .apply_event_to_out(
             "s1".into(),
-            &AcpEvent::Finished {
+            &DriverEvent::Finished {
                 session_id: "s1".into(),
             },
         )
@@ -407,7 +407,7 @@ async fn missing_reply_to_is_fire_and_forget_root_id_none() {
     let _ = router
         .apply_event(
             "s1",
-            &AcpEvent::Finished {
+            &DriverEvent::Finished {
                 session_id: "s1".into(),
             },
         )
@@ -448,7 +448,7 @@ async fn three_turns_three_distinct_root_ids() {
     let _ = router
         .apply_event(
             "s1",
-            &AcpEvent::Finished {
+            &DriverEvent::Finished {
                 session_id: "s1".into(),
             },
         )
@@ -479,7 +479,7 @@ async fn three_turns_three_distinct_root_ids() {
     router
         .apply_event_to_out(
             "s1".into(),
-            &AcpEvent::Finished {
+            &DriverEvent::Finished {
                 session_id: "s1".into(),
             },
         )
@@ -513,7 +513,7 @@ async fn three_turns_three_distinct_root_ids() {
     router
         .apply_event_to_out(
             "s1".into(),
-            &AcpEvent::Finished {
+            &DriverEvent::Finished {
                 session_id: "s1".into(),
             },
         )
@@ -560,7 +560,7 @@ async fn streaming_update_after_second_turn_targets_current_card() {
     router
         .apply_event_to_out(
             "s1".into(),
-            &AcpEvent::Finished {
+            &DriverEvent::Finished {
                 session_id: "s1".into(),
             },
         )
@@ -606,7 +606,7 @@ async fn streaming_update_after_second_turn_targets_current_card() {
     router
         .apply_event_to_out(
             "s1".into(),
-            &AcpEvent::TextDelta {
+            &DriverEvent::TextDelta {
                 session_id: "s1".into(),
                 delta: "streaming chunk".into(),
             },

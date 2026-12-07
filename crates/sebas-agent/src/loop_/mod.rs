@@ -5,7 +5,7 @@
 //! 与真实 Anthropic 流上的 `stop_reason == tool_use` 等价，同时让有状态
 //! fake（恒返回 EndTurn）也能驱动多步测试。
 
-use crate::llm::{consult, LlmClient, LlmRequest, StopReason, StreamEvent};
+use crate::llm::{LlmClient, LlmEvent, LlmRequest, StopReason, consult, turn_usage};
 use crate::message::{
     rewrite_for_history, BudgetConfig, ContentBlock, ImageSource, Message, Role, ToolErrorKind,
     ToolOutput,
@@ -285,9 +285,10 @@ impl TurnEngine {
                 tools,
                 max_tokens: 8192,
             };
-            let sink = |ev: StreamEvent| match ev {
-                StreamEvent::TextDelta(d) => emit.text_delta(&d),
-                StreamEvent::ThinkingDelta(d) => emit.thinking_delta(&d),
+            let sink = |ev: LlmEvent| match ev {
+                LlmEvent::TextDelta(d) => emit.text_delta(&d),
+                LlmEvent::ThinkingDelta(d) => emit.thinking_delta(&d),
+                _ => {}
             };
             let turn = tokio::select! {
                 _ = cancel.cancelled() => return TurnOutcome::Cancelled,
@@ -300,11 +301,11 @@ impl TurnEngine {
                     Ok(t) => {
                         // （add-local-usage-statistics 3.1）跨模型调用累计：
                         // 逐字段求和（None 保 None）。
-                        usage.accumulate(&t.usage);
+                        usage.accumulate(&turn_usage(&t.usage));
                         t
                     }
                     Err(e) => {
-                        return TurnOutcome::Failed { terminal: e.terminal, message: e.message };
+                        return TurnOutcome::Failed { terminal: e.is_terminal(), message: e.message };
                     }
                 },
             };
@@ -1443,7 +1444,7 @@ mod tests {
         async fn stream_turn(
             &self,
             req: &LlmRequest,
-            _sink: &(dyn Fn(StreamEvent) + Send + Sync),
+            _sink: &(dyn Fn(LlmEvent) + Send + Sync),
         ) -> Result<crate::llm::LlmTurn, crate::llm::LlmError> {
             self.tool_counts.lock().unwrap().push(req.tools.len());
             self.turns

@@ -1,14 +1,14 @@
-//! AcpEvent → 中立卡片元素的累积翻译（openspec/specs/feishu-cards/spec.md）。
+//! DriverEvent → 中立卡片元素的累积翻译（openspec/specs/feishu-cards/spec.md）。
 //!
 //! 属于业务编排层：feishu 的形状（`CardElement` 等）收敛到 adapter，router
 //! 只累积**中立** `ChannelElement`（`sebas-channels`），feishu 适配器把累积
 //! 结果按 spec 渲染成飞书 card JSON（decouple-feishu-channel task 3）。
 
 use crate::cards::CardConfig;
-use sebas_acp::claude::session::AcpEvent;
+use sebas_acp::claude::session::DriverEvent;
 use sebas_channels::card::{ChannelElement, CollapsiblePanel, DivText, RichText};
 
-/// 卡片累积的中立输入（extract-im-service）：core 内的 `AcpEvent` 与 im
+/// 卡片累积的中立输入（extract-im-service）：core 内的 `DriverEvent` 与 im
 /// 进程经通道拉取的 turn 流都归一到此形状 —— 卡片机单份实现，两端复用
 /// （design D3）。`PermissionRequest`/`UsageUpdate` 不进卡片 body（审批走
 /// 独立卡、usage 随 SessionInfo），故 `from_acp` 对其返回 None。
@@ -42,27 +42,27 @@ pub enum CardInput {
 }
 
 impl CardInput {
-    pub fn from_acp(event: &AcpEvent) -> Option<Self> {
+    pub fn from_acp(event: &DriverEvent) -> Option<Self> {
         Some(match event {
-            AcpEvent::TextDelta { delta, .. } => CardInput::TextDelta {
+            DriverEvent::TextDelta { delta, .. } => CardInput::TextDelta {
                 delta: delta.clone(),
             },
-            AcpEvent::ThinkingDelta { delta, .. } => CardInput::ThinkingDelta {
+            DriverEvent::ThinkingDelta { delta, .. } => CardInput::ThinkingDelta {
                 delta: delta.clone(),
             },
-            AcpEvent::ToolStart {
+            DriverEvent::ToolStart {
                 tool_name, args, ..
             } => CardInput::ToolStart {
                 tool_name: tool_name.clone(),
                 args: args.clone(),
             },
-            AcpEvent::ToolEnd {
+            DriverEvent::ToolEnd {
                 tool_name, result, ..
             } => CardInput::ToolEnd {
                 tool_name: tool_name.clone(),
                 result: result.clone(),
             },
-            AcpEvent::ToolProgress {
+            DriverEvent::ToolProgress {
                 tool_name,
                 progress,
                 ..
@@ -70,20 +70,20 @@ impl CardInput {
                 tool_name: tool_name.clone(),
                 progress: progress.clone(),
             },
-            AcpEvent::Finished { .. } => CardInput::Finished,
-            AcpEvent::Error { message, .. } => CardInput::Error {
+            DriverEvent::Finished { .. } => CardInput::Finished,
+            DriverEvent::Error { message, .. } => CardInput::Error {
                 message: message.clone(),
             },
-            AcpEvent::ModelChanged { model_id, .. } => CardInput::ModelChanged {
+            DriverEvent::ModelChanged { model_id, .. } => CardInput::ModelChanged {
                 model_id: model_id.clone(),
             },
-            AcpEvent::PermissionRequest { .. } | AcpEvent::UsageUpdate { .. } => return None,
+            DriverEvent::PermissionRequest { .. } | DriverEvent::UsageUpdate { .. } => return None,
             // （add-agent-mode-selection）mode 切换不进卡片流——与模型切换
             // 不同，它不是回合内容，只影响门控行为（快照/头部 UI 呈现）。
-            AcpEvent::ModeChanged { .. } => return None,
+            DriverEvent::ModeChanged { .. } => return None,
             // （session-slash-commands）命令表物化只走映射/快照，不是回合
             // 内容，不进卡片流。
-            AcpEvent::AvailableCommands { .. } => return None,
+            DriverEvent::AvailableCommands { .. } => return None,
         })
     }
 }
@@ -97,7 +97,7 @@ impl CardInput {
 /// - `fold_long_output=false` 时保持内联展示（结果仍受 10240 硬上限保护），
 ///   另有总量兜底（24000 字符上限 + 80 递归元素上限，Hr 连后一个一起丢）。
 /// - PermissionRequest 不累积（走独立 SendCard）。
-pub fn apply_event_to_card(body: &mut Vec<ChannelElement>, event: &AcpEvent, cfg: &CardConfig) {
+pub fn apply_event_to_card(body: &mut Vec<ChannelElement>, event: &DriverEvent, cfg: &CardConfig) {
     if let Some(input) = CardInput::from_acp(event) {
         apply_input_to_card(body, &input, cfg);
     }
@@ -659,7 +659,7 @@ mod tests {
         c.fold_long_output = true;
         apply_event_to_card(
             &mut body,
-            &AcpEvent::TextDelta {
+            &DriverEvent::TextDelta {
                 session_id: "s1".into(),
                 delta: "一二三四五六七八九十X".into(),
             },
@@ -682,7 +682,7 @@ mod tests {
         let mut body = Vec::new();
         apply_event_to_card(
             &mut body,
-            &AcpEvent::ThinkingDelta {
+            &DriverEvent::ThinkingDelta {
                 session_id: "s1".into(),
                 delta: "secret reasoning".into(),
             },
@@ -701,7 +701,7 @@ mod tests {
         // fold 路径：ToolStart 建面板 + ToolEnd 结果 0 不输出。
         apply_event_to_card(
             &mut body,
-            &AcpEvent::ToolStart {
+            &DriverEvent::ToolStart {
                 session_id: "s1".into(),
                 tool_name: "Bash".into(),
                 args: serde_json::json!({}),
@@ -711,7 +711,7 @@ mod tests {
         );
         apply_event_to_card(
             &mut body,
-            &AcpEvent::ToolEnd {
+            &DriverEvent::ToolEnd {
                 session_id: "s1".into(),
                 tool_name: "Bash".into(),
                 result: "shhh".into(),

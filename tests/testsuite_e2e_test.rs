@@ -3385,7 +3385,7 @@ mod mode_and_model {
     /// session-slash-commands 5.2：命令广告与透传的进程级旅程（Windows 可跑）。
     ///
     /// fake-claude 带 `--advertise-commands`：
-    /// 1. initialize 握手的命令表经 `AcpEvent::AvailableCommands` → 引擎物化 →
+    /// 1. initialize 握手的命令表经 `DriverEvent::AvailableCommands` → 引擎物化 →
     ///    会话 detail 的 `available_commands`（goal 带参数提示 + 说明、compact
     ///    裸命令）——面板的数据源在进程级可见；
     /// 2. `/goal some-condition`、`/compact` 两条提交 200 接受后**原样**到达

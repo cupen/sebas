@@ -10,14 +10,13 @@
 //!   「runtime switch takes effect on the next hook consult」）。
 
 use sebas_acp::claude::manager::SessionManager;
-use sebas_acp::claude::session::{AcpCommand, AcpEvent};
+use sebas_acp::claude::session::{DriverCommand, DriverEvent};
 use std::path::PathBuf;
 use std::time::Duration;
 
 fn fake() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .expect("workspace root")
+        .join("../..")
         .join("target/debug/fake-claude-cli")
 }
 
@@ -34,13 +33,13 @@ fn unique_journal(tag: &str) -> PathBuf {
 }
 
 /// 等一个事件；PermissionRequest 直接视为失败（bypass 档必须静默）。
-async fn next_event(mgr: &SessionManager, id: &str) -> AcpEvent {
+async fn next_event(mgr: &SessionManager, id: &str) -> DriverEvent {
     let evt = tokio::time::timeout(Duration::from_secs(3), mgr.next_event(id))
         .await
         .expect("event timeout")
         .expect("event stream open");
     assert!(
-        !matches!(evt, AcpEvent::PermissionRequest { .. }),
+        !matches!(evt, DriverEvent::PermissionRequest { .. }),
         "bypass tier must not produce a PermissionRequest, got {evt:?}"
     );
     evt
@@ -74,7 +73,7 @@ async fn resume_with_desired_mode_auto_keeps_first_tool_call_hook_silent() {
     // 首个工具调用：ask 档本必弹卡的 perm prompt 在 bypass 档静默直达收尾。
     mgr.send(
         &outcome.session_id,
-        AcpCommand::ContinueSession {
+        DriverCommand::ContinueSession {
             session_id: outcome.session_id.clone(),
             prompt: "perm".into(),
         },
@@ -86,14 +85,14 @@ async fn resume_with_desired_mode_auto_keeps_first_tool_call_hook_silent() {
     let mut finished = false;
     for _ in 0..10 {
         match next_event(&mgr, &outcome.session_id).await {
-            AcpEvent::ToolEnd {
+            DriverEvent::ToolEnd {
                 tool_name, result, ..
             } => {
                 assert_eq!(tool_name, "Bash");
                 assert!(result.contains("perm done"), "tool ran silently: {result}");
                 saw_tool_end = true;
             }
-            AcpEvent::Finished { .. } => {
+            DriverEvent::Finished { .. } => {
                 finished = true;
                 break;
             }
@@ -147,7 +146,7 @@ async fn set_mode_auto_silences_the_next_tool_call_without_respawn() {
     // 第一个 perm prompt（默认 ask 档）：照常产生 PermissionRequest。
     mgr.send(
         &id,
-        AcpCommand::CreateSession {
+        DriverCommand::CreateSession {
             session_id: id.clone(),
             prompt: "perm".into(),
         },
@@ -160,7 +159,7 @@ async fn set_mode_auto_silences_the_next_tool_call_without_respawn() {
             .await
             .expect("event timeout")
             .expect("stream open");
-        if let AcpEvent::PermissionRequest { request_id: rid, .. } = evt {
+        if let DriverEvent::PermissionRequest { request_id: rid, .. } = evt {
             request_id = Some(rid);
             break;
         }
@@ -170,7 +169,7 @@ async fn set_mode_auto_silences_the_next_tool_call_without_respawn() {
     // 泊车期间切 auto：SetMode 被执行体接受 → ModeChanged（控制面事实）。
     mgr.send(
         &id,
-        AcpCommand::SetMode {
+        DriverCommand::SetMode {
             session_id: id.clone(),
             mode: "auto".into(),
         },
@@ -184,12 +183,12 @@ async fn set_mode_auto_silences_the_next_tool_call_without_respawn() {
             .expect("event timeout")
             .expect("stream open");
         match evt {
-            AcpEvent::ModeChanged { mode, .. } => {
+            DriverEvent::ModeChanged { mode, .. } => {
                 assert_eq!(mode, "auto");
                 mode_changed = true;
                 break;
             }
-            AcpEvent::Error { message, .. } => {
+            DriverEvent::Error { message, .. } => {
                 panic!("SetMode(auto) must be accepted, got error: {message}");
             }
             _ => {}
@@ -200,7 +199,7 @@ async fn set_mode_auto_silences_the_next_tool_call_without_respawn() {
     // 放行当前请求（首要语义不回退），回合收尾。
     mgr.send(
         &id,
-        AcpCommand::PermissionReply {
+        DriverCommand::PermissionReply {
             session_id: id.clone(),
             request_id,
             decision: sebas_acp::claude::session::Decision::AllowOnce,
@@ -209,7 +208,7 @@ async fn set_mode_auto_silences_the_next_tool_call_without_respawn() {
     .await
     .expect("reply");
     for _ in 0..10 {
-        if let AcpEvent::Finished { .. } = next_event(&mgr, &id).await {
+        if let DriverEvent::Finished { .. } = next_event(&mgr, &id).await {
             break;
         }
     }
@@ -217,7 +216,7 @@ async fn set_mode_auto_silences_the_next_tool_call_without_respawn() {
     // 第二个 perm prompt：下一次 hook 咨询已读新档——零弹卡直达收尾。
     mgr.send(
         &id,
-        AcpCommand::ContinueSession {
+        DriverCommand::ContinueSession {
             session_id: id.clone(),
             prompt: "perm".into(),
         },
@@ -228,11 +227,11 @@ async fn set_mode_auto_silences_the_next_tool_call_without_respawn() {
     let mut finished = false;
     for _ in 0..10 {
         match next_event(&mgr, &id).await {
-            AcpEvent::ToolEnd { result, .. } => {
+            DriverEvent::ToolEnd { result, .. } => {
                 assert!(result.contains("perm done"), "tool ran silently: {result}");
                 saw_tool_end = true;
             }
-            AcpEvent::Finished { .. } => {
+            DriverEvent::Finished { .. } => {
                 finished = true;
                 break;
             }

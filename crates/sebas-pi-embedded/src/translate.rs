@@ -1,6 +1,6 @@
-//! `pi::sdk::AgentEvent` → `sebas_acp::AcpEvent` 翻译（embed-pi-agent-runtime D5）。
+//! `pi::sdk::AgentEvent` → `sebas_acp::DriverEvent` 翻译（embed-pi-agent-runtime D5）。
 //!
-//! 蓝本是 `sebas-acp/src/pi/codec.rs::translate_event`（RPC 帧 → AcpEvent），
+//! 蓝本是 `sebas-acp/src/pi/codec.rs::translate_event`（RPC 帧 → DriverEvent），
 //! 这里删去 JSON 帧解析层、直接对 SDK 枚举匹配。语义纪律与旧驱动一致：
 //!
 //! - `Finished` **不在**本模块产出：回合边界锚在 `prompt()` future settle 之后，
@@ -11,7 +11,7 @@
 //!   时序列化整个对象（保真兜底）。
 
 use pi::sdk::{AgentEvent, AssistantMessageEvent, Message, ModelEntry, ModelRegistry, ToolOutput};
-use sebas_acp::{AcpEvent, AcpModelInfo, TurnUsage};
+use sebas_acp::{DriverEvent, AcpModelInfo, TurnUsage};
 use std::collections::HashSet;
 
 /// 翻译器状态：usage 去重（每回合复位）。
@@ -32,12 +32,12 @@ impl Translator {
     }
 }
 
-/// 一条 SDK 事件 → 零到多条 `AcpEvent`。回合 settle / 终态错误由驱动层处理。
+/// 一条 SDK 事件 → 零到多条 `DriverEvent`。回合 settle / 终态错误由驱动层处理。
 pub(crate) fn translate_agent_event(
     session_id: &str,
     event: &AgentEvent,
     translator: &mut Translator,
-) -> Vec<AcpEvent> {
+) -> Vec<DriverEvent> {
     let sid = || session_id.to_string();
     match event {
         AgentEvent::MessageUpdate {
@@ -51,7 +51,7 @@ pub(crate) fn translate_agent_event(
                 let non_empty = key != (0, 0, 0, 0);
                 if non_empty && translator.last_usage != Some(key) {
                     translator.last_usage = Some(key);
-                    out.push(AcpEvent::UsageUpdate {
+                    out.push(DriverEvent::UsageUpdate {
                         session_id: sid(),
                         usage: TurnUsage {
                             model: Some(format!("{}/{}", assistant.provider, assistant.model)),
@@ -65,13 +65,13 @@ pub(crate) fn translate_agent_event(
             }
             match assistant_message_event {
                 AssistantMessageEvent::TextDelta { delta, .. } if !delta.is_empty() => {
-                    out.push(AcpEvent::TextDelta {
+                    out.push(DriverEvent::TextDelta {
                         session_id: sid(),
                         delta: delta.clone(),
                     });
                 }
                 AssistantMessageEvent::ThinkingDelta { delta, .. } if !delta.is_empty() => {
-                    out.push(AcpEvent::ThinkingDelta {
+                    out.push(DriverEvent::ThinkingDelta {
                         session_id: sid(),
                         delta: delta.clone(),
                     });
@@ -86,7 +86,7 @@ pub(crate) fn translate_agent_event(
             tool_call_id,
             tool_name,
             args,
-        } => vec![AcpEvent::ToolStart {
+        } => vec![DriverEvent::ToolStart {
             session_id: sid(),
             tool_name: tool_name.clone(),
             args: args.clone(),
@@ -97,7 +97,7 @@ pub(crate) fn translate_agent_event(
             tool_name,
             partial_result,
             ..
-        } => vec![AcpEvent::ToolProgress {
+        } => vec![DriverEvent::ToolProgress {
             session_id: sid(),
             tool_name: tool_name.clone(),
             progress: render_tool_output(partial_result),
@@ -107,14 +107,14 @@ pub(crate) fn translate_agent_event(
             tool_name,
             result,
             ..
-        } => vec![AcpEvent::ToolEnd {
+        } => vec![DriverEvent::ToolEnd {
             session_id: sid(),
             tool_name: tool_name.clone(),
             result: render_tool_output(result),
             tool_use_id: non_empty_call_id(tool_call_id),
         }],
         // 其余事件（AgentStart/AgentEnd/Turn*/Message*/compaction/retry/
-        // failover/provider-error…）不发明新 AcpEvent：回合边界与错误由驱动层
+        // failover/provider-error…）不发明新 DriverEvent：回合边界与错误由驱动层
         // 用 prompt future 的 settle 结果统一收口。
         _ => Vec::new(),
     }
@@ -227,8 +227,8 @@ pub(crate) fn resolve_model_ref(
 }
 
 /// `set_model` 失败回执：非终态 `Error` + 稳定标记（会话仍可用，模型未变）。
-pub(crate) fn set_model_failure(session_id: &str, model_id: &str, error: &str) -> AcpEvent {
-    AcpEvent::Error {
+pub(crate) fn set_model_failure(session_id: &str, model_id: &str, error: &str) -> DriverEvent {
+    DriverEvent::Error {
         session_id: session_id.to_string(),
         message: format!(
             "set model {model_id:?} 被拒绝（{error}），{}",
@@ -287,11 +287,11 @@ mod tests {
         );
         assert!(evts.iter().any(|e| matches!(
             e,
-            AcpEvent::TextDelta { delta, .. } if delta == "hello"
+            DriverEvent::TextDelta { delta, .. } if delta == "hello"
         )));
         assert!(
             evts.iter()
-                .any(|e| matches!(e, AcpEvent::UsageUpdate { .. }))
+                .any(|e| matches!(e, DriverEvent::UsageUpdate { .. }))
         );
 
         let evts = translate_agent_event(
@@ -305,7 +305,7 @@ mod tests {
         );
         assert!(evts.iter().any(|e| matches!(
             e,
-            AcpEvent::ThinkingDelta { delta, .. } if delta == "hmm"
+            DriverEvent::ThinkingDelta { delta, .. } if delta == "hmm"
         )));
     }
 
@@ -323,7 +323,7 @@ mod tests {
         );
         assert!(
             evts.iter()
-                .all(|event| matches!(event, AcpEvent::UsageUpdate { .. })),
+                .all(|event| matches!(event, DriverEvent::UsageUpdate { .. })),
             "toolcall deltas carry no content events: {evts:?}"
         );
     }
@@ -340,7 +340,7 @@ mod tests {
                 tr,
             )
             .into_iter()
-            .filter(|e| matches!(e, AcpEvent::UsageUpdate { .. }))
+            .filter(|e| matches!(e, DriverEvent::UsageUpdate { .. }))
             .count()
         };
         assert_eq!(count_usage(&mut tr), 1);
@@ -360,7 +360,7 @@ mod tests {
         let evts = translate_agent_event("s", &start, &mut tr);
         assert!(matches!(
             evts.as_slice(),
-            [AcpEvent::ToolStart { tool_name, tool_use_id: Some(id), .. }]
+            [DriverEvent::ToolStart { tool_name, tool_use_id: Some(id), .. }]
                 if tool_name == "bash" && id == "c1"
         ));
 
@@ -380,7 +380,7 @@ mod tests {
         let evts = translate_agent_event("s", &end, &mut tr);
         assert!(matches!(
             evts.as_slice(),
-            [AcpEvent::ToolEnd { result, tool_use_id: Some(id), .. }]
+            [DriverEvent::ToolEnd { result, tool_use_id: Some(id), .. }]
                 if result == "done" && id == "c1"
         ));
     }

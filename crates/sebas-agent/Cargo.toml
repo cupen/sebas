@@ -24,6 +24,9 @@ uuid = { version = "1", features = ["v4"] }
 # 中立共享域层：审批决定词汇的**单一**定义处（type-session-vocabularies 3.2）。
 # 本 crate 的原 `policy::ApprovalAnswer` 改为再导出，不再自持一份并行枚举。
 sebas-domain = { path = "../sebas-domain" }
+# 供应商协议实现与客户端契约的**唯一**提供者（own-sebas-agent 2.1）：本 crate
+# 的 `llm` 模块改为再导出，不再自持一份 wire。
+sebas-llm = { path = "../sebas-llm" }
 
 tempfile = "3"
 

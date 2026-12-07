@@ -15,7 +15,7 @@
 //! 测试安全），绝不触碰 `~/.sebas` / `~/.pi`。
 
 use sebas_acp::claude::manager::{AgentEntry, SessionManager};
-use sebas_acp::{AcpCommand, AcpEvent};
+use sebas_acp::{DriverCommand, DriverEvent};
 use sebas_pi_embedded::{EmbeddedPiDriver, ProviderCredential};
 use std::collections::HashMap;
 use std::io::BufRead;
@@ -216,9 +216,9 @@ fn dir_contains(dir: &Path, needle: &str) -> Option<PathBuf> {
 }
 
 async fn collect_turn(
-    rx: &Arc<tokio::sync::Mutex<tokio::sync::mpsc::Receiver<AcpEvent>>>,
+    rx: &Arc<tokio::sync::Mutex<tokio::sync::mpsc::Receiver<DriverEvent>>>,
     timeout: Duration,
-) -> Vec<AcpEvent> {
+) -> Vec<DriverEvent> {
     let mut events = Vec::new();
     let deadline = tokio::time::Instant::now() + timeout;
     loop {
@@ -231,8 +231,8 @@ async fn collect_turn(
         let Ok(Some(event)) = received else {
             return events;
         };
-        let terminal = matches!(event, AcpEvent::Error { terminal: true, .. });
-        let finished = matches!(event, AcpEvent::Finished { .. });
+        let terminal = matches!(event, DriverEvent::Error { terminal: true, .. });
+        let finished = matches!(event, DriverEvent::Finished { .. });
         events.push(event);
         if terminal || finished {
             return events;
@@ -280,7 +280,7 @@ async fn bridge_feeds_the_upstream_with_the_in_memory_key_only() {
     let rx = mgr.event_rx(&sid).await.expect("event rx");
     mgr.send(
         &sid,
-        AcpCommand::ContinueSession {
+        DriverCommand::ContinueSession {
             session_id: sid.clone(),
             prompt: "hello".to_string(),
         },
@@ -291,7 +291,7 @@ async fn bridge_feeds_the_upstream_with_the_in_memory_key_only() {
     assert!(
         events
             .iter()
-            .any(|e| matches!(e, AcpEvent::Finished { .. })),
+            .any(|e| matches!(e, DriverEvent::Finished { .. })),
         "turn must finish: {events:?}"
     );
 
@@ -427,7 +427,7 @@ async fn bridge_without_default_selection_still_runs_a_turn() {
     let rx = mgr.event_rx(&sid).await.expect("event rx");
     mgr.send(
         &sid,
-        AcpCommand::ContinueSession {
+        DriverCommand::ContinueSession {
             session_id: sid.clone(),
             prompt: "hello".to_string(),
         },
@@ -438,7 +438,7 @@ async fn bridge_without_default_selection_still_runs_a_turn() {
     assert!(
         events
             .iter()
-            .any(|e| matches!(e, AcpEvent::Finished { .. })),
+            .any(|e| matches!(e, DriverEvent::Finished { .. })),
         "turn must finish even without a default provider: {events:?}"
     );
 

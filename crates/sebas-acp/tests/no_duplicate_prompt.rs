@@ -9,7 +9,7 @@
 //! four text chunks for a single user message.
 
 use sebas_acp::claude::manager::SessionManager;
-use sebas_acp::claude::session::{AcpCommand, AcpEvent};
+use sebas_acp::claude::session::{DriverCommand, DriverEvent};
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -17,8 +17,7 @@ use std::time::Duration;
 async fn one_prompt_yields_text_pair_then_usage_then_finish() {
     let mgr = SessionManager::claude_only(Duration::from_secs(30));
     let fake = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .expect("workspace root")
+        .join("../..")
         .join("target/debug/fake-claude-cli");
     let id = mgr
         .create_claude_session(fake.to_str().unwrap(), vec![], None, vec![], "".into())
@@ -29,7 +28,7 @@ async fn one_prompt_yields_text_pair_then_usage_then_finish() {
     // have already sent it.
     mgr.send(
         &id,
-        AcpCommand::CreateSession {
+        DriverCommand::CreateSession {
             session_id: id.clone(),
             prompt: "hi".into(),
         },
@@ -52,17 +51,17 @@ async fn one_prompt_yields_text_pair_then_usage_then_finish() {
             .expect("timeout on leading event")
             .expect("leading event");
         match evt {
-            AcpEvent::AvailableCommands { commands, .. } => {
+            DriverEvent::AvailableCommands { commands, .. } => {
                 assert!(
                     commands.is_empty(),
                     "the bare stub advertises no commands, got {commands:?}"
                 );
             }
             // init 帧观察出的 ModelChanged 是合法先导事件（2.2）。
-            AcpEvent::ModelChanged { .. } => {}
+            DriverEvent::ModelChanged { .. } => {}
             other => {
                 assert!(
-                    matches!(&other, AcpEvent::TextDelta { delta, .. } if delta == "hello "),
+                    matches!(&other, DriverEvent::TextDelta { delta, .. } if delta == "hello "),
                     "first turn event must be TextDelta(\"hello \"), got {other:?}",
                 );
                 break;
@@ -83,17 +82,17 @@ async fn one_prompt_yields_text_pair_then_usage_then_finish() {
         .expect("event 4");
 
     assert!(
-        matches!(&evt2, AcpEvent::TextDelta { delta, .. } if delta == "world"),
+        matches!(&evt2, DriverEvent::TextDelta { delta, .. } if delta == "world"),
         "second event must be TextDelta(\"world\") — a duplicate-prompt bug would surface as a second \"hello \" here, got {evt2:?}",
     );
     // add-local-usage-statistics：usage 先于 Finished（引擎在 Finished 臂
     // 结算本地账本行，后到的 usage 会被孤儿累计器丢弃）。
     assert!(
-        matches!(evt3, AcpEvent::UsageUpdate { .. }),
+        matches!(evt3, DriverEvent::UsageUpdate { .. }),
         "third event must be UsageUpdate, got {evt3:?}",
     );
     assert!(
-        matches!(evt4, AcpEvent::Finished { .. }),
+        matches!(evt4, DriverEvent::Finished { .. }),
         "fourth event must be Finished, got {evt4:?}",
     );
 
@@ -108,7 +107,7 @@ async fn one_prompt_yields_text_pair_then_usage_then_finish() {
     let mut extra_text_count = 0usize;
     loop {
         match tokio::time::timeout(Duration::from_millis(500), mgr.next_event(&id)).await {
-            Ok(Some(AcpEvent::TextDelta { .. })) => extra_text_count += 1,
+            Ok(Some(DriverEvent::TextDelta { .. })) => extra_text_count += 1,
             Ok(Some(_)) => {}
             Ok(None) | Err(_) => break,
         }

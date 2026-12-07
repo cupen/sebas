@@ -246,7 +246,7 @@ async fn model_call_budget_exhaustion_ends_cleanly() {
     assert!(matches!(&evs[..], [.., AgentEvent::Finished { .. }]));
     assert!(!evs.iter().any(|e| matches!(e, AgentEvent::Error { .. })));
     // 预算耗尽语义可见（FinishReason::Budget 由引擎收敛为正常 Finished——
-    // 1a 的 AgentEvent 词汇与 AcpEvent 对齐，无 budget 变体；终态后引擎
+    // 1a 的 AgentEvent 词汇与 DriverEvent 对齐，无 budget 变体；终态后引擎
     // 不再调用模型是结构性保证：max_model_calls=2，脚本只有 2 项且都消费完）。
 }
 

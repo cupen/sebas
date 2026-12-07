@@ -9,7 +9,7 @@
 //!   tests/config_test.rs 与 sebas-models）；
 //! - wire 帧观察（system init 帧 model 名）发 `ModelChanged`——快照的
 //!   current 从 "default" 覆盖为观察值（D5 自愈语义）；
-//! - `AcpCommand::SetModel` 走 SDK `set_model` 控制协议（"default" → None）：
+//! - `DriverCommand::SetModel` 走 SDK `set_model` 控制协议（"default" → None）：
 //!   journal 记录控制请求、乐观 `ModelChanged`；切回 "default" 后观察值
 //!   纠偏覆盖乐观值（fake 的 assistant 帧回到 "fake"）。
 //!
@@ -17,7 +17,7 @@
 //! 随 set_model 更新、journal 记 `model_change`）。
 
 use sebas_acp::claude::manager::{AgentEntry, SessionManager};
-use sebas_acp::claude::session::{AcpCommand, AcpEvent};
+use sebas_acp::claude::session::{DriverCommand, DriverEvent};
 use sebas_acp::{ClaudeDriver, AcpModelInfo};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -26,8 +26,7 @@ use std::time::Duration;
 
 fn fake() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .expect("workspace root")
+        .join("../..")
         .join("target/debug/fake-claude-cli")
 }
 
@@ -38,11 +37,11 @@ fn journal(tag: &str) -> PathBuf {
     dir.join(format!("{tag}.jsonl"))
 }
 
-async fn drain_until<F: Fn(&AcpEvent) -> bool>(
+async fn drain_until<F: Fn(&DriverEvent) -> bool>(
     mgr: &SessionManager,
     id: &str,
     pred: F,
-) -> AcpEvent {
+) -> DriverEvent {
     for _ in 0..20 {
         let evt = tokio::time::timeout(Duration::from_secs(5), mgr.next_event(id))
             .await
@@ -164,16 +163,16 @@ async fn first_turn_frames_observe_model_and_emit_model_changed() {
 
     mgr.send(
         &id,
-        AcpCommand::CreateSession {
+        DriverCommand::CreateSession {
             session_id: id.clone(),
             prompt: "hello".into(),
         },
     )
     .await
     .expect("prompt");
-    let evt = drain_until(&mgr, &id, |e| matches!(e, AcpEvent::ModelChanged { .. })).await;
+    let evt = drain_until(&mgr, &id, |e| matches!(e, DriverEvent::ModelChanged { .. })).await;
     match evt {
-        AcpEvent::ModelChanged { model_id, .. } => {
+        DriverEvent::ModelChanged { model_id, .. } => {
             assert_eq!(
                 model_id, "fake",
                 "the init frame's model name must overwrite the spawn-time default"
@@ -182,8 +181,8 @@ async fn first_turn_frames_observe_model_and_emit_model_changed() {
         other => panic!("expected ModelChanged, got {other:?}"),
     }
     // 回合照常收尾：观察不破坏既有事件流。
-    let evt = drain_until(&mgr, &id, |e| matches!(e, AcpEvent::Finished { .. })).await;
-    assert!(matches!(evt, AcpEvent::Finished { .. }));
+    let evt = drain_until(&mgr, &id, |e| matches!(e, DriverEvent::Finished { .. })).await;
+    assert!(matches!(evt, DriverEvent::Finished { .. }));
 }
 
 /// SetModel 全链（spec 场景「Claude switch applies from the next turn」）：
@@ -208,59 +207,59 @@ async fn set_model_switches_via_control_protocol_and_frames_correct() {
     // 首回合：init 帧观察 → current = "fake"。
     mgr.send(
         &id,
-        AcpCommand::CreateSession {
+        DriverCommand::CreateSession {
             session_id: id.clone(),
             prompt: "hello".into(),
         },
     )
     .await
     .expect("first prompt");
-    let evt = drain_until(&mgr, &id, |e| matches!(e, AcpEvent::ModelChanged { .. })).await;
-    assert!(matches!(evt, AcpEvent::ModelChanged { model_id, .. } if model_id == "fake"));
-    drain_until(&mgr, &id, |e| matches!(e, AcpEvent::Finished { .. })).await;
+    let evt = drain_until(&mgr, &id, |e| matches!(e, DriverEvent::ModelChanged { .. })).await;
+    assert!(matches!(evt, DriverEvent::ModelChanged { model_id, .. } if model_id == "fake"));
+    drain_until(&mgr, &id, |e| matches!(e, DriverEvent::Finished { .. })).await;
 
     // 切到 "opus"：SDK set_model(Some("opus")) 送达（journal）+ 乐观
     // ModelChanged。
     mgr.set_model(&id, "opus").await.expect("switch delivered");
-    let evt = drain_until(&mgr, &id, |e| matches!(e, AcpEvent::ModelChanged { .. })).await;
-    assert!(matches!(evt, AcpEvent::ModelChanged { model_id, .. } if model_id == "opus"));
+    let evt = drain_until(&mgr, &id, |e| matches!(e, DriverEvent::ModelChanged { .. })).await;
+    assert!(matches!(evt, DriverEvent::ModelChanged { model_id, .. } if model_id == "opus"));
     wait_model_change(&journal_path, "\"model\":\"opus\"");
 
     // 下一回合：assistant 帧报告 "opus"（fake 已切换）——观察与乐观值一致，
     // 无二次 ModelChanged，回合正常收尾。
     mgr.send(
         &id,
-        AcpCommand::ContinueSession {
+        DriverCommand::ContinueSession {
             session_id: id.clone(),
             prompt: "hello".into(),
         },
     )
     .await
     .expect("second prompt");
-    drain_until(&mgr, &id, |e| matches!(e, AcpEvent::Finished { .. })).await;
+    drain_until(&mgr, &id, |e| matches!(e, DriverEvent::Finished { .. })).await;
 
     // 切回 "default"（SDK None）：乐观写 "default"；下一回合帧报告
     // "fake" → 观察值纠偏覆盖乐观值（D5 自愈：无失败回执协议下的诚实
     // current）。
     mgr.set_model(&id, "default").await.expect("switch back");
-    let evt = drain_until(&mgr, &id, |e| matches!(e, AcpEvent::ModelChanged { .. })).await;
-    assert!(matches!(evt, AcpEvent::ModelChanged { model_id, .. } if model_id == "default"));
+    let evt = drain_until(&mgr, &id, |e| matches!(e, DriverEvent::ModelChanged { .. })).await;
+    assert!(matches!(evt, DriverEvent::ModelChanged { model_id, .. } if model_id == "default"));
     wait_model_change(&journal_path, "\"model\":null");
 
     mgr.send(
         &id,
-        AcpCommand::ContinueSession {
+        DriverCommand::ContinueSession {
             session_id: id.clone(),
             prompt: "hello".into(),
         },
     )
     .await
     .expect("third prompt");
-    let evt = drain_until(&mgr, &id, |e| matches!(e, AcpEvent::ModelChanged { .. })).await;
+    let evt = drain_until(&mgr, &id, |e| matches!(e, DriverEvent::ModelChanged { .. })).await;
     assert!(
-        matches!(evt, AcpEvent::ModelChanged { model_id, .. } if model_id == "fake"),
+        matches!(evt, DriverEvent::ModelChanged { model_id, .. } if model_id == "fake"),
         "frame observation must overwrite the optimistic 'default' with the agent's real model"
     );
-    drain_until(&mgr, &id, |e| matches!(e, AcpEvent::Finished { .. })).await;
+    drain_until(&mgr, &id, |e| matches!(e, DriverEvent::Finished { .. })).await;
     let _ = std::fs::remove_file(&journal_path);
 }

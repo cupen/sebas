@@ -1,4 +1,4 @@
-use sebas_acp::claude::session::AcpEvent;
+use sebas_acp::claude::session::DriverEvent;
 use sebas_channels::card::ChannelElement as CardElement;
 use sebas_dispatch::card_events::apply_event_to_card;
 use sebas_dispatch::cards::{CardConfig, ThinkingDisplay};
@@ -42,7 +42,7 @@ fn append_text_delta() {
     let mut body = vec![];
     apply_event_to_card(
         &mut body,
-        &AcpEvent::TextDelta {
+        &DriverEvent::TextDelta {
             session_id: "s".into(),
             delta: "hi".into(),
         },
@@ -60,7 +60,7 @@ fn thinking_hide_drops_delta() {
     let mut body = vec![];
     apply_event_to_card(
         &mut body,
-        &AcpEvent::ThinkingDelta {
+        &DriverEvent::ThinkingDelta {
             session_id: "s".into(),
             delta: "hidden".into(),
         },
@@ -74,7 +74,7 @@ fn thinking_show_aggregates_adjacent_deltas() {
     let mut body = vec![];
     apply_event_to_card(
         &mut body,
-        &AcpEvent::ThinkingDelta {
+        &DriverEvent::ThinkingDelta {
             session_id: "s".into(),
             delta: "A".into(),
         },
@@ -82,7 +82,7 @@ fn thinking_show_aggregates_adjacent_deltas() {
     );
     apply_event_to_card(
         &mut body,
-        &AcpEvent::ThinkingDelta {
+        &DriverEvent::ThinkingDelta {
             session_id: "s".into(),
             delta: "B".into(),
         },
@@ -112,7 +112,7 @@ fn thinking_show_starts_new_panel_on_non_thinking_event() {
     let mut body = vec![];
     apply_event_to_card(
         &mut body,
-        &AcpEvent::ThinkingDelta {
+        &DriverEvent::ThinkingDelta {
             session_id: "s".into(),
             delta: "first".into(),
         },
@@ -120,7 +120,7 @@ fn thinking_show_starts_new_panel_on_non_thinking_event() {
     );
     apply_event_to_card(
         &mut body,
-        &AcpEvent::TextDelta {
+        &DriverEvent::TextDelta {
             session_id: "s".into(),
             delta: "interlude".into(),
         },
@@ -128,7 +128,7 @@ fn thinking_show_starts_new_panel_on_non_thinking_event() {
     );
     apply_event_to_card(
         &mut body,
-        &AcpEvent::ThinkingDelta {
+        &DriverEvent::ThinkingDelta {
             session_id: "s".into(),
             delta: "second".into(),
         },
@@ -162,7 +162,7 @@ fn thinking_show_panel_header_is_thinking_label() {
     let mut body = vec![];
     apply_event_to_card(
         &mut body,
-        &AcpEvent::ThinkingDelta {
+        &DriverEvent::ThinkingDelta {
             session_id: "s".into(),
             delta: "x".into(),
         },
@@ -183,7 +183,7 @@ fn tool_start_folds_into_collapsible_panel() {
     let mut body = vec![];
     apply_event_to_card(
         &mut body,
-        &AcpEvent::ToolStart {
+        &DriverEvent::ToolStart {
             session_id: "s".into(),
             tool_name: "Bash".into(),
             args: serde_json::json!({"cmd":"ls"}),
@@ -223,7 +223,7 @@ fn tool_start_fold_disabled_emits_hr_then_markdown() {
     };
     apply_event_to_card(
         &mut body,
-        &AcpEvent::ToolStart {
+        &DriverEvent::ToolStart {
             session_id: "s".into(),
             tool_name: "Bash".into(),
             args: serde_json::json!({"cmd":"ls"}),
@@ -241,7 +241,7 @@ fn long_text_is_truncated_with_grey_note() {
     let big = "a".repeat(50);
     apply_event_to_card(
         &mut body,
-        &AcpEvent::TextDelta {
+        &DriverEvent::TextDelta {
             session_id: "s".into(),
             delta: big.clone(),
         },
@@ -271,7 +271,7 @@ fn fold_disabled_skips_truncation() {
     };
     apply_event_to_card(
         &mut body,
-        &AcpEvent::TextDelta {
+        &DriverEvent::TextDelta {
             session_id: "s".into(),
             delta: big,
         },
@@ -292,7 +292,7 @@ fn tool_lifecycle_folds_into_single_panel() {
     let mut body = vec![];
     apply_event_to_card(
         &mut body,
-        &AcpEvent::ToolStart {
+        &DriverEvent::ToolStart {
             session_id: "s".into(),
             tool_name: "Bash".into(),
             args: serde_json::json!({"cmd": "ls"}),
@@ -302,7 +302,7 @@ fn tool_lifecycle_folds_into_single_panel() {
     );
     apply_event_to_card(
         &mut body,
-        &AcpEvent::ToolProgress {
+        &DriverEvent::ToolProgress {
             session_id: "s".into(),
             tool_name: "Bash".into(),
             progress: "in_progress".into(),
@@ -311,7 +311,7 @@ fn tool_lifecycle_folds_into_single_panel() {
     );
     apply_event_to_card(
         &mut body,
-        &AcpEvent::ToolEnd {
+        &DriverEvent::ToolEnd {
             session_id: "s".into(),
             tool_name: "Bash".into(),
             result: "x".repeat(20),
@@ -358,7 +358,7 @@ fn tool_end_zero_suppresses_result_output() {
     let mut body = vec![];
     apply_event_to_card(
         &mut body,
-        &AcpEvent::ToolStart {
+        &DriverEvent::ToolStart {
             session_id: "s".into(),
             tool_name: "Bash".into(),
             args: serde_json::json!({"cmd": "ls"}),
@@ -368,7 +368,7 @@ fn tool_end_zero_suppresses_result_output() {
     );
     apply_event_to_card(
         &mut body,
-        &AcpEvent::ToolEnd {
+        &DriverEvent::ToolEnd {
             session_id: "s".into(),
             tool_name: "Bash".into(),
             result: "whatever".into(),
@@ -401,7 +401,7 @@ fn tool_end_hard_limit_truncates_inside_panel() {
     let big = "y".repeat(10240 + 10);
     apply_event_to_card(
         &mut body,
-        &AcpEvent::ToolStart {
+        &DriverEvent::ToolStart {
             session_id: "s".into(),
             tool_name: "Bash".into(),
             args: serde_json::json!({}),
@@ -411,7 +411,7 @@ fn tool_end_hard_limit_truncates_inside_panel() {
     );
     apply_event_to_card(
         &mut body,
-        &AcpEvent::ToolEnd {
+        &DriverEvent::ToolEnd {
             session_id: "s".into(),
             tool_name: "Bash".into(),
             result: big,
@@ -455,7 +455,7 @@ fn tool_end_fold_disabled_shows_full_content_inline() {
     };
     apply_event_to_card(
         &mut body,
-        &AcpEvent::ToolEnd {
+        &DriverEvent::ToolEnd {
             session_id: "s".into(),
             tool_name: "Bash".into(),
             result: big,
@@ -479,7 +479,7 @@ fn total_budget_drops_oldest() {
     for _ in 0..7 {
         apply_event_to_card(
             &mut body,
-            &AcpEvent::TextDelta {
+            &DriverEvent::TextDelta {
                 session_id: "s".into(),
                 delta: "a".repeat(4000),
             },
@@ -502,7 +502,7 @@ fn total_budget_drops_hr_with_following_element() {
     // 先 push 一个 Hr + 一个 text，再 push 大量 text 触发总量。
     apply_event_to_card(
         &mut body,
-        &AcpEvent::ToolStart {
+        &DriverEvent::ToolStart {
             session_id: "s".into(),
             tool_name: "Bash".into(),
             args: serde_json::json!({}),
@@ -513,7 +513,7 @@ fn total_budget_drops_hr_with_following_element() {
     for _ in 0..7 {
         apply_event_to_card(
             &mut body,
-            &AcpEvent::TextDelta {
+            &DriverEvent::TextDelta {
                 session_id: "s".into(),
                 delta: "a".repeat(4000),
             },
@@ -535,7 +535,7 @@ fn permission_request_is_noop_for_body() {
     let mut body = vec![];
     apply_event_to_card(
         &mut body,
-        &AcpEvent::PermissionRequest {
+        &DriverEvent::PermissionRequest {
             session_id: "s".into(),
             request_id: "r".into(),
             tool_name: "Bash".into(),
@@ -551,7 +551,7 @@ fn finished_is_noop() {
     let mut body = vec![];
     apply_event_to_card(
         &mut body,
-        &AcpEvent::Finished {
+        &DriverEvent::Finished {
             session_id: "s".into(),
         },
         &cfg(),
@@ -564,7 +564,7 @@ fn error_append_markdown() {
     let mut body = vec![];
     apply_event_to_card(
         &mut body,
-        &AcpEvent::Error {
+        &DriverEvent::Error {
             session_id: "s".into(),
             message: "boom".into(),
             terminal: false,
@@ -583,7 +583,7 @@ fn tool_start_renders_args_in_code_fence() {
     let mut body = vec![];
     apply_event_to_card(
         &mut body,
-        &AcpEvent::ToolStart {
+        &DriverEvent::ToolStart {
             session_id: "s".into(),
             tool_name: "Bash".into(),
             args: serde_json::json!({"command": "ls /tmp"}),
@@ -610,7 +610,7 @@ fn parent_element_count_limit_drops_oldest_child() {
     // 先创建父面板 + 第一个工具面板
     apply_event_to_card(
         &mut body,
-        &AcpEvent::ToolStart {
+        &DriverEvent::ToolStart {
             session_id: "s".into(),
             tool_name: "Bash".into(),
             args: serde_json::json!({"cmd":"echo 1"}),
@@ -622,7 +622,7 @@ fn parent_element_count_limit_drops_oldest_child() {
     for i in 2..=82 {
         apply_event_to_card(
             &mut body,
-            &AcpEvent::ToolStart {
+            &DriverEvent::ToolStart {
                 session_id: "s".into(),
                 tool_name: format!("Tool{i}"),
                 args: serde_json::json!({"cmd": format!("echo {i}")}),
@@ -663,7 +663,7 @@ fn progress_note_limit_keeps_only_latest() {
     let mut body = vec![];
     apply_event_to_card(
         &mut body,
-        &AcpEvent::ToolStart {
+        &DriverEvent::ToolStart {
             session_id: "s".into(),
             tool_name: "Bash".into(),
             args: serde_json::json!({"cmd":"sleep"}),
@@ -675,7 +675,7 @@ fn progress_note_limit_keeps_only_latest() {
     for i in 1..=8 {
         apply_event_to_card(
             &mut body,
-            &AcpEvent::ToolProgress {
+            &DriverEvent::ToolProgress {
                 session_id: "s".into(),
                 tool_name: "Bash".into(),
                 progress: format!("step {i}"),

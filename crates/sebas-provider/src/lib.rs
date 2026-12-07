@@ -20,7 +20,10 @@
 
 pub mod agent_loop;
 /// Anthropic `/v1/messages` 响应形状构造（test_provider 与 fake_provider 共用）。
-pub mod anthropic_wire;
+///
+/// 实现住在叶子 crate `sebas-llm`（own-sebas-agent 2.1/D3：供应商协议只此
+/// 一份）；此处原位再导出，既有 `sebas_provider::anthropic_wire` 路径不变。
+pub use sebas_llm::wire as anthropic_wire;
 pub mod config;
 /// `sebas fake-provider`：本地 Anthropic 线协议假上游（fake-provider-upstream）。
 pub mod fake_provider;

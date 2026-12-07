@@ -15,7 +15,7 @@
 //! 绝不触碰 `~/.sebas` / `~/.pi`，也不读写操作员的进程 env。
 
 use sebas_acp::claude::manager::{AgentEntry, SessionManager, SpawnOutcome};
-use sebas_acp::{AcpCommand, AcpEvent};
+use sebas_acp::{DriverCommand, DriverEvent};
 use sebas_pi_embedded::{EmbeddedPiDriver, ProviderCredential};
 use std::collections::HashMap;
 use std::io::BufRead;
@@ -172,7 +172,7 @@ impl Drop for FakeProvider {
 struct LiveSession {
     mgr: Arc<SessionManager>,
     sid: String,
-    rx: Arc<Mutex<tokio::sync::mpsc::Receiver<AcpEvent>>>,
+    rx: Arc<Mutex<tokio::sync::mpsc::Receiver<DriverEvent>>>,
 }
 
 impl LiveSession {
@@ -222,7 +222,7 @@ impl LiveSession {
         )
     }
 
-    async fn send(&self, command: AcpCommand) {
+    async fn send(&self, command: DriverCommand) {
         self.mgr
             .send(&self.sid, command)
             .await
@@ -230,14 +230,14 @@ impl LiveSession {
     }
 
     async fn prompt(&self, text: &str) {
-        self.send(AcpCommand::ContinueSession {
+        self.send(DriverCommand::ContinueSession {
             session_id: self.sid.clone(),
             prompt: text.to_string(),
         })
         .await;
     }
 
-    async fn recv(&self, timeout: Duration) -> AcpEvent {
+    async fn recv(&self, timeout: Duration) -> DriverEvent {
         let mut rx = self.rx.lock().await;
         tokio::time::timeout(timeout, rx.recv())
             .await
@@ -246,7 +246,7 @@ impl LiveSession {
     }
 
     /// 收事件直到 `Finished` / 终态 `Error`（超时返回已收部分）。
-    async fn collect_turn(&self, timeout: Duration) -> Vec<AcpEvent> {
+    async fn collect_turn(&self, timeout: Duration) -> Vec<DriverEvent> {
         let mut events = Vec::new();
         let deadline = tokio::time::Instant::now() + timeout;
         loop {
@@ -259,8 +259,8 @@ impl LiveSession {
             else {
                 return events;
             };
-            let terminal = matches!(event, AcpEvent::Error { terminal: true, .. });
-            let finished = matches!(event, AcpEvent::Finished { .. });
+            let terminal = matches!(event, DriverEvent::Error { terminal: true, .. });
+            let finished = matches!(event, DriverEvent::Finished { .. });
             events.push(event);
             if terminal || finished {
                 return events;
@@ -273,20 +273,20 @@ impl LiveSession {
     }
 }
 
-fn joined_text(events: &[AcpEvent]) -> String {
+fn joined_text(events: &[DriverEvent]) -> String {
     events
         .iter()
         .filter_map(|event| match event {
-            AcpEvent::TextDelta { delta, .. } => Some(delta.as_str()),
+            DriverEvent::TextDelta { delta, .. } => Some(delta.as_str()),
             _ => None,
         })
         .collect()
 }
 
-fn has_finished(events: &[AcpEvent]) -> bool {
+fn has_finished(events: &[DriverEvent]) -> bool {
     events
         .iter()
-        .any(|event| matches!(event, AcpEvent::Finished { .. }))
+        .any(|event| matches!(event, DriverEvent::Finished { .. }))
 }
 
 // ---------------------------------------------------------------------------
@@ -340,19 +340,19 @@ async fn prompt_turn_streams_events_and_settles_once() {
     assert!(
         !events
             .iter()
-            .any(|e| matches!(e, AcpEvent::Error { terminal: true, .. })),
+            .any(|e| matches!(e, DriverEvent::Error { terminal: true, .. })),
         "turn must not end terminal: {events:?}"
     );
     assert!(
         events
             .iter()
-            .any(|e| matches!(e, AcpEvent::TextDelta { .. })),
+            .any(|e| matches!(e, DriverEvent::TextDelta { .. })),
         "streamed text expected: {events:?}"
     );
     assert_eq!(
         events
             .iter()
-            .filter(|e| matches!(e, AcpEvent::Finished { .. }))
+            .filter(|e| matches!(e, DriverEvent::Finished { .. }))
             .count(),
         1,
         "exactly one Finished per settled turn: {events:?}"
@@ -386,15 +386,15 @@ async fn tool_turn_runs_without_permission_requests() {
     assert!(
         !events
             .iter()
-            .any(|e| matches!(e, AcpEvent::PermissionRequest { .. })),
+            .any(|e| matches!(e, DriverEvent::PermissionRequest { .. })),
         "pi sessions must never emit permission requests: {events:?}"
     );
     assert!(
-        events.iter().any(|e| matches!(e, AcpEvent::ToolStart { .. })),
+        events.iter().any(|e| matches!(e, DriverEvent::ToolStart { .. })),
         "the tool call reaches the event stream: {events:?}"
     );
     assert!(
-        events.iter().any(|e| matches!(e, AcpEvent::ToolEnd { .. })),
+        events.iter().any(|e| matches!(e, DriverEvent::ToolEnd { .. })),
         "the tool result streams back: {events:?}"
     );
 
@@ -412,7 +412,7 @@ async fn cancel_settles_the_turn_and_session_stays_reusable() {
 
     session.prompt("hello").await;
     session
-        .send(AcpCommand::Cancel {
+        .send(DriverCommand::Cancel {
             session_id: session.sid.clone(),
         })
         .await;
@@ -424,7 +424,7 @@ async fn cancel_settles_the_turn_and_session_stays_reusable() {
     assert!(
         !events
             .iter()
-            .any(|e| matches!(e, AcpEvent::Error { terminal: true, .. })),
+            .any(|e| matches!(e, DriverEvent::Error { terminal: true, .. })),
         "cancel must not terminate the session: {events:?}"
     );
 
@@ -460,7 +460,7 @@ async fn model_switch_round_trips_and_rejects_unknown_ids() {
 
     session.mgr.set_model(&session.sid, &target).await.expect("send ok");
     match session.recv(Duration::from_secs(30)).await {
-        AcpEvent::ModelChanged { model_id, .. } => assert_eq!(model_id, target),
+        DriverEvent::ModelChanged { model_id, .. } => assert_eq!(model_id, target),
         other => panic!("expected ModelChanged, got {other:?}"),
     }
 
@@ -470,7 +470,7 @@ async fn model_switch_round_trips_and_rejects_unknown_ids() {
         .await
         .expect("send ok");
     match session.recv(Duration::from_secs(30)).await {
-        AcpEvent::Error {
+        DriverEvent::Error {
             message, terminal, ..
         } => {
             assert!(!terminal, "unknown model must be non-terminal: {message}");
@@ -557,13 +557,13 @@ async fn watchdog_set_mode_probe_is_tolerated() {
     let session = LiveSession::open(fixture.manager(), &fixture.work_dir).await;
 
     session
-        .send(AcpCommand::SetMode {
+        .send(DriverCommand::SetMode {
             session_id: session.sid.clone(),
             mode: "ask".to_string(),
         })
         .await;
     match session.recv(Duration::from_secs(30)).await {
-        AcpEvent::Error {
+        DriverEvent::Error {
             message, terminal, ..
         } => {
             assert!(!terminal, "unsupported mode must be non-terminal: {message}");

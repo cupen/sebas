@@ -18,7 +18,7 @@ use std::time::Duration;
 use tokio::sync::{broadcast, mpsc};
 use tokio_util::sync::CancellationToken;
 
-/// 会话事件词汇：与 `acp-claude::AcpEvent` 一一对应（serde 形状兼容：
+/// 会话事件词汇：与 `acp-claude::DriverEvent` 一一对应（serde 形状兼容：
 /// `type` tag + snake_case）。Phase 2 在此基础上**启用** `PermissionRequest`
 /// （策略审批面，1a 刻意不发）并新增 `ToolPolicy`（策略结果事件）。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -417,7 +417,7 @@ pub fn build_system(workdir: &std::path::Path) -> String {
 mod tests {
     use super::*;
     use crate::llm::fake::FakeLlmClient;
-    use crate::llm::{LlmError, LlmRequest, LlmTurn, StreamEvent};
+    use crate::llm::{LlmError, LlmRequest, LlmTurn, LlmEvent};
     use crate::message::ContentBlock;
     use async_trait::async_trait;
 
@@ -575,7 +575,7 @@ mod tests {
         async fn stream_turn(
             &self,
             req: &LlmRequest,
-            _sink: &(dyn Fn(StreamEvent) + Send + Sync),
+            _sink: &(dyn Fn(LlmEvent) + Send + Sync),
         ) -> Result<LlmTurn, LlmError> {
             self.systems.lock().unwrap().push(req.system.clone());
             self.turns
@@ -633,7 +633,7 @@ mod tests {
         // usage(5,8)；末次响应纯文本收尾，usage(7,2)。summary = 两次之和。
         let client = FakeLlmClient::scripted(vec![
             LlmTurn {
-                usage: sebas_domain::usage::TurnTokenUsage {
+                usage: sebas_llm::Usage {
                     input_tokens: Some(5),
                     output_tokens: Some(8),
                     ..Default::default()
@@ -738,7 +738,7 @@ mod tests {
         async fn stream_turn(
             &self,
             req: &LlmRequest,
-            _sink: &(dyn Fn(StreamEvent) + Send + Sync),
+            _sink: &(dyn Fn(LlmEvent) + Send + Sync),
         ) -> Result<LlmTurn, LlmError> {
             self.models.lock().unwrap().push(req.model.clone());
             self.turns
@@ -982,7 +982,7 @@ mod tests {
             async fn stream_turn(
                 &self,
                 _req: &crate::llm::LlmRequest,
-                _sink: &(dyn Fn(crate::llm::StreamEvent) + Send + Sync),
+                _sink: &(dyn Fn(crate::llm::LlmEvent) + Send + Sync),
             ) -> Result<crate::llm::LlmTurn, LlmError> {
                 Err(LlmError::terminal("upstream 5xx"))
             }

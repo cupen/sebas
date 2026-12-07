@@ -1,4 +1,4 @@
-use sebas_acp::claude::session::AcpEvent;
+use sebas_acp::claude::session::DriverEvent;
 use sebas_channels::{ChannelEvent, ChannelKey};
 use sebas_dispatch::engine::{DispatchHandle, Out};
 use sebas_dispatch::state::SessionMap;
@@ -34,7 +34,7 @@ async fn full_round_trip_text_to_events() {
 
     // 2) ACP event in → expect UpdateCard
     handle
-        .dispatch_acp_event(AcpEvent::TextDelta {
+        .dispatch_acp_event(DriverEvent::TextDelta {
             session_id: "s1".into(),
             delta: "hi back".into(),
         })

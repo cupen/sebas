@@ -7,7 +7,7 @@
 //!
 //! 会话状态登记进 router（`Mapping` + `turn_log` + `SessionEvent` + 权限广播），
 //! 所以 webui 与 core session channel 能像看 acp 会话一样看到原生会话——
-//! 权限请求走 `AcpEvent::PermissionRequest` 形状被 `InProcessBackend`
+//! 权限请求走 `DriverEvent::PermissionRequest` 形状被 `InProcessBackend`
 //! 中继到 webui 审查卡（fail-closed：无答即拒）。
 
 use sebas_agent::session::{AgentEvent, SessionManager};
@@ -164,7 +164,7 @@ impl DispatchNativeBridge {
                     ..
                 } => {
                     // 记录 request_id → 内核 session_id（回填用），再把权限请求
-                    // 以 AcpEvent 形状送上 router 的权限广播（webui 审查卡中继）。
+                    // 以 DriverEvent 形状送上 router 的权限广播（webui 审查卡中继）。
                     bridge
                         .pending
                         .lock()

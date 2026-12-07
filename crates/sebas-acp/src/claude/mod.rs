@@ -12,4 +12,4 @@ pub use driver::{
     ClaudeDriver, DEFAULT_CLAUDE_MODEL, builtin_claude_models, control_mode_flag,
 };
 pub use manager::{AgentEntry, SessionManager, SessionStart, SpawnOutcome};
-pub use session::{AcpCommand, AcpEvent, AcpSessionHandle, Decision, SessionMeta};
+pub use session::{DriverCommand, DriverEvent, AcpSessionHandle, Decision, SessionMeta};

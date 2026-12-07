@@ -6,7 +6,7 @@ rust-version = "1.97"
 
 [workspace]
 resolver = "2"
-members = ["crates/sebas-dispatch", "crates/sebas-acp", "crates/sebas-provider", "crates/sebas-webui", "crates/sebas-agent", "crates/sebas-channels", "crates/sebas-schema-derive", "crates/sebas-domain", "crates/sebas-db", "crates/sebas-models", "crates/sebas-pi-embedded", "crates/libactor"]
+members = ["crates/sebas-dispatch", "crates/sebas-acp", "crates/sebas-provider", "crates/sebas-llm", "crates/sebas-webui", "crates/sebas-agent", "crates/sebas-channels", "crates/sebas-schema-derive", "crates/sebas-domain", "crates/sebas-db", "crates/sebas-models", "crates/sebas-pi-embedded", "crates/libactor"]
 # vendor 目录里的 path 依赖默认会被自动收编为 workspace 成员，进而以它自己的
 # default features（含 ftui → nightly-only E0554）参与 `cargo check --workspace`。
 # 显式排除：只经 `sebas-pi-embedded`（default-features=false）消费。

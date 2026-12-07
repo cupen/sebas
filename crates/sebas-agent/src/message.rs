@@ -1,72 +1,12 @@
-//! 核心数据模型：消息、内容块、工具结果与预算配置（task 1.2）。
+//! 核心数据模型：工具结果与预算配置（task 1.2）。
 //!
-//! serde 形状与 Anthropic Messages wire format 对齐（`type` tag + snake_case），
-//! 便于 `llm::anthropic` 直接装配请求体。
+//! 消息/内容块的 wire 形状已上移 `sebas-llm`（own-sebas-agent 2.1：供应商
+//! 协议实现只此一份）；此处原位再导出，既有公开路径与 serde 形状不变。
 
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
-/// 会话消息角色。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Role {
-    User,
-    Assistant,
-}
-
-/// 消息内容块。
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum ContentBlock {
-    Text {
-        text: String,
-    },
-    Thinking {
-        thinking: String,
-    },
-    ToolUse {
-        id: String,
-        name: String,
-        input: serde_json::Value,
-    },
-    ToolResult {
-        tool_use_id: String,
-        content: String,
-        #[serde(default)]
-        is_error: bool,
-    },
-    /// 多模态内容块（design N6）：与 Anthropic wire 对齐
-    /// `{"type":"image","source":{"type":"base64","media_type":…,"data":…}}`。
-    Image {
-        source: ImageSource,
-    },
-}
-
-/// 图片数据源（base64）。
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum ImageSource {
-    Base64 {
-        media_type: String,
-        data: String,
-    },
-}
-
-/// 一条消息。
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct Message {
-    pub role: Role,
-    pub content: Vec<ContentBlock>,
-}
-
-impl Message {
-    pub fn user_text(text: impl Into<String>) -> Self {
-        Self {
-            role: Role::User,
-            content: vec![ContentBlock::Text { text: text.into() }],
-        }
-    }
-}
+pub use sebas_llm::{ContentBlock, ImageSource, Message, Role, strip_thinking};
 
 /// 工具错误类别。错误是数据（checklist C4）：以结构化结果回填给模型，绝不中断循环。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -180,15 +120,6 @@ pub fn rewrite_for_history(output: &str) -> String {
     format!(
         "{head}\n[truncated: {rest} more characters omitted — use read with offset/limit or a narrower query for detail]"
     , rest = total - RESULT_REWRITE_CAP)
-}
-
-/// 构造请求消息时剔除 thinking 块（多轮回传需要 signature，1a 不启用扩展思考）。
-pub fn strip_thinking(content: &[ContentBlock]) -> Vec<ContentBlock> {
-    content
-        .iter()
-        .filter(|b| !matches!(b, ContentBlock::Thinking { .. }))
-        .cloned()
-        .collect()
 }
 
 #[cfg(test)]

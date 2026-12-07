@@ -356,7 +356,7 @@ async fn two_sessions_isolated() {
 }
 
 /// 事件词汇全 turn 断言（spec：streaming vocabulary；C2）：
-/// 词汇 = AcpEvent 镜像（无 PermissionRequest），顺序 = delta 到达序。
+/// 词汇 = DriverEvent 镜像（无 PermissionRequest），顺序 = delta 到达序。
 #[tokio::test]
 async fn event_vocabulary_over_full_turn() {
     let dir = tempfile::tempdir().unwrap();
@@ -403,7 +403,7 @@ async fn event_vocabulary_over_full_turn() {
             "finished",
         ]
     );
-    // serde 形状与 AcpEvent 兼容（type tag + snake_case + 同名字段）
+    // serde 形状与 DriverEvent 兼容（type tag + snake_case + 同名字段）
     let v = serde_json::to_value(&evs[0]).unwrap();
     assert!(v.get("session_id").is_some());
     assert!(v.get("tool_name").is_some());
