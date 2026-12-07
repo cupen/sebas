@@ -30,6 +30,12 @@
 
 **Migration**: 无需迁移——provider 解析失败只经内置 `sebas` 内核的可用性报告呈现（`src/provider_resolution.rs` 的 `ProviderResolutionError` 与 `SEBAS_NO_PROVIDER_CAUSE`），不再有子进程 wrapper。
 
+### Requirement: Provider and alias mutations are role-gated
+
+**Reason**: 该要求以登录主体与四档角色（root / admin / member / viewer）为前提，要求 provider 变更面挂 `settings.manage` 权限并对 member / viewer 返回授权错误。产品里已无实施主体：单进程工作台没有登录面、用户库与角色（主 `webui` spec 的 mutation posture 明示「no control plane, login, or role check exists in this phase」，`openspec/specs/webui/spec.md:127-128`），`settings.manage` 在 `src/` 与 `crates/` 零命中；provider 写面实际由 loopback-origin 守卫与 core 的 typed 校验覆盖。三条 scenario（member 被拒、admin 全权、viewer 只读）都以「已登录角色」为前提。
+
+**Migration**: 无需迁移——本阶段 provider 写面的现行约束由 `webui` 的 mutation posture（POST-only + 非 loopback origin 403）与 core 的 typed 校验承担。该要求随多用户登录 / RBAC 一并保存在二期草稿 `openspec/drafts/specs/webui-user-management/spec.md`（其 RBAC 表已把 `settings.manage` 挂在 root / admin），恢复登录面时从草稿挪回本能力。
+
 ## ADDED Requirements
 
 ### Requirement: Provider mode does not shape the ACP child spawn

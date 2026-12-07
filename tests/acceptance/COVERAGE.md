@@ -42,22 +42,22 @@ router/node/login/feishu 能力已随二期移入 `openspec/drafts/specs/`，不
 | 核心簇 | requirement 数（计分分母） | 命中 | 命中率 | 豁免 | 套件内旅程 |
 |---|---|---|---|---|---|
 | ① 会话管理 | 23 | 23 | 100% | 0 | `session_lifecycle_journey`、`zero_output_turn_notice_journey` |
-| ② 模型管理 | 11 | 11 | 100% | 1 | `provider_governance_journey`、`builtin_sebas_slot_completes_a_turn_journey` |
+| ② 模型管理 | 11 | 11 | 100% | 0 | `provider_governance_journey`、`builtin_sebas_slot_completes_a_turn_journey` |
 | ③ agent workbench 相关 | 103 | 103 | 100% | 0 | `workbench_aggregate_journey`、`projects_session_journey`、`creation_dialog_journey` |
 | ④ 项目管理 | 21 | 21 | 100% | 0 | `projects_session_journey`；browser `projects.spec.ts` |
-| **核心合计** | **158** | **158** | **100%** | **1** | 每簇 ≥1 条 ✓（own-sebas-agent 5c：全套件 8 旅程复跑绿） |
+| **核心合计** | **158** | **158** | **100%** | **0** | 每簇 ≥1 条 ✓（own-sebas-agent 5c：全套件 8 旅程复跑绿） |
 
-本期重数来源（own-sebas-agent 5c 复核：四簇 163 → 158 计分 + 1 豁免；口径 = 工作树 specs − REMOVED，豁免不计分母）：
+本期重数来源（own-sebas-agent 5c 复核：四簇 163 → 158 计分；口径 = 工作树 specs − REMOVED，豁免不计分母）：
 
 - **① 会话管理 18 → 23**：session-lifecycle 当前 19 条，减本 change REMOVED
   「Remote session lifespan is bound to its node」1 条 = 18；+ session-persistence 3
   + acp-session-mapping 2。
-- **② 模型管理 22 → 11 计分 + 1 豁免**：router-model-aliases（5 条）随 router 退场出账；
-  own-sebas-agent 再 REMOVED 4 条 provider-mode/env requirement（「Off 模式解析」
+- **② 模型管理 22 → 11**：router-model-aliases（5 条）随 router 退场出账；
+  own-sebas-agent 再 REMOVED 5 条 provider-mode/env/角色 requirement（「Off 模式解析」
   「直连模式 env 翻译」「模型旗标优先级」「Provider 错误中止」——`spawn_env` 退役、
-  provider env 注入不再进 agent 子进程）；provider-management 9 条中「Provider and alias
-  mutations are role-gated」随二期登录/角色面豁免（单进程无角色主体），余 8 条计分；
-  acp-model-selection 3 + 8 = 11。
+  provider env 注入不再进 agent 子进程；「Provider and alias mutations are role-gated」
+  ——单进程无登录主体与角色，执法档位移入二期草稿 `webui-user-management`）；
+  provider-management 余 8 条计分；acp-model-selection 3 + 8 = 11。
 - **③ agent workbench 相关 55 → 103**：agent-workbench 当前 90 条，减本 change
   REMOVED「Execution node availability is stated, not discovered」1 条 = 89；
   permission-flow 15 − REMOVED「Remote approval requests survive control-plane
@@ -73,8 +73,8 @@ router/node/login/feishu 能力已随二期移入 `openspec/drafts/specs/`，不
 门槛」；冒烟入口（`invoke smoke-real`）为 operator 手跑演练、无持久化自动化用例。
 
 全量 39 个能力目录（`ls openspec/specs`）＋ 19 个二期草稿（`openspec/drafts/specs`）。
-核心豁免 1 条（provider 写面角色执法随二期登录/角色面，见②）；非核心豁免面
-（opencode CLI 等）不变。
+核心豁免 0 条（provider 写面角色执法随二期登录/角色面 REMOVED 出账，见②）；
+非核心豁免面（opencode CLI 等）不变。
 
 ## 能力矩阵
 
@@ -122,7 +122,7 @@ router/node/login/feishu 能力已随二期移入 `openspec/drafts/specs/`，不
 | | 页面设置默认 provider/model | ✅ | `gateway_bff_test::router_api_defaults_reads_core_store_and_degrades_honestly`（读 core store + 诚实降级）；browser `settings.spec.ts` S4（defaults 读对账 + set-default 语义）；state_store `default_selection_wire_shape`、`delete_provider_atomically_clears_default`；composer 创建模式目录预选单测（4.3）；J: provider_governance（defaults.json 隐式 Direct + 删除默认 provider 清空选择）|
 | | Core owns provider and model data（core-owned 新增）| ✅ | `gateway_bff_test`（3.2 create 立即可见无重启、3.3 不可达 503 不回陈数据）；`tests/spawn_env_store_authority_test.rs`（`resolves_endpoint_and_credential_from_store`、`store_tombstone_is_excluded`、`empty_registry_reports_operator_language_cause`——provider 注册表为唯一真源，无 legacy 文件权威面）；J: `provider_governance_journey`（CRUD 经 `/api/providers` 直达 store、编辑即读即改、删除清默认）|
 | | Model entries carry capability tags（redesign 新增）| ✅ | state_store `provider_models_legacy_strings_read_and_normalize_to_entries`（legacy 裸串归一）、`provider_models_entry_writes_canonical_unknown_tags_rejected`；`sebas-provider/src/models.rs::unknown_capability_tag_is_rejected`；settings-modal 标记编辑单测；browser `models.spec.ts` 3.2（条目 + tags 持久化）；J: provider_governance（`test/vision` 条目 tags 入列表）|
-| | Provider and alias mutations are role-gated 🚫 豁免（登录/角色面随二期 `webui-user-management` 移出）| 🚫 | 单进程产品无会话主体与角色：主 `webui` spec「Mutation posture」明示「no control plane, login, or role check exists in this phase」；provider 写面由 loopback-origin 守卫（`gateway_bff_test::mutation_routes_guarded`：POST-only + 非 loopback origin 403）与 core typed 校验覆盖。角色执法（admin/member/viewer）随二期登录面恢复，不计分母 |
+| | Provider and alias mutations are role-gated ➖ 出账（REMOVED：角色执法随二期登录面移入草稿 `webui-user-management`）| — | 单进程产品无会话主体与角色：主 `webui` spec「Mutation posture」明示「no control plane, login, or role check exists in this phase」，`settings.manage` 在 `src/` + `crates/` 零命中；provider 写面的现行约束由 loopback-origin 守卫（`gateway_bff_test::mutation_routes_guarded`：POST-only + 非 loopback origin 403）与 core typed 校验覆盖。执法档位（root/admin 写、member/viewer 只读）保存在 `openspec/drafts/specs/webui-user-management/spec.md`，恢复登录面时挪回 |
 
 ### ③ agent workbench 相关（核心）
 
