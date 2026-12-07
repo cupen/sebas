@@ -1,4 +1,4 @@
-//! bash 沙箱后端（task 1.4/1.5，design N2）：Landlock 进程内为主 + 防火墙回退。
+//! bash 沙箱后端（design N2）：Landlock 进程内为主 + 防火墙回退。
 //!
 //! - **Landlock**（缺省，内核 ≥6.7 / ABI v4 含网络位）：在 bash 子进程 `pre_exec`
 //!   内实施——只读全盘、可写 workdir+/tmp、`/dev/null`/`/dev/urandom`（文件级
@@ -50,7 +50,7 @@ impl SandboxProfile {
 /// 创建含网络位的 ruleset（不 restrict）即能探出能力；任何 Err = 不可用。
 #[cfg(target_os = "linux")]
 pub fn landlock_supported() -> bool {
-    use landlock::{AccessNet, Compatible, CompatLevel, Ruleset, RulesetAttr};
+    use landlock::{AccessNet, CompatLevel, Compatible, Ruleset, RulesetAttr};
     Ruleset::default()
         .set_compatibility(CompatLevel::HardRequirement)
         .handle_access(AccessNet::BindTcp)
@@ -82,7 +82,9 @@ pub(crate) fn firewall_check(command: &str) -> Result<(), String> {
                     .any(|h| *h != "sudo" && *h != "doas" && *h != "su" && base.starts_with(h))
         });
     if dangerous_head {
-        return Err(format!("command head resolves to a dangerous binary: {cmd:?}"));
+        return Err(format!(
+            "command head resolves to a dangerous binary: {cmd:?}"
+        ));
     }
     Ok(())
 }
@@ -129,12 +131,12 @@ pub(crate) fn apply_landlock(cmd: &mut tokio::process::Command, workdir: PathBuf
     }
 }
 
-/// 规则面（design N2，实测 ~45 行）：只读全盘 + 可写 workdir/tmp + 文件级
-/// /dev/null|urandom + 零网络规则（= TCP 全拒）。
+/// 规则面（design N2）：只读全盘 + 可写 workdir/tmp + 文件级 /dev/null|urandom
+/// + 零网络规则（= TCP 全拒）。
 #[cfg(target_os = "linux")]
 fn restrict_self_landlock(workdir: &Path) -> Result<(), String> {
     use landlock::{
-        Access, AccessFs, AccessNet, ABI, Compatible, CompatLevel, LandlockStatus, PathBeneath,
+        ABI, Access, AccessFs, AccessNet, CompatLevel, Compatible, LandlockStatus, PathBeneath,
         PathFd, Ruleset, RulesetAttr, RulesetCreatedAttr,
     };
     // 处理库已知的全部 fs 权限位；BestEffort = 旧内核尽力限制。
@@ -224,7 +226,10 @@ mod tests {
         assert!(firewall_check("dd if=/dev/zero of=/dev/sda").is_err());
         assert!(firewall_check("ls; shutdown -h now").is_err());
         assert!(firewall_check("rm -rf /").is_err());
-        assert!(firewall_check("cat x | tee /etc/passwd").is_ok(), "tee 不在头 token 名单——由策略层/沙箱负责");
+        assert!(
+            firewall_check("cat x | tee /etc/passwd").is_ok(),
+            "tee 不在头 token 名单——由策略层/沙箱负责"
+        );
         assert!(firewall_check("ls -la").is_ok());
         assert!(firewall_check("cat /etc/os-release").is_ok());
     }
@@ -242,6 +247,9 @@ mod tests {
         });
         let text = String::from_utf8_lossy(&out.stdout).to_string()
             + &String::from_utf8_lossy(&out.stderr);
-        assert!(text.contains("missing"), "PROBE_TOKEN must be scrubbed: {text}");
+        assert!(
+            text.contains("missing"),
+            "PROBE_TOKEN must be scrubbed: {text}"
+        );
     }
 }

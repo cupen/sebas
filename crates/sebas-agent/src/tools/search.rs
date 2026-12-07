@@ -1,8 +1,7 @@
-//! 搜索工具（task 3.4，design N6）：glob（walkdir + globset，mtime 序，
-//! 100 条即停，跳过 .git/target）与 grep（regex 逐行匹配，按文件分组，
-//! 250 条即停；不依赖 rg 二进制）。
+//! 搜索工具：glob（walkdir + globset，mtime 序，100 条即停，跳过 .git/target）
+//! 与 grep（regex 逐行匹配，按文件分组，250 条即停；不依赖 rg 二进制）。
 
-use super::{is_ignored_dir_name, resolve_under, Tool, ToolCtx};
+use super::{Tool, ToolCtx, is_ignored_dir_name, resolve_under};
 use crate::message::{ToolErrorKind, ToolOutput};
 use std::path::{Path, PathBuf};
 
@@ -12,7 +11,7 @@ pub const GLOB_CAP: usize = 100;
 pub const GREP_CAP: usize = 250;
 
 /// 收集 `root` 下的普通文件（跳过 .git/target/node_modules），按 mtime 降序
-/// （新文件在前——与 fake-claude 仓库的 glob 语义一致）。
+/// （新文件在前）。
 fn collect_files(root: &Path, include: Option<&globset::Glob>) -> Vec<PathBuf> {
     let matcher = include.map(|g| g.compile_matcher());
     let mut files: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
@@ -232,7 +231,10 @@ impl Tool for GrepTool {
                 break;
             }
             if let Some(m) = &include {
-                let name = f.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+                let name = f
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_default();
                 if !m.is_match(&name) {
                     continue;
                 }
@@ -250,10 +252,7 @@ impl Tool for GrepTool {
                 truncated = true; // 正好打满 cap
             }
             let rel = f.strip_prefix(&ctx.workdir).unwrap_or(f).display();
-            let body: Vec<String> = hits
-                .iter()
-                .map(|(n, line)| format!("{n}:{line}"))
-                .collect();
+            let body: Vec<String> = hits.iter().map(|(n, line)| format!("{n}:{line}")).collect();
             groups.push(format!("{}:\n{}", rel, body.join("\n")));
         }
 
@@ -300,11 +299,10 @@ mod tests {
         std::fs::write(dir.join(".git/skip2.rs"), "fn noise() {}\n").unwrap();
         // mtime 顺序：b.rs 最新。
         let a = dir.join("src/a.rs");
-        let b = dir.join("src/deep/b.rs");
         let t = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
         let f = std::fs::File::options().append(true).open(&a).unwrap();
-        f.set_times(std::fs::FileTimes::new().set_accessed(t).set_modified(t)).unwrap();
-        let _ = (a, b);
+        f.set_times(std::fs::FileTimes::new().set_accessed(t).set_modified(t))
+            .unwrap();
     }
 
     #[tokio::test]
@@ -312,10 +310,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         tree(dir.path());
         let out = GlobTool
-            .execute(
-                serde_json::json!({"pattern": "**/*.rs"}),
-                &ctx(dir.path()),
-            )
+            .execute(serde_json::json!({"pattern": "**/*.rs"}), &ctx(dir.path()))
             .await;
         assert!(out.ok, "{}", out.output);
         assert!(out.output.contains("src/a.rs"));
@@ -336,7 +331,13 @@ mod tests {
             .await;
         assert!(out.truncated, "must stop at the cap with a truncation flag");
         assert!(out.output.contains("[truncated"));
-        assert_eq!(out.output.lines().filter(|l| l.contains(".txt") && !l.contains("[truncated")).count(), GLOB_CAP);
+        assert_eq!(
+            out.output
+                .lines()
+                .filter(|l| l.contains(".txt") && !l.contains("[truncated"))
+                .count(),
+            GLOB_CAP
+        );
     }
 
     #[tokio::test]

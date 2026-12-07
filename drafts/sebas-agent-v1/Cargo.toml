@@ -1,0 +1,42 @@
+[package]
+name = "sebas-agent"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.90"
+description = "sebas 的原生 in-process coding agent 内核（Phase 1a）"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1.40", features = ["process", "io-util", "io-std", "sync", "macros", "rt-multi-thread", "time", "fs"] }
+tracing = "0.1"
+async-trait = "0.1"
+reqwest = { version = "0.13", features = ["json", "form", "stream", "rustls"], default-features = false }
+eventsource-stream = "0.2"
+bytes = "1"
+futures-util = "0.3"
+regex = "1"
+globset = "0.4"
+walkdir = "2"
+tokio-util = "0.7"
+uuid = { version = "1", features = ["v4"] }
+
+# 中立共享域层：审批决定词汇的**单一**定义处（type-session-vocabularies 3.2）。
+# 本 crate 的原 `policy::ApprovalAnswer` 改为再导出，不再自持一份并行枚举。
+sebas-domain = { path = "../sebas-domain" }
+# 供应商协议实现与客户端契约的**唯一**提供者（own-sebas-agent 2.1）：本 crate
+# 的 `llm` 模块改为再导出，不再自持一份 wire。
+sebas-llm = { path = "../sebas-llm" }
+
+tempfile = "3"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+# bash 沙箱主后端（design N2）：进程内 Landlock，内核 ≥6.7 全生效（含 TCP 网络位）；
+# 更老内核/受限容器由 spawn 失败路径回退防火墙档——绝不半隔离。
+[target.'cfg(target_os = "linux")'.dependencies]
+landlock = "0.4"
+
+[dev-dependencies]
+tempfile = "3"

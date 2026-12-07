@@ -7,7 +7,8 @@
 | 1 | 1.1、1.2、1.6 | workspace 编译绿 |
 | 2 | 2.1、2.2、3.1、3.2 | workspace 编译绿 + wire / 词表单测绿 |
 | 3 | 1.4、4.1–4.6 | `cargo test -p sebas-agent` 绿（workspace 允许暂不绿，由棒 4 收口） |
-| 4 | 5.1、1.5、1.3、5.2–5.5 | workspace 编译绿 + 根 crate / webui 单测绿 |
+| 4a | 5.1、1.5 | workspace 编译绿 + 内置槽位跑新内核（沙箱回合往返可验） |
+| 4b | 1.3、5.2–5.5 | claude 桥停放 + 命名迁移 + agent 目录收敛，根 crate / webui 单测绿 |
 | 5 | 6.1–6.3 | 桩剧本补齐、套件迁移后 e2e / 验收绿 |
 | 6 | 7.1–7.4、8.1–8.3 | spec 校验绿 + 全量门禁绿（8.3 由 operator 手跑） |
 
@@ -18,7 +19,7 @@
 - [x] 1.1 `crates/` 归一：把仓库根的 `sebas-*` crate（11 个；`sebas-pi-embedded` 由 1.5 删除，故实际搬 10 个）`git mv` 进 `crates/`，同步 path 依赖与 workspace `members`；验证 `cargo check --workspace` 通过，且 `cargo tree -p libactor`、`cargo tree -p sebas-db` 仍不含 `sebas-*`（既有机械断言测试通过）
 - [x] 1.2 停放 `xtask`（它写已删除的 `sebas-router`）到 `drafts/xtask/`：从 workspace `members` 移除并清理引用；验证 `cargo check --workspace` 通过、`git status` 显示为纯移动
 - [ ] 1.3 停放 claude 桥：`sebas-acp/src/claude/` 与 `vendor/cc-agent-sdk` 整包 `git mv` 到 `drafts/claude-bridge/`，并把消费侧接线拆到可编译（`src/spawn_env.rs` 的 posture 检测与 `src/run.rs` 调用点、`driver = "claude"` 的解析分支、`spawn_overrides` 的 claude 分支）；配方与表单形态的收敛留给 5.5。验证 `cargo check --workspace` 通过、`cargo tree` 不再出现 `cc-agent-sdk`
-- [ ] 1.4 停放旧内核：`crates/sebas-agent`（v1，含 `bench.rs`）整包 `git mv` 到 `drafts/sebas-agent-v1/` 作重写对照；验证 `drafts/sebas-agent-v1/` 不在 workspace `members` 内、`git status` 显示为纯移动
+- [x] 1.4 停放旧内核：`crates/sebas-agent`（v1，含 `bench.rs`）整包 `git mv` 到 `drafts/sebas-agent-v1/` 作重写对照；验证 `drafts/sebas-agent-v1/` 不在 workspace `members` 内、`git status` 显示为纯移动
 - [ ] 1.5 删 pi：删 `vendor/pi_agent_rust`、`sebas-pi-embedded` 及其消费侧接线（`src/run.rs` 的 `EmbeddedPiDriver` 装配、内置 pi 槽位）、`[patch.crates-io]`、workspace `exclude` 与 MSRV/nightly pin；验证 `cargo check --workspace` 通过且 `cargo tree` 不再出现 `pi_agent_rust` / `asupersync`
 - [x] 1.6 布局相关引用同步：AGENTS.md crate 表、`tasks.py`、`Dockerfile`、`config/config.toml.example` 中因搬迁而失效的**路径**（语义改写留给 7.4）；验证 `cargo test --workspace --no-run` 通过
 
@@ -34,12 +35,12 @@
 
 ## 4. 新内核（pi 形状 + object style）
 
-- [ ] 4.1 `Agent`（有状态）+ `trait Tool` 六件套 + `trait AgentHooks` + `Arc<dyn Policy>` + `subscribe`/`prompt`/`abort`；用 `sebas-llm` 脚本化 fake 驱动；验证 `cargo test -p sebas-agent` 覆盖事件序与回合收尾
-- [ ] 4.2 策略门与审批：fail-closed、一次性升级重试、策略错误分离，以及四种控制面模式的映射（design D11：`ask` 全问、`edit` 放行 write/edit、`allow`/`auto` 不问，沙箱四档都在）；验证模式映射单测（ask 产审批、edit 只放行文件改写、allow/auto 零审批）
-- [ ] 4.3 bash 沙箱整文件移植 `policy/sandbox.rs`（不重写）并保留其单测；验证沙箱单测通过
-- [ ] 4.4 预算与取消：三重预算、取消安全、并发工具执行；验证 fake 驱动下的预算收尾与取消单测
-- [ ] 4.5 上下文管理与项目记忆注入（`AGENTS.md`/`CLAUDE.md`）；验证单测覆盖注入与裁剪
-- [ ] 4.6 移除网络工具面、多模态与 LSP（agent-core 的三条 REMOVED）；验证工具面只剩六件套且 `cargo test -p sebas-agent` 通过
+- [x] 4.1 `Agent`（有状态）+ `trait Tool` 六件套 + `trait AgentHooks` + `Arc<dyn Policy>` + `subscribe`/`prompt`/`abort`；用 `sebas-llm` 脚本化 fake 驱动；验证 `cargo test -p sebas-agent` 覆盖事件序与回合收尾
+- [x] 4.2 策略门与审批：fail-closed、一次性升级重试、策略错误分离，以及四种控制面模式的映射（design D11：`ask` 全问、`edit` 放行 write/edit、`allow`/`auto` 不问，沙箱四档都在）；验证模式映射单测（ask 产审批、edit 只放行文件改写、allow/auto 零审批）
+- [x] 4.3 bash 沙箱整文件移植 `policy/sandbox.rs`（不重写）并保留其单测；验证沙箱单测通过
+- [x] 4.4 预算与取消：三重预算、取消安全、并发工具执行；验证 fake 驱动下的预算收尾与取消单测
+- [x] 4.5 上下文管理与项目记忆注入（`AGENTS.md`/`CLAUDE.md`）；验证单测覆盖注入与裁剪
+- [x] 4.6 移除网络工具面、多模态与 LSP（agent-core 的三条 REMOVED）；验证工具面只剩六件套且 `cargo test -p sebas-agent` 通过
 
 ## 5. 接线与命名迁移
 

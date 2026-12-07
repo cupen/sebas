@@ -1,8 +1,7 @@
-//! bash 工具（task 3.2，design N6/N2）：进程组 spawn、超时/取消 killpg、
-//! 尾部 30k 截断、非零退出码 = `ok:true` 携带 `exit_code`（spec「Model
-//! recovers from a failed command」——失败是给模型看的数据，不是循环中断）。
-//! 沙箱（design N2）：Landlock 进程内为主（spawn 失败自动回退），防火墙为
-//! 回退档（env 清洗 + 危险命令探测）；结果附 `[bash conf: <档位>]` 如实标注。
+//! bash 工具：进程组 spawn、超时/取消 killpg、尾部 30k 截断、非零退出码 =
+//! `ok:true` 携带 `exit_code`（失败是给模型看的数据，不是循环中断）。
+//! 沙箱：Landlock 进程内为主（spawn 失败自动回退），防火墙为回退档（env 清洗 +
+//! 危险命令探测）；结果附 `[bash conf: <档位>]` 如实标注。
 
 use super::{Tool, ToolCtx};
 use crate::message::{ToolErrorKind, ToolOutput};
@@ -14,7 +13,7 @@ use std::time::Duration;
 /// bash 输出上限：尾部 30k（spec「size-capped with truncation indicated」）。
 pub const BASH_OUTPUT_CAP: usize = 30_000;
 
-/// 管道捕获上限（design N6）：超限后继续排空管道但不累积，防大输出撑爆内存。
+/// 管道捕获上限：超限后继续排空管道但不累积，防大输出撑爆内存。
 #[cfg(unix)]
 const MAX_CAPTURE_BYTES: usize = 1_000_000;
 
@@ -115,7 +114,9 @@ pub(crate) async fn run_shell(
                     // 防火墙档检查；命中危险模式 → 结构化拒绝（绝不裸跑）。
                     if let Err(reason) = firewall_check(command) {
                         return ToolOutput::error(
-                            ToolErrorKind::Denied { reason: "dangerous command".into() },
+                            ToolErrorKind::Denied {
+                                reason: "dangerous command".into(),
+                            },
                             format!("refused by sandbox firewall: {reason}"),
                         );
                     }
@@ -134,7 +135,9 @@ pub(crate) async fn run_shell(
             // Firewall 档（显式或非 Linux）：探测 + 清洗。
             if let Err(reason) = firewall_check(command) {
                 return ToolOutput::error(
-                    ToolErrorKind::Denied { reason: "dangerous command".into() },
+                    ToolErrorKind::Denied {
+                        reason: "dangerous command".into(),
+                    },
                     format!("refused by sandbox firewall: {reason}"),
                 );
             }
@@ -240,10 +243,12 @@ pub(crate) async fn run_shell(
     #[cfg(not(unix))]
     {
         let _ = (command, workdir, timeout, cancel, sandbox);
-        ToolOutput::error(ToolErrorKind::Io("unix only in 1a".into()), "unsupported platform")
+        ToolOutput::error(
+            ToolErrorKind::Io("unix only".into()),
+            "unsupported platform",
+        )
     }
 }
-
 
 /// 扫描 /proc：cmdline 恰为 [`sleep, tag`] 的存活进程（孤儿检测）。
 /// tag 唯一化以避免并行测试间的相互干扰。仅测试使用。
@@ -252,7 +257,9 @@ fn find_sleep_proc(tag: &str) -> Option<u32> {
     let dir = std::fs::read_dir("/proc").ok()?;
     for entry in dir.flatten() {
         let name = entry.file_name();
-        let Some(pid_str) = name.to_str() else { continue };
+        let Some(pid_str) = name.to_str() else {
+            continue;
+        };
         if !pid_str.chars().all(|c| c.is_ascii_digit()) {
             continue;
         }
@@ -331,7 +338,9 @@ async fn drain_final(
         let _ = tokio::time::timeout(std::time::Duration::from_millis(100), d).await;
     }
     let out = buf.lock().expect("drain buf poisoned").clone();
-    crate::message::ToolOutput::ok(out).capped(BASH_OUTPUT_CAP).output
+    crate::message::ToolOutput::ok(out)
+        .capped(BASH_OUTPUT_CAP)
+        .output
 }
 
 #[cfg(test)]
@@ -394,17 +403,26 @@ mod tests {
         let workdir = dir.path().to_path_buf();
         // 用 run_shell 直接驱动（与工具同路径），后台跑长命令。
         let handle = tokio::spawn(async move {
-            run_shell("echo spawned; sleep 456123", &workdir, Duration::from_secs(60), &c2, SandboxMode::Auto).await
+            run_shell(
+                "echo spawned; sleep 456123",
+                &workdir,
+                Duration::from_secs(60),
+                &c2,
+                SandboxMode::Auto,
+            )
+            .await
         });
         tokio::time::sleep(Duration::from_millis(300)).await;
         cancel.cancel();
         let out = handle.await.unwrap();
         assert!(matches!(out.error, Some(ToolErrorKind::Cancelled)));
-        assert!(out.output.contains("spawned"), "partial output kept: {}", out.output);
+        assert!(
+            out.output.contains("spawned"),
+            "partial output kept: {}",
+            out.output
+        );
 
-        // 无孤儿：/proc 里不允许还有 cmdline 恰为 ["sleep","30"] 的进程。
-        // 用 /proc 扫描而非 `ps` 文本匹配——后者会把测试自身的命令行
-        // （bash -c ... sleep 30 ...）误判为孤儿。
+        // 无孤儿：/proc 里不允许还有 cmdline 恰为 ["sleep","456123"] 的进程。
         tokio::time::sleep(Duration::from_millis(300)).await;
         let orphan = find_sleep_proc("456123");
         assert!(orphan.is_none(), "orphan survived killpg: {:?}", orphan);
@@ -420,7 +438,11 @@ mod tests {
             )
             .await;
         assert!(!out.ok);
-        assert!(matches!(out.error, Some(ToolErrorKind::Denied { .. })), "{}", out.output);
+        assert!(
+            matches!(out.error, Some(ToolErrorKind::Denied { .. })),
+            "{}",
+            out.output
+        );
         assert!(out.output.contains("refused by sandbox firewall"));
     }
 
@@ -448,13 +470,17 @@ mod tests {
                 .await
         });
         unsafe { std::env::remove_var("PROBE_TOKEN") };
-        assert!(out2.output.contains("token=missing"), "secret env must be scrubbed: {}", out2.output);
+        assert!(
+            out2.output.contains("token=missing"),
+            "secret env must be scrubbed: {}",
+            out2.output
+        );
         assert!(!out2.output.contains("supersecret-value"));
-        let _ = out; // 对照：无注入时缺失路径由 shell 报告
+        let _ = out;
     }
 
     /// Landlock 主档（design N2 实测语义）：工作区外拒写 + TCP 全拒。
-    /// 内核不支持 Landlock 的环境自动回退——此时跳过强断言（fallback 语义另行验证）。
+    /// 内核不支持 Landlock 的环境自动回退——此时跳过强断言。
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn landlock_default_denies_outside_write_and_tcp() {

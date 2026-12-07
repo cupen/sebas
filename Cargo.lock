@@ -4712,7 +4712,6 @@ dependencies = [
  "rustls-platform-verifier",
  "serde",
  "serde_json",
- "serde_urlencoded",
  "sync_wrapper",
  "tokio",
  "tokio-rustls",
@@ -5180,23 +5179,20 @@ name = "sebas-agent"
 version = "0.1.0"
 dependencies = [
  "async-trait",
- "bytes",
- "eventsource-stream",
  "futures-util",
  "globset",
  "landlock",
  "libc",
  "regex",
- "reqwest 0.13.5",
  "sebas-domain",
  "sebas-llm",
  "serde",
  "serde_json",
  "tempfile",
+ "thiserror 2.0.20",
  "tokio",
  "tokio-util",
  "tracing",
- "uuid",
  "walkdir",
 ]
 

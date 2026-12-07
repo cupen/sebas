@@ -1,7 +1,7 @@
-//! 文件工具（task 3.3，design N6）：read（行号 + 分页 + 二进制/目录探测）、
-//! write / edit（read-before-write 门控、精确匹配计数、tmp+rename 原子写）。
+//! 文件工具：read（行号 + 分页 + 二进制/目录探测）、write / edit（read-before-write
+//! 门控、精确匹配计数、tmp+rename 原子写）。
 
-use super::{resolve_under, Tool, ToolCtx};
+use super::{Tool, ToolCtx, resolve_under};
 use crate::message::{ToolErrorKind, ToolOutput};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -19,7 +19,8 @@ pub(crate) fn read_lines(
     offset: Option<u64>,
     limit: Option<u64>,
 ) -> Result<String, ToolErrorKind> {
-    let meta = std::fs::metadata(path).map_err(|e| ToolErrorKind::Io(format!("metadata {path:?}: {e}")))?;
+    let meta = std::fs::metadata(path)
+        .map_err(|e| ToolErrorKind::Io(format!("metadata {path:?}: {e}")))?;
     if meta.is_dir() {
         return Err(ToolErrorKind::InvalidArgs);
     }
@@ -35,7 +36,12 @@ pub(crate) fn read_lines(
     let start = offset.unwrap_or(0).max(1).saturating_sub(1) as usize; // 1-based → 0-based
     let max = limit.map(|l| start + l as usize).unwrap_or(usize::MAX);
     let mut out = String::new();
-    for (i, line) in text.lines().enumerate().skip(start).take(max.saturating_sub(start)) {
+    for (i, line) in text
+        .lines()
+        .enumerate()
+        .skip(start)
+        .take(max.saturating_sub(start))
+    {
         out.push_str(&format!("{:>6}\t{}\n", i + 1, line));
     }
     Ok(out)
@@ -83,7 +89,9 @@ impl Tool for ReadTool {
                     format!("{p:?} is a directory, not a file"),
                 ),
                 ToolErrorKind::Denied { reason } => ToolOutput::error(
-                    ToolErrorKind::Denied { reason: reason.clone() },
+                    ToolErrorKind::Denied {
+                        reason: reason.clone(),
+                    },
                     format!("cannot read {p:?}: {reason}"),
                 ),
                 other => ToolOutput::error(other, format!("cannot read {p:?}")),
@@ -97,7 +105,7 @@ impl Tool for ReadTool {
 pub struct WriteTool;
 pub struct EditTool;
 
-/// tmp + rename 原子落盘（沿 router/src/state_store.rs 的既有惯例）。
+/// tmp + rename 原子落盘。
 fn atomic_write(path: &Path, content: &str) -> Result<(), ToolErrorKind> {
     let tmp = path.with_extension(format!(
         "{}tmp-{}",
@@ -125,9 +133,7 @@ fn gate_read_before_modify(ctx: &ToolCtx, path: &Path) -> Result<(), ToolOutput>
             ToolErrorKind::Denied {
                 reason: "read-before-write".into(),
             },
-            format!(
-                "refused: {path:?} exists but was not read in this session; read it first"
-            ),
+            format!("refused: {path:?} exists but was not read in this session; read it first"),
         ));
     }
     Ok(())
@@ -135,7 +141,10 @@ fn gate_read_before_modify(ctx: &ToolCtx, path: &Path) -> Result<(), ToolOutput>
 
 fn parse_path(input: &serde_json::Value, ctx: &ToolCtx) -> Result<PathBuf, ToolOutput> {
     let Some(p) = input.get("path").and_then(|v| v.as_str()) else {
-        return Err(ToolOutput::error(ToolErrorKind::InvalidArgs, "missing `path`"));
+        return Err(ToolOutput::error(
+            ToolErrorKind::InvalidArgs,
+            "missing `path`",
+        ));
     };
     Ok(resolve_under(&ctx.workdir, p))
 }
@@ -183,7 +192,11 @@ impl Tool for WriteTool {
         match atomic_write(&path, content) {
             Ok(()) => {
                 // 不 mark_read：write 不等价于 read，再次覆盖仍须先读。
-                ToolOutput::ok(format!("wrote {} bytes to {}", content.len(), path.display()))
+                ToolOutput::ok(format!(
+                    "wrote {} bytes to {}",
+                    content.len(),
+                    path.display()
+                ))
             }
             Err(kind) => ToolOutput::error(kind, format!("write {path:?} failed")),
         }
@@ -295,9 +308,7 @@ mod tests {
         let (read, _, _) = tools();
         let c = ctx(dir.path());
 
-        let full = read
-            .execute(serde_json::json!({"path": "f.txt"}), &c)
-            .await;
+        let full = read.execute(serde_json::json!({"path": "f.txt"}), &c).await;
         assert!(full.ok, "{}", full.output);
         assert!(full.output.contains("     1\tone"));
         assert!(full.output.contains("     4\tfour"));
@@ -348,16 +359,24 @@ mod tests {
             .await;
         assert!(!w2.ok, "overwrite without read must be refused");
         assert!(w2.output.contains("read it first"), "{}", w2.output);
-        assert_eq!(std::fs::read_to_string(dir.path().join("new.txt")).unwrap(), "v1");
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("new.txt")).unwrap(),
+            "v1"
+        );
 
         // read 之后放行。
         let (read, _, _) = tools();
-        let _ = read.execute(serde_json::json!({"path": "new.txt"}), &c).await;
+        let _ = read
+            .execute(serde_json::json!({"path": "new.txt"}), &c)
+            .await;
         let w3 = write
             .execute(serde_json::json!({"path": "new.txt", "content": "v3"}), &c)
             .await;
         assert!(w3.ok);
-        assert_eq!(std::fs::read_to_string(dir.path().join("new.txt")).unwrap(), "v3");
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("new.txt")).unwrap(),
+            "v3"
+        );
     }
 
     #[tokio::test]
@@ -367,7 +386,9 @@ mod tests {
         std::fs::write(&path, "let a = 1;\nlet a = 2;\n").unwrap();
         let (read, _, edit) = tools();
         let c = ctx(dir.path());
-        let _ = read.execute(serde_json::json!({"path": "code.rs"}), &c).await;
+        let _ = read
+            .execute(serde_json::json!({"path": "code.rs"}), &c)
+            .await;
 
         // 两处匹配且未开 replace_all → 拒 + 报匹配数，文件不变。
         let e1 = edit
