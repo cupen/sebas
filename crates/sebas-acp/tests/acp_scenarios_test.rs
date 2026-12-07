@@ -1009,3 +1009,54 @@ async fn tool_loop_scenario_runs_gated_tool() {
 
     mgr.kill(&sid).await;
 }
+
+// ---------------------------------------------------------------------------
+// --default-reply: the default turn answers with a fixed text instead of echo
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn default_reply_flag_replaces_the_echo_text() {
+    let mgr = acp_manager(Duration::from_secs(10));
+    let sid = spawn(&mgr, &["--default-reply", "hello world"]).await;
+
+    prompt(&mgr, &sid, "hi").await;
+    let events = collect_until_done(&mgr, &sid, vec![]).await;
+    assert_eq!(text_of(&events), "hello world");
+    assert!(matches!(events.last(), Some(DriverEvent::Finished { .. })));
+
+    mgr.kill(&sid).await;
+}
+
+#[tokio::test]
+async fn unset_default_reply_still_echoes_the_session_id() {
+    let mgr = acp_manager(Duration::from_secs(10));
+    let sid = spawn(&mgr, &[]).await;
+
+    prompt(&mgr, &sid, "hi").await;
+    let events = collect_until_done(&mgr, &sid, vec![]).await;
+    let text = text_of(&events);
+    assert!(
+        text.starts_with("echo:") && text.len() > "echo:".len(),
+        "unset flag keeps echoing the ACP session id: {text}"
+    );
+
+    mgr.kill(&sid).await;
+}
+
+#[tokio::test]
+async fn default_reply_does_not_override_trigger_scripts() {
+    let mgr = acp_manager(Duration::from_secs(10));
+    let sid = spawn(&mgr, &["--default-reply", "hello world"]).await;
+
+    prompt(&mgr, &sid, "perm").await;
+    let (request_id, _, _) = wait_permission(&mgr, &sid).await;
+    reply(&mgr, &sid, &request_id, Decision::AllowOnce).await;
+    let events = collect_until_done(&mgr, &sid, vec![]).await;
+    assert!(
+        text_of(&events).contains("perm turn finished"),
+        "trigger script keeps its own post-loop text: {events:?}"
+    );
+    assert!(!text_of(&events).contains("hello world"));
+
+    mgr.kill(&sid).await;
+}

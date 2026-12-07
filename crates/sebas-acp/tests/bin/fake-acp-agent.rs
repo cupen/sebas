@@ -82,7 +82,7 @@
 //! - `take your time` → the `--scenario slow` agent's silent-then-reply turn.
 //! - `run the loop` → the `--scenario tool-loop` agent's tool loop.
 //! - `hello`, `hello again`, `run the release checklist`, `标题还没来我先命名` →
-//!   the default `echo:<session_id>` reply.
+//!   the default `echo:<session_id>` reply (or `--default-reply <text>`).
 //! - `check permissions`, `permanent`, `streaming` → the default reply (token
 //!   matching keeps them from firing `perm` / `stream`).
 //! - `tool please`, `reject me`, `long turn opener`, `long turn for remove`,
@@ -121,6 +121,10 @@
 //!   `session/new` / `session/load` and again on EVERY `session/prompt`.
 //! - `--advertise-commands` → shorthand for `--commands "goal,compact"` (used
 //!   when `--commands` is absent).
+//! - `--default-reply <text>` → replace the default `echo:<session_id>` reply
+//!   with a fixed text (suites that assert on stable reply text, e.g. the
+//!   browser harness). Missing value or empty string = no override. Trigger
+//!   scripts and the other `--scenario` reply shapes are unaffected.
 //!
 //! # Journal contract (`--journal PATH`, append-only, one JSON object/line)
 //!
@@ -184,6 +188,7 @@ struct Flags {
     reject_models: Vec<String>,
     commands_spec: Option<String>,
     advertise_commands: bool,
+    default_reply: Option<String>,
 }
 
 impl Default for Flags {
@@ -200,6 +205,7 @@ impl Default for Flags {
             reject_models: Vec::new(),
             commands_spec: None,
             advertise_commands: false,
+            default_reply: None,
         }
     }
 }
@@ -465,6 +471,10 @@ fn parse_flags() -> Flags {
             }
             "--commands" => flags.commands_spec = args.next(),
             "--advertise-commands" => flags.advertise_commands = true,
+            // 缺省回复文案覆盖（缺值 / 空串 = 不覆盖，仍回显会话 id）。
+            "--default-reply" => {
+                flags.default_reply = args.next().filter(|s| !s.is_empty());
+            }
             // 键值形态的场景选择：`--scenario <name>`（缺值 = 输入错误，退出 2）。
             "--scenario" => match args.next() {
                 Some(name) => flags.scenario = parse_scenario(&name),
@@ -518,6 +528,7 @@ async fn run(flags: Flags, commands: Vec<AvailableCommand>) {
     let hang_init = flags.hang_init;
     let delay_init_ms = flags.delay_init_ms;
     let scenario = flags.scenario;
+    let default_reply = flags.default_reply.clone();
     let timings = Timings {
         delta_gap_ms: flags.delta_gap_ms,
         slow_ms: flags.slow_ms,
@@ -688,6 +699,7 @@ async fn run(flags: Flags, commands: Vec<AvailableCommand>) {
                         let cx = cx.clone();
                         let journal = journal.clone();
                         let session_id = session_id.clone();
+                        let default_reply = default_reply.clone();
                         async move {
                             // 取消抢占整回合：停留/流式/泊车任一状态被取消都
                             // 停止出帧，并以 `StopReason::Cancelled` 收尾。
@@ -700,6 +712,7 @@ async fn run(flags: Flags, commands: Vec<AvailableCommand>) {
                                     &prompt,
                                     scenario,
                                     timings,
+                                    default_reply.as_deref(),
                                 ) => reason,
                             };
                             if let Err(e) = responder.respond(PromptResponse::new(stop_reason)) {
@@ -778,6 +791,7 @@ async fn run_turn(
     prompt: &str,
     scenario: Scenario,
     timings: Timings,
+    default_reply: Option<&str>,
 ) -> StopReason {
     let Timings {
         delta_gap_ms,
@@ -832,9 +846,14 @@ async fn run_turn(
             }
             // 完整工具环：tool_use → 审批 → tool_result → 环后正文 → 收尾。
             Scenario::ToolLoop => tool_loop_turn(cx, journal, session_id).await,
-            // 缺省：回显 ACP 会话 id（既有恢复/映射测试依赖）。
+            // 缺省：回显 ACP 会话 id（既有恢复/映射测试依赖），`--default-reply`
+            // 给出固定文案时改用它（浏览器套件要稳定文本）。
             Scenario::LoadOk | Scenario::Unavailable | Scenario::LoadFails => {
-                send_text(cx, session_id, &format!("echo:{session_id}")).await;
+                let reply = match default_reply {
+                    Some(text) => text.to_string(),
+                    None => format!("echo:{session_id}"),
+                };
+                send_text(cx, session_id, &reply).await;
             }
             // `unreachable` 在 `main` 里就已退出，不会跑到这里。
             Scenario::Unreachable => unreachable!("unreachable exits before the handshake"),
