@@ -53,8 +53,8 @@
 ## 6. 套件桩迁移
 
 - [x] 6.1 `fake-acp-agent` 补剧本：审批请求（单个与并行双请求同时待批）、`drip` 流式增量、`--slow-ms` 慢响应、拒绝 / 崩溃 / 不可达；验证每个剧本都有对应 e2e 或桩单测覆盖
-- [ ] 6.2 删 `tests/bin/fake-claude.rs`，e2e / 验收 / GUI 装配改用 `fake-acp-agent` + `sebas fake-provider`；验证 `invoke testsuite-e2e`、`invoke testsuite-acceptance` 与 Playwright 套件通过
-- [ ] 6.3 `invoke smoke-real` 配方同步（不再依赖真实 `claude` CLI）；验证哑凭据演练（fake-provider + fake-acp-agent）跑通配方自身逻辑
+- [x] 6.2 删 `tests/bin/fake-claude.rs`，e2e / 验收 / GUI 装配改用 `fake-acp-agent` + `sebas fake-provider`；验证 `invoke testsuite-e2e`、`invoke testsuite-acceptance` 与 Playwright 套件通过
+- [x] 6.3 `invoke smoke-real` 配方同步（不再依赖真实 `claude` CLI）；验证哑凭据演练（fake-provider + 内置 `sebas` 内核）跑通配方自身逻辑
 
 ## 7. spec 同步与文档
 
@@ -66,6 +66,6 @@
 
 ## 8. 验收
 
-- [ ] 8.1 全量门禁：`cargo test --workspace`、`invoke testsuite-e2e`、`invoke testsuite-acceptance`、前端 `pnpm test`；验证全绿（已知 flake 先对号再判缺陷）
+- [x] 8.1 全量门禁：`cargo test --workspace`、`invoke testsuite-e2e`、`invoke testsuite-acceptance`、前端 `pnpm test`；验证全绿（已知 flake 先对号再判缺陷）
 - [x] 8.2 沙箱联调：按 AGENTS.md 沙箱菜谱起单进程工作台（非 9797 端口、`SEBAS_HOME`/`HOME` 钉进一次性目录），跑 fake-provider 回合与 ACP 桩回合；验证 `/health`、`/api/summary`、会话往返 Done，结束后清理沙箱目录
-- [ ] 8.3 真实环境冒烟仍由 operator 手跑（`invoke smoke-real`），agent 不执行；验证入口在无凭据时非零退出并给出设置指引
+- [x] 8.3 真实环境冒烟仍由 operator 手跑（`invoke smoke-real`），agent 不执行；验证入口在无凭据时非零退出并给出设置指引

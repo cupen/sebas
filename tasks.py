@@ -409,7 +409,6 @@ def start(c, port=5274, backend_port=9877, sandbox=None, session="sebas-dev"):
     sandbox = os.path.abspath(sandbox or os.path.join(root, "target", "sebas-dev"))
     directories = (
         sandbox,
-        os.path.join(sandbox, "claude-sessions"),
         os.path.join(sandbox, "work"),
         os.path.join(sandbox, "downloads"),
         os.path.join(sandbox, "agents-skills"),
@@ -767,7 +766,7 @@ def _sandbox_env(work):
             "BEADS_ACTOR": "gui-test",
         }
     )
-    # 单进程没有通道密钥；native 内核的 env 只由 native 装配显式注入。
+    # 单进程没有通道密钥；内置 `sebas` 内核的 env 只由装配显式注入。
     for name in (
         "SEBAS_CORE_SECRET",
         "SEBAS_AGENT_ROUTER_URL",
@@ -787,8 +786,9 @@ def _write_sandbox_config(work, port, fake_acp_bin=None):
     只写仍被消费的键：`[acp.agents.*]`（种子源）、`[media]`、`[workspace]`、
     `[skills]`、`[service.webui] host/port`（--host/--port 旗标优先）。
     `[feishu]` / `[service.core]` / `[router]` / `auth` 已退休——写进去只会
-    换来一条启动告警。native 装配的 provider 不走 config 种子（种子只进
-    `config_providers`，PI 可达性读 settings.db），由 [`_register_native_provider`]
+    换来一条启动告警。内置内核装配的 provider 不走 config 种子（种子只进
+    `config_providers`，内置内核的可达性读 settings.db），由
+    [`_register_native_provider`]
     在启动后经 BFF 写入状态库。
 
     `[acp.agents.fakeacp]` wires the generic-ACP fake (sebas-acp's
@@ -1142,9 +1142,10 @@ def _run_webui_sandbox(port, keep, reuse, human, native=False):
 def testsuite_webui_sandbox(c, port=None, keep=False, native=False):
     """Run a throwaway single-process workbench for GUI testing (foreground, Ctrl-C to stop).
 
-    `--native`（或 TESTSUITE_NATIVE=1）透传 native 场景模型姿态：harness 另起
+    `--native`（或 TESTSUITE_NATIVE=1）透传场景模型姿态：harness 另起
     `sebas fake-provider`，启动后经 BFF `POST /api/providers` 把假上游写进状态
-    库（PI 可达性只读状态库），GUI 会话可直接发消息跑 native 内核。端口沿用
+    库（内置内核的可达性只看状态库注册表），GUI 会话可直接发消息跑内置
+    `sebas` 内核。端口沿用
     testsuite_webui_server 的派生规则：显式 --port 优先；native 姿态缺省 9894
     （与默认沙箱隔离）。"""
     # `--native` 旗标与 TESTSUITE_NATIVE 环境变量等价（旗标 OR env）。
