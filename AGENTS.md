@@ -326,28 +326,36 @@ of marking the task done.
 
 沙箱零真实凭据，「真实部署可用」由这一入口负责：`invoke smoke-real`
 （close-acceptance-blind-spots，spec「真实环境冒烟入口」）。在真实凭据下对真实
-上游完成一次基本回合（注册项目 → 创建会话 → 发消息 → 非错误应答），随路打印
-env posture 结论。
+上游完成一次基本回合（注册 provider → 注册项目 → 创建会话 → 发消息 → 非错误
+应答）。回合跑在**内置 `sebas` 内核**上。
 
 - **定位与红线**：operator 手跑。**不进 CI，不由 agent 自动运行**；agent 没有
   真实凭据也不该找——入口凭据缺失即拒绝（非零退出 + 设置指引，不启动任何进程）。
   绝不读取或复制运行实例（`~/.sebas`）的凭据与状态文件。
-- **凭据**（二选一，只经环境进入）：A. shell 导出 `ANTHROPIC_AUTH_TOKEN`
-  （或 `ANTHROPIC_API_KEY`，可选 `ANTHROPIC_BASE_URL` 指网关）；B.
-  `SEBAS_SMOKE_PROVIDER_JSON` 指向一份**专用** provider JSON
-  （`{"base_url_anthropic": "https://…", "api_key": "sk-…"}`
-  或 `{"api_key_env": "变量名"}`）——指向真实 `~/.sebas` 之下会被拒绝。
-- **拓扑**：AGENTS.md 沙箱菜谱的最简单进程形态——单个 `sebas -c … --host
-  127.0.0.1 --port 9877` 工作台进程 + 真实 `claude` CLI（PATH 查找）。全部
-  自有落点（config、dispatch、media、acp、workspace、skills、
-  `SEBAS_HOME`）钉进一次性目录 `sebas-smoke-*`，跑完即毁（`--keep` 留现场
-  调试）。凭据走继承 env（provider 模式 Off），不落盘；产品里没有第二个
-  进程可起。
+- **凭据**（二选一）：A. shell 导出 `ANTHROPIC_AUTH_TOKEN`（或
+  `ANTHROPIC_API_KEY`，可选 `ANTHROPIC_BASE_URL` 指网关，缺省官方
+  `https://api.anthropic.com`）；B. `SEBAS_SMOKE_PROVIDER_JSON` 指向一份**专用**
+  provider JSON（`{"base_url_anthropic": "https://…", "api_key": "sk-…"}`，
+  可选 `default_model` / `models`，也接受 `{"api_key_env": "变量名"}`）——指向
+  真实 `~/.sebas` 之下会被拒绝。两份都只作为**取值来源**：冒烟经
+  `POST /api/providers` 把它们登记成状态库里的 provider 行，**不再**把
+  `ANTHROPIC_*` 继承给工作台进程。
+- **拓扑**：单进程工作台——一个 `sebas -c … --host 127.0.0.1 --port 9877`
+  进程，**没有** claude CLI，也没有任何第二个进程。`config.toml` 不写 `[acp]`
+  段：`acp.default` 缺省回退内置 `sebas` 内核（进程内、不探测第三方二进制）。
+  全部自有落点（config、settings.db、projects.db、media、workspace、skills、
+  `SEBAS_HOME` 与 `HOME`）钉进一次性目录 `sebas-smoke-*`，跑完即毁（`--keep`
+  留现场调试）。
+- **凭据落盘点（诚实说明）**：内置内核只读状态库 provider 注册表，所以密钥会
+  **写进一次性 `settings.db`**，随目录删除而消失。它不是「只经环境、不落盘」——
+  只有那个临时目录是唯一的落盘点，真实 `~/.sebas` 不受影响。
 - **用法**：预置凭据后 `invoke smoke-real`（`--timeout 120` 单回合轮询上限，
   `--keep` 保留现场）；退出码 0 = 通过，非 0 = 拒绝或回合失败。
-- **agent 注意**：允许做的是**哑凭据演练**（`sebas fake-provider` 做上游 +
-  PATH 垫 `claude` → `fake-claude`），验证配方自身逻辑；面向真实上游的那一次
-  必须由 operator 亲手跑。
+- **agent 注意**：允许做的是**哑凭据演练**——起 `sebas fake-provider
+  --listen 127.0.0.1:0`，把它的 `http://127.0.0.1:<port>` 写进一份位于
+  `~/.sebas` 之外的 provider JSON（`api_key` 用假值），再
+  `SEBAS_SMOKE_PROVIDER_JSON=<该 JSON> invoke smoke-real`。这验证的是配方自身
+  逻辑（登记、建会话、收尾）；面向真实上游的那一次必须由 operator 亲手跑。
 
 ## QA 验收（qa/，一键）
 

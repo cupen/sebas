@@ -195,7 +195,7 @@ sebas/
 ├── sebas-agent/          # 原生 Agent 内核
 ├── sebas-domain/ sebas-db/ sebas-models/ sebas-schema-derive/  # 共享域层与持久层
 ├── config/               # 配置文件示例（单进程形态）
-├── tests/                # 集成测试（fake-claude 桩 + fake-provider 上游）
+├── tests/                # 集成测试（fake-acp-agent 桩 + fake-provider 上游）
 │   └── testsuite-webui/  # 浏览器级 UI 旅程（Playwright + Chromium）
 └── docs/                 # 设计文档（架构、前端联调等）
 ```
@@ -204,7 +204,7 @@ sebas/
 
 - **进程级 e2e**：`invoke testsuite-e2e`（`tests/testsuite_e2e_test.rs`）；单用例 `invoke testsuite-e2e --case <name>`。
 - **旅程级验收**：`invoke testsuite-acceptance`（`tests/testsuite_acceptance_test.rs`）；单旅程 `invoke testsuite-acceptance --case <name>`。
-- **浏览器级 UI 旅程**：`invoke testsuite-webui`。一键构建（dist 自动重建）→ 装配一次性单进程沙箱（fake-claude 桩 + 按需 `sebas fake-provider`，不触碰真实 `~/.sebas` 与 9797）→ 运行全部旅程 → 按运行结果清理。
+- **浏览器级 UI 旅程**：`invoke testsuite-webui`。一键构建（dist 自动重建）→ 装配一次性单进程沙箱（fake-acp-agent 桩 + 按需 `sebas fake-provider`，不触碰真实 `~/.sebas` 与 9797）→ 运行全部旅程 → 按运行结果清理。
   - 单旅程：`invoke testsuite-webui --case <spec 文件名>`（如 `--case first-paint`）。
   - 任一用例失败会保留沙箱现场，并在输出中打印路径（含后端日志），便于复现：`TESTSUITE_REUSE=1 TESTSUITE_KEEP=1 invoke testsuite-webui --case <name>`。
 - **QA 验收**：`python qa/run.py`（七层：镜像 → 后端 → 前端 → 进程旅程 → 验收旅程 → GUI → 产物冒烟）。

@@ -502,7 +502,7 @@ def testsuite_e2e(c, case=None):
     """Build the workspace and run the process-level core-flow suite (testsuite-e2e)."""
     _cleanup_stale_sandboxes()
     try:
-        print("Building workspace (sebas + fake-claude) ...")
+        print("Building workspace (sebas + fakes) ...")
         result = c.run("cargo build", echo=True)
         if result.failed:
             raise SystemExit(1)
@@ -523,7 +523,7 @@ def testsuite_real_agents(c, case=None):
     authenticated self-skip with a printed reason. Serialized
     (--test-threads=1) to keep the one-scene-per-journey sandbox predictable.
     """
-    print("Building workspace (sebas + fake-claude) ...")
+    print("Building workspace (sebas + fakes) ...")
     result = c.run("cargo build", echo=True)
     if result.failed:
         raise SystemExit(1)
@@ -540,7 +540,7 @@ def testsuite_acceptance(c, case=None):
     """Build the workspace and run the acceptance suite (journey-level)."""
     _cleanup_stale_sandboxes()
     try:
-        print("Building workspace (sebas + fake-claude) ...")
+        print("Building workspace (sebas + fakes) ...")
         result = c.run("cargo build", echo=True)
         if result.failed:
             raise SystemExit(1)
@@ -624,7 +624,7 @@ def testsuite_webui(c, case=None):
         print("Building workspace (sebas + fakes) ...")
         if (
             c.run(
-                "cargo build -p sebas -p sebas-acp --bin sebas --bin fake-claude --bin fake-acp-agent",
+                "cargo build -p sebas -p sebas-acp --bin sebas --bin fake-acp-agent",
                 echo=True,
             ).failed
         ):
@@ -781,7 +781,7 @@ def _sandbox_env(work):
     return env
 
 
-def _write_sandbox_config(work, fake_bin, port, fake_acp_bin=None):
+def _write_sandbox_config(work, port, fake_acp_bin=None):
     """config.toml：单进程工作台形态（lean-workbench-phase1）。
 
     只写仍被消费的键：`[acp.agents.*]`（种子源）、`[media]`、`[workspace]`、
@@ -799,9 +799,7 @@ def _write_sandbox_config(work, fake_bin, port, fake_acp_bin=None):
     own-sebas-agent 5.4：`driver = "claude"` / `path` / `args` / `sessions_dir`
     / `work_dir` 在解析期被 typed 拒绝——四个 agent 一律是通用 ACP 驱动 +
     `command` argv。agent **id** 保持不变（~20 条旅程按它建会话）；桩换成
-    工作区构建的 `fake-acp-agent`。`fake_bin` 参数保留给 relay 5d-2 清理
-    （届时连同 `fake-claude` 构建产物一起删除），本函数不再写它。"""
-    del fake_bin  # 5d-2 removes the parameter along with tests/bin/fake-claude.rs
+    工作区构建的 `fake-acp-agent`。"""
     cfg = _cfg_path(work)
     fake_acp = _cfg_path(os.path.abspath(fake_acp_bin)) if fake_acp_bin else None
     fakeacp_toml = ""
@@ -961,14 +959,13 @@ def _run_webui_sandbox(port, keep, reuse, human, native=False):
     `fake_provider`. Teardown SIGTERMs both and then applies keep-or-clean
     (the reporter owns the authoritative `.tests-failed` marker)."""
     sebas_bin = os.path.abspath(_sandbox_bin("sebas"))
-    fake_bin = _sandbox_bin("fake-claude")
     fake_acp_bin = _sandbox_bin("fake-acp-agent")
     _cleanup_stale_sandboxes()
-    for path in (sebas_bin, fake_bin, fake_acp_bin):
+    for path in (sebas_bin, fake_acp_bin):
         if not (os.path.isfile(path) and os.access(path, os.X_OK)):
             print(
                 f"error: {path} missing, run: cargo build -p sebas -p sebas-acp"
-                " --bin sebas --bin fake-claude --bin fake-acp-agent"
+                " --bin sebas --bin fake-acp-agent"
             )
             raise SystemExit(1)
 
@@ -1040,7 +1037,7 @@ def _run_webui_sandbox(port, keep, reuse, human, native=False):
             with open(os.path.join(work, "defaults.json"), "w") as f:
                 json.dump({"provider": "sebasup"}, f)
 
-        _write_sandbox_config(work, fake_bin, port, fake_acp_bin=fake_acp_bin)
+        _write_sandbox_config(work, port, fake_acp_bin=fake_acp_bin)
 
         log_path = os.path.join(work, "core.log")
         log = open(log_path, "w")
@@ -1216,42 +1213,63 @@ def testsuite_webui_server(c, port=None, native=False):
 #   credentials supplied via the environment, pins every state path into one
 #   throwaway dir, runs exactly one turn, then destroys the dir.
 #
-# Credential forms (checked in this order, first match wins):
-#   A. ANTHROPIC_AUTH_TOKEN (or ANTHROPIC_API_KEY) in the environment —
-#      optionally with ANTHROPIC_BASE_URL for a gateway/custom upstream.
-#      Passed through untouched: the provider mode stays Off, the claude
-#      child inherits them, exactly like a real deployment.
-#   B. SEBAS_SMOKE_PROVIDER_JSON — path to a dedicated JSON file (overlay
-#      item shape: {"base_url_anthropic": "...", "api_key": "..."} or
-#      {"api_key_env": "MY_KEY"}). The smoke translates it to
-#      ANTHROPIC_BASE_URL + ANTHROPIC_AUTH_TOKEN in the workbench's env (same
-#      inheritance path as A; the file itself is never copied anywhere).
+# Topology (own-sebas-agent 5d-2): one `sebas -c … --host 127.0.0.1 --port
+#   9877` workbench process, no second process of any kind. The turn runs on
+#   the built-in `sebas` kernel, which reads its provider from the throwaway
+#   state DB's provider registry — so the smoke registers a provider via
+#   `POST /api/providers` before creating the session. There is no claude CLI
+#   in the loop; `driver = "claude"` / `path` / `sessions_dir` are gone and
+#   rejected at parse time.
+#
+# Credential forms (checked in this order, first match wins) — both end up as
+#   ONE provider row in the throwaway registry:
+#   A. ANTHROPIC_AUTH_TOKEN (or ANTHROPIC_API_KEY) in the environment,
+#      optionally with ANTHROPIC_BASE_URL (default https://api.anthropic.com).
+#   B. SEBAS_SMOKE_PROVIDER_JSON — path to a dedicated JSON file
+#      ({"base_url_anthropic": "...", "api_key": "...", optional
+#      "default_model" / "models"}; "api_key_env": "VAR" also accepted).
 #      Pointing it at the operator's real ~/.sebas/* is refused (spec red
 #      line: never read the running instance's credentials).
-#
-# Topology: minimal single-process form of the AGENTS.md sandbox recipe —
-# one `sebas -c … --host 127.0.0.1 --port 9877` workbench process, NO second
-# process of any kind. With the Off/inheritance posture credentials stay in
-# the inherited env and never enter a config file on disk.
+#   The key lands in the throwaway `settings.db` (deleted with the dir) — it
+#   is NOT "env-only / never on disk", and the smoke says so out loud.
 # ---------------------------------------------------------------------------
 
 _SMOKE_WEBUI_PORT = 9877
-# 组 2（env posture 启动告警）的日志关键词，已对齐落地文案（spawn_env.rs
-# warn_inherited_provider_env）："env posture：以下变量继承自 shell 且…"。
-# 文案再变时只需更新这一处常量。
-_SMOKE_POSTURE_KEYWORDS = ("继承自 shell", "env posture")
 _SMOKE_PROMPT = "smoke-real: reply with the single word OK"
+# 未设 ANTHROPIC_BASE_URL 时的官方上游（provider_resolution 的缺省同值）。
+_SMOKE_DEFAULT_ANTHROPIC_BASE = "https://api.anthropic.com"
 
 
-def _smoke_credentials():
-    """Resolve the operator-supplied credential env into (base_url, token).
+def _smoke_provider():
+    """Operator credential → `POST /api/providers` body for the throwaway registry.
 
-    Returns (kind, base_url, token) or (None, reason, guidance-ish) — the
+    Returns (provider, None, None) or (None, reason, guidance-ish) — the
     caller refuses with a nonzero exit BEFORE any process is started."""
+    def _row(kind, base, key, item=None):
+        row = {
+            "name": "smoke",
+            "protocol": "anthropic",
+            "base_url_anthropic": base,
+            "api_key": key,
+        }
+        item = item or {}
+        model = (item.get("default_model") or "").strip()
+        if model:
+            row["default_model"] = model
+        raw_models = item.get("models")
+        models = (
+            [m.strip() for m in raw_models if isinstance(m, str) and m.strip()]
+            if isinstance(raw_models, list)
+            else []
+        )
+        if models:
+            row["models"] = models
+        return {"kind": kind, "base_url": base, "row": row, "model": model or (models[0] if models else "")}
+
     token = os.environ.get("ANTHROPIC_AUTH_TOKEN") or os.environ.get("ANTHROPIC_API_KEY") or ""
-    base = os.environ.get("ANTHROPIC_BASE_URL", "")
     if token.strip():
-        return "env", base.strip(), token.strip()
+        base = os.environ.get("ANTHROPIC_BASE_URL", "").strip() or _SMOKE_DEFAULT_ANTHROPIC_BASE
+        return _row("env", base, token.strip()), None, None
 
     path = os.environ.get("SEBAS_SMOKE_PROVIDER_JSON", "")
     if path.strip():
@@ -1292,7 +1310,7 @@ def _smoke_credentials():
                 "provider JSON 缺 base_url_anthropic",
                 "冒烟走 anthropic 协议直连，需要 {\"base_url_anthropic\": …}；openai 槽位不支持。",
             )
-        return "json", base, key
+        return _row("json", base, key, item), None, None
 
     return (
         None,
@@ -1300,25 +1318,17 @@ def _smoke_credentials():
         "二选一预置后再运行：\n"
         "  A. export ANTHROPIC_AUTH_TOKEN=sk-…        # 可选：export ANTHROPIC_BASE_URL=https://网关地址\n"
         '  B. export SEBAS_SMOKE_PROVIDER_JSON=/path/to/provider.json   # 文件内容：{"base_url_anthropic": "https://…", "api_key": "sk-…"}\n'
-        "凭据只经环境进入，冒烟不读取、不复制运行实例的 ~/.sebas。",
+        "冒烟不读取、不复制运行实例的 ~/.sebas。",
     )
 
 
 def _smoke_config_text(work):
-    """config.toml — AGENTS.md 沙箱菜谱的最简单进程形态（全部路径钉进 work）。"""
+    """config.toml — 单进程工作台形态，全部自有落点钉进 work。
+
+    不写 `[acp]` 段：`acp.default` 缺省回退内置 `sebas` 内核（进程内、不探测
+    任何第三方二进制），正是本冒烟要验证的执行体。"""
     cfg = _cfg_path(work)
-    return f"""[acp]
-default = "claude"
-
-# 真实 claude CLI，PATH 查找（default_claude_path）；凭据经环境继承，
-# 不落任何配置文件。
-[acp.agents.claude]
-driver = "claude"
-path = "claude"
-sessions_dir = "{cfg}/claude-sessions"
-work_dir = "{cfg}/work"
-
-[media]
+    return f"""[media]
 download_dir = "{cfg}/downloads"
 
 [workspace]
@@ -1330,8 +1340,6 @@ dir = "{cfg}/agents-skills"
 [service.webui]
 host = "127.0.0.1"
 port = {_SMOKE_WEBUI_PORT}
-# 无 [provider.*]：provider 模式保持 Off，claude 经继承的 ANTHROPIC_* env
-# 直连真实上游——与真实部署的默认路径一致。
 """
 
 
@@ -1377,34 +1385,35 @@ def smoke_real(c, timeout=120, keep=False):
     OPERATOR-RUN ONLY — never in CI, never agent-executed (agents hold no
     real credentials by design; AGENTS.md「真实环境冒烟」). Refuses without
     credentials before starting anything; every state path is pinned into a
-    throwaway dir (AGENTS.md sandbox recipe) that is deleted on exit.
+    throwaway dir (AGENTS.md sandbox recipe) that is deleted on exit. The
+    turn runs on the built-in `sebas` kernel, so the credential is registered
+    as a provider row in the throwaway state DB — not just an env var.
     """
     print(
         "smoke-real：真实环境冒烟（operator 手跑；不进 CI、agent 禁触）\n"
-        "  拓扑 = 单进程工作台（9877）+ 真实 claude CLI + 一次性目录"
+        "  拓扑 = 单进程工作台（9877）+ 内置 sebas 内核 → 真实上游 + 一次性目录"
     )
-    kind, base, token = _smoke_credentials()
-    if kind is None:
-        reason, guidance = base, token
+    cred, reason, guidance = _smoke_provider()
+    if cred is None:
         print(f"❌ 拒绝启动：{reason}")
         print(guidance)
         raise SystemExit(1)
-    if kind == "env":
-        where = base or "官方 api.anthropic.com（未设 ANTHROPIC_BASE_URL）"
-        print(f"[cred] 形态 A：继承 shell 的 ANTHROPIC_AUTH_TOKEN → 上游 {where}")
+    if cred["kind"] == "env":
+        print(f"[cred] 形态 A：继承 shell 的 ANTHROPIC_AUTH_TOKEN → 上游 {cred['base_url']}")
     else:
-        print(f"[cred] 形态 B：SEBAS_SMOKE_PROVIDER_JSON → ANTHROPIC_BASE_URL={base}")
+        print(f"[cred] 形态 B：SEBAS_SMOKE_PROVIDER_JSON → 上游 {cred['base_url']}")
+    if cred["model"]:
+        print(f"[cred] 模型：{cred['model']}（provider JSON 的 default_model / models 首项）")
+    print("[cred] 凭据去向：登记进一次性状态库 settings.db（目录退出即删）——"
+          "不会只停留在环境变量里")
 
     sebas_bin = os.path.abspath(_sandbox_bin("sebas"))
     if not (os.path.isfile(sebas_bin) and os.access(sebas_bin, os.X_OK)):
         print(f"error: {sebas_bin} missing, run: cargo build")
         raise SystemExit(1)
-    if not shutil.which("claude"):
-        print("error: PATH 上找不到 claude CLI（[acp.agents.claude] path 默认 \"claude\"，按 PATH 解析）")
-        raise SystemExit(1)
 
     work = tempfile.mkdtemp(prefix="sebas-smoke-")
-    for sub in ("work", "claude-sessions", "downloads", "agents-skills"):
+    for sub in ("work", "downloads", "agents-skills"):
         os.makedirs(os.path.join(work, sub), exist_ok=True)
     with open(os.path.join(work, "config.toml"), "w") as f:
         f.write(_smoke_config_text(work))
@@ -1414,16 +1423,16 @@ def smoke_real(c, timeout=120, keep=False):
         {
             # unify-sebas-home：一个 sebas home 变量钉住全部自有落点
             # （config 缺省、settings.db / projects.db / archive.json 全在
-            # work 内）。smoke 场景 HOME 继承真实主目录（claude CLI 要自己的
-            # 凭据），所以 sebas home 必须显式钉住。
+            # work 内）。HOME 也钉进 work：本冒烟没有第三方 CLI 需要真实家目录，
+            # 钉死可确保 skills 同步等任何 HOME 派生路径都不碰操作员真实目录。
             "SEBAS_HOME": work,
+            "HOME": work,
         }
     )
-    if kind == "json":
-        # 形态 B：把 provider JSON 翻译成继承 env（与形态 A 同一条 spawn 路径）。
-        # 只进进程 env，不写任何盘上文件。
-        env["ANTHROPIC_BASE_URL"] = base
-        env["ANTHROPIC_AUTH_TOKEN"] = token
+    # 凭据只走注册表这一条路：不把 ANTHROPIC_* 继承给子进程，否则「provider
+    # 登记是否生效」会被环境继承掩盖，测的就不是产品真实路径了。
+    for name in ("ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL"):
+        env.pop(name, None)
 
     log_path = os.path.join(work, "core.log")
     log = open(log_path, "w")
@@ -1449,23 +1458,14 @@ def smoke_real(c, timeout=120, keep=False):
             raise SystemExit(1)
         print(f"[workbench] 就绪：{api}（一次性目录 {work}）")
 
-        # env posture 结论（组 2 预留关键词；当前若无匹配如实说明）。
-        try:
-            with open(log_path, encoding="utf-8", errors="replace") as f:
-                log_text = f.read()
-        except OSError:
-            log_text = ""
-        posture = [
-            ln for ln in log_text.splitlines()
-            if any(k.lower() in ln.lower() for k in _SMOKE_POSTURE_KEYWORDS)
-        ]
-        if posture:
-            print(f"[env posture] 检出 {len(posture)} 条启动告警（继承自 shell、将作用于 Claude 子进程）：")
-            for ln in posture:
-                print(f"    {ln}")
-        else:
-            print("[env posture] 启动日志未检出继承 env 告警"
-                  "（cover 全覆盖、shell 无 ANTHROPIC_*，或组 2 关键词尚未落地——关键词常量待对齐）")
+        # 内置内核的 provider 只读状态库注册表（config 的 [provider.*] 只是表单
+        # 种子）。空注册表 = `sebas` 执行体不可用、建会话 409，所以先登记。
+        status, body = _smoke_http(f"{api}/api/providers", "POST", cred["row"])
+        if status != 201:
+            print(f"error: provider 登记失败 status={status} resp={body}")
+            print(_smoke_log_tail(log_path))
+            raise SystemExit(1)
+        print(f"[provider] 已登记 {cred['row']['name']}（{cred['row']['protocol']} → {cred['base_url']}）")
 
         # 项目注册 → 创建会话（真实 wire 形态：project_id + agent，一次带 prompt）。
         work_dir = os.path.join(work, "work")
@@ -1476,10 +1476,10 @@ def smoke_real(c, timeout=120, keep=False):
             raise SystemExit(1)
         print(f"[project] 已注册 {proj['id']} → {work_dir}")
 
-        status, resp = _smoke_http(
-            f"{api}/api/sessions", "POST",
-            {"prompt": _SMOKE_PROMPT, "project_id": proj["id"], "agent": "claude"},
-        )
+        create_body = {"prompt": _SMOKE_PROMPT, "project_id": proj["id"], "agent": "sebas"}
+        if cred["model"]:
+            create_body["model"] = cred["model"]
+        status, resp = _smoke_http(f"{api}/api/sessions", "POST", create_body)
         if status != 201 or not isinstance(resp, dict) or not resp.get("key"):
             print(f"error: 会话创建失败 status={status} resp={resp}")
             print(_smoke_log_tail(log_path))

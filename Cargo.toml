@@ -98,7 +98,3 @@ tokio-tungstenite = "0.24"
 [[bin]]
 name = "sebas"
 path = "src/main.rs"
-
-[[bin]]
-name = "fake-claude"
-path = "tests/bin/fake-claude.rs"
