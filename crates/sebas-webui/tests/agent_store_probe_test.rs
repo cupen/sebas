@@ -8,7 +8,7 @@
 //!
 //! 证据核查结论（QA round10 A-DEF-01）：QA 截图里表单填的是
 //! `C:/workbench/...`（反斜杠形态被自动化 fill 吞成 `C:workbench epos-...`），
-//! 而仓库与 fake-claude.exe 实际在 D: 盘——路径在磁盘上确实不存在，探测的
+//! 而仓库与桩可执行文件实际在 D: 盘——路径在磁盘上确实不存在，探测的
 //! `command not found` 是诚实上报，不是缺陷。本文件把 spec 合同钉成回归
 //! 测试：GUI 创建（store 行）+ 真实存在的绝对路径 → reachable，免重启。
 
@@ -144,7 +144,7 @@ async fn gui_created_agent_with_missing_path_stays_honestly_unreachable() {
     let missing = if cfg!(windows) {
         r"C:\workbench\repos-ai\sebas\target\debug\definitely-absent.exe".to_string()
     } else {
-        "/definitely/not/here/fake-claude".to_string()
+        "/definitely/not/here/fake-acp-agent".to_string()
     };
     let app = app_after_gui_create(serde_json::json!({
         "driver": "acp",

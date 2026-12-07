@@ -58,7 +58,7 @@ cargo build --release
 
 sebas 的全部自有落点从**一个 sebas home 目录**派生（环境变量 `SEBAS_HOME`，缺省 `~/.sebas`）：
 分层状态库（`settings.db` 存 providers / agents / settings，`projects.db` 存 projects / session_map）、
-登记册 `archive.json`、本地用量账本 `usage_local.db`、pi 桥目录 `pi-agent/`、config 缺省
+登记册 `archive.json`、本地用量账本 `usage_local.db`、config 缺省
 （`<SEBAS_HOME>/config.toml`）与 media 下载缓存（`cache/downloads`）。逐文件变量
 （`SEBAS_SETTINGS_DB` / `SEBAS_PROJECTS_DB` / `SEBAS_ARCHIVE_PATH`）仍可覆盖单个落点；
 `SEBAS_STATE_DIR` 是旧名，仍生效但启动 warn，与 `SEBAS_HOME` 同设时以 `SEBAS_HOME` 为准。

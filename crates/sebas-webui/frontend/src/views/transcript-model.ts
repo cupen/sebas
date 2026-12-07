@@ -755,7 +755,7 @@ export function middleTruncate(
 
 /**
  * 工具条目被拒绝/失败的判定（polish-workbench-walkthrough-ux 5.6，纯函数）：
- * 审批被拒（fake-claude 的 deny → is_error 结果）与明确的拒绝措辞都不该
+ * 审批被拒（执行体返回的 deny → is_error 结果）与明确的拒绝措辞都不该
  * 再挂 ✓ 成功标记。词表按内容/标题里的显式拒绝记号判定（中文「已拒绝」、
  * ❌、英文 denied / rejected），不猜工具语义。
  */

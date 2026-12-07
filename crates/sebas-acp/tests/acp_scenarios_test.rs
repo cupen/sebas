@@ -3,8 +3,8 @@
 //!
 //! These drive the generic ACP driver (`AcpDriver`) through `SessionManager`
 //! against the mock, asserting the `DriverEvent` vocabulary and the mock's
-//! JSONL journal for every scenario / trigger word / flag the test suites used
-//! to get from the legacy `fake-claude-cli` stub:
+//! JSONL journal for every scenario / trigger word / flag the test suites
+//! exercise:
 //!
 //! - `perm` (allow + deny), `parallel` (two in-flight requests, all three
 //!   decision combinations)
@@ -759,7 +759,7 @@ async fn token_matching_crash_mid_turn_fires_crash() {
     let mgr = acp_manager(Duration::from_secs(10));
     let sid = spawn(&mgr, &[]).await;
 
-    // fake-claude's `text.contains("crash")` → token `crash` in `crash mid-turn`.
+    // Token matching (not substring): `crash` in `crash mid-turn` fires it.
     prompt(&mgr, &sid, "crash mid-turn").await;
     let events = collect_until_done(&mgr, &sid, vec![]).await;
     assert!(text_of(&events).contains("boom"));

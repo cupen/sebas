@@ -4,10 +4,11 @@
  *
  * 功能：审批卡片旅程 / 子功能：并行工具调用各自独立 request_id
  *
- * 驱动载体：ACP 桩（fake-claude 的 `parallel` 触发词，走既有 `claude` 档，零装配
- * 改动）。桩在**一个 ACP 回合**里发两个 tool_use（Bash `echo first` +
- * Read `/tmp/fake-parallel.txt`）并连发两个 hook_callback；每个请求带自己的
- * request_id，卡片据此各自独立渲染（独立卡片、独立工具名/参数，不合并）。
+ * 驱动载体：ACP 桩（fake-acp-agent 的 `parallel` 触发词，走既有 `claude`
+ * 档，零装配改动）。桩在**一个 ACP 回合**里发两个 tool_use（Bash `echo first`
+ * + Read `/tmp/fake-parallel.txt`）并连发两个 `session/request_permission`；
+ * 每个请求带自己的 request_id，卡片据此各自独立渲染（独立卡片、独立工具名/
+ * 参数，不合并）。
  *
  * 与 test-model-scenarios.spec.ts 的「test/tools-parallel」是**有意双载体**：
  * 那条走 native 内核 × fake-provider 场景模型（事件生产者是上游应答），本用例走
@@ -16,13 +17,11 @@
  * openspec/changes/add-acp-stream-approval-journeys/specs/testsuite-webui-browser
  * 增量的分工段）。两侧 SHALL NOT 互相替代或豁免。
  *
- * ⚠ 实测边界（design D3 的「重叠泊车」假设在 SDK 边界不成立）：cc-agent-sdk
- * 0.1.7 在 hook 回调分发处跨 await 持回调表锁，第二条 hook_callback 的回调要等
- * 第一条决定返回才开始——驱动侧一次只泊一条。由此两点实测事实：其一，**泊车次序
- * 竞速**（回调表锁不保证 FIFO，实测先是 Read、后是 Bash，进程级跑又见 Bash 先），
- * 故用例按 request_id / 工具名动态取卡，不写死顺序；其二，第二张卡常在首张决策后
- * **同一批 WS 帧内接替**，DOM 计数从 1 直接到 1 而不出现 0 窗口，故断言「换成另一张
- * request_id 的独立卡片」而非「计数归零」。桩侧的「连发」wire 契约由进程级 journey
+ * ⚠ 双泊车与次序：ACP 桩用 `futures::join!` 并发发出两条
+ * `session/request_permission`，驱动侧按 request_id 各泊一条——浏览器旅程能看到
+ * 两张卡同时在 DOM。**渲染次序**不作假设（两者并发在飞，Bash / Read 谁先渲染都
+ * 可能），故用例按 request_id / 工具名动态取卡，不写死顺序；决策第一张后它退场、
+ * 第二张独立接替，DOM 计数 2 → 1 → 0。桩侧的并发 wire 契约由进程级 journey
  * （parallel_scenario_parks_each_approval_and_settles_the_turn）的 journal 断言钉死。
  *
  * 断言口径：「两张各自独立（各自 request_id / 工具名 / 参数，不合并）、逐一决策、
@@ -70,9 +69,9 @@ test.describe('审批卡片旅程', () => {
       await detail.sendFollowUp('parallel')
 
       // 第一张卡：自己的 request_id、自己的工具名与参数；不含另一个工具的痕迹
-      // （「独立卡片，未合并」）。**不假设泊车次序**——两条 hook_callback 的回调
-      // 在 SDK 边界竞速（回调表锁不保证 FIFO），Bash / Read 谁先到都可能；契约是
-      // 「两张各自独立」，不是「Bash 一定先出现」。
+      // （「独立卡片，未合并」）。**不假设渲染次序**——两条
+      // `session/request_permission` 并发在飞，Bash / Read 谁先渲染都可能；
+      // 契约是「两张各自独立」，不是「Bash 一定先出现」。
       await expect(cards.all()).toHaveCount(2, { timeout: 30_000 })
       const firstTool = (await cards.card().locator('strong').innerText()).trim()
       expect(['Bash', 'Read'], 'the card names one of the two scripted tools').toContain(firstTool)

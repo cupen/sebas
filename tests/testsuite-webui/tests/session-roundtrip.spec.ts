@@ -7,10 +7,10 @@
  * 预选）→ 确认创建 0-turn 占位（服务端 set_focus，会话就地激活）→
  * composer 发送第一条消息（spawn 子进程）→ the SPA STAYS on the workbench
  * and the focused session's conversation renders in place — the operator's
- * submission as its own turn bubble, fake-claude's "hello world" reply as
- * one agent bubble → status converges to Done → after a full page reload
- * the conversation and status come back from the server-side persisted
- * state (nothing lost).
+ * submission as its own turn bubble, the sandbox agent's single
+ * `--default-reply "hello world"` text as one agent bubble → status converges
+ * to Done → after a full page reload the conversation and status come back
+ * from the server-side persisted state (nothing lost).
  */
 import { expect, test } from '@playwright/test'
 import {
@@ -74,8 +74,8 @@ test.describe('agent 对话覆盖', () => {
       // the new session's conversation appears in place, submissions included.
       await expect(detail.userTurn('hello')).toBeVisible({ timeout: 20_000 })
 
-      // fake-claude answers "hello " + "world": ONE agent turn bubble whose
-      // text carries both chunks in arrival order.
+      // The sandbox agent (fake-acp-agent, `--default-reply "hello world"`)
+      // answers with ONE text block: ONE agent turn bubble carrying it.
       await expect(detail.agentTurn('world').first()).toBeVisible({
         timeout: 15_000,
       })

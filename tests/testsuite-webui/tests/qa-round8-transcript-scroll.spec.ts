@@ -9,7 +9,7 @@
  *   sticky 无条件翻 false——自动滚动整体停摆的根因），新条目到达不出现浮标。
  *
  * 确定性基座（与 unread-seam.spec.ts 同款双会话 + 徽标重聚焦路径）：会话 A
- * 先垫四个回合保证转录溢出视口，未读内容用 `table` 触发词（fake-claude 的
+ * 先垫四个回合保证转录溢出视口，未读内容用 `table` 触发词（fake-acp-agent 的
  * 富 markdown 高回复，未读尾段远高于半屏）——缝居中定位后距底余量必然超
  * 过浮标阈值（NEAR_BOTTOM_PX = 80），不会踩「末回合太矮、居中落点贴底」
  * 的几何坑。聚焦敏感段遵守 README ⁵ 纪律：状态等待走 waitListStatus
@@ -29,7 +29,7 @@ import {
 test.describe('转录滚动跟随与跳到最新（fix-webui-qa-round8）', () => {
   // 矮视口放大「内容溢出」的确定性：~300px 滚动面 × 四个回合必溢出。
   test.use({ viewport: { width: 1180, height: 560 } })
-  // retries 1：全量链尾部跑这条时，沙箱 core 已连跑 ~140 条旅程，fake-claude
+  // retries 1：全量链尾部跑这条时，沙箱 core 已连跑 ~140 条旅程，fake-acp-agent
   // 子进程偶发被驱动挂起探测收走（会话投影 dormant——3 次全量链 2 次，且均
   // 不在契约断言步上）；重试全新建会话，不会掩盖断言本身的红（flaky 照常
   // 在报告里可见）。

@@ -100,8 +100,8 @@ test.describe('工作台首屏', () => {
       await expect(builtinOption).toContainText('sebas')
       if (builtinKind?.reachable === false) {
         await expect(builtinOption).toHaveClass(/ant-select-item-option-disabled/)
-        // spec pi-embedded-runtime：不可达 cause 只指向配置面（设置 → 模型），
-        // 不提安装 / 二进制 / 环境变量名。
+        // spec webui「不可用 agent 的禁用提示如实且指向启用条件」：不可达
+        // cause 只指向配置面（设置 → 模型），不提安装 / 二进制 / 环境变量名。
         await expect(builtinOption).toContainText('设置 → 模型')
         await expect(builtinOption).not.toContainText('安装')
         await expect(builtinOption).not.toContainText('设置 → Agent')

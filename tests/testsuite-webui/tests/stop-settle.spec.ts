@@ -17,7 +17,7 @@
  * 7.3：主动停止不再是错误语义）, and resets the
  * engaged state so the stop control disappears — stably across reloads.
  *
- * 场景基座：沙箱 fake-claude 带 `--slow-ms 800`，"stream" 触发 5 帧 × 250ms
+ * 场景基座：沙箱 fake-acp-agent 带 `--slow-ms 800`，"stream" 触发 5 帧 × 250ms
  * ——在飞窗口 ≈2s，停止点击有确定性落点（同 submit-control.spec 的纪律）。
  */
 import { expect, test } from '@playwright/test'

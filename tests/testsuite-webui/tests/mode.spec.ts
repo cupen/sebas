@@ -9,9 +9,9 @@
  * - 创建带 mode=allow 的会话后，会话头部的 mode 标签呈现 desired=allow
  *   （数据源：创建请求记入映射的 desired_mode）。
  * - composer 底沿的 mode 下拉切换 → POST /api/sessions/{key}/mode 送达 →
- *   快照 desired_mode 更新（effective 随执行体反馈落定；fake-claude 对运行时
- *   set_permission_mode 回 success，测试只断言 desired 即时更新——不把
- *   「命令送达」假装成「已生效」）。
+ *   快照 desired_mode 更新（effective 随执行体反馈落定；ACP 驱动对运行时
+ *   SetMode 如实报「不支持」——非终态错误、模式不变，故测试只断言 desired
+ *   即时更新，不把「命令送达」假装成「已生效」）。
  */
 import { expect, test } from '@playwright/test'
 import {

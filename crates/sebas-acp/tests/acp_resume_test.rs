@@ -2,9 +2,8 @@
 //! new `acp-driver` requirement "ACP session resume through session/load").
 //!
 //! These drive the *generic ACP driver* (`AcpDriver`, the `driver="acp"`
-//! registry entry) against the programmable `fake-acp-agent` mock — NOT the
-//! dedicated `fake-claude-cli`. The mock speaks real ACP v1 over stdio and
-//! is scripted per scenario:
+//! registry entry) against the programmable `fake-acp-agent` mock. The mock
+//! speaks real ACP v1 over stdio and is scripted per scenario:
 //! - `load-ok`     → advertises load_session, `session/load` succeeds
 //! - `load-fails`  → advertises load_session, `session/load` errors
 //! - `unavailable` → does not advertise load_session

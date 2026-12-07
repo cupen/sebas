@@ -26,7 +26,7 @@
 //! - `unreachable` → the child exits before answering `initialize`, modelling an
 //!   agent that cannot be reached (the driver must surface a spawn failure).
 //!
-//! # Prompt trigger words (token matching, mirroring fake-claude's intent)
+//! # Prompt trigger words (token matching, this stub's scripted vocabulary)
 //!
 //! The raw prompt text is split on **non-alphanumeric boundaries**; a script
 //! fires when any token equals it. So `parallel please` and `crash mid-turn`
@@ -792,7 +792,7 @@ struct Timings {
 }
 
 /// Run one scripted prompt turn. Trigger scripts win over the `--scenario` reply
-/// shape (like fake-claude); `--slow-ms` dwells after the content frames.
+/// shape; `--slow-ms` dwells after the content frames.
 async fn run_turn(
     cx: &ConnectionTo<Client>,
     journal: &Journal,
@@ -926,7 +926,7 @@ async fn tool_loop_turn(cx: &ConnectionTo<Client>, journal: &Journal, session_id
     send_text(cx, session_id, "tool loop finished").await;
 }
 
-/// `table` 触发词的确定性富 markdown 回复（与 fake-claude 逐字一致）：
+/// `table` 触发词的确定性富 markdown 回复（浏览器旅程的固定数据源）：
 /// 160 列 GFM 表格（块级横滚）+ 220 字符无空格代码行（`pre` 自滚动语义）+
 /// 无空格 CJK 长句（折行不撑破面板）。无随机、无时间戳。
 fn rich_markdown_reply() -> String {

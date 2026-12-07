@@ -2,7 +2,7 @@
  * Journey — 提交控件状态机与停止链路（workbench-interaction-polish D4/D5，
  * agent-workbench「Submit control reflects submission and turn state」）。
  *
- * 场景基座：沙箱 fake-claude 带 `--slow-ms 800`（tasks.py 装配），"stream"
+ * 场景基座：沙箱 fake-acp-agent 带 `--slow-ms 800`（tasks.py 装配），"stream"
  * 触发 5 帧 × 250ms 停顿——WORKING 窗口 ≈2s，停止/排队形态都有确定性窗口。
  *
  * - 流式且输入空 → 红色停止方块；点击走 cancel 链路，turn 离开 working，

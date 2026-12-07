@@ -1,7 +1,7 @@
 /**
  * React 入口工作台旅程（redesign-webui-with-react-antd 5.1/5.2）。
  *
- * 与主套件同一套一次性沙箱与 fake-claude 桩，页面由 **React 生产入口**
+ * 与主套件同一套一次性沙箱与 fake-acp-agent 桩，页面由 **React 生产入口**
  * 驱动（`playwright.react.config.ts`：Vite dev server 提供 `/` 并代理到
  * `invoke testsuite-webui-server`）。选择器只用角色、可访问名称与稳定
  * `data-testid`。

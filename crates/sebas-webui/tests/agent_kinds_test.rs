@@ -140,7 +140,7 @@ async fn agents_catalog_still_lists_sebas_when_no_provider_entries() {
     assert_eq!(agents[0]["id"], "sebas");
 }
 
-/// （embed-pi-agent-runtime 4.5/5.2）内置槽位（sebas）可用性以执行体
+/// （own-sebas-agent 5.2）内置槽位（sebas）可用性以执行体
 /// 上报为唯一真源：`execution_bodies.sebas`（驱动侧按 provider 注册表判定）
 /// → catalog 的 `reachable` / `cause` 原样透传。cause 只指向配置面
 /// （Settings → Models），不提安装 / 二进制 / env 变量名。
@@ -217,7 +217,7 @@ async fn about_payload_carries_injected_default_agent_kind() {
 //
 // 证据核查结论（写入 tasks.md 备注）：QA 截图里表单填的是
 // `C:/workbench/...`（反斜杠形态被自动化 fill 吞成 `C:workbench epos-...`），
-// 而仓库与 fake-claude.exe 实际在 D: 盘——路径在磁盘上确实不存在，探测的
+// 而仓库与桩可执行文件实际在 D: 盘——路径在磁盘上确实不存在，探测的
 // 「command not found」是**诚实上报**。本模块把 spec 合同钉成回归测试：
 // store 行 + 真实存在的绝对路径 → reachable（无需改组装代码）。
 mod store_row_probe {
@@ -321,9 +321,9 @@ mod store_row_probe {
     #[tokio::test]
     async fn store_row_with_missing_absolute_path_reports_command_not_found() {
         let missing = if cfg!(windows) {
-            r"Z:\definitely\not\here\fake-claude.exe".to_string()
+            r"Z:\definitely\not\here\fake-acp-agent.exe".to_string()
         } else {
-            "/definitely/not/here/fake-claude".to_string()
+            "/definitely/not/here/fake-acp-agent".to_string()
         };
         let app = app_with_store_rows(store_snapshot("claude-error", &missing)).await;
         let (_, v) = get_json(&app, "/api/agents").await;

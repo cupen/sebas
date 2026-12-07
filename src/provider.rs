@@ -10,12 +10,13 @@
 //! 密钥策略：表单直接收 `api_key`（飞书里无法设置环境变量）。密钥落状态库
 //! （库文件 owner-only 0600），列表/日志中掩码回显。
 //!
-//! `default_model`：bot 侧的「spawn 时落到 agent 的默认 model」选择，仅
-//! 写入 overlay（不落 router `ProviderConfig`），由后续
-//! `ClaudeCodeDriver::resolve_args()`（bead sebas-63f.8）传给 agent。表单里是
-//! 手填文本框（preset / custom 一致）——model 列表的权威来源是 provider
-//! 官方 `/models` 接口（详情面板的「🔍 探测 model 列表」按钮），静态
-//! preset 表里的型号很快就会过时；探测不可用时手填兜底。
+//! `default_model`：bot 侧的「会话默认 model」选择，写入状态库的 provider
+//! 条目（不落 router `ProviderConfig`），由
+//! `provider_resolution::resolve_provider_item` 读入
+//! `ResolvedProvider::default_model`，装配内置 `sebas` 内核时作为会话默认
+//! model。表单里是手填文本框（preset / custom 一致）——model 列表的权威来源
+//! 是 provider 官方 `/models` 接口（详情面板的「🔍 探测 model 列表」按钮），
+//! 静态 preset 表里的型号很快就会过时；探测不可用时手填兜底。
 
 use sebas_channels::{FormField, FormSpec, SelectOption};
 use sebas_dispatch::crud::{CrudForm, FileStore, Item};
@@ -222,10 +223,11 @@ pub fn spec() -> FormSpec {
 /// 把 router 配置里的 provider 转成 CRUD item（种子）。
 ///
 /// `default_model` 不在 router `ProviderConfig` 上（bead sebas-63f.4）：
-/// 用户通过 bot 表单写入的值仅落在 overlay 文件，不向 router 同步。
-/// 后续 `ClaudeCodeDriver::resolve_args()`（bead sebas-63f.8）会从 overlay 读到
-/// 这个值传给 agent。这里不写入 `default_model`，让表单编辑时初始为空；
-/// overlay 里已有 `default_model` 的项会在 `item_to_initial` 里被预填。
+/// 用户通过 bot 表单写入的值落在状态库的 provider 条目，不向 router 同步。
+/// `provider_resolution::resolve_provider_item` 会从这个条目读到它，作为
+/// `ResolvedProvider::default_model` 交给内置 `sebas` 内核。这里不写入
+/// `default_model`，让表单编辑时初始为空；状态库里已有 `default_model` 的项
+/// 会在 `item_to_initial` 里被预填。
 pub fn item_from_provider(name: &str, p: &sebas_provider::config::ProviderConfig) -> Item {
     let mut m = Map::new();
     m.insert("name".into(), Value::String(name.into()));
