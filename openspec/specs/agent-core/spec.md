@@ -127,7 +127,7 @@ sebas 执行体的事件词汇 SHOULD 包含工具执行进度事件：长时间
 
 ### Requirement: Session lifecycle and concurrency
 
-The system SHALL support creating multiple concurrent agent sessions in one process, each bound to a working directory, accepting prompts and cancellation, and exposing a per-session event stream. Sessions SHALL live in the hosting process's memory; no persistence is required.
+The system SHALL support creating multiple concurrent agent sessions in one process, each bound to a working directory, accepting prompts and cancellation, and exposing a per-session event stream. The kernel's own session state SHALL live in the hosting process's memory; the kernel SHALL NOT be responsible for persistence. The workbench session store SHALL persist each built-in session's mapping and transcript, and on restart SHALL restore it as a dormant session whose kernel is built lazily on the first message, seeded with the persisted text-only conversation history — tool traffic, notices, errors and model-change receipts are not rebuilt as conversation turns.
 
 #### Scenario: Two sessions do not cross events
 
@@ -139,6 +139,12 @@ The system SHALL support creating multiple concurrent agent sessions in one proc
 
 - **WHEN** a turn is cancelled and the operator prompts the same session again
 - **THEN** the new turn executes normally on top of the preserved history
+
+#### Scenario: Restored session seeds the kernel with prior text
+
+- **WHEN** a built-in session is restored after a restart and the operator sends the next message
+- **THEN** the kernel is built at that moment with the persisted user/assistant text as its history, adjacent same-role text merged and the oldest pairs truncated to the kernel's message/token budgets
+- **AND** tool calls, notices, errors and model-change receipts from the persisted transcript are not replayed as conversation turns
 
 ### Requirement: Turn loop
 

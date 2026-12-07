@@ -6433,6 +6433,112 @@ mod streaming_and_transcript {
         );
     }
 
+    /// own-sebas-agent 5e 补修：**终态**上游错误（401 鉴权失败）不再拆掉内置
+    /// 会话——失败条目留在转录里，行仍在列表且呈 dormant，详情可取，全程没有
+    /// `session.removed`；provider 可用后同一 key 继续完成新回合。
+    ///
+    /// 旧行为（本 change 前的 native pump）：`AE::Error{terminal:true}` 直接
+    /// `drop_persisted` + 广播 Removed，会话与转录一起从列表和状态库消失。
+    #[cfg(unix)]
+    #[tokio::test]
+    #[ignore = "process-level e2e; run with -- --ignored or invoke testsuite-e2e"]
+    async fn terminal_upstream_error_keeps_the_built_in_session_browsable() {
+        // 剧本：首条上游请求注入 401（`LlmErrorKind::Authentication`，
+        // terminal = true）。之后剧本耗尽，回落 fake-provider 内置规则。
+        let (sb, _fake, _core) = spawn_pi_fake_provider_stack(
+            "terminal-teardown",
+            Some((
+                "error401.json",
+                serde_json::json!([{ "kind": "error", "status": 401 }]),
+            )),
+        )
+        .await;
+        let cli = http_client();
+        let mut ws = ws_subscribe(&sb).await;
+        // 第二路订阅：`drive_pi_turn` 会跳过（吞掉）无关帧，Removed 的缺席
+        // 需要独立见证者。该连接必须**持续被轮询**（WS 服务端 ping 超时会
+        // 断开闲置 socket），故放在后台任务里读，收尾时 abort。
+        let mut watcher = ws_subscribe(&sb).await;
+        let project_id = scene_project_id(&cli, &sb).await;
+
+        let key = pi_create_session(&cli, &sb, &project_id, "fail with 401", None).await;
+        let removed = std::sync::Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
+        let watch_removed = removed.clone();
+        let watch_key = key.clone();
+        let watchdog = tokio::spawn(async move {
+            use futures_util::StreamExt;
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
+            loop {
+                match tokio::time::timeout_at(deadline, watcher.next()).await {
+                    Ok(Some(Ok(tokio_tungstenite::tungstenite::Message::Text(text)))) => {
+                        if let Ok(ev) = serde_json::from_str::<serde_json::Value>(&text)
+                            && ev["method"] == "session.removed"
+                            && frame_targets_session(&ev, &watch_key)
+                        {
+                            watch_removed.lock().unwrap().push(ev);
+                        }
+                    }
+                    Ok(Some(Ok(_))) => {}
+                    Ok(Some(Err(_))) | Ok(None) | Err(_) => break,
+                }
+            }
+        });
+
+        let _failed = drive_pi_turn(&mut ws, &key, Duration::from_secs(45)).await;
+
+        // 失败条目点名原因（内置体错误文案约定：⚠ markdown 正文）。
+        let entries = wait_entry_containing(&cli, &sb, &key, "HTTP 401").await;
+        assert!(
+            entries
+                .iter()
+                .any(|(t, c)| t == "markdown" && c.starts_with("⚠ ") && c.contains("HTTP 401")),
+            "the terminal upstream failure is a visible error line: {entries:?}"
+        );
+
+        // 会话仍在列表、详情 200，且呈 dormant（不冒充 active/queued）。
+        let row = listed_row(&cli, &sb, &key).await;
+        assert_eq!(
+            row["status_slug"].as_str(),
+            Some("dormant"),
+            "a terminal upstream error leaves the row dormant: {row}"
+        );
+        let detail_url = format!("{}/api/sessions/{key}", sb.webui_url());
+        let (status, detail) = get_json_status(&cli, &detail_url)
+            .await
+            .expect("session detail");
+        assert_eq!(
+            status, 200,
+            "the detail must stay retrievable after a terminal error: {detail}"
+        );
+        assert_eq!(detail["status_slug"].as_str(), Some("dormant"));
+
+        // 拆除面：不得广播 `session.removed`。拆除帧与失败/相位帧同一时刻
+        // 发出——给见证者一个短窗口读完，再停掉它。
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        watchdog.abort();
+        let removed = removed.lock().unwrap().clone();
+        assert!(
+            removed.is_empty(),
+            "a terminal upstream error must not broadcast session.removed: {removed:?}"
+        );
+
+        // provider 可用后同一会话继续：首条消息重建内核，回合照常完成。
+        pi_send_message(&cli, &sb, &key, "recovered").await;
+        let recovered = drive_pi_turn(&mut ws, &key, Duration::from_secs(60)).await;
+        assert!(
+            recovered.joined().contains("📖 **") || recovered.joined().contains("✓ **"),
+            "a normal turn completes on the same session after the terminal error: {}",
+            recovered.joined()
+        );
+        // 同一会话身份：行仍在，且已离开 dormant。
+        let row = listed_row(&cli, &sb, &key).await;
+        assert_ne!(
+            row["status_slug"].as_str(),
+            Some("dormant"),
+            "the follow-up turn reactivates the same session: {row}"
+        );
+    }
+
     // ── fix-webui-qa-round11 1.3 + 3.1：native 生命周期真值与回合终点通知
     //    数据面的进程级回归（断言只吃用户面：HTTP 行投影 + WS 相位帧）──
 

@@ -116,12 +116,29 @@ impl TurnTokenUsage {
     }
 
     /// 折算成共享回合记录（design D5）：ts = 回合完成时刻（此刻），四类
-    /// token 逐字段透传 `None`（未上报不冒充零），provider 留空（best-effort
-    /// 上游名缺席时的诚实形态）、`key` 恒空（无 per-key 身份）。ACP 与
-    /// native 两条落账路径共用，`protocol` 打执行体标签。
+    /// token 逐字段透传 `None`（未上报不冒充零）、`key` 恒空（无 per-key
+    /// 身份）。ACP 与 native 两条落账路径共用，`protocol` 打执行体标签。
+    ///
+    /// `provider` 留空——调用方不知道 provider 身份时的诚实形态（历史行为）。
+    /// 已知 provider 的写入方用 [`Self::into_turn_record_for_provider`]。
     pub fn into_turn_record(
         self,
         protocol: &str,
+        status: u16,
+        latency_ms: u64,
+        error: Option<String>,
+    ) -> UsageRecord {
+        self.into_turn_record_for_provider(protocol, String::new(), status, latency_ms, error)
+    }
+
+    /// 同 [`Self::into_turn_record`]，但显式携带解析出的 provider 注册表名
+    /// （own-sebas-agent 5e，bd sebas-h2ge）：内置内核的回合由装配面解析出
+    /// 唯一 provider，账本每行都该带非空 `provider`——空串会让按 provider
+    /// 的聚合失去维度。记录形状不变。
+    pub fn into_turn_record_for_provider(
+        self,
+        protocol: &str,
+        provider: String,
         status: u16,
         latency_ms: u64,
         error: Option<String>,
@@ -131,7 +148,7 @@ impl TurnTokenUsage {
             key: String::new(),
             protocol: protocol.to_string(),
             model: self.model,
-            provider: String::new(),
+            provider,
             upstream_model: None,
             status,
             latency_ms,

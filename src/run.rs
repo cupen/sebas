@@ -197,23 +197,50 @@ pub async fn run(
     // 条目不可读（不可寻址行）→ 告警 + 跳过，恢复的条目一律 Dormant/占位，
     // 供惰性 respawn（openspec/specs/session-lifecycle/spec.md）。`capacity`
     // 接线 `[dispatch] max_concurrent_sessions`。
-    let map = match sebas_dispatch::state_store::engine() {
+    let persisted_map_rows = match sebas_dispatch::state_store::engine() {
         Some(engine) => match engine.load_session_map().await {
-            Ok(rows) => sebas_dispatch::state::SessionMap::restore_rows(
-                rows,
-                cfg.dispatch.max_concurrent_sessions,
-            ),
+            Ok(rows) => rows,
             Err(e) => {
                 warn!(error = %e, "session map 读取失败：以空表启动（不阻塞启动）");
-                sebas_dispatch::state::SessionMap::with_capacity(
-                    cfg.dispatch.max_concurrent_sessions,
-                )
+                Vec::new()
             }
         },
         None => {
             warn!("state store 未初始化：会话映射以空表启动");
-            sebas_dispatch::state::SessionMap::with_capacity(cfg.dispatch.max_concurrent_sessions)
+            Vec::new()
         }
+    };
+    let map = sebas_dispatch::state::SessionMap::restore_rows(
+        persisted_map_rows.clone(),
+        cfg.dispatch.max_concurrent_sessions,
+    );
+
+    // （own-sebas-agent 5e）持久 checkpoint 行按 owner 分区：内置 `sebas`
+    // 会话的转录由 native 后端自己回放；引擎侧只回放其余会话。两侧都回放
+    // 会让引擎 turn_log 持有一份 native 转录的旧副本，周期兜底随后会用旧
+    // 副本覆盖 native 刚写的快照。
+    let assigned_native_sessions: std::collections::HashSet<String> = persisted_map_rows
+        .iter()
+        .filter(|row| {
+            crate::agent_backend::is_native_reference(
+                &row.chat_id,
+                row.thread_id.as_deref().unwrap_or(""),
+            )
+        })
+        .map(|row| row.session_id.clone())
+        .filter(|sid| !sid.is_empty())
+        .collect();
+    let (native_checkpoints, router_checkpoints) = match sebas_dispatch::state_store::engine() {
+        Some(engine) => match engine.load_session_checkpoints().await {
+            Ok(rows) => rows
+                .into_iter()
+                .partition(|row| assigned_native_sessions.contains(&row.session_id)),
+            Err(e) => {
+                warn!(error = %e, "session checkpoint 读取失败：会话面按空转录启动");
+                (Vec::new(), Vec::new())
+            }
+        },
+        None => (Vec::new(), Vec::new()),
     };
 
     // TOML `[card]` 是唯一引导值。
@@ -257,6 +284,10 @@ pub async fn run(
         cfg.acp.startup_timeout_for(cfg.acp.default_kind()),
     )
     .await;
+    // （own-sebas-agent 5e）native 会话后端提前构造（启动恢复 + webui 共用
+    // 同一个实例）：恢复出来的休眠会话必须在服务开始前已可读。
+    let native_backend =
+        crate::agent_backend::NativeAgentBackend::with_assembly(native_assembly.clone());
     // 先建 router（native = None），再构造桥（桥需要 router 句柄），最后注入——
     // 解决桥↔router 循环依赖。
     let (router, mut out_rx) = DispatchHandle::new_with_provider_form(
@@ -296,11 +327,26 @@ pub async fn run(
     // 上游，恒由本地记。
     let native_local_sink = Some(local_usage_sink.clone());
     native_bridge.set_local_usage(native_local_sink.clone());
+    native_backend.set_local_usage(native_local_sink.clone());
     info!(
         path = %crate::usage_local::default_db_path().display(),
         native_local = native_local_sink.is_some(),
         "local usage ledger ready"
     );
+
+    // （own-sebas-agent 5e）内置会话启动恢复：native 映射 + 转录回放成
+    // **休眠**会话（agent = None）。provider 注册表空/不可用时不建内核、不
+    // 伪造可达——首条消息再懒建。native 事务先于 webui 装配，快照从第一帧
+    // 起就可读。
+    let restored_native = native_backend
+        .restore_persisted(persisted_map_rows.clone(), native_checkpoints)
+        .await;
+    if restored_native > 0 {
+        info!(
+            restored_native,
+            "restore: 内置 sebas 会话已恢复为休眠（首条消息懒建内核）"
+        );
+    }
 
     // ── 出站泵（无 IM 呈现）──
     // 出站只驱动会话执行（WebSpawn / SendAcp / SpawnResume）；卡片/reaction
@@ -340,27 +386,20 @@ pub async fn run(
     // ── 会话面 checkpoint 启动回放（fix-webui-qa-round9 1.3，
     // session-transcript-durability）──session_map 载入、引擎句柄就绪后把
     // checkpoint 行回填进引擎三面状态（转录/泊车审批/会话级 usage）。
-    {
+    // （own-sebas-agent 5e）只回放非 native 行：内置会话的转录由 native 后端
+    // 持有（`persisted_map_rows` 里的 native 映射仍在引擎 map 中，供其自身
+    // 校验；引擎 turn_log 不复制）。
+    if !router_checkpoints.is_empty() {
         let router_for_ckpt = router.clone();
         tokio::spawn(async move {
-            let Some(engine) = sebas_dispatch::state_store::engine() else {
-                return;
-            };
-            match engine.load_session_checkpoints().await {
-                Ok(rows) if rows.is_empty() => {}
-                Ok(rows) => {
-                    let (restored, pruned) =
-                        router_for_ckpt.restore_session_checkpoints(rows).await;
-                    info!(
-                        restored,
-                        pruned,
-                        "session checkpoint 回放完成（转录/泊车审批/usage 已恢复至最近快照）"
-                    );
-                }
-                Err(e) => {
-                    warn!(error = %e, "session checkpoint 读取失败：会话面按空转录启动（现状行为）");
-                }
-            }
+            let (restored, pruned) = router_for_ckpt
+                .restore_session_checkpoints(router_checkpoints)
+                .await;
+            info!(
+                restored,
+                pruned,
+                "session checkpoint 回放完成（转录/泊车审批/usage 已恢复至最近快照）"
+            );
         });
     }
 
@@ -407,11 +446,8 @@ pub async fn run(
     // 复用上方为 native 桥构建的同一个内核装配面，webui 与 native 直连看到
     // 的是同一个执行面。
     let webui_backend: std::sync::Arc<dyn sebas_webui::SessionBackend> = {
-        let native_backend =
-            crate::agent_backend::NativeAgentBackend::with_assembly(native_assembly.clone());
-        // （add-local-usage-statistics 3.2）webui 面原生会话与 native 桥同一
-        // 双算规避门控：直连装配才本地记。
-        native_backend.set_local_usage(native_local_sink.clone());
+        // （own-sebas-agent 5e）复用启动期已恢复的 native 后端实例——恢复出来
+        // 的休眠会话必须出现在 webui 的第一个快照里（sink 已在恢复前注入）。
         crate::agent_backend::DualSessionBackend::with_usage_sources(
             std::sync::Arc::new(sebas_webui::session_backend::InProcessBackend::new(
                 router.clone(),

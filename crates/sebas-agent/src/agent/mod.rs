@@ -131,6 +131,48 @@ impl Agent {
         self.inner.history.lock().expect("history poisoned").clone()
     }
 
+    /// 以既有对话作为下一批 turn 的前缀（own-sebas-agent 5e：重建的休眠
+    /// 会话在首条消息前种子化历史）。只接受**纯文本**消息（调用方从持久
+    /// 转录重建，工具/思考/提示条目已丢弃——没有结构化参数就没有可回传的
+    /// `tool_use`/`tool_result`，伪造配对会让上游拒绝整轮请求）。
+    ///
+    /// 归一化（不变量，调用方无需自己维护）：
+    /// - 相邻同角色文本按出现序合并成一条（上游不出现相邻同角色消息）；
+    /// - 首条不是 user 的消息丢弃（assistant 起头的历史对上游是半截对话）；
+    /// - 按 [`BudgetConfig::max_messages`] / `est_token_budget` 自**最旧**的
+    ///   一对起截断（保留最近对话，绝不让种子化历史自己越界）；消息数预算
+    ///   预留一条给本轮用户消息。
+    ///
+    /// 返回实际装入的消息条数；0 = 等价于空历史。
+    pub fn seed_history(&self, messages: Vec<Message>) -> usize {
+        let mut merged = merge_adjacent_text(messages);
+        // assistant 起头 = 半截对话：丢弃直到 user 起头。
+        while merged
+            .first()
+            .is_some_and(|m| m.role != crate::message::Role::User)
+        {
+            merged.remove(0);
+        }
+        let budget = &self.inner.config.budget;
+        // 预留一条给本轮的用户消息（`run_turn` 的判据是 `>`）。
+        let max_messages = budget.max_messages.saturating_sub(1);
+        let system = crate::context::ProjectMemory::new(self.inner.config.working_dir.clone())
+            .system_prompt();
+        while merged.len() > max_messages
+            || crate::context::estimate_tokens(&system, &merged) > budget.est_token_budget
+        {
+            // 成对退役：保持 user 起头的交替序。
+            if merged.len() <= 2 {
+                merged.clear();
+                break;
+            }
+            merged.drain(0..2);
+        }
+        let seeded = merged.len();
+        *self.inner.history.lock().expect("history poisoned") = merged;
+        seeded
+    }
+
     fn tool_ctx(&self, cancel: &CancellationToken) -> ToolCtx {
         ToolCtx {
             workdir: self.inner.config.working_dir.clone(),
@@ -329,6 +371,52 @@ impl Agent {
 /// 只读工具（并发白名单）——名称即契约；未知工具按写处理（保守串行）。
 fn is_readonly_tool(name: &str) -> bool {
     matches!(name, "read" | "glob" | "grep")
+}
+
+/// 纯文本视图：任一非文本块 → `None`（这类消息不参与合并，原样保留）。
+fn text_only(message: &Message) -> Option<String> {
+    let mut text = String::new();
+    for block in &message.content {
+        match block {
+            crate::message::ContentBlock::Text { text: t } => {
+                if !text.is_empty() {
+                    text.push('\n');
+                }
+                text.push_str(t);
+            }
+            _ => return None,
+        }
+    }
+    Some(text)
+}
+
+/// 合并相邻同角色纯文本消息（[`Agent::seed_history`] 的归一化半边）：
+/// 相邻段落按出现序用换行连接——上游看到的相邻同角色消息只有一条。
+fn merge_adjacent_text(messages: Vec<Message>) -> Vec<Message> {
+    let mut out: Vec<Message> = Vec::with_capacity(messages.len());
+    for message in messages {
+        let Some(text) = text_only(&message) else {
+            out.push(message);
+            continue;
+        };
+        if let Some(prev) = out.last_mut()
+            && prev.role == message.role
+            && let Some(prev_text) = text_only(prev)
+        {
+            *prev = Message {
+                role: message.role,
+                content: vec![crate::message::ContentBlock::Text {
+                    text: format!("{prev_text}\n{text}"),
+                }],
+            };
+            continue;
+        }
+        out.push(Message {
+            role: message.role,
+            content: vec![crate::message::ContentBlock::Text { text }],
+        });
+    }
+    out
 }
 
 #[cfg(test)]
@@ -809,6 +897,117 @@ mod tests {
                 reason: FinishReason::EndTurn
             }
         );
+    }
+
+    // ─── 历史种子化（own-sebas-agent 5e）───────────────────────────────────
+
+    /// 相邻同角色文本合并、assistant 起头被丢弃：种子化历史里不出现相邻
+    /// 同角色消息，并且以 user 起头、保持交替序。
+    #[tokio::test]
+    async fn seed_history_merges_adjacent_text_and_drops_leading_assistant() {
+        let dir = tempfile::tempdir().unwrap();
+        let agent = agent_with(
+            FakeLlmClient::scripted(vec![FakeLlmClient::say("unused")]),
+            dir.path(),
+        );
+        let seeded = agent.seed_history(vec![
+            Message {
+                role: crate::message::Role::Assistant,
+                content: vec![ContentBlock::Text {
+                    text: "orphan".into(),
+                }],
+            },
+            Message::user_text("first"),
+            Message {
+                role: crate::message::Role::User,
+                content: vec![ContentBlock::Text {
+                    text: "second".into(),
+                }],
+            },
+            Message {
+                role: crate::message::Role::Assistant,
+                content: vec![
+                    ContentBlock::Text { text: "a1".into() },
+                    ContentBlock::Text { text: "a2".into() },
+                ],
+            },
+        ]);
+        assert_eq!(seeded, 2);
+        let history = agent.history();
+        assert_eq!(history.len(), 2);
+        assert_eq!(history[0].role, crate::message::Role::User);
+        assert_eq!(
+            history[0].content,
+            vec![ContentBlock::Text {
+                text: "first\nsecond".into()
+            }]
+        );
+        assert_eq!(history[1].role, crate::message::Role::Assistant);
+        assert_eq!(
+            history[1].content,
+            vec![ContentBlock::Text {
+                text: "a1\na2".into()
+            }]
+        );
+    }
+
+    /// 预算守卫：种子化历史不超过 `max_messages`（预留本轮一条）且按最旧
+    /// 一对截断；token 预算同样自最旧起截断。
+    #[tokio::test]
+    async fn seed_history_respects_message_and_token_budgets() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = AgentConfig {
+            budget: BudgetConfig {
+                max_messages: 5,
+                ..BudgetConfig::default()
+            },
+            ..AgentConfig::default()
+        };
+        let agent = agent_with_config(
+            FakeLlmClient::scripted(vec![FakeLlmClient::say("unused")]),
+            dir.path(),
+            config.clone(),
+        );
+        let mut messages = Vec::new();
+        for i in 0..8 {
+            messages.push(Message::user_text(format!("u{i}")));
+            messages.push(Message {
+                role: crate::message::Role::Assistant,
+                content: vec![ContentBlock::Text {
+                    text: format!("a{i}"),
+                }],
+            });
+        }
+        let seeded = agent.seed_history(messages);
+        // max_messages = 5 → 预留一条 = 至多 4 条（成对截断）。
+        assert_eq!(seeded, 4, "oldest pairs are dropped first");
+        let history = agent.history();
+        assert_eq!(history.len(), 4);
+        // 保留最近两对（u6/a6, u7/a7）。
+        let first_text = match &history[0].content[0] {
+            ContentBlock::Text { text } => text.clone(),
+            other => panic!("expected text block, got {other:?}"),
+        };
+        assert_eq!(first_text, "u6");
+
+        // token 预算：极小的预算把全部内容裁掉（连一对都装不下）。
+        config.budget.est_token_budget = 1;
+        let agent = agent_with_config(
+            FakeLlmClient::scripted(vec![FakeLlmClient::say("unused")]),
+            dir.path(),
+            config,
+        );
+        let seeded = agent.seed_history(vec![
+            Message::user_text("x".repeat(400)),
+            Message {
+                role: crate::message::Role::Assistant,
+                content: vec![ContentBlock::Text {
+                    text: "y".repeat(400),
+                }],
+            },
+        ]);
+        assert_eq!(seeded, 0);
+        assert!(agent.history().is_empty());
     }
 
     // ─── 策略门与四档模式映射（4.2）────────────────────────────────────────
