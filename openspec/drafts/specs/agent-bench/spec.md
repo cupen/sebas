@@ -1,3 +1,5 @@
+> 本规格已退役（own-sebas-agent 7.2）：v1 内核连同 bench 面已停放到 `drafts/sebas-agent-v1/`（`src/bench.rs`、`examples/agent-bench.rs`），产品内不再有 `sebas agent-bench` 子命令；现行替代：无（评测面待新内核另行立项）。恢复时把目录从 openspec/drafts/specs/ 移回 openspec/specs/ 并用 change 写增量，不要把草稿当现行规格。Not part of the current CLI validation surface.
+
 # agent-bench Specification
 
 ## Purpose

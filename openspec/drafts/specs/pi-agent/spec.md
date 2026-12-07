@@ -1,3 +1,5 @@
+> 本规格已退役（own-sebas-agent 7.2）：pi driver 已从产品删除（`driver = "pi"` 在配置解析期 typed 拒绝），内置 agent 改由 sebas 自有内核承担；现行替代：`agent-core`（`crates/sebas-agent`）。恢复时把目录从 openspec/drafts/specs/ 移回 openspec/specs/ 并用 change 写增量，不要把草稿当现行规格。Not part of the current CLI validation surface.
+
 # pi-agent Specification
 
 ## Purpose

@@ -10,7 +10,7 @@
 | 4a | 5.1、1.5 | workspace 编译绿 + 内置槽位跑新内核（沙箱回合往返可验） |
 | 4b | 1.3、5.2–5.5 | claude 桥停放 + 命名迁移 + agent 目录收敛，根 crate / webui 单测绿 |
 | 5 | 6.1–6.3 | 桩剧本补齐、套件迁移后 e2e / 验收绿 |
-| 6 | 7.1–7.4、8.1–8.3 | spec 校验绿 + 全量门禁绿（8.3 由 operator 手跑） |
+| 6 | 7.1–7.5、8.1–8.3 | spec 校验绿 + 全量门禁绿（8.3 由 operator 手跑） |
 
 理由：删 pi、停放 claude 桥、停放 v1 内核都会让消费侧（根 crate 的 `src/run.rs` / `src/spawn_env.rs` / `src/agent_backend.rs`、webui 的 agent 表单）失去依赖，必须与对应的接线改造同棒落地；真正机械的 `crates/` 归一单独成棒，保持后续 diff 可读。
 
@@ -59,9 +59,10 @@
 ## 7. spec 同步与文档
 
 - [ ] 7.1 同步本 change 的 delta 到主 specs；验证 `openspec validate --specs` 全绿且 `openspec validate own-sebas-agent --strict` 通过
-- [ ] 7.2 三份规格退役：`pi-agent`、`claude-env-cover`、`agent-bench` 挪入 `openspec/drafts/specs/`（各加一行退役横幅）并写入 `openspec/drafts/README.md` 索引；验证三个目录从 `openspec/specs/` 消失、索引列出、`openspec validate --specs` 通过
+- [x] 7.2 三份规格退役：`pi-agent`、`claude-env-cover`、`agent-bench` 挪入 `openspec/drafts/specs/`（各加一行退役横幅）并写入 `openspec/drafts/README.md` 索引；验证三个目录从 `openspec/specs/` 消失、索引列出、`openspec validate --specs` 通过
 - [ ] 7.3 Purpose 改写（delta 无法承载 Purpose）：`acp-driver`（改为通用 ACP 驱动）、`agent-driver`（去 claude / `cc-agent-sdk` / `AcpEvent`）、`permission-flow`（去 PreToolUse hook）、`local-usage-capture`（去 native）；验证 `openspec validate --specs` 通过且 grep 无退役词
 - [ ] 7.4 文档同步：AGENTS.md crate 表与沙箱菜谱（fake-claude → fake-acp-agent、删 pi 段落）、`config/config.toml.example`（去 `[acp.agents.pi]` / `claude`、种子 `opencode`、`default` 缺省）；验证示例配置可解析且启动不探测任何第三方二进制
+- [ ] 7.5 退役词全量清扫（7.2 复核时发现，7.1 之后做）：现行规格里仍引用已退役能力的条款 SHALL 按现行产品行为改写或退役——`cli-service`「Subcommand tree」与 `single-process-workbench`「Removed subcommands are rejected with a pointer」仍要求已不存在的 `agent-bench` 子命令；`provider-management`「Off mode resolution」、`acp-model-selection`「Model selection survives into the session lifecycle」、`acp-driver`「Provider-driven environment injection」仍引用 `claude-env-cover` 的模型 cover env / `--model` argv。缺 delta 的能力（`single-process-workbench`、`provider-management`）SHALL 在本 change 补 delta 目录并同步；验证 `openspec validate own-sebas-agent --strict` 与 `openspec validate --specs` 全绿，且 `openspec/specs/` 下 grep 不再出现 `pi-agent`、`claude-env-cover`、`agent-bench`、`driver = "pi"`、`driver = "claude"`
 
 ## 8. 验收
 

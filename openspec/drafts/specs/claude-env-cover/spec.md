@@ -1,3 +1,5 @@
+> 本规格已退役（own-sebas-agent 7.2）：Claude Code 桥已停放到 `drafts/claude-bridge/`（含 `vendor/cc-agent-sdk`），产品内不再有 claude driver（`driver = "claude"` 在配置解析期 typed 拒绝），spawn 期模型环境变量覆盖面随之消失；现行替代：通用 ACP 驱动的 `extra_env` 合并语义（`acp-driver`）。恢复时把目录从 openspec/drafts/specs/ 移回 openspec/specs/ 并用 change 写增量，不要把草稿当现行规格。Not part of the current CLI validation surface.
+
 # claude-env-cover Specification
 
 ## Purpose
