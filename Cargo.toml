@@ -6,7 +6,7 @@ rust-version = "1.97"
 
 [workspace]
 resolver = "2"
-members = ["sebas-dispatch", "sebas-acp", "sebas-provider", "sebas-webui", "xtask", "sebas-agent", "sebas-channels", "sebas-schema-derive", "sebas-domain", "sebas-db", "sebas-models", "sebas-pi-embedded", "crates/libactor"]
+members = ["crates/sebas-dispatch", "crates/sebas-acp", "crates/sebas-provider", "crates/sebas-webui", "crates/sebas-agent", "crates/sebas-channels", "crates/sebas-schema-derive", "crates/sebas-domain", "crates/sebas-db", "crates/sebas-models", "crates/sebas-pi-embedded", "crates/libactor"]
 # vendor 目录里的 path 依赖默认会被自动收编为 workspace 成员，进而以它自己的
 # default features（含 ftui → nightly-only E0554）参与 `cargo check --workspace`。
 # 显式排除：只经 `sebas-pi-embedded`（default-features=false）消费。
@@ -52,24 +52,24 @@ debug = false
 # 与工作台 `routes::encode_session_key` 同一算法（urlencoded `channel\0reference`）：
 # 审批通知里的会话键必须与前端认的那张键逐字一致。
 urlencoding = "2"
-sebas-dispatch = { path = "sebas-dispatch" }
-sebas-acp = { path = "sebas-acp" }
+sebas-dispatch = { path = "crates/sebas-dispatch" }
+sebas-acp = { path = "crates/sebas-acp" }
 # （embed-pi-agent-runtime 4.1）driver="pi" 的进程内执行体；装配点从这里取
 # `EmbeddedPiDriver` 与内存凭据类型（pi 子进程驱动已退役）。
-sebas-pi-embedded = { path = "sebas-pi-embedded" }
+sebas-pi-embedded = { path = "crates/sebas-pi-embedded" }
 # 模型目录 / provider 定义 / fake 上游（lean-workbench-phase1 D4）。
-sebas-provider = { path = "sebas-provider" }
-sebas-webui = { path = "sebas-webui" }
-sebas-agent = { path = "sebas-agent" }
-sebas-channels = { path = "sebas-channels" }
+sebas-provider = { path = "crates/sebas-provider" }
+sebas-webui = { path = "crates/sebas-webui" }
+sebas-agent = { path = "crates/sebas-agent" }
+sebas-channels = { path = "crates/sebas-channels" }
 # 编译期 schema 提取：Row struct 即建表事实源（sqlite-auto-schema-sync D1）。
-sebas-schema-derive = { path = "sebas-schema-derive" }
+sebas-schema-derive = { path = "crates/sebas-schema-derive" }
 # 中立共享域层：跨角色域概念的唯一定义处（add-domain-layer）。
-sebas-domain = { path = "sebas-domain" }
+sebas-domain = { path = "crates/sebas-domain" }
 # 持久层 runtime：连接配方 / schema 同步 / 单写 actor 的唯一提供者（extract-sebas-db）。
-sebas-db = { path = "sebas-db" }
+sebas-db = { path = "crates/sebas-db" }
 # core 各表的 ActiveRecord struct 与域查询（extract-sebas-db D2）。
-sebas-models = { path = "sebas-models" }
+sebas-models = { path = "crates/sebas-models" }
 tokio = { version = "1.40", features = ["full"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

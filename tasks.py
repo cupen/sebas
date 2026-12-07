@@ -449,7 +449,7 @@ port = {backend_port}
         f"-c {shlex.quote(config)} --host 127.0.0.1 --port {backend_port}"
     )
     frontend_cmd = (
-        f"cd {shlex.quote(os.path.join(root, 'sebas-webui', 'frontend'))} && "
+        f"cd {shlex.quote(os.path.join(root, 'crates', 'sebas-webui', 'frontend'))} && "
         f"env SEBAS_WEBUI_BACKEND=http://127.0.0.1:{backend_port} "
         f"pnpm exec vite --mode sandbox --host 127.0.0.1 --port {port} --strictPort"
     )
@@ -600,11 +600,11 @@ def testsuite_webui(c, case=None):
 
         # Frontend dist is baked into the binary at build time — rebuild it when
         # the frontend sources are newer than the last dist build.
-        dist_index = "sebas-webui/frontend/dist/index.html"
+        dist_index = "crates/sebas-webui/frontend/dist/index.html"
         need_dist = not os.path.exists(dist_index)
         if not need_dist:
             dist_mtime = os.path.getmtime(dist_index)
-            src_root = "sebas-webui/frontend/src"
+            src_root = "crates/sebas-webui/frontend/src"
             for root, _dirs, files in os.walk(src_root):
                 for f in files:
                     if f.endswith((".ts", ".css", ".html")):
@@ -615,7 +615,7 @@ def testsuite_webui(c, case=None):
                     break
         if need_dist:
             print("Building frontend dist (sources newer than dist) ...")
-            if c.run("pnpm run --dir sebas-webui/frontend build", echo=True).failed:
+            if c.run("pnpm run --dir crates/sebas-webui/frontend build", echo=True).failed:
                 raise SystemExit(1)
         else:
             print("frontend dist up to date")

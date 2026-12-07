@@ -15,12 +15,12 @@
 
 ## 1. 机械搬迁与停放
 
-- [ ] 1.1 `crates/` 归一：把仓库根的 `sebas-*` crate（11 个；`sebas-pi-embedded` 由 1.5 删除，故实际搬 10 个）`git mv` 进 `crates/`，同步 path 依赖与 workspace `members`；验证 `cargo check --workspace` 通过，且 `cargo tree -p libactor`、`cargo tree -p sebas-db` 仍不含 `sebas-*`（既有机械断言测试通过）
-- [ ] 1.2 停放 `xtask`（它写已删除的 `sebas-router`）到 `drafts/xtask/`：从 workspace `members` 移除并清理引用；验证 `cargo check --workspace` 通过、`git status` 显示为纯移动
+- [x] 1.1 `crates/` 归一：把仓库根的 `sebas-*` crate（11 个；`sebas-pi-embedded` 由 1.5 删除，故实际搬 10 个）`git mv` 进 `crates/`，同步 path 依赖与 workspace `members`；验证 `cargo check --workspace` 通过，且 `cargo tree -p libactor`、`cargo tree -p sebas-db` 仍不含 `sebas-*`（既有机械断言测试通过）
+- [x] 1.2 停放 `xtask`（它写已删除的 `sebas-router`）到 `drafts/xtask/`：从 workspace `members` 移除并清理引用；验证 `cargo check --workspace` 通过、`git status` 显示为纯移动
 - [ ] 1.3 停放 claude 桥：`sebas-acp/src/claude/` 与 `vendor/cc-agent-sdk` 整包 `git mv` 到 `drafts/claude-bridge/`，并把消费侧接线拆到可编译（`src/spawn_env.rs` 的 posture 检测与 `src/run.rs` 调用点、`driver = "claude"` 的解析分支、`spawn_overrides` 的 claude 分支）；配方与表单形态的收敛留给 5.5。验证 `cargo check --workspace` 通过、`cargo tree` 不再出现 `cc-agent-sdk`
 - [ ] 1.4 停放旧内核：`crates/sebas-agent`（v1，含 `bench.rs`）整包 `git mv` 到 `drafts/sebas-agent-v1/` 作重写对照；验证 `drafts/sebas-agent-v1/` 不在 workspace `members` 内、`git status` 显示为纯移动
 - [ ] 1.5 删 pi：删 `vendor/pi_agent_rust`、`sebas-pi-embedded` 及其消费侧接线（`src/run.rs` 的 `EmbeddedPiDriver` 装配、内置 pi 槽位）、`[patch.crates-io]`、workspace `exclude` 与 MSRV/nightly pin；验证 `cargo check --workspace` 通过且 `cargo tree` 不再出现 `pi_agent_rust` / `asupersync`
-- [ ] 1.6 布局相关引用同步：AGENTS.md crate 表、`tasks.py`、`Dockerfile`、`config/config.toml.example` 中因搬迁而失效的**路径**（语义改写留给 7.4）；验证 `cargo test --workspace --no-run` 通过
+- [x] 1.6 布局相关引用同步：AGENTS.md crate 表、`tasks.py`、`Dockerfile`、`config/config.toml.example` 中因搬迁而失效的**路径**（语义改写留给 7.4）；验证 `cargo test --workspace --no-run` 通过
 
 ## 2. `sebas-llm` 抽离
 

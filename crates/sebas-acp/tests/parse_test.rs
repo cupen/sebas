@@ -2,7 +2,7 @@ use sebas_acp::claude::session::AcpEvent;
 
 #[test]
 fn parses_full_session_stream() {
-    let raw = include_str!("../../tests/fixtures/acp/basic_session.jsonl");
+    let raw = include_str!("../../../tests/fixtures/acp/basic_session.jsonl");
     let events: Vec<AcpEvent> = raw
         .lines()
         .filter(|l| !l.is_empty())

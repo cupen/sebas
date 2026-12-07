@@ -77,7 +77,7 @@ jobs:
         with:
           node-version: 22
           cache: pnpm
-          cache-dependency-path: sebas-webui/frontend/pnpm-lock.yaml
+          cache-dependency-path: crates/sebas-webui/frontend/pnpm-lock.yaml
       - uses: taiki-e/upload-rust-binary-action@v1
         with:
           # 单进程阶段只有一个二进制：裸 `sebas` 即工作台。root 带 [package]

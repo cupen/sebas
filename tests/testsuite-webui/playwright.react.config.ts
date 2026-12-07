@@ -57,7 +57,7 @@ export default defineConfig({
       reuseExistingServer: process.env.TESTSUITE_REUSE === '1',
     },
     {
-      command: `pnpm --dir sebas-webui/frontend exec vite --host 127.0.0.1 --port ${REACT_VITE_PORT} --strictPort`,
+      command: `pnpm --dir crates/sebas-webui/frontend exec vite --host 127.0.0.1 --port ${REACT_VITE_PORT} --strictPort`,
       env: {
         ...process.env,
         SEBAS_WEBUI_BACKEND: `http://127.0.0.1:${REACT_WEBUI_PORT}`,

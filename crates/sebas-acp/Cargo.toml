@@ -32,7 +32,7 @@ tempfile = "3"
 # own test binary name without a second copy of the code.
 [[bin]]
 name = "fake-claude-cli"
-path = "../tests/bin/fake-claude.rs"
+path = "../../tests/bin/fake-claude.rs"
 
 # Programmable mock ACP agent (the agent/stdio side) for the ACP resume
 # integration tests. Scenario-selected via argv (unavailable | load-fails |

@@ -90,7 +90,7 @@ router / watchdog（自更新与监督）/ 远程节点 / 飞书 IM / 多用户�
 Backend changes count as done only after verification against the real
 frontend. Division of labor:
 
-- **Frontend**: the operator runs `pnpm run dev` in `sebas-webui/frontend`
+- **Frontend**: the operator runs `pnpm run dev` in `crates/sebas-webui/frontend`
   (Vite on `127.0.0.1:5273`, strictPort); HMR auto-applies edits — never
   start/stop/reconfigure that server yourself. For your own verification use
   `pnpm run dev:sandbox` instead.
@@ -226,7 +226,7 @@ body is `ok: false` until a provider is registered — report that honestly.
 （`pi-session-<routing_id>`）+ 自有 asupersync runtime，panic 由 `catch_unwind`
 收口在该会话，不拖垮进程。
 
-- **协议语义级（默认，零外部依赖）**：`sebas-pi-embedded/tests/embedded_driver_test.rs`
+- **协议语义级（默认，零外部依赖）**：`crates/sebas-pi-embedded/tests/embedded_driver_test.rs`
   用 `EmbeddedPiDriver` + `sebas fake-provider` 跑建会话/回合/取消/切模型/恢复/
   探针/无权限等旅程；`tests/pi_driver_integration_test.rs` 经 `SessionManager`
   生产 seam 覆盖同样语义。不需要任何外部二进制。
