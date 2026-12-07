@@ -594,6 +594,17 @@ impl DispatchHandle {
         self.map.get(key).await.is_some()
     }
 
+    /// The agent kind recorded on `key`'s mapping at create time
+    /// (`pending_kind`), if any. A lazy resume must re-open the session with
+    /// the agent that actually served it, not with the configured default —
+    /// otherwise a restored ACP session (`kind = "claude"` etc.) is resolved
+    /// as the built-in fallback and rejected as an unknown agent. `None` =
+    /// no mapping, or a session created without an explicit kind (the caller
+    /// falls back to the configured default).
+    pub async fn session_agent_kind(&self, key: &ChannelKey) -> Option<String> {
+        self.map.get(key).await.and_then(|m| m.pending_kind)
+    }
+
     /// External snapshot of every known session — the shape the WebUI's
     /// session rows need (mapping + card phase/prompt, `SessionInfo`).
     pub async fn session_info_snapshot(&self) -> Vec<SessionInfo> {

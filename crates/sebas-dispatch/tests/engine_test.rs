@@ -324,3 +324,59 @@ async fn compact_command_leaves_a_transcript_receipt_before_forwarding() {
         "receipt carries the verbatim command"
     );
 }
+
+/// `session_agent_kind` 是惰性 resume 解析 agent 的数据源：重启恢复出的
+/// Dormant 映射保留创建时的 `pending_kind`（此处 `claude`），认领成 Spawning
+/// 占位后仍不丢——resume 绝不能退回配置默认（默认值可能是内置 `sebas`，
+/// 会把 ACP 会话误判成未知 agent）。
+#[tokio::test]
+async fn session_agent_kind_survives_restore_and_resume_claim() {
+    use sebas_models::session_map::SessionMapRow;
+
+    let key = ChannelKey::new("web", "web-resume-kind");
+    let row = SessionMapRow {
+        chat_id: "web".into(),
+        thread_id: Some("web-resume-kind".into()),
+        session_id: "s-old".into(),
+        last_active_unix: 1,
+        project_dir: Some("/tmp/proj".into()),
+        acp_session_id: Some("acp-real".into()),
+        current_model: None,
+        pending_kind: Some("claude".into()),
+        pending_model: None,
+        pending_mode: None,
+        desired_mode: "ask".into(),
+        label: None,
+        prompt_preview: None,
+        awaiting_first_prompt: false,
+        task_id: None,
+    };
+    let map = SessionMap::restore_rows(vec![row], usize::MAX);
+    let (router, _out_rx) = DispatchHandle::new(map);
+
+    assert_eq!(
+        router.session_agent_kind(&key).await.as_deref(),
+        Some("claude"),
+        "the restored mapping carries the session's recorded agent kind"
+    );
+
+    // route_text claims the Dormant mapping (swaps to Spawning) — the recorded
+    // kind must survive the claim, or the resume that follows would lose it.
+    assert!(matches!(
+        router.map.route_text(key.clone(), "again".into()).await,
+        Ok(sebas_dispatch::state::TextRoute::Resume(_))
+    ));
+    assert_eq!(
+        router.session_agent_kind(&key).await.as_deref(),
+        Some("claude"),
+        "the resume claim must not drop the recorded agent kind"
+    );
+
+    // Unknown key / no record → None (caller falls back to the default).
+    assert!(
+        router
+            .session_agent_kind(&ChannelKey::new("web", "web-unknown"))
+            .await
+            .is_none()
+    );
+}

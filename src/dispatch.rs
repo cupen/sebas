@@ -193,7 +193,15 @@ async fn handle_spawn_resume_without_feishu(
     old_sid: String,
     prompt: String,
 ) -> anyhow::Result<()> {
-    let kind = cfg.acp.default_kind().to_string();
+    // （fix: resume kind loss）恢复/重启后的惰性 respawn **必须沿用会话创建
+    // 时记录的 agent kind**（映射行 `pending_kind` 随状态库持久化并原样恢复），
+    // 只有旧记录才回退配置默认。此前一律取 `default_kind()`：默认值恰是内置
+    // `sebas` 时，一个 `claude` 等 ACP 会话会被解析成内置槽位 → 拒绝
+    // `unknown agent rejected kind=sebas`，重启后所有 ACP 会话都不可续聊。
+    let kind = resume_agent_kind(
+        router.session_agent_kind(&key).await,
+        cfg.acp.default_kind(),
+    );
     // （add-agent-settings-and-session-titles 3.1）resume 与 fresh spawn 同
     // 一解析链：config 注册表 miss → agents 表（默认 kind 也可能是 store-only
     // 条目）；两处皆无 → typed unknown-agent 拒绝。
@@ -253,4 +261,38 @@ async fn handle_spawn_resume_without_feishu(
         warn!(?e, "resume: flush_pending_prompts failed");
     }
     Ok(())
+}
+
+/// The agent kind a lazy resume must use: the session's create-time kind when
+/// the restored/claimed mapping recorded one, otherwise the configured
+/// default. Empty/whitespace-only records are treated as absent (the mapping
+/// row never persists those, but a hand-edited store could).
+fn resume_agent_kind(recorded: Option<String>, default_kind: &str) -> String {
+    recorded
+        .filter(|k| !k.trim().is_empty())
+        .unwrap_or_else(|| default_kind.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resume_agent_kind;
+
+    #[test]
+    fn resume_uses_the_sessions_recorded_kind_over_the_default() {
+        assert_eq!(
+            resume_agent_kind(Some("claude".into()), "sebas"),
+            "claude",
+            "a restored ACP session must resume under its own agent, not the default"
+        );
+    }
+
+    #[test]
+    fn resume_falls_back_to_the_default_without_a_recorded_kind() {
+        assert_eq!(resume_agent_kind(None, "sebas"), "sebas");
+        assert_eq!(
+            resume_agent_kind(Some("  ".into()), "opencode"),
+            "opencode",
+            "blank records are absent, not an agent id"
+        );
+    }
 }
