@@ -179,14 +179,6 @@ pub enum StatePath {
     /// watchdog 升级数据目录（`<home>/upgrade/`，内部布局原样）。
     /// `[watchdog.storage] data_dir` 键照旧优先。
     UpgradeDataDir,
-    /// pi 驱动的**私有** agent 目录（`<home>/pi-agent/`）：sebas 在此生成
-    /// `models.json` 桥（provider 级 baseUrl 覆盖 + 内置模型），embedded pi
-    /// 驱动把会话的 `global_dir` 钉在此处（`SessionOptions::
-    /// workspace_trust_guard`），密钥只经内存注入、不落盘。与操作员
-    /// `~/.pi/agent` 互不触碰——「一个文件一个写入者」在桥文件这条路径上由
-    /// 「sebas 写自己目录」承担（make-pi-ride-sebas-provider D1/D2；
-    /// embed-pi-agent-runtime D2/D4）。无覆盖变量。
-    PiAgentDir,
 }
 
 impl StatePath {
@@ -208,8 +200,7 @@ impl StatePath {
             | StatePath::ControlSocket
             | StatePath::MediaDownloads
             | StatePath::NodeStateDir
-            | StatePath::UpgradeDataDir
-            | StatePath::PiAgentDir => None,
+            | StatePath::UpgradeDataDir => None,
         }
     }
 
@@ -234,7 +225,6 @@ impl StatePath {
             StatePath::MediaDownloads => "cache/downloads",
             StatePath::NodeStateDir => "node",
             StatePath::UpgradeDataDir => "upgrade",
-            StatePath::PiAgentDir => "pi-agent",
         }
     }
 
@@ -263,8 +253,7 @@ impl StatePath {
             StatePath::ConfigDefault
             | StatePath::CoreSecretDefault
             | StatePath::MediaDownloads
-            | StatePath::UpgradeDataDir
-            | StatePath::PiAgentDir => None,
+            | StatePath::UpgradeDataDir => None,
         }
     }
 
@@ -408,7 +397,6 @@ mod tests {
         StatePath::MediaDownloads,
         StatePath::NodeStateDir,
         StatePath::UpgradeDataDir,
-        StatePath::PiAgentDir,
     ];
 
     // ---- 任务 1.1：全部逻辑名的相对路径、所属库与覆盖变量名 ----
@@ -476,8 +464,6 @@ mod tests {
             (StatePath::MediaDownloads, None, "cache/downloads", None),
             (StatePath::NodeStateDir, None, "node", Some("SEBAS_NODE_DIR")),
             (StatePath::UpgradeDataDir, None, "upgrade", None),
-            // make-pi-ride-sebas-provider：pi 私有 agent 目录（桥文件落点）。
-            (StatePath::PiAgentDir, None, "pi-agent", None),
         ];
         for (path, db, rel, var) in want {
             assert_eq!(path.database(), *db, "{path:?} 所属库");
@@ -878,7 +864,6 @@ mod tests {
             ("downloads", "cache/downloads"),
             ("node", "node"),
             ("upgrade", "upgrade"),
-            ("pi-agent", "pi-agent"),
         ];
         assert_eq!(want.len(), ALL.len(), "期望清单与枚举必须一一对应");
         for (label, rel) in want {
