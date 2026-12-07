@@ -53,23 +53,24 @@ A session driven by the sebas agent kernel SHALL advance the shared session-stat
 
 ### Requirement: Terminal error teardown keeps the session browsable
 
-On a terminal agent error, the system SHALL, in order: finalize the turn with a visible failure entry in the transcript, clear the session key's permission grants, remove the mapping (dropping any pending submissions), and clear the key's runtime state. The next message on that key SHALL start a fresh session. Dropped pending submissions SHALL be reported to the session's observers as not executed — the drop SHALL never be silent.
+On a terminal agent error, the system SHALL, in order: finalize the turn with a visible failure entry in the transcript, clear the session key's permission grants, retire the live binding (dropping any pending submissions), and clear the key's runtime state. Dropped pending submissions SHALL be reported to the session's observers as not executed — the drop SHALL never be silent.
 
-Teardown SHALL clear only the live binding and runtime state. The session's persisted record and transcript SHALL survive teardown: operators SHALL still find the session in the session list, its detail and transcript SHALL remain retrievable, and the terminal turn SHALL remain visible as a failure in that transcript. Removing the session record itself (list disappearance or detail unavailability) SHALL NOT be part of terminal teardown.
+Teardown SHALL clear only the live binding and runtime state. The session's persisted record and transcript SHALL survive teardown: operators SHALL still find the session in the session list, its detail and transcript SHALL remain retrievable, and the terminal turn SHALL remain visible as a failure in that transcript. Removing the session record itself (list disappearance or detail unavailability) SHALL NOT be part of terminal teardown. The next message on that key SHALL build a new live binding on the surviving record — a rebuilt kernel for built-in sessions, a resume or respawn for ACP sessions — and only an explicit operator close SHALL remove the record.
 
 A child process that dies mid-turn (crash, non-zero exit, vanished without a result frame) SHALL be detected and finalized into a terminal state promptly: the turn SHALL NOT linger in a running/queued presentation for the full stall-watchdog window when the child's death is already observable. A message submitted after the child's death SHALL either spawn a fresh session immediately or be rejected with a typed, visible cause — it SHALL NOT be parked in a state whose only exit is the stall watchdog's forced sweep. The forced sweep MAY remain as a safety net, but it SHALL NOT be the primary path by which a crashed session becomes usable again.
 
 #### Scenario: Terminal error cleans up all chat state
 
 - **WHEN** a session dies with a terminal error
-- **THEN** the transcript shows the failure entry, the key's permission grants are cleared, and the mapping is removed
+- **THEN** the transcript shows the failure entry, the key's permission grants are cleared, and the live binding is retired while the session record stays
 - **AND** pending submissions awaiting the dead session are dropped, never delivered to a later session
 - **AND** each dropped submission is reported as not executed to observers that were watching the session
 
-#### Scenario: Next message after death spawns fresh
+#### Scenario: Next message after death rebuilds a live binding
 
-- **WHEN** a text message arrives after the mapping was torn down by a terminal error
-- **THEN** the lazy-spawn path runs as if the key had never had a session
+- **WHEN** a text message arrives after the live binding was retired by a terminal error
+- **THEN** the session record is still present and the message builds a new live binding on it (a rebuilt kernel for built-in sessions, a resume or respawn for ACP sessions)
+- **AND** the record is removed only by an explicit operator close
 
 #### Scenario: Child death mid-turn finalizes the turn and keeps the session browsable
 
