@@ -94,8 +94,10 @@ fn seed_store_provider(name: &str, default_model: &str) {
     inner.providers.lock().unwrap().insert(name.into(), item);
 }
 
-/// fake engine 是进程级单例：串行化每个用例的 seed / 断言。
-static TEST_LOCK: Mutex<()> = Mutex::new(());
+/// fake engine 是进程级单例：串行化每个用例的 seed / 断言。异步锁——用例在持锁
+/// 期间 `await` 状态库载入，std 锁会让 clippy 报 `await_holding_lock`。
+static TEST_LOCK: std::sync::LazyLock<tokio::sync::Mutex<()>> =
+    std::sync::LazyLock::new(|| tokio::sync::Mutex::new(()));
 
 fn reset_store() {
     let inner = fake_inner();
@@ -107,7 +109,7 @@ fn reset_store() {
 /// 共用这一份纯解析（own-sebas-agent 5.4）。
 #[tokio::test(flavor = "multi_thread")]
 async fn resolves_endpoint_and_credential_from_store() {
-    let _g = TEST_LOCK.lock().unwrap();
+    let _g = TEST_LOCK.lock().await;
     reset_store();
     seed_store_provider("alpha", "store-model");
 
@@ -122,7 +124,7 @@ async fn resolves_endpoint_and_credential_from_store() {
 /// 库里 tombstone 的 provider 视同不存在：不可解析、槽位报操作者语言 cause。
 #[tokio::test(flavor = "multi_thread")]
 async fn store_tombstone_is_excluded() {
-    let _g = TEST_LOCK.lock().unwrap();
+    let _g = TEST_LOCK.lock().await;
     reset_store();
     seed_store_provider("gone", "store-model");
     fake_inner().deleted.lock().unwrap().push("gone".into());
@@ -144,7 +146,7 @@ async fn store_tombstone_is_excluded() {
 /// 空注册表：不可达，cause 不提任何实现标识（env 变量名 / 安装指令）。
 #[tokio::test(flavor = "multi_thread")]
 async fn empty_registry_reports_operator_language_cause() {
-    let _g = TEST_LOCK.lock().unwrap();
+    let _g = TEST_LOCK.lock().await;
     reset_store();
 
     let state = sebas_dispatch::state_store::load_async().await;

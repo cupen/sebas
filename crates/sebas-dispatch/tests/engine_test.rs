@@ -146,8 +146,8 @@ async fn apply_event_to_out_renders_update_card() {
 
 // （fix-webui-qa-round2 1.4，D-C3b）投影契约：tool_result 之后到达的
 // assistant 正文完整保留在转录里（顺序不乱、不被并入工具条目）。QA 观测
-// 的「单工具审批回合丢环后正文」根因在夹具（fake-claude 的 perm 场景缺
-// 环后正文帧，已补），本测试把投影半边的合同钉住：TextDelta 一条一段，
+// 的「单工具审批回合丢环后正文」根因在当时的桩夹具（perm 场景缺环后正文
+// 帧，已补），本测试把投影半边的合同钉住：TextDelta 一条一段，
 // 紧跟 ToolEnd 之后原序落账。
 #[tokio::test]
 async fn assistant_text_after_tool_result_lands_in_order() {
