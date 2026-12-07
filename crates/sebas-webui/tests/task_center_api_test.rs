@@ -537,6 +537,93 @@ async fn store_agent_row_is_a_valid_assignee() {
 }
 
 // ---------------------------------------------------------------------------
+// Built-in `sebas` is part of the principal vocabulary (own-sebas-agent 6b)
+// ---------------------------------------------------------------------------
+
+/// 内置 `sebas`（与 `/api/agents` 的常驻行同源）是合法 assignee：产品默认
+/// agent 必须能认领任务，哪怕它既不在 config 种子也不在 store 行里。
+#[tokio::test]
+async fn builtin_sebas_is_a_valid_assignee() {
+    let _guard = env_guard();
+    let bd = FakeBd::new();
+    bd.seed(
+        "assign.json",
+        r#"{"id":"tsk-1","title":"T","status":"open","assignee":"sebas"}"#,
+    );
+    let app = spawn_app(&bd, &["claude"]).await;
+
+    let (status, body) = http_json(
+        &app.http,
+        reqwest::Method::POST,
+        format!("{}/tsk-1/assign", app.tasks_url()),
+        Some(json!({ "assignee": "sebas" })),
+    )
+    .await;
+    assert_eq!(status, reqwest::StatusCode::OK, "{body}");
+    assert_eq!(body["assignee"], "sebas", "{body}");
+    assert!(
+        app_bd_log(&bd).contains("assign tsk-1 sebas"),
+        "{:?}",
+        app_bd_log(&bd)
+    );
+}
+
+/// 内置 `sebas` 同样是合法 reviewer（词表共用；reviewer 落 `--metadata`）。
+#[tokio::test]
+async fn builtin_sebas_is_a_valid_reviewer() {
+    let _guard = env_guard();
+    let bd = FakeBd::new();
+    bd.seed(
+        "create.json",
+        r#"{"id":"tsk-1","title":"T","status":"open","metadata":{"reviewer":"sebas"}}"#,
+    );
+    let app = spawn_app(&bd, &["claude"]).await;
+
+    let (status, body) = http_json(
+        &app.http,
+        reqwest::Method::POST,
+        app.tasks_url(),
+        Some(json!({ "title": "T", "reviewer": "sebas" })),
+    )
+    .await;
+    assert_eq!(status, reqwest::StatusCode::CREATED, "{body}");
+    assert_eq!(body["metadata"]["reviewer"], "sebas", "{body}");
+    assert!(
+        app_bd_log(&bd).contains(r#"{"reviewer":"sebas"}"#),
+        "{:?}",
+        app_bd_log(&bd)
+    );
+}
+
+/// 词表外 principal 仍 400 且点名，`bd` 一次都不调（reviewer 面同样门控）。
+#[tokio::test]
+async fn unknown_reviewer_is_rejected_without_invoking_bd() {
+    let _guard = env_guard();
+    let bd = FakeBd::new();
+    let app = spawn_app(&bd, &["claude"]).await;
+
+    let (status, body) = http_json(
+        &app.http,
+        reqwest::Method::POST,
+        app.tasks_url(),
+        Some(json!({ "title": "T", "reviewer": "alice" })),
+    )
+    .await;
+    assert_eq!(status, reqwest::StatusCode::BAD_REQUEST, "{body}");
+    assert!(
+        body["error"]
+            .as_str()
+            .is_some_and(|message| message.contains("alice")),
+        "400 必须点名未知 principal: {body}"
+    );
+    assert!(
+        app_bd_log(&bd).is_empty(),
+        "词表拒绝必须发生在调 bd 之前: {}",
+        app_bd_log(&bd)
+    );
+}
+
+// ---------------------------------------------------------------------------
 // Close records the reason and succeeds
 // ---------------------------------------------------------------------------
 

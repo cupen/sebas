@@ -7,8 +7,8 @@
 //!   `.beads/` 才 `bd init`；无论如何强制 `events-journal = true`），失败
 //!   以 503 + `bd` stderr 原文呈现，不 panic、不假装空列表。
 //! - **词表在 WebUI 边界校验**（design D10）：assignee / reviewer 必须 ∈
-//!   已配置 agent kind ∪ Settings → Agents 的 store 行，否则 400 且**不调**
-//!   `bd`。
+//!   已配置 agent kind ∪ Settings → Agents 的 store 行 ∪ 内置 `sebas`，否则
+//!   400 且**不调** `bd`。
 //! - **无登录阶段没有评审闸门**（lean-workbench-phase1 D3）：没有可信的
 //!   调用者身份，close 一律按操作者放行。
 
@@ -203,20 +203,34 @@ fn beads_detail(error: &BeadsError) -> String {
     error.detail()
 }
 
-/// agent 身份集合（P2-1）：config 种子 `[acp.agents.*]` ∪ Settings → Agents
-/// 的 store 行，作为 assignee / reviewer 词表的合法取值来源。
+/// agent 身份集合（P2-1 / own-sebas-agent 6b）：config 种子 `[acp.agents.*]`
+/// ∪ Settings → Agents 的 store 行 ∪ 内置 `sebas`，作为 assignee / reviewer
+/// 词表的合法取值来源。
+///
+/// 内置体的 id 取自 `sebas_models::agent::RESERVED_SEBAS_ID`——agents 域的
+/// mutation 层正是用这个常量保留该 id、`/api/agents` 的常驻行也是同一个
+/// 身份（own-sebas-agent 5.2：wire id 由 `native` 改名为 `sebas`）。在这里
+/// 再手写一个字面量会让「产品默认 agent」与「任务中心可指派身份」各有一份
+/// 可能漂移的真相；共享常量是唯一不漂移的接缝。
 async fn agent_principals(state: &WebUiState) -> BTreeSet<String> {
-    let mut set: BTreeSet<String> = state
-        .agent_kinds
-        .agent_kind_ids()
-        .await
-        .into_iter()
-        .collect();
-    if let Some(snapshot) = state.backend.state_snapshot("agents").await
-        && snapshot.get("error").is_none()
-    {
-        set.extend(store_agent_ids(&snapshot));
-    }
+    let config_ids = state.agent_kinds.agent_kind_ids().await;
+    let store_ids = match state.backend.state_snapshot("agents").await {
+        Some(snapshot) if snapshot.get("error").is_none() => store_agent_ids(&snapshot),
+        _ => Vec::new(),
+    };
+    principal_set(config_ids, store_ids)
+}
+
+/// 词表装配（纯函数，便于直接测）：config 种子 ∪ store 行 ∪ 内置 `sebas`。
+fn principal_set(
+    config_ids: impl IntoIterator<Item = String>,
+    store_ids: impl IntoIterator<Item = String>,
+) -> BTreeSet<String> {
+    let mut set: BTreeSet<String> = config_ids.into_iter().collect();
+    set.extend(store_ids);
+    // own-sebas-agent 6b：内置 `sebas` 恒在词表内（与 `/api/agents` 的常驻行
+    // 同源）——产品默认 agent 必须能认领/评审任务。
+    set.insert(sebas_models::agent::RESERVED_SEBAS_ID.to_string());
     set
 }
 
@@ -623,6 +637,7 @@ mod tests {
 
     /// P2-1 验收：agent 身份集合 = config 种子 ∪ store 行。只查 config 会把
     /// Settings 里建的 agent kind 判成人类，从而绕过 close 闸门。
+    /// own-sebas-agent 6b：内置 `sebas` 恒在集合内。
     #[test]
     fn agent_principals_union_config_and_store_rows() {
         let config = vec!["claude".to_string()];
@@ -630,21 +645,36 @@ mod tests {
             "agents": [{"id": "codex"}, {"id": "claude"}],
             "deleted_ids": ["gone"],
         });
-        let principals = {
-            let mut set: BTreeSet<String> = config.into_iter().collect();
-            set.extend(store_agent_ids(&snapshot));
-            set
-        };
+        let principals = principal_set(config, store_agent_ids(&snapshot));
         assert!(principals.contains("claude"));
         assert!(
             principals.contains("codex"),
             "store 行必须并进 agent 身份集合（P2-1）: {principals:?}"
+        );
+        assert!(
+            principals.contains(sebas_models::agent::RESERVED_SEBAS_ID),
+            "内置 `sebas` 必须并进 agent 身份集合（own-sebas-agent 6b）: {principals:?}"
         );
         // 不可达的 store 只丢 store 面，config 面照常——不清空、不误判。
         assert_eq!(
             store_agent_ids(&serde_json::json!({"error": "unavailable"})),
             Vec::<String>::new()
         );
+    }
+
+    /// own-sebas-agent 6b 验收：内置 `sebas` 是 assignee / reviewer 的合法
+    /// principal（产品默认 agent 必须能认领/评审任务）；未知 principal 仍
+    /// 400 并在文案里点名，绝不进入 `bd`。
+    #[test]
+    fn builtin_sebas_is_a_valid_principal() {
+        let known = principal_set(std::iter::empty::<String>(), std::iter::empty::<String>());
+        assert!(validate_principal("assignee", Some("sebas"), &known).is_ok());
+        assert!(validate_principal("reviewer", Some("sebas"), &known).is_ok());
+
+        let response = validate_principal("assignee", Some("alice"), &known).unwrap_err();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let response = validate_principal("reviewer", Some("alice"), &known).unwrap_err();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     }
 
     /// 认领冲突的响应体点名持有者（前端据此显示「已被 X 认领」）。
