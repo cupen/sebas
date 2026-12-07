@@ -22,9 +22,17 @@ use agent_client_protocol::schema::v1::{
 };
 use agent_client_protocol::{AcpAgent, AcpAgentConfig, Agent, Client, ConnectionTo};
 use std::collections::HashMap;
-use tokio::sync::oneshot;
+use tokio::sync::{mpsc, oneshot};
 
 pub struct AcpDriver;
+
+/// 在飞 `session/prompt` 回合的完成信号（由派生任务回传命令循环）。
+enum TurnOutcome {
+    /// 回合正常收尾（prompt 响应到达）→ 发 `Finished`。
+    Finished,
+    /// 回合中途失败（agent 崩溃 / 拒绝 / 传输断开）→ 发终态 `Error`。
+    Failed(String),
+}
 
 #[async_trait::async_trait]
 impl AgentDriver for AcpDriver {
@@ -116,7 +124,7 @@ impl AgentDriver for AcpDriver {
                         let current_id = current_id.clone();
                         let kind_slug = kind_slug.clone();
                         let pending_perms = pending_perms.clone();
-                        async move |request: RequestPermissionRequest, responder, _cx| {
+                        async move |request: RequestPermissionRequest, responder, cx| {
                             let sid = current_id.lock().unwrap().clone();
                             let raw_id = request.tool_call.tool_call_id.to_string();
                             let request_id = format!("{kind_slug}:{raw_id}");
@@ -142,28 +150,45 @@ impl AgentDriver for AcpDriver {
                                     args,
                                 })
                                 .await;
-                            // Park until the manager resolves the oneshot; on
-                            // drop (no answerer) fail closed.
-                            let decision = match rx.await {
-                                Ok(d) => d,
-                                Err(_) => Decision::Deny,
-                            };
-                            // escalate 降级与未知决定都要留痕（spec：降级必须被
-                            // 记录；无法解释的决定不得被静默当成放行）。
-                            if let Decision::Escalate { reason } = &decision {
-                                tracing::warn!(
-                                    %reason,
-                                    "ACP has no escalate equivalent, falling back to AllowOnce"
-                                );
-                            }
-                            if decision.is_unknown() {
-                                tracing::warn!(
-                                    decision = decision.as_str(),
-                                    "unrecognized permission decision on the ACP boundary; failing closed as Deny"
-                                );
-                            }
-                            let response = map_decision(&decision, &request.options);
-                            responder.respond(response)?;
+                            // Park in a **spawned task**, not inline: the ACP
+                            // dispatch loop runs handlers on a single task, so
+                            // awaiting the decision here would serialize further
+                            // requests — a parallel turn sends a second
+                            // `session/request_permission` while the first is
+                            // still undecided, and both must be parked.
+                            cx.spawn(async move {
+                                // Park until the manager resolves the oneshot;
+                                // on drop (no answerer) fail closed.
+                                let decision = match rx.await {
+                                    Ok(d) => d,
+                                    Err(_) => Decision::Deny,
+                                };
+                                // escalate 降级与未知决定都要留痕（spec：降级必须被
+                                // 记录；无法解释的决定不得被静默当成放行）。
+                                if let Decision::Escalate { reason } = &decision {
+                                    tracing::warn!(
+                                        %reason,
+                                        "ACP has no escalate equivalent, falling back to AllowOnce"
+                                    );
+                                }
+                                if decision.is_unknown() {
+                                    tracing::warn!(
+                                        decision = decision.as_str(),
+                                        "unrecognized permission decision on the ACP boundary; failing closed as Deny"
+                                    );
+                                }
+                                let response = map_decision(&decision, &request.options);
+                                // A response send failure means the transport
+                                // is gone; log instead of tearing the whole
+                                // connection down from a spawned task.
+                                if let Err(e) = responder.respond(response) {
+                                    tracing::warn!(
+                                        error = %e,
+                                        "failed to answer ACP permission request"
+                                    );
+                                }
+                                Ok(())
+                            })?;
                             Ok(())
                         }
                     },
@@ -174,6 +199,9 @@ impl AgentDriver for AcpDriver {
                     // Error：在 builder 层克隆，避免 move 掉 run 外层用于终端
                     // 错误路径的 evt_tx（与上面各 hook 的 clone 同模式）。
                     let connect_evt_tx = evt_tx.clone();
+                    // 回合中途失败的终态上报与本闭包外的「connect 返回 Err」
+                    // 路径共用同一个「已发终态」标记，避免双发。
+                    let connect_terminal_sent = terminal_sent.clone();
                     move |cx: ConnectionTo<Agent>| async move {
                             let connect_evt_tx = connect_evt_tx;
                             // 客户端能力：声明支持 session config options
@@ -313,18 +341,18 @@ impl AgentDriver for AcpDriver {
                             let mut current_model: Option<String> =
                                 session_model.as_ref().map(|m| m.current.clone());
 
+                            // 在飞回合的完成信号：`session/prompt` 在派生任务里
+                            // 跑，命令循环必须保持空闲来投递 `Cancel`（回合进行中
+                            // 的 `session/cancel` 是停止收尾 journey 的前提）与
+                            // `SetModel`。失败与「connect 闭包返回 Err」同语义：
+                            // 恰好一个终态 Error，然后结束会话。
+                            let (turn_tx, mut turn_rx) = mpsc::channel::<TurnOutcome>(8);
+
                             loop {
                         tokio::select! {
                             _ = &mut cancel_rx => break,
-                            cmd = cmd_rx.recv() => match cmd {
-                                Some(DriverCommand::CreateSession { prompt, .. })
-                                | Some(DriverCommand::ContinueSession { prompt, .. }) => {
-                                    cx.send_request(PromptRequest::new(
-                                        acp_session_id.clone(),
-                                        vec![ContentBlock::Text(TextContent::new(prompt))],
-                                    ))
-                                    .block_task()
-                                    .await?;
+                            outcome = turn_rx.recv() => match outcome {
+                                Some(TurnOutcome::Finished) => {
                                     // prompt 响应即 turn 边界：不发 Finished 会话
                                     // 永远停在 working（与 claude 驱动同词汇表）。
                                     let _ = connect_evt_tx
@@ -332,6 +360,50 @@ impl AgentDriver for AcpDriver {
                                             session_id: final_routing.clone(),
                                         })
                                         .await;
+                                }
+                                Some(TurnOutcome::Failed(message)) => {
+                                    // 回合中途失败（agent 崩溃 / 拒绝 / 传输断开）：
+                                    // 与既有 terminal-error 路径同语义——发恰好
+                                    // 一个终态 Error，随后结束会话（连接丢弃，
+                                    // 子进程组被回收）。
+                                    if !connect_terminal_sent
+                                        .swap(true, std::sync::atomic::Ordering::SeqCst)
+                                    {
+                                        let _ = connect_evt_tx
+                                            .send(DriverEvent::Error {
+                                                session_id: final_routing.clone(),
+                                                message: format!("acp driver error: {message}"),
+                                                terminal: true,
+                                            })
+                                            .await;
+                                    }
+                                    break;
+                                }
+                                None => break,
+                            },
+                            cmd = cmd_rx.recv() => match cmd {
+                                Some(DriverCommand::CreateSession { prompt, .. })
+                                | Some(DriverCommand::ContinueSession { prompt, .. }) => {
+                                    // 派生回合任务：本循环继续服务 Cancel /
+                                    // SetModel（回合进行中也不阻塞命令通道）。
+                                    let turn_cx = cx.clone();
+                                    let turn_tx = turn_tx.clone();
+                                    let turn_sid = acp_session_id.clone();
+                                    cx.spawn(async move {
+                                        let res = turn_cx
+                                            .send_request(PromptRequest::new(
+                                                turn_sid,
+                                                vec![ContentBlock::Text(TextContent::new(prompt))],
+                                            ))
+                                            .block_task()
+                                            .await;
+                                        let outcome = match res {
+                                            Ok(_) => TurnOutcome::Finished,
+                                            Err(e) => TurnOutcome::Failed(format!("{e:#}")),
+                                        };
+                                        let _ = turn_tx.send(outcome).await;
+                                        Ok(())
+                                    })?;
                                 }
                                 Some(DriverCommand::SetModel { model_id, .. }) => {
                                     match set_model(
