@@ -859,7 +859,7 @@ mod workbench_and_projects {
         let cli = http_client();
         let _core = sb.start().await;
 
-        // Composer agent dropdown has data (fake-claude registered in config).
+        // Composer agent dropdown has data (fake-acp-agent registered in config).
         // wire 改名（workbench-agent-wire-fix 3.2）：端点为 /api/agents。
         let kinds = cli
             .get(format!("{}/api/agents", sb.webui_url()))
