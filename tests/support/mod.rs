@@ -635,14 +635,6 @@ port = {webui_port}
     /// 让 relay 5c 的验收套件（仍调用它）继续编译；调用点由 5c 清理。
     pub fn set_agent_pi_sessions_dir(&self, _sessions_dir: &str) {}
 
-    /// （add-claude-model-slots 5.1）**已退休的装配**：`[acp.agents.<name>.models]`
-    /// 是 claude 桥的档位表；通用 ACP agent 的模型面由 agent 自身的
-    /// `configOptions` 广告，没有 config 侧映射键。
-    ///
-    /// 方法保留为空操作，让 `claude_slot_mapping_drives_session_menu_and_switch`
-    /// 继续编译；该旅程的处置（删除/改写为 configOptions 反射）留给 relay 5b-2。
-    pub fn set_agent_claude_models(&self, _entries: &[(&str, &str)], _default_slot: &str) {}
-
     /// fake-provider-upstream 3.1：spawn 一个**真 `sebas fake-provider` 子进程**
     /// （CARGO_BIN_EXE_sebas + 动词 + 随机端口 + journal 落在 sandbox 内），
     /// 解析 ready 行拿到实际地址；拆卸由 `kill_on_drop` + SandboxDir 的进程组
@@ -1351,7 +1343,10 @@ mod tests {
                 && cfg.contains("\"--slow-ms\", \"800\", \"--journal\", \"/tmp/j.jsonl\"]"),
             "flags must append to the command array in order: {cfg}"
         );
-        assert!(!cfg.contains("args ="), "the retired `args` key must not appear: {cfg}");
+        assert!(
+            !cfg.contains("args ="),
+            "the retired `args` key must not appear: {cfg}"
+        );
     }
 
     #[test]

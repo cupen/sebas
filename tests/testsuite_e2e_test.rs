@@ -1,10 +1,9 @@
 //! Process-level e2e for the single-process workbench
 //! (lean-workbench-phase1 D1/D10): one bare `sebas` child serves the HTTP/WS
 //! surface, owns the session engine, and spawns the agent children (the
-//! workspace-built `fake-acp-agent` ACP stub by default; a real claude-code
-//! binary for the gated agent-loop journeys). `sebas fake-provider` is
-//! spawned as an independent upstream when a journey needs the
-//! `test/<scenario>` scenario models.
+//! workspace-built `fake-acp-agent` ACP stub) or runs the in-process `sebas`
+//! kernel. `sebas fake-provider` is spawned as an independent upstream when a
+//! journey needs the `test/<scenario>` scenario models.
 //!
 //! Every case runs in a throwaway sandbox (`support::Sandbox`) — config file,
 //! state DBs, skills dir and every log inside it; the webui binds a probed free
@@ -37,8 +36,6 @@ use support::{
 /// 假上游内置规则的确定性文案（`sebas_provider::fake_provider` 常量；测试侧
 /// 独立钉死字面量，避免断言随实现漂移而静默放宽）。
 const FAKE_PLAIN_TEXT: &str = "fake-provider: no tools requested";
-
-const FAKE_FINAL_TEXT: &str = "fake-provider: tool loop complete";
 
 /// 读 NDJSON 行（fake-provider journal），空行跳过。
 fn read_jsonl(path: &std::path::Path) -> Vec<serde_json::Value> {
@@ -74,28 +71,6 @@ fn read_local_usage_rows(path: &std::path::Path) -> Vec<sebas::usage_local::Loca
         return Vec::new();
     };
     rows.filter_map(|r| r.ok()).collect()
-}
-
-/// 真 claude-code 二进制：`SEBAS_TEST_CLAUDE_BIN` 优先，PATH 兜底；缺席 → None。
-fn find_claude_bin() -> Option<String> {
-    if let Ok(p) = std::env::var("SEBAS_TEST_CLAUDE_BIN")
-        && !p.trim().is_empty()
-    {
-        let path = std::path::PathBuf::from(&p);
-        if path.is_file() {
-            return Some(p);
-        }
-        eprintln!("[skip] SEBAS_TEST_CLAUDE_BIN={p} is not an existing file — ignoring it");
-    }
-    let exe = if cfg!(windows) {
-        "claude.exe"
-    } else {
-        "claude"
-    };
-    std::env::split_paths(&std::env::var_os("PATH")?)
-        .map(|dir| dir.join(exe))
-        .find(|p| p.is_file())
-        .map(|p| p.to_string_lossy().into_owned())
 }
 
 /// Poll the session detail until the current turn settles to Done.
@@ -202,9 +177,6 @@ async fn spawn_pi_fake_provider_stack(
     scenario: Option<(&str, serde_json::Value)>,
 ) -> (Sandbox, support::FakeUpstream, tokio::process::Child) {
     let sb = Sandbox::new("testsuite_e2e", sub);
-    let pi_sessions = sb.path.join("pi-sessions");
-    std::fs::create_dir_all(&pi_sessions).expect("mkdir pi-sessions");
-    sb.set_agent_pi_sessions_dir(&forward_slash(&pi_sessions));
     write_pi_defaults(&sb);
 
     let scenario_path = scenario.map(|(name, body)| write_pi_scenario(&sb, name, body));
@@ -424,19 +396,6 @@ async fn drive_pi_turn(ws: &mut WsStream, key: &str, timeout: Duration) -> Nativ
             }
         }
     }
-}
-
-/// `POST /api/sessions/{key}/model`（内置 PI 槽位的 `provider/id` 词表；
-/// 场景桩接受 `scenario/<name>`）。
-async fn pi_set_model(cli: &reqwest::Client, sb: &Sandbox, key: &str, model: &str) {
-    let (status, body) = post_json(
-        cli,
-        &format!("{}/api/sessions/{key}/model", sb.webui_url()),
-        serde_json::json!({ "model_id": model }),
-    )
-    .await
-    .expect("pi set model");
-    assert_eq!(status, 200, "model switch must be delivered: {body}");
 }
 
 /// `POST /api/sessions/{key}/message`（提交一条后续消息）。
@@ -853,7 +812,7 @@ async fn listed_row_by_reference(
 //
 // - cli-service「one variable relocates every state file」+「no state write
 //   escapes the derived directory」：完整 core 旅程（健康、项目注册、
-//   provider put、fake-claude 回合、SIGTERM 优雅退出）后断言每个状态产物
+//   provider put、ACP 桩回合、SIGTERM 优雅退出）后断言每个状态产物
 //   都在钉住的目录内、fake 主目录（HOME 钉进沙箱）下无 `.sebas`、退休名
 //   `sebas.db` 无处出现；
 // - state-store「bounded configuration is separated from growing user
@@ -936,7 +895,7 @@ mod session_lifecycle {
     use super::*;
 
     /// fix-webui-qa-round6 2.1（project-session-actions「crash 重生后行名仍取首条
-    /// prompt」）：fake-claude 会话首条 prompt=hello → 发 `crash`（子进程中途崩死、
+    /// prompt」）：ACP 桩会话首条 prompt=hello → 发 `crash`（子进程中途崩死、
     /// 映射退役）→ 再发 `hi`（重生续聊）——行名的 prompt_preview 必须始终是首条
     /// "hello"，绝不漂向崩溃回合或重生回合的 prompt。回归钉：首条锚定是死代码、
     /// 行名实走 user_prompt 回退（crash 后被改写为崩溃回合 prompt，QA-1 实锤）
@@ -1079,11 +1038,14 @@ mod session_lifecycle {
         );
     }
     /// Full session round-trip over the webui HTTP surface: create (ACP) →
-    /// core channel → fake-claude turn → Done with the stub's reply visible.
+    /// core channel → ACP stub turn → Done with the stub's reply visible.
     #[tokio::test]
     #[ignore = "process-level e2e; run with -- --ignored or invoke testsuite-e2e"]
     async fn session_round_trip_via_webui_http() {
         let sb = Sandbox::new("testsuite_e2e", "round-trip");
+        // own-sebas-agent 5.2：默认答复改为固定文本，断言口径与旧桩
+        // 的 "hello world" 逐字对齐（stub 的缺省答复是 `echo:<session_id>`）。
+        sb.append_acp_args(&["--default-reply", "hello world"]);
         let cli = http_client();
         let _core = sb.spawn_core();
         wait_reachable(&cli, &sb).await;
@@ -1143,13 +1105,13 @@ mod session_lifecycle {
             .unwrap_or_default();
         assert!(
             transcript.contains("hello") && transcript.contains("world"),
-            "turn transcript must carry fake-claude's reply, got: {transcript:?}"
+            "turn transcript must carry the stub's reply, got: {transcript:?}"
         );
     }
 
     // ---- session-parallel-liveness-and-unread-polish 1.2：双会话并行 spawn ----
     /// Two 0-turn placeholder sessions spawn concurrently: while the first
-    /// session's child is mid-handshake (fake-claude `--delay-init-ms 2500`),
+    /// session's child is mid-handshake (ACP stub `--delay-init-ms 2500`),
     /// the second session's spawn instruction SHALL NOT queue behind the first
     /// handshake. The ordering that proves it: B (instant "hello" turn) finishes
     /// BEFORE A (800ms "stream" turn after an identical handshake) — serialized
@@ -1164,7 +1126,7 @@ mod session_lifecycle {
     async fn two_sessions_spawn_and_turn_concurrently() {
         let sb = Sandbox::new("testsuite_e2e", "parallel-spawn");
         // Stretch the handshake so the two spawn instructions measurably overlap:
-        // every fake-claude child answers initialize only after 2.5s.
+        // every stub child answers initialize only after 2.5s.
         sb.append_acp_args(&["--delay-init-ms", "2500"]);
         let cli = http_client();
         let _core = sb.spawn_core();
@@ -1341,11 +1303,11 @@ mod session_lifecycle {
         assert_eq!(status, 200, "{body}");
     }
 
-    /// 真实中断路径（受 stub 限制如实标注）：fake-claude 桩对 control_request
-    /// interrupt 的语义是「turn 以错误结果收尾 + 子进程退出 → 驱动 respawn
-    /// with resume」。这里验证 cancel 链路端到端打通——200、turn 离开
-    /// working、会话存活可继续——「真模型的中断体验」另需真实凭据，沙箱只能
-    /// 证到桩级（AGENTS.md 诚实边界）。
+    /// 真实中断路径（受 stub 限制如实标注）：ACP 桩在飞回合收到
+    /// `session/cancel` 通知后停止后续帧、以 `StopReason::Cancelled` 收尾，
+    /// 会话存活、下一条 prompt 仍能开轮。这里验证 cancel 链路端到端打通——
+    /// 200、turn 离开 working、会话可继续——「真模型的中断体验」另需真实
+    /// 凭据，沙箱只能证到桩级（AGENTS.md 诚实边界）。
     #[tokio::test]
     #[ignore = "process-level e2e; run with -- --ignored or invoke testsuite-e2e"]
     async fn cancel_interrupts_in_flight_turn_over_webui_http() {
@@ -1522,6 +1484,8 @@ mod session_lifecycle {
     async fn idle_placeholder_never_stall_settles_and_stays_writable() {
         let sb = Sandbox::new("testsuite_e2e", "placeholder-idle-stall");
         sb.set_turn_stall_timeout(3);
+        // own-sebas-agent 5.2：固定答复文本，与下方 "hello"/"world" 断言同源。
+        sb.append_acp_args(&["--default-reply", "hello world"]);
         let cli = http_client();
         let _core = sb.spawn_core();
         wait_reachable(&cli, &sb).await;
@@ -1596,7 +1560,7 @@ mod session_lifecycle {
         wait_turn_done(&cli, &sb, &detail_url).await;
 
         // 完成后再次越过阈值：看门狗不误伤已收回合，transcript 仍无合成错误，
-        // 且真实回合的事实（操作者 prompt + fake-claude 回复）完整在场。
+        // 且真实回合的事实（操作者 prompt + ACP 桩回复）完整在场。
         tokio::time::sleep(Duration::from_secs(6)).await;
         let (_status, v) = get_json_status(&cli, &detail_url)
             .await
@@ -1624,7 +1588,7 @@ mod session_lifecycle {
     /// 重启不留僵尸 spawning（重投激活分支，close-acceptance-blind-spots 3.2）：
     /// 状态库（session_map 表）里播一个 spawning 相位（0-turn 占位）的会话条目 → 起 core
     /// → 恢复路径重投 spawn 指令（design D2 重投优先）→ 该会话离开 spawning 相位，
-    /// 以创建时记住的 agent（fake-claude 桩）完成 fresh spawn 激活 → active。
+    /// 以创建时记住的 agent（ACP 桩）完成 fresh spawn 激活 → active。
     #[tokio::test]
     #[ignore = "process-level e2e; run with -- --ignored or invoke testsuite-e2e"]
     async fn restarted_spawning_session_redispatches_and_activates() {
@@ -1637,7 +1601,7 @@ mod session_lifecycle {
 
         let list_url = format!("{}/api/sessions", sb.webui_url());
         let hint = sb.path.clone();
-        // 恢复落定：该会话不再停留 spawning——重投激活后是 active（fake-claude
+        // 恢复落定：该会话不再停留 spawning——重投激活后是 active（ACP 桩
         // 握手确定性成功；若重投失败也会落 spawn-failed，同样不是 spawning，
         // 但在本沙箱形态下那属于环境性失败）。
         let settled = wait_for(
@@ -1661,10 +1625,7 @@ mod session_lifecycle {
             },
         )
         .await;
-        assert_eq!(
-            settled, "active",
-            "重投 spawn 指令应经 fake-claude 激活为 active"
-        );
+        assert_eq!(settled, "active", "重投 spawn 指令应经 ACP 桩激活为 active");
 
         // 行上身份保留：agent 仍是恢复记录里绑定的 claude，且已有真实路由 id。
         let row = listed_row_by_reference(&cli, &list_url, REF)
@@ -1812,92 +1773,52 @@ mod router_and_provider {
     /// fake-provider-upstream 3.5：agent-loop journey（零 token）。
     ///
     /// 真 claude-code 作 ACP 执行体、模型请求打到本地 fake 上游：消息 →
-    /// tool_use → 工具执行 → tool_result → 终文本 → 会话 Done。claude-code
-    /// 缺席（`SEBAS_TEST_CLAUDE_BIN` / PATH 都没有）时输出原因并跳过，不判失败。
+    /// own-sebas-agent 5.2：agent 工具环旅程改由**内置 `sebas` 内核**承载——
+    /// 会话跑在 core 进程内，模型请求打到 `sebas fake-provider` 的
+    /// `test/tool-use` 场景模型（零凭据、零真实外呼）：首轮 tool_use →
+    /// 工具执行 → 次轮请求带 tool_result → 场景模型的终文本收尾。沙箱里没有
+    /// claude/pi 驱动，也没有任何真实上游。
     #[tokio::test]
     #[ignore = "process-level e2e; run with -- --ignored or invoke testsuite-e2e"]
-    async fn agent_loop_journey_claude_over_fake_upstream() {
-        let Some(claude_bin) = find_claude_bin() else {
-            eprintln!(
-                "[skip] agent_loop_journey_claude_over_fake_upstream: no claude-code binary \
-             (set SEBAS_TEST_CLAUDE_BIN or put `claude` on PATH); journey ready"
-            );
-            return;
-        };
+    async fn agent_loop_journey_sebas_over_fake_upstream() {
+        const TOOL_FINAL_TEXT: &str = "test provider: tool loop complete.";
 
-        let sb = Sandbox::new("testsuite_e2e", "agent-loop");
+        let (sb, fake, _core) = spawn_pi_fake_provider_stack("agent-loop", None).await;
         let cli = http_client();
-        let fake = sb.spawn_fake_provider(None).await;
-        sb.set_agent_claude_path(&claude_bin);
-        // claude-code 子进程继承 core 的 env：ProviderResolution::Off 不注入任何
-        // provider env，这里直接把假上游地址+哑 token 塞给它（零登录、零 token；
-        // 真实的 claude 登录态与真实上游完全不参与）。
-        let _core = sb.spawn_core_extra(&[
-            ("ANTHROPIC_BASE_URL", fake.base_url.as_str()),
-            ("ANTHROPIC_AUTH_TOKEN", "sk-fake-agent-loop"),
-        ]);
-        wait_reachable(&cli, &sb).await;
-
         let project_id = scene_project_id(&cli, &sb).await;
         let (status, body) = post_json(
-        &cli,
-        &format!("{}/api/sessions", sb.webui_url()),
-        serde_json::json!({ "project_id": project_id.clone(), "prompt": "Use the Read tool on the file SEBAS_FAKE_TOOL_LOOP, then report what happened.", "agent": "claude", "mode": "allow" }),
-    )
-    .await
-    .expect("create ACP session");
+            &cli,
+            &format!("{}/api/sessions", sb.webui_url()),
+            serde_json::json!({
+                "project_id": project_id,
+                "prompt": "Use the Bash tool once, then report what happened.",
+                "agent": "sebas",
+                "model": "test/tool-use",
+                "mode": "allow",
+            }),
+        )
+        .await
+        .expect("create sebas session");
         assert_eq!(status, 201, "session create: {body}");
         let key = body["key"].as_str().expect("session key").to_string();
         let detail_url = format!("{}/api/sessions/{key}", sb.webui_url());
+        wait_turn_done(&cli, &sb, &detail_url).await;
 
-        // 真 claude-code 冷启动 + 两轮假上游应答；预算放宽但有界。
-        let hint = sb.path.clone();
-        let detail = wait_for(
-            "agent-loop turn to reach Done",
-            Duration::from_secs(180),
-            &hint,
-            {
-                let cli = cli.clone();
-                let url = detail_url.clone();
-                move || {
-                    let cli = cli.clone();
-                    let url = url.clone();
-                    Box::pin(async move {
-                        let v = cli
-                            .get(&url)
-                            .send()
-                            .await
-                            .ok()?
-                            .json::<serde_json::Value>()
-                            .await
-                            .ok()?;
-                        (v["status_slug"].as_str() == Some("done")).then_some(v)
-                    })
-                }
-            },
-        )
-        .await;
-
-        let entries = detail["entries"].as_array().cloned().unwrap_or_default();
-        let transcript: String = entries
-            .iter()
-            .filter_map(|e| e["content"].as_str())
-            .collect::<Vec<_>>()
-            .join("");
+        let entries = fetch_session_entries(&cli, &detail_url)
+            .await
+            .expect("session entries");
+        let transcript: String = entries.iter().map(|(_, c)| c.as_str()).collect();
         assert!(
-            transcript.contains(FAKE_FINAL_TEXT),
-            "turn must carry the fake upstream's final text, got: {transcript:?}"
+            transcript.contains(TOOL_FINAL_TEXT),
+            "the turn must carry the scenario model's final text, got: {transcript:?}"
         );
         assert!(
-            entries
-                .iter()
-                .any(|e| e["element_type"].as_str() == Some("tool")),
+            transcript.contains("📖 **bash**") && transcript.contains("✓ **bash**"),
             "tool execution trace must be visible in the turn: {transcript:?}"
         );
 
-        // agent 工具环确实闭合：带工具表的回合 ≥2 —— 首轮无 tool_result（要求
-        // tool_use），次轮带 tool_result（要求终文本）。claude-code 在会话创建时
-        // 还会先打一轮无 tools 的标题生成请求（也是 fake 的活体证据）。
+        // 内核工具环确实闭合：带工具表的回合 ≥2 —— 首轮无 tool_result（场景
+        // 模型要求 tool_use），次轮带 tool_result（场景模型给终文本）。
         let journal = read_jsonl(&fake.journal);
         let loop_turns: Vec<&serde_json::Value> = journal
             .iter()
@@ -1906,11 +1827,6 @@ mod router_and_provider {
         assert!(
             loop_turns.len() >= 2,
             "tool loop needs ≥2 tool-carrying upstream turns, got {journal:?}"
-        );
-        let first = loop_turns[0];
-        assert!(
-            first["body"]["model"].is_string(),
-            "real claude-code sends a model id: {first}"
         );
         let has_tool_result = |l: &serde_json::Value| {
             l["body"]["messages"].as_array().is_some_and(|msgs| {
@@ -1924,8 +1840,9 @@ mod router_and_provider {
             })
         };
         assert!(
-            !has_tool_result(first),
-            "the first tool-carrying turn has no tool_result yet: {first}"
+            !has_tool_result(loop_turns[0]),
+            "the first tool-carrying turn has no tool_result yet: {}",
+            loop_turns[0]
         );
         let last = loop_turns.last().expect("non-empty loop turns");
         assert!(
@@ -1934,39 +1851,9 @@ mod router_and_provider {
         );
     }
 
-    /// close-acceptance-blind-spots 盲区 2 进程级 e2e（spec 场景「未覆盖的继承
-    /// env 触发告警」）：shell 导出 `ANTHROPIC_BASE_URL` / `ANTHROPIC_MODEL` 后，
-    /// core 与 standalone webui 的启动日志各出现一条 env posture WARN，逐变量
-    /// 点名「继承自 shell、将在 Claude 子进程生效」。
-    #[tokio::test]
-    #[ignore = "process-level e2e; run with -- --ignored or invoke testsuite-e2e"]
-    async fn env_posture_warn_names_inherited_anthropic_vars() {
-        let sb = Sandbox::new("testsuite_e2e", "env-posture-warn");
-        let cli = http_client();
-        let inherited: &[(&str, &str)] = &[
-            ("ANTHROPIC_BASE_URL", "https://corp-gw.internal/anthropic"),
-            ("ANTHROPIC_MODEL", "corp-unrouted-model"),
-        ];
-        let _core = sb.spawn_core_extra(inherited);
-        wait_reachable(&cli, &sb).await;
-
-        {
-            let who = "core";
-            let log = sb.core_log.clone();
-            wait_log_contains(
-                &format!("{who} 启动日志出现 env posture 告警并点名两个继承变量"),
-                &log,
-                &[
-                    "env posture",
-                    "ANTHROPIC_BASE_URL",
-                    "ANTHROPIC_MODEL",
-                    "继承自 shell",
-                    "Claude 子进程生效",
-                ],
-            )
-            .await;
-        }
-    }
+    // own-sebas-agent 5.2：`env_posture_warn_names_inherited_anthropic_vars`
+    // 已随 env posture 检测退役（产品不再有 claude/pi 驱动，也不再有 provider
+    // env 注入面）。启动日志不会出现任何 `env posture` 告警，正例无从断言。
 
     /// spec 场景「全覆盖时保持安静」的进程级反例：不继承任何被检变量时，core
     /// 与 webui 的启动日志都不得出现 env posture 告警。七个被检变量显式置空
@@ -2002,92 +1889,10 @@ mod router_and_provider {
 
     // ── extend-test-model-scenarios 3.1/3.2/3.9/3.13：场景模型驱动的工作台旅程 ──
 
-    /// 3.11（可选）：真实 claude-code 作 ACP 执行体、模型请求打到 **debug
-    /// router 的 `test/tool-use` 场景**（零凭据、零真实外呼）——`test` 场景
-    /// 模型不只服务 native 内核，也能驱动真实 CLI 的 ACP 通路。claude-code
-    /// 二进制缺席时诚实跳过（打印原因、不判失败）。
-    #[tokio::test]
-    #[ignore = "process-level e2e; run with -- --ignored or invoke testsuite-e2e"]
-    async fn test_model_scenario_journey_with_real_claude_code() {
-        let Some(claude_bin) = find_claude_bin() else {
-            eprintln!(
-                "[skip] test_model_scenario_journey_with_real_claude_code: no claude-code \
-                 binary (set SEBAS_TEST_CLAUDE_BIN or put `claude` on PATH); journey ready"
-            );
-            return;
-        };
-        let sb = Sandbox::new("testsuite_e2e", "real-claude-test-model");
-        let cli = http_client();
-        // fake-provider 独立上游（`sebas fake-provider`）：Anthropic 线协议、
-        // 零外呼，按 `test/<scenario>` 应答。
-        let fake = sb.spawn_fake_provider(None).await;
-        // 配置改写（claude 路径/args）必须在**拉起工作台之前**完成：工作台启动
-        // 期读 config.toml 并装配 ACP 驱动。
-        sb.set_agent_claude_path(&claude_bin);
-        // CLI 侧模型名就是场景名（fake-provider 按 `test/<scenario>` 路由）；
-        // 必须在 set_agent_claude_path 之后追加（后者会重建该段并丢掉 args）。
-        sb.append_acp_args(&["--model", "test/tool-use"]);
-        // 真实登录态完全不参与：base_url 指 fake-provider、哑 token。
-        let _core = sb.spawn_core_extra(&[
-            ("ANTHROPIC_BASE_URL", fake.base_url.as_str()),
-            ("ANTHROPIC_AUTH_TOKEN", "sk-test-model-scenario"),
-        ]);
-        wait_reachable(&cli, &sb).await;
-
-        let project_id = scene_project_id(&cli, &sb).await;
-        let (status, body) = post_json(
-            &cli,
-            &format!("{}/api/sessions", sb.webui_url()),
-            serde_json::json!({
-                "project_id": project_id,
-                "prompt": "Run the Bash tool with `echo ok`, then report what happened.",
-                "agent": "claude",
-                "mode": "allow",
-            }),
-        )
-        .await
-        .expect("create ACP session");
-        assert_eq!(status, 201, "session create: {body}");
-        let key = body["key"].as_str().expect("session key").to_string();
-        let detail_url = format!("{}/api/sessions/{key}", sb.webui_url());
-
-        // 真 CLI 冷启动 + 场景模型两轮应答；预算放宽但有界。
-        wait_turn_done(&cli, &sb, &detail_url).await;
-
-        // 通过路径断言：真实 CLI 的请求确实打到了场景模型（用量面可证），
-        // 且回合以 Done 收尾（不是悬空/失败）。
-        let records = read_local_usage_rows(&sb.path.join("usage_local.db"));
-        assert!(
-            records
-                .iter()
-                .any(|r| r.model.as_deref() == Some("test/tool-use")),
-            "the real claude-code request must reach the scenario model: {records:?}"
-        );
-        let detail: serde_json::Value = cli
-            .get(&detail_url)
-            .send()
-            .await
-            .expect("session detail")
-            .json()
-            .await
-            .expect("detail json");
-        assert_eq!(
-            detail["status_slug"].as_str(),
-            Some("done"),
-            "the real CLI turn settles Done against the scenario model: {detail}"
-        );
-        // 更强的通过路径断言：真实 CLI 吃下场景模型的 tool_use、执行工具、
-        // 回传 tool_result，场景模型的次轮终文本因此出现在会话转录里——
-        // 真 CLI 的完整工具环确实由 `test/tool-use` 驱动（零真实外呼）。
-        let entries = fetch_session_entries(&cli, &detail_url)
-            .await
-            .expect("session entries");
-        let transcript: String = entries.iter().map(|(_, c)| c.as_str()).collect();
-        assert!(
-            transcript.contains("test provider: tool loop complete."),
-            "the real CLI completes the scenario tool loop: {transcript}"
-        );
-    }
+    // own-sebas-agent 5.2：`test_model_scenario_journey_with_real_claude_code`
+    // 随 `claude` 驱动退役（配置解析不再接受它，也没有 claude-code 二进制面）。
+    // 场景模型的 ACP 侧投影仍由 `scenario_projection` 的 stub 旅程覆盖；内核侧
+    // 由 `agent_loop_journey_sebas_over_fake_upstream` 覆盖。
 
     /// 3.1（+3.9 ②③/操作面全路径、3.13 用量断言）：**内核专属**工具环旅程——
     /// 首轮 tool_use（bash）→ 策略门控（destructive → Ask）→ 工作台用户面弹
@@ -2102,7 +1907,7 @@ mod router_and_provider {
     /// （裸 core 无飞书 dispatch 路径；`EnsureMessage` 对 `agent-*` key 落
     /// `UnknownSession`）——故不能在此进程级套件里改经 legacy 内核会话承载。
     /// 等效覆盖仍由：①`tests/feishu_native_webui_test.rs`（进程内驱动内核桥的
-    /// 真实工具环 + 审查卡回填）；②本文件的 fake-claude ACP 审批环
+    /// 真实工具环 + 审查卡回填）；②本文件的 ACP 审批环
     /// （`permission_loop_*`、`parallel_scenario_parks_each_approval_*`——同一
     /// 「泊车→读模型→逐卡决策→工具结果」意图，走 ACP 面）。**不静默删除**：
     /// 保留旅程意图与退役理由，运行时打印 skip 并返回。
@@ -2113,7 +1918,7 @@ mod router_and_provider {
             "[skip] test_model_tool_loop_runs_with_permission_and_records_usage: \
              内核专属工具环/审批卡旅程——内置 native 槽位改指 pi（无权限系统）后\
              无进程级内核 seed 通路承载；等效覆盖见 feishu_native_webui_test.rs\
-             （进程内内核桥）与 fake-claude ACP 审批环（permission_loop_*）。\
+             （进程内内核桥）与 ACP 审批环（permission_loop_*）。\
              内核 legacy resume 读路径保留（design D5）。"
         );
     }
@@ -2125,7 +1930,7 @@ mod router_and_provider {
     /// **（make-pi-the-builtin-agent 5.5）退役为 skip——内核专属覆盖。**
     /// 同 `test_model_tool_loop_runs_with_permission_and_records_usage`：pi 无
     /// 权限系统，策略门控/并行审查卡无法经内置槽位承载；进程级无内核 seed 通路。
-    /// 等效覆盖见 fake-claude ACP 的
+    /// 等效覆盖见 ACP 的
     /// `parallel_scenario_parks_each_approval_and_settles_the_turn`（两个并行
     /// hook_callback 各自独立泊车、独立 request_id、逐卡决策）。**不静默删除**。
     #[tokio::test]
@@ -2134,7 +1939,7 @@ mod router_and_provider {
         eprintln!(
             "[skip] test_model_parallel_tool_permissions_are_independent: \
              内核专属并行审批卡旅程——内置 native 槽位改指 pi（无权限系统）后\
-             无进程级内核 seed 通路承载；等效覆盖见 fake-claude ACP 的\
+             无进程级内核 seed 通路承载；等效覆盖见 ACP 的\
              parallel_scenario_parks_each_approval_and_settles_the_turn。\
              内核 legacy resume 读路径保留（design D5）。"
         );
@@ -2222,7 +2027,7 @@ mod channel_and_supervision {
         let mut core = sb.spawn_core();
         wait_reachable(&cli, &sb).await;
 
-        // 1) 建会话（desired mode = edit，fake-claude 完成一回合）。
+        // 1) 建会话（desired mode = edit，ACP 桩完成一回合）。
         let project_id = scene_project_id(&cli, &sb).await;
         let (status, resp) = post_json(
             &cli,
@@ -2360,7 +2165,7 @@ mod pending_and_queue {
     use super::*;
 
     /// workbench-turn-queue 2.3/5.2 + workbench-conversation-view BREAKING 更新：
-    /// 忙中提交的进程级时序与丢弃记账。fake-claude 经 `--slow-ms` 在内容帧与
+    /// 忙中提交的进程级时序与丢弃记账。ACP 桩经 `--slow-ms` 在内容帧与
     /// result 之间停留——WORKING 窗口确定性的长：
     /// 1. 忙中 POST message → 200 且 payload.pending 可见该提交（disposition
     ///    turn），条目序列里在跑回合的 prompt 不变（提交没有切开在跑输出，
@@ -2374,7 +2179,7 @@ mod pending_and_queue {
     async fn turn_queue_timing_and_dropped_accounting() {
         let sb = Sandbox::new("testsuite_e2e", "turn-queue");
         // 慢档只取 400ms：driver 的 watchdog 每秒探测、1.5s 内须应答——更大的
-        // 同步 sleep 会让 fake-claude 无法应答探测而被判挂起（会话被终结）。
+        // 同步 sleep 会让 ACP 桩无法应答驱动探针而被判挂起（会话被终结）。
         // 提交面用 "stream" 场景：5 帧 × 250ms 停顿，turn_active 窗口 ≈1.6s，
         // 且帧间 stdin 可读（watchdog 探测可被应答）。
         sb.slow_fake_agent(400);
@@ -2523,12 +2328,14 @@ mod pending_and_queue {
             .iter()
             .rposition(|c| c.contains("chunk"))
             .expect("turn-1 streamed chunks");
-        let first_hello = contents
+        // own-sebas-agent 5.2：stub 的默认答复是 `echo:<session_id>`，以
+        // `echo:` 标记识别 turn-2 输出。
+        let first_reply = contents
             .iter()
-            .position(|c| c.contains("hello"))
+            .position(|c| c.contains("echo:"))
             .expect("turn-2 reply");
         assert!(
-            last_chunk < first_hello,
+            last_chunk < first_reply,
             "turn-2 output must not interleave turn-1 output: {contents:?}"
         );
 
@@ -3105,171 +2912,42 @@ mod pending_and_queue {
 mod mode_and_model {
     use super::*;
 
-    /// （add-agent-mode-selection）mode 透传：带 mode 的创建把映射后的
-    /// `--permission-mode` 写进子进程 argv；缺省 mode 的对照会话不带该参数；
-    /// 未知 mode 创建 400。数据源是 fake-claude journal（argv/meta），全程零真
-    /// 模型调用。
-    #[tokio::test]
-    #[ignore = "process-level e2e; run with -- --ignored or invoke testsuite-e2e"]
-    async fn mode_threads_to_agent_argv() {
-        let sb = Sandbox::new("testsuite_e2e", "mode-argv");
-        let journal = sb.journal_fake_agent();
-        let cli = http_client();
-        let _core = sb.spawn_core();
-        wait_reachable(&cli, &sb).await;
+    // own-sebas-agent 5.2：`mode_threads_to_agent_argv` 随 `claude` 驱动的
+    // `--permission-mode` argv 面退役（唯一的 ACP 驱动是通用实现，模式经
+    // 控制面送达内核/会话，不写子进程 argv）。内置 `sebas` 槽位的中途切换由
+    // `mode_mid_session_switch` 以内核行为断言；ACP 侧的模式词汇校验由
+    // `POST /api/sessions` 的 400 分支承担。
 
-        // 对照会话：不带 mode → argv 无 --permission-mode。
-        let project_id = scene_project_id(&cli, &sb).await;
-        let (status, body) = post_json(
-        &cli,
-        &format!("{}/api/sessions", sb.webui_url()),
-        serde_json::json!({ "project_id": project_id.clone(), "prompt": "hello", "agent": "claude" }),
-    )
-    .await
-    .expect("create default session");
-        assert_eq!(status, 201, "create default session: {body}");
-
-        // mode=allow → argv 含 --permission-mode bypassPermissions。
-        let project_id = scene_project_id(&cli, &sb).await;
-        let (status, body) = post_json(
-        &cli,
-        &format!("{}/api/sessions", sb.webui_url()),
-        serde_json::json!({ "project_id": project_id.clone(), "prompt": "hello", "agent": "claude", "mode": "allow" }),
-    )
-    .await
-    .expect("create allow session");
-        assert_eq!(status, 201, "create allow session: {body}");
-
-        // 未知 mode → 400（词汇校验，不静默降级）。
-        let project_id = scene_project_id(&cli, &sb).await;
-        let (status, body) = post_json(
-        &cli,
-        &format!("{}/api/sessions", sb.webui_url()),
-        serde_json::json!({ "project_id": project_id.clone(), "prompt": "x", "agent": "claude", "mode": "plan" }),
-    )
-    .await
-    .expect("create unknown-mode session");
-        assert_eq!(status, 400, "unknown mode must be rejected: {body}");
-
-        // 两个子进程各追加一条 argv meta。
-        wait_for(
-            "both fake-claude turns to finish (journal has 2 argv metas)",
-            Duration::from_secs(30),
-            &sb.path.clone(),
-            {
-                let journal = journal.clone();
-                move || {
-                    let journal = journal.clone();
-                    Box::pin(async move {
-                        let Ok(content) = std::fs::read_to_string(&journal) else {
-                            return None;
-                        };
-                        let metas = content
-                            .lines()
-                            .filter(|l| l.contains("\"dir\":\"meta\""))
-                            .count();
-                        (metas >= 2).then_some(())
-                    })
-                }
-            },
-        )
-        .await;
-
-        let content = std::fs::read_to_string(sb.path.join("fake-acp-agent-journal.jsonl"))
-            .expect("journal");
-        let argvs: Vec<Vec<String>> = content
-            .lines()
-            .filter(|l| l.contains("\"dir\":\"meta\""))
-            .map(|l| {
-                let v: serde_json::Value = serde_json::from_str(l).expect("journal meta parses");
-                v["msg"]["argv"]
-                    .as_array()
-                    .expect("argv array")
-                    .iter()
-                    .map(|a| a.as_str().expect("argv str").to_string())
-                    .collect()
-            })
-            .collect();
-        assert_eq!(argvs.len(), 2, "two child spawns journaled: {argvs:?}");
-
-        let with_flag = argvs
-            .iter()
-            .find(|a| a.iter().any(|t| t == "--permission-mode"))
-            .expect("allow session must carry --permission-mode");
-        let idx = with_flag
-            .iter()
-            .position(|t| t == "--permission-mode")
-            .unwrap();
-        assert_eq!(
-            with_flag.get(idx + 1).map(String::as_str),
-            Some("bypassPermissions"),
-            "allow maps to bypassPermissions on the child argv"
-        );
-        assert!(
-            argvs
-                .iter()
-                .any(|a| !a.iter().any(|t| t == "--permission-mode")),
-            "default session must not carry --permission-mode"
-        );
-    }
-
-    /// （add-agent-mode-selection）中途切换：POST /api/sessions/{key}/mode 把
-    /// 期望值送达运行中的 fake-claude（journal 记录运行时 set_permission_mode），
-    /// 快照 desired/effective 跟随更新；切到 allow 后 `perm` 场景免审批直接
-    /// 完成（行为级对照：ask 下同场景会停在审批等待）。
+    /// （add-agent-mode-selection；own-sebas-agent 5.2 重指内核）中途切换：
+    /// 内置 `sebas` 会话首回合完成后 POST /api/sessions/{key}/mode=allow——
+    /// 快照的 desired/effective 同步为 allow（内核策略门即时生效，无需
+    /// respawn）。行为级对照：allow 之后同一会话里的破坏面工具回合**不再泊车**
+    /// （ask 档同剧本会停在审批等待），直跑完成且审批读模型为空。
     #[tokio::test]
     #[ignore = "process-level e2e; run with -- --ignored or invoke testsuite-e2e"]
     async fn mode_mid_session_switch() {
-        let sb = Sandbox::new("testsuite_e2e", "mode-switch");
-        let journal = sb.journal_fake_agent();
+        let scenario = serde_json::json!([
+            { "kind": "text", "text": "first turn done" },
+            { "kind": "tool_use", "tool": "bash", "input": { "command": "mkdir -p .sebas-probe" } },
+            { "kind": "text", "text": "gated run done" }
+        ]);
+        let (sb, _fake, _core) =
+            spawn_pi_fake_provider_stack("mode-switch", Some(("mode.json", scenario))).await;
         let cli = http_client();
-        let _core = sb.spawn_core();
-        wait_reachable(&cli, &sb).await;
-
+        let mut ws = ws_subscribe(&sb).await;
         let project_id = scene_project_id(&cli, &sb).await;
-        let (status, body) = post_json(
-        &cli,
-        &format!("{}/api/sessions", sb.webui_url()),
-        serde_json::json!({ "project_id": project_id.clone(), "prompt": "hello", "agent": "claude" }),
-    )
-    .await
-    .expect("create session");
-        assert_eq!(status, 201, "create session: {body}");
-        let key = body["key"].as_str().expect("key").to_string();
+        let key = pi_create_session(&cli, &sb, &project_id, "first turn", None).await;
         let detail_url = format!("{}/api/sessions/{key}", sb.webui_url());
 
-        // 等首回合完成。
-        wait_for(
-            "first turn Done",
-            Duration::from_secs(25),
-            &sb.path.clone(),
-            {
-                let cli = cli.clone();
-                let url = detail_url.clone();
-                move || {
-                    let cli = cli.clone();
-                    let url = url.clone();
-                    Box::pin(async move {
-                        let v = cli
-                            .get(&url)
-                            .send()
-                            .await
-                            .ok()?
-                            .json::<serde_json::Value>()
-                            .await
-                            .ok()?;
-                        let done = v["status_slug"].as_str() == Some("done")
-                            || v["status"]
-                                .as_str()
-                                .is_some_and(|s| s.eq_ignore_ascii_case("done"));
-                        done.then_some(())
-                    })
-                }
-            },
-        )
-        .await;
+        // 首回合：剧本的纯文本条目 → Done（会话活的证据）。
+        let first = drive_pi_turn(&mut ws, &key, Duration::from_secs(60)).await;
+        assert!(
+            first.joined().contains("first turn done"),
+            "the first turn must complete: {}",
+            first.joined()
+        );
 
-        // 切到 allow：命令送达 = 200；执行体接受经 ModeChanged 反馈。
+        // 切到 allow：控制面接受，快照两列同步。
         let (status, body) = post_json(
             &cli,
             &format!("{}/api/sessions/{key}/mode", sb.webui_url()),
@@ -3278,31 +2956,6 @@ mod mode_and_model {
         .await
         .expect("switch mode");
         assert_eq!(status, 200, "mode switch: {body}");
-
-        // journal 记录运行时切换（SDK set_permission_mode → "bypassPermissions"）。
-        wait_for(
-            "runtime mode_change journaled",
-            Duration::from_secs(10),
-            &sb.path.clone(),
-            {
-                let journal = journal.clone();
-                move || {
-                    let journal = journal.clone();
-                    Box::pin(async move {
-                        let Ok(content) = std::fs::read_to_string(&journal) else {
-                            return None;
-                        };
-                        content
-                            .lines()
-                            .any(|l| l.contains("mode_change") && l.contains("bypassPermissions"))
-                            .then_some(())
-                    })
-                }
-            },
-        )
-        .await;
-
-        // 快照：desired=allow 且 effective 落定为 allow（ModeChanged → 映射）。
         wait_for(
             "snapshot reflects effective mode",
             Duration::from_secs(10),
@@ -3331,88 +2984,68 @@ mod mode_and_model {
         )
         .await;
 
-        // 行为级：allow 模式下 perm 场景免审批直接完成。
-        let (status, body) = post_json(
-            &cli,
-            &format!("{}/api/sessions/{key}/message", sb.webui_url()),
-            serde_json::json!({ "message": "perm" }),
-        )
-        .await
-        .expect("send perm");
-        assert_eq!(status, 200, "send perm: {body}");
-        let detail = wait_for(
-            "perm turn completes without gating",
-            Duration::from_secs(25),
-            &sb.path.clone(),
-            {
-                let cli = cli.clone();
-                let url = detail_url.clone();
-                move || {
-                    let cli = cli.clone();
-                    let url = url.clone();
-                    Box::pin(async move {
-                        let v = cli
-                            .get(&url)
-                            .send()
-                            .await
-                            .ok()?
-                            .json::<serde_json::Value>()
-                            .await
-                            .ok()?;
-                        let done = v["status_slug"].as_str() == Some("done")
-                            || v["status"]
-                                .as_str()
-                                .is_some_and(|s| s.eq_ignore_ascii_case("done"));
-                        done.then_some(v)
-                    })
-                }
-            },
-        )
-        .await;
-        let transcript = detail["entries"]
-            .as_array()
-            .map(|blocks| {
-                blocks
-                    .iter()
-                    .filter_map(|b| b["content"].as_str())
-                    .collect::<Vec<_>>()
-                    .join("")
-            })
-            .unwrap_or_default();
+        // 次回合：破坏面工具（mkdir 不在只读启发式表里）在 allow 档直跑。
+        pi_send_message(&cli, &sb, &key, "second turn").await;
+        let second = drive_pi_turn(&mut ws, &key, Duration::from_secs(60)).await;
+        let joined = second.joined();
         assert!(
-            transcript.contains("perm done"),
-            "allow session must run the gated tool without approval, got: {transcript:?}"
+            joined.contains("📖 **bash**") && joined.contains("✓ **bash**"),
+            "allow mode must run the gated tool: {joined}"
+        );
+        assert!(
+            joined.contains("gated run done"),
+            "the turn must close on the scripted text: {joined}"
+        );
+        let approvals: serde_json::Value = cli
+            .get(format!("{}/api/sessions/{key}/approvals", sb.webui_url()))
+            .send()
+            .await
+            .expect("approvals after the gated turn")
+            .json()
+            .await
+            .expect("approvals json");
+        assert_eq!(
+            approvals["approvals"].as_array().map(|a| a.len()),
+            Some(0),
+            "allow mode must leave no parked approval: {approvals}"
         );
     }
 
-    /// session-slash-commands 5.2：命令广告与透传的进程级旅程（Windows 可跑）。
+    /// session-slash-commands 5.2：命令广告与透传的进程级旅程（own-sebas-agent
+    /// 5.2 改指通用 ACP 方言）。
     ///
-    /// fake-claude 带 `--advertise-commands`：
-    /// 1. initialize 握手的命令表经 `DriverEvent::AvailableCommands` → 引擎物化 →
-    ///    会话 detail 的 `available_commands`（goal 带参数提示 + 说明、compact
-    ///    裸命令）——面板的数据源在进程级可见；
+    /// stub 带 `--commands "goal:<condition>,compact"`：
+    /// 1. 广告的命令表经 `DriverEvent::AvailableCommands` → 引擎物化 → 会话
+    ///    detail 的 `available_commands`（goal 带参数提示 + 说明、compact 裸命令）
+    ///    ——面板的数据源在进程级可见；
     /// 2. `/goal some-condition`、`/compact` 两条提交 200 接受后**原样**到达
-    ///    stub（journal in 帧断言原文，回合各收敛到 Done）。
+    ///    stub（journal 的 `session/prompt` 行断言原文，回合各收敛到 Done）。
     /// 前端「未广告命令拦截」是组件行为（vitest 已覆盖）——后端契约只有一条：
     /// 透传无损。
     #[tokio::test]
     #[ignore = "process-level e2e; run with -- --ignored or invoke testsuite-e2e"]
     async fn slash_commands_advertise_and_reach_stub() {
         let sb = Sandbox::new("testsuite_e2e", "slash-commands");
-        let journal = sb.advertising_journal_fake_agent();
+        let journal = sb.path.join("fake-acp-agent-journal.jsonl");
+        sb.append_acp_args(&[
+            "--commands",
+            "goal:<condition>,compact",
+            "--journal",
+            &support::forward_slash(&journal),
+        ]);
         let cli = http_client();
         let _core = sb.spawn_core();
         wait_reachable(&cli, &sb).await;
 
-        // 1) 创建 acp（claude 驱动）会话——仓库现状的真实请求形状。
+        // 1) 创建 acp（配置键 claude → 通用 ACP 驱动 + stub）会话。
         let project_id = scene_project_id(&cli, &sb).await;
         let (status, body) = post_json(
-        &cli,
-        &format!("{}/api/sessions", sb.webui_url()),
-        serde_json::json!({ "project_id": project_id.clone(), "prompt": "hello", "agent": "claude" }),
-    )
-    .await
-    .expect("create session");
+            &cli,
+            &format!("{}/api/sessions", sb.webui_url()),
+            serde_json::json!({ "project_id": project_id, "prompt": "hello", "agent": "claude" }),
+        )
+        .await
+        .expect("create session");
         assert_eq!(status, 201, "create session: {body}");
         let key = body["key"].as_str().expect("key").to_string();
         let detail_url = format!("{}/api/sessions/{key}", sb.webui_url());
@@ -3459,20 +3092,24 @@ mod mode_and_model {
         let goal = find("goal");
         assert_eq!(
             goal["hint"], "<condition>",
-            "claude argumentHint must map to the panel's param hint"
+            "ACP input.hint must map to the panel's param hint"
         );
         assert_eq!(
-            goal["description"], "Track a goal across turns",
+            goal["description"], "Mock command goal",
             "panel description must survive the chain"
         );
         let compact = find("compact");
         assert_eq!(
-            compact["description"], "Clear conversation context",
-            "compact (universal built-in) must be advertised too"
+            compact["description"], "Mock command compact",
+            "a bare command must be advertised too"
+        );
+        assert!(
+            compact["hint"].is_null(),
+            "a bare command carries no hint: {compact}"
         );
 
-        // 3) `/goal some-condition`：200 接受 → journal in 帧原文到达 stub →
-        //    回合收敛（stub 对未知文本走 hello 场景应答）。
+        // 3) `/goal some-condition`：200 接受 → journal 的 `session/prompt` 行
+        //    原文到达 stub → 回合收敛。
         let (status, body) = post_json(
             &cli,
             &format!("{}/api/sessions/{key}/message", sb.webui_url()),
@@ -3482,7 +3119,7 @@ mod mode_and_model {
         .expect("send slash command");
         assert_eq!(status, 200, "slash submission must be accepted: {body}");
         wait_for(
-            "slash command to reach the stub verbatim (journal in-frame)",
+            "slash command to reach the stub verbatim (journal session/prompt)",
             Duration::from_secs(25),
             &sb.path.clone(),
             {
@@ -3490,14 +3127,12 @@ mod mode_and_model {
                 move || {
                     let journal = journal.clone();
                     Box::pin(async move {
-                        let Ok(content) = std::fs::read_to_string(&journal) else {
-                            return None;
-                        };
-                        content
-                            .lines()
+                        let lines = read_jsonl(&journal);
+                        lines
+                            .iter()
                             .any(|l| {
-                                l.contains("\"dir\":\"in\"")
-                                    && l.contains("\"/goal some-condition\"")
+                                l["method"].as_str() == Some("session/prompt")
+                                    && l["prompt"].as_str() == Some("/goal some-condition")
                             })
                             .then_some(())
                     })
@@ -3517,7 +3152,7 @@ mod mode_and_model {
         .expect("send /compact");
         assert_eq!(status, 200, "{body}");
         wait_for(
-            "/compact to reach the stub verbatim (journal in-frame)",
+            "/compact to reach the stub verbatim (journal session/prompt)",
             Duration::from_secs(25),
             &sb.path.clone(),
             {
@@ -3525,12 +3160,13 @@ mod mode_and_model {
                 move || {
                     let journal = journal.clone();
                     Box::pin(async move {
-                        let Ok(content) = std::fs::read_to_string(&journal) else {
-                            return None;
-                        };
-                        content
-                            .lines()
-                            .any(|l| l.contains("\"dir\":\"in\"") && l.contains("\"/compact\""))
+                        let lines = read_jsonl(&journal);
+                        lines
+                            .iter()
+                            .any(|l| {
+                                l["method"].as_str() == Some("session/prompt")
+                                    && l["prompt"].as_str() == Some("/compact")
+                            })
                             .then_some(())
                     })
                 }
@@ -3540,455 +3176,97 @@ mod mode_and_model {
         wait_turn_done(&cli, &sb, &detail_url).await;
     }
 
-    /// （workbench-composer-input-polish 2.2/2.3）claude 会话的模型面与切换链路：
-    /// 内置回退表随快照可达（available_models 含 default/fable/opus/sonnet/haiku
-    /// ——add-claude-model-slots D3 起内置表升级含 fable），
-    /// current 从 spawn 缺省被帧观察覆盖为 fake 的真实模型；POST /model 把控制
-    /// 请求送达 stub（journal 记 model_change），快照乐观跟随，后续回合帧确认
-    /// 不回跳。全程零真模型调用。
-    #[tokio::test]
-    #[ignore = "process-level e2e; run with -- --ignored or invoke testsuite-e2e"]
-    async fn claude_model_surface_reaches_snapshot_and_switch_round_trips() {
-        let sb = Sandbox::new("testsuite_e2e", "claude-model-surface");
-        let journal = sb.journal_fake_agent();
-        let cli = http_client();
-        let _core = sb.spawn_core();
-        wait_reachable(&cli, &sb).await;
+    // own-sebas-agent 5.2：`claude_model_surface_reaches_snapshot_and_switch_round_trips`
+    // 与 `claude_slot_mapping_drives_session_menu_and_switch` 随 claude 驱动的
+    // 「内置模型槽位表 / slot 映射」退役（产品不再有 claude 模型面，也没有
+    // `--model` argv 与 slot 映射）。当前模型面 = agent 自报的 configOptions
+    // （见 `test_model_switch_takes_effect_on_the_next_turn` 与
+    // `fakeacp_model_rejection_settles_the_session_and_leaves_no_false_interrupt`）。
 
-        let project_id = scene_project_id(&cli, &sb).await;
-        let (status, body) = post_json(
-        &cli,
-        &format!("{}/api/sessions", sb.webui_url()),
-        serde_json::json!({ "project_id": project_id.clone(), "prompt": "hello", "agent": "claude" }),
-    )
-    .await
-    .expect("create session");
-        assert_eq!(status, 201, "create session: {body}");
-        let key = body["key"].as_str().expect("key").to_string();
-        let detail_url = format!("{}/api/sessions/{key}", sb.webui_url());
-
-        // 1) 首回合 Done 后：别名表随快照可达，current 已被 init 帧观察覆盖
-        //    （fake 报 "fake"）——快照拼装与覆盖次序的进程级证据。
-        let detail = wait_for(
-            "claude model surface to reach the snapshot (alias table + observed current)",
-            Duration::from_secs(25),
-            &sb.path.clone(),
-            {
-                let cli = cli.clone();
-                let url = detail_url.clone();
-                move || {
-                    let cli = cli.clone();
-                    let url = url.clone();
-                    Box::pin(async move {
-                        let v = cli
-                            .get(&url)
-                            .send()
-                            .await
-                            .ok()?
-                            .json::<serde_json::Value>()
-                            .await
-                            .ok()?;
-                        let done = v["status_slug"].as_str() == Some("done");
-                        let models = v["available_models"].as_array()?;
-                        let aliased = ["default", "fable", "opus", "sonnet", "haiku"]
-                            .iter()
-                            .all(|a| models.iter().any(|m| m.as_str() == Some(*a)));
-                        let observed = v["current_model"].as_str() == Some("fake");
-                        (done && aliased && observed).then_some(v)
-                    })
-                }
-            },
-        )
-        .await;
-        assert_eq!(
-            detail["current_model"], "fake",
-            "frame observation must overwrite the spawn-time default: {detail}"
-        );
-
-        // 2) 切换到 "opus"：webui 只投递（200）→ 驱动 set_model 控制请求 →
-        //    乐观 ModelChanged → 快照 current 同步。
-        let (status, body) = post_json(
-            &cli,
-            &format!("{}/api/sessions/{key}/model", sb.webui_url()),
-            serde_json::json!({ "model_id": "opus" }),
-        )
-        .await
-        .expect("switch model");
-        assert_eq!(status, 200, "model switch must be delivered: {body}");
-        wait_for(
-            "current_model to follow the optimistic switch",
-            Duration::from_secs(15),
-            &sb.path.clone(),
-            {
-                let cli = cli.clone();
-                let url = detail_url.clone();
-                move || {
-                    let cli = cli.clone();
-                    let url = url.clone();
-                    Box::pin(async move {
-                        let v = cli
-                            .get(&url)
-                            .send()
-                            .await
-                            .ok()?
-                            .json::<serde_json::Value>()
-                            .await
-                            .ok()?;
-                        (v["current_model"].as_str() == Some("opus")).then_some(v)
-                    })
-                }
-            },
-        )
-        .await;
-        wait_for(
-            "set_model control request to reach the stub (journal model_change)",
-            Duration::from_secs(15),
-            &sb.path.clone(),
-            {
-                let journal = journal.clone();
-                move || {
-                    let journal = journal.clone();
-                    Box::pin(async move {
-                        let Ok(content) = std::fs::read_to_string(&journal) else {
-                            return None;
-                        };
-                        content
-                            .lines()
-                            .any(|l| l.contains("model_change") && l.contains("\"model\":\"opus\""))
-                            .then_some(())
-                    })
-                }
-            },
-        )
-        .await;
-
-        // 3) 下一回合：assistant 帧报告已切换的模型（fake 行为）→ 观察值与
-        //    乐观值一致，current 不回跳（帧确认半边）。
-        let (status, body) = post_json(
-            &cli,
-            &format!("{}/api/sessions/{key}/message", sb.webui_url()),
-            serde_json::json!({ "message": "hello" }),
-        )
-        .await
-        .expect("follow-up message");
-        assert_eq!(status, 200, "{body}");
-        wait_turn_done(&cli, &sb, &detail_url).await;
-        let after = get_json_status(&cli, &detail_url)
-            .await
-            .expect("detail after the confirming turn")
-            .1;
-        assert_eq!(
-            after["current_model"], "opus",
-            "confirmed switch must survive the confirming frames: {after}"
-        );
-        // 无映射的 claude agent（沙箱 config 未配 models）→ 内置回退表恰好五项
-        // （add-claude-model-slots D3 起含 fable）。
-        let mut models: Vec<String> = after["available_models"]
-            .as_array()
-            .expect("model list survives")
-            .iter()
-            .map(|m| m.as_str().expect("model id string").to_string())
-            .collect();
-        models.sort();
-        assert_eq!(
-            models,
-            vec!["default", "fable", "haiku", "opus", "sonnet"],
-            "an unmapped claude session exposes exactly the built-in fallback table: {after}"
-        );
-    }
-
-    /// （add-claude-model-slots 5.1）档位映射旅程：config `[acp.agents.claude.models]`
-    /// 配好映射（opus/sonnet 启用、sonnet 默认）→ 会话模型菜单恰为 `default` +
-    /// 启用档（强弱序）→ 切到启用档生效（控制请求送达 stub，journal 记 model_change）；
-    /// 同沙箱里未配映射的 claude 会话菜单为内置五项。全程零真模型调用。
-    #[tokio::test]
-    #[ignore = "process-level e2e; run with -- --ignored or invoke testsuite-e2e"]
-    async fn claude_slot_mapping_drives_session_menu_and_switch() {
-        let sb = Sandbox::new("testsuite_e2e", "claude-slot-mapping");
-        // 映射会话的 config 种子：opus/sonnet 启用、sonnet 默认。
-        sb.set_agent_claude_models(&[("opus", "opus-x"), ("sonnet", "sonnet-y")], "sonnet");
-        // 未配映射的对照 claude agent（同 ACP 桩路径，无 models 键）。
-        {
-            let toml = std::fs::read_to_string(&sb.config_path).expect("read config");
-            let plain = format!(
-                "\n[acp.agents.claude-plain]\ndriver = \"acp\"\ncommand = [\"{}\"]\n",
-                forward_slash(&support::fake_acp_agent_bin()),
-            );
-            std::fs::write(&sb.config_path, toml + &plain).expect("write config");
-        }
-        let journal = sb.journal_fake_agent();
-        let cli = http_client();
-        let _core = sb.spawn_core();
-        wait_reachable(&cli, &sb).await;
-
-        // 1) 映射会话：菜单恰为 default + 启用档（强弱序），current 被帧观察覆盖。
-        let project_id = scene_project_id(&cli, &sb).await;
-        let (status, body) = post_json(
-        &cli,
-        &format!("{}/api/sessions", sb.webui_url()),
-        serde_json::json!({ "project_id": project_id.clone(), "prompt": "hello", "agent": "claude" }),
-    )
-    .await
-    .expect("create mapped session");
-        assert_eq!(status, 201, "create mapped session: {body}");
-        let key = body["key"].as_str().expect("key").to_string();
-        let detail_url = format!("{}/api/sessions/{key}", sb.webui_url());
-        let detail = wait_for(
-            "the mapped session menu to reach the snapshot (default + enabled slots)",
-            Duration::from_secs(25),
-            &sb.path.clone(),
-            {
-                let cli = cli.clone();
-                let url = detail_url.clone();
-                move || {
-                    let cli = cli.clone();
-                    let url = url.clone();
-                    Box::pin(async move {
-                        let v = cli
-                            .get(&url)
-                            .send()
-                            .await
-                            .ok()?
-                            .json::<serde_json::Value>()
-                            .await
-                            .ok()?;
-                        let done = v["status_slug"].as_str() == Some("done");
-                        let models: Vec<String> = v["available_models"]
-                            .as_array()?
-                            .iter()
-                            .map(|m| m.as_str().unwrap_or_default().to_string())
-                            .collect();
-                        let mapped = models == vec!["default", "opus", "sonnet"];
-                        (done && mapped).then_some(v)
-                    })
-                }
-            },
-        )
-        .await;
-        assert_eq!(
-            detail["available_models"],
-            serde_json::json!(["default", "opus", "sonnet"]),
-            "a mapped claude session exposes exactly `default` + enabled slots (strength order): {detail}"
-        );
-        // 停用档（fable/haiku）不得出现。
-        assert!(
-            !detail["available_models"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|m| m.as_str() == Some("fable") || m.as_str() == Some("haiku")),
-            "disabled slots must not be offered: {detail}"
-        );
-        // 映射派生的模型 env 真到达子进程（journal meta_env）——config 种子行
-        // （id = "claude"）的映射经 spawn 装配点注入。
-        {
-            let content = std::fs::read_to_string(&journal).expect("journal");
-            let line = content
-                .lines()
-                .find(|l| l.contains("\"dir\":\"meta_env\""))
-                .expect("a meta_env line must be journaled at child startup");
-            let meta: serde_json::Value = serde_json::from_str(line).expect("meta_env parses");
-            let env = &meta["msg"]["env"];
-            assert_eq!(
-                env["ANTHROPIC_MODEL"].as_str(),
-                Some("sonnet-y"),
-                "config-seeded mapping drives ANTHROPIC_MODEL: {meta}"
-            );
-            assert_eq!(env["ANTHROPIC_DEFAULT_OPUS_MODEL"].as_str(), Some("opus-x"));
-            assert_eq!(
-                env["ANTHROPIC_DEFAULT_SONNET_MODEL"].as_str(),
-                Some("sonnet-y")
-            );
-            assert_eq!(
-                env["CLAUDE_CODE_SUBAGENT_MODEL"].as_str(),
-                Some("sonnet-y"),
-                "weakest enabled slot (sonnet) → SUBAGENT"
-            );
-            assert!(
-                env["ANTHROPIC_DEFAULT_HAIKU_MODEL"].is_null(),
-                "disabled slot must not be injected: {meta}"
-            );
-        }
-
-        // 2) 切档生效：POST /model 投递（200）→ 控制请求送达 stub（journal
-        //    model_change）→ 快照乐观跟随。
-        let (status, body) = post_json(
-            &cli,
-            &format!("{}/api/sessions/{key}/model", sb.webui_url()),
-            serde_json::json!({ "model_id": "opus" }),
-        )
-        .await
-        .expect("switch to an enabled slot");
-        assert_eq!(status, 200, "slot switch must be delivered: {body}");
-        wait_for(
-            "the set_model control request to reach the stub (journal model_change)",
-            Duration::from_secs(15),
-            &sb.path.clone(),
-            {
-                let journal = journal.clone();
-                move || {
-                    let journal = journal.clone();
-                    Box::pin(async move {
-                        let Ok(content) = std::fs::read_to_string(&journal) else {
-                            return None;
-                        };
-                        content
-                            .lines()
-                            .any(|l| l.contains("model_change") && l.contains("\"model\":\"opus\""))
-                            .then_some(())
-                    })
-                }
-            },
-        )
-        .await;
-        let switched = wait_for(
-            "the snapshot to follow the optimistic slot switch",
-            Duration::from_secs(15),
-            &sb.path.clone(),
-            {
-                let cli = cli.clone();
-                let url = detail_url.clone();
-                move || {
-                    let cli = cli.clone();
-                    let url = url.clone();
-                    Box::pin(async move {
-                        let v = cli
-                            .get(&url)
-                            .send()
-                            .await
-                            .ok()?
-                            .json::<serde_json::Value>()
-                            .await
-                            .ok()?;
-                        (v["current_model"].as_str() == Some("opus")).then_some(v)
-                    })
-                }
-            },
-        )
-        .await;
-        assert_eq!(switched["current_model"], "opus", "{switched}");
-
-        // 3) 未配映射的 claude agent：菜单为内置回退表五项。
-        let (status, body) = post_json(
-        &cli,
-        &format!("{}/api/sessions", sb.webui_url()),
-        serde_json::json!({ "project_id": project_id, "prompt": "hello", "agent": "claude-plain" }),
-    )
-    .await
-    .expect("create unmapped session");
-        assert_eq!(status, 201, "create unmapped session: {body}");
-        let plain_key = body["key"].as_str().expect("key").to_string();
-        let plain_url = format!("{}/api/sessions/{plain_key}", sb.webui_url());
-        let plain = wait_for(
-            "the unmapped claude session to expose the built-in fallback table",
-            Duration::from_secs(25),
-            &sb.path.clone(),
-            {
-                let cli = cli.clone();
-                let url = plain_url.clone();
-                move || {
-                    let cli = cli.clone();
-                    let url = url.clone();
-                    Box::pin(async move {
-                        let v = cli
-                            .get(&url)
-                            .send()
-                            .await
-                            .ok()?
-                            .json::<serde_json::Value>()
-                            .await
-                            .ok()?;
-                        let done = v["status_slug"].as_str() == Some("done");
-                        let models: Vec<String> = v["available_models"]
-                            .as_array()?
-                            .iter()
-                            .map(|m| m.as_str().unwrap_or_default().to_string())
-                            .collect();
-                        let builtin = models == vec!["default", "fable", "opus", "sonnet", "haiku"];
-                        (done && builtin).then_some(v)
-                    })
-                }
-            },
-        )
-        .await;
-        assert_eq!(
-            plain["available_models"],
-            serde_json::json!(["default", "fable", "opus", "sonnet", "haiku"]),
-            "an unmapped claude agent exposes the built-in fallback table: {plain}"
-        );
-    }
-
-    /// 3.7（embed-pi-agent-runtime 6.3 迁移）：模型切换生效 journey——内置
-    /// `native`（PI）槽位跑在 core 进程内 embedded driver，上游是
-    /// `sebas fake-provider`（内置规则：带 tools 无 tool_result → tool_use；
-    /// 已有 tool_result → 终文本）。会话先完成一回合，经用户面
-    /// `POST /api/sessions/{key}/model` 切到另一个 `anthropic/*` 模型后，
-    /// **下一回合**照样完整收敛；两回合呈现都留在转录、切换落快照、两点
-    /// 各留一行本地账。
-    #[cfg(unix)]
+    /// 3.7（own-sebas-agent 5.2 改指通用 ACP 方言）：模型切换生效 journey——
+    /// stub 经 `--model-options bad-model,ok-model` 自报模型面（初值 =
+    /// configOptions 第一项 bad-model）。会话先完成一回合，经用户面
+    /// `POST /api/sessions/{key}/model` 切到 ok-model：请求送达 wire
+    /// （journal 的 `session/set_config_option`）、快照跟随；**下一回合**照样
+    /// 完整收敛，且模型不回跳。全程零真实上游。
     #[tokio::test]
     #[ignore = "process-level e2e; run with -- --ignored or invoke testsuite-e2e"]
     async fn test_model_switch_takes_effect_on_the_next_turn() {
-        use sebas_provider::fake_provider::FINAL_TEXT;
-
-        let (sb, _fake, _core) = spawn_pi_fake_provider_stack("test-model-switch", None).await;
+        let sb = Sandbox::new("testsuite_e2e", "model-switch");
+        let journal = sb.path.join("fake-acp-agent-journal.jsonl");
+        sb.append_acp_args(&[
+            "--model-options",
+            "bad-model,ok-model",
+            "--journal",
+            &support::forward_slash(&journal),
+        ]);
         let cli = http_client();
-        let mut ws = ws_subscribe(&sb).await;
+        let _core = sb.spawn_core();
+        wait_reachable(&cli, &sb).await;
+
         let project_id = scene_project_id(&cli, &sb).await;
-
-        let key = pi_create_session(&cli, &sb, &project_id, "first turn", None).await;
-
-        // 切前：内置规则驱动一轮 tool_use → 工具执行 → 终文本。
-        let before = drive_pi_turn(&mut ws, &key, Duration::from_secs(60)).await;
-        assert!(
-            before.joined().contains("📖 **") && before.joined().contains("✓ **"),
-            "the built-in rule runs a tool loop: {}",
-            before.joined()
-        );
-        assert!(
-            before.joined().contains(FINAL_TEXT),
-            "the first turn converges on the deterministic final text: {}",
-            before.joined()
-        );
-
-        // 切换：从快照自广告的 `provider/id` 词表里挑一个不同的 anthropic 模型。
+        let (status, body) = post_json(
+            &cli,
+            &format!("{}/api/sessions", sb.webui_url()),
+            serde_json::json!({ "project_id": project_id, "prompt": "hello", "agent": "claude" }),
+        )
+        .await
+        .expect("create session");
+        assert_eq!(status, 201, "create session: {body}");
+        let key = body["key"].as_str().expect("key").to_string();
         let detail_url = format!("{}/api/sessions/{key}", sb.webui_url());
-        let snapshot: serde_json::Value = cli
-            .get(&detail_url)
-            .send()
+        wait_turn_done(&cli, &sb, &detail_url).await;
+
+        // 切前：模型面 = stub 自报的两项，当前 = 第一项。
+        let (_st, snapshot) = get_json_status(&cli, &detail_url)
             .await
-            .expect("session snapshot")
-            .json()
-            .await
-            .expect("snapshot json");
-        let current = snapshot["current_model"].as_str().unwrap_or_default();
-        assert!(
-            current.starts_with("anthropic/"),
-            "embedded pi advertises the registry model surface: {snapshot}"
-        );
-        let target = snapshot["available_models"]
+            .expect("session snapshot");
+        let models: Vec<String> = snapshot["available_models"]
             .as_array()
             .expect("available_models")
             .iter()
-            .filter_map(|m| m.as_str())
-            .find(|m| m.starts_with("anthropic/") && *m != current)
-            .expect("a second anthropic model is advertised")
-            .to_string();
+            .filter_map(|m| m.as_str().map(str::to_string))
+            .collect();
+        assert_eq!(
+            models,
+            vec!["bad-model".to_string(), "ok-model".to_string()],
+            "the agent-reported model surface rides the snapshot: {snapshot}"
+        );
+        assert_eq!(
+            snapshot["current_model"].as_str(),
+            Some("bad-model"),
+            "the initial model is the first config option: {snapshot}"
+        );
 
-        pi_set_model(&cli, &sb, &key, &target).await;
-        let detail = {
-            let cli = cli.clone();
-            let url = detail_url.clone();
-            let target = target.clone();
-            wait_for(
-                "the snapshot to reflect the model switch",
-                Duration::from_secs(15),
-                &sb.path.clone(),
+        // 切换：请求送达 wire，快照跟随。
+        let (status, body) = post_json(
+            &cli,
+            &format!("{}/api/sessions/{key}/model", sb.webui_url()),
+            serde_json::json!({ "model_id": "ok-model" }),
+        )
+        .await
+        .expect("switch model");
+        assert_eq!(status, 200, "model switch: {body}");
+        wait_for(
+            "the switch to reach the wire and the snapshot",
+            Duration::from_secs(15),
+            &sb.path.clone(),
+            {
+                let cli = cli.clone();
+                let url = detail_url.clone();
+                let journal = journal.clone();
                 move || {
                     let cli = cli.clone();
                     let url = url.clone();
-                    let target = target.clone();
+                    let journal = journal.clone();
                     Box::pin(async move {
+                        let wire_ok = read_jsonl(&journal).iter().any(|l| {
+                            l["method"].as_str() == Some("session/set_config_option")
+                                && l["value"].as_str() == Some("ok-model")
+                        });
+                        if !wire_ok {
+                            return None;
+                        }
                         let v = cli
                             .get(&url)
                             .send()
@@ -3997,43 +3275,40 @@ mod mode_and_model {
                             .json::<serde_json::Value>()
                             .await
                             .ok()?;
-                        (v["current_model"].as_str() == Some(target.as_str())).then_some(v)
+                        (v["current_model"].as_str() == Some("ok-model")).then_some(v)
                     })
-                },
-            )
-            .await
-        };
-        assert_eq!(
-            detail["current_model"].as_str(),
-            Some(target.as_str()),
-            "the snapshot reflects the switch: {detail}"
-        );
+                }
+            },
+        )
+        .await;
 
-        // 切后：下一回合仍完整收敛。fake 的内置规则按**整段历史**判定——首回合
-        // 已落 tool_result，故后续回合直接回终文本（工具环不会重复）。
-        pi_send_message(&cli, &sb, &key, "second turn").await;
-        let after = drive_pi_turn(&mut ws, &key, Duration::from_secs(60)).await;
-        assert!(
-            after.joined().contains(FINAL_TEXT),
-            "the second turn converges after the switch: {}",
-            after.joined()
-        );
+        // 切后：下一回合仍完整收敛（默认回显桩答复）。
+        let (status, body) = post_json(
+            &cli,
+            &format!("{}/api/sessions/{key}/message", sb.webui_url()),
+            serde_json::json!({ "message": "hello again" }),
+        )
+        .await
+        .expect("send follow-up");
+        assert_eq!(status, 200, "follow-up must be accepted: {body}");
+        wait_turn_done(&cli, &sb, &detail_url).await;
 
-        // 切前后两回合的呈现都保留在转录里（不是覆盖）。
+        // 两回合的答复都在转录里（echo:<session_id> 各一条），且模型不回跳。
         let entries = fetch_session_entries(&cli, &detail_url)
             .await
             .expect("session entries");
         let transcript: String = entries.iter().map(|(_, c)| c.as_str()).collect();
         assert!(
-            transcript.matches(FINAL_TEXT).count() >= 2,
-            "both turns' final text survives in one transcript: {transcript}"
+            transcript.matches("echo:").count() >= 2,
+            "both turns' replies survive in one transcript: {transcript}"
         );
-
-        // 用量面：两个回合各留一行本地账（pi 回合不经 router → usage_local.db）。
-        let rows = read_local_usage_rows(&sb.path.join("usage_local.db"));
-        assert!(
-            rows.len() >= 2,
-            "both turns are recorded in the local ledger: {rows:?}"
+        let (_st, after) = get_json_status(&cli, &detail_url)
+            .await
+            .expect("snapshot after the follow-up");
+        assert_eq!(
+            after["current_model"].as_str(),
+            Some("ok-model"),
+            "the switched model must not regress on the next turn: {after}"
         );
     }
 
@@ -4509,7 +3784,7 @@ mod sandbox_and_state_dir {
     /// 单进程工作台的自有落点旅程（lean-workbench-phase1 D10 + testsuite-process-e2e
     /// 「沙箱全隔离」）：只钉正名 `SEBAS_HOME` / `HOME`，工作台免 `-c` 启动——
     /// config 缺省解析 `<SEBAS_HOME>/config.toml`（webui 端口来自该文件 = 配置已
-    /// 加载）。跑一次完整旅程（注册项目 → fake-claude 回合 Done → 归档 →
+    /// 加载）。跑一次完整旅程（注册项目 → ACP 桩回合 Done → 归档 →
     /// SIGTERM）后断言：
     /// 1. 三库与 archive.json 落在 home 内且域分离（settings/projects/usage_local）；
     /// 2. 无通道痕迹：`run/` 不存在、无 core.secret、无 services.json / nodes.json，
@@ -4665,7 +3940,7 @@ mod sandbox_and_state_dir {
         let _core = sb.spawn_core();
         wait_reachable(&cli, &sb).await;
 
-        // 冒烟：项目注册 + fake-claude 一回合 Done——别名下的解析与正名完全
+        // 冒烟：项目注册 + ACP 桩一回合 Done——别名下的解析与正名完全
         // 等价（路径解析共用同一映射表，SEBAS_STATE_DIR 只是 home 的别名来源）。
         let project_id = scene_project_id(&cli, &sb).await;
         let (s, resp) = post_json(
@@ -4842,7 +4117,7 @@ mod streaming_and_transcript {
         let _core = sb.spawn_core();
         wait_reachable(&cli, &sb).await;
 
-        // 创建并等首回合收敛（fake-claude 对任意 prompt 回 "hello world"）。
+        // 创建参数：首回合收敛后（ACP 桩默认回 `echo:<session_id>`）再订阅。
         let project_id = scene_project_id(&cli, &sb).await;
         let (status, body) = post_json(
         &cli,
@@ -4918,7 +4193,7 @@ mod streaming_and_transcript {
 
     /// fix-pending-queue-liveness 1.1/4.1：停滞看门狗自愈。
     ///
-    /// fake-claude 的 `stall` 场景：首帧内容让卡片 FSM 进 WORKING（回合确实在
+    /// ACP 桩的 `stall` 场景：首帧内容让卡片 FSM 进 WORKING（回合确实在
     /// 跑），随后子进程**活着但对 ACP 完全沉默**（liveness 探测照常应答——驱动
     /// 的 hang 升级链因此不触发）。这是「队列前进 100% 依赖终态事件」的结构性
     /// 缺陷的进程级复现：忙中提交入队后，旧引擎永不 drain。
@@ -5290,53 +4565,37 @@ mod streaming_and_transcript {
         );
     }
 
-    /// allow_session：放行本次 + 会话切 auto——同 key 的第二个 "perm" 回合
-    /// **不再泊车**（无新审批），直接执行完成。
+    /// allow_session（own-sebas-agent 5.2 改指内核）：放行本次 + **会话内精确
+    /// 签名**吸收——同回合里同签名的第二次工具调用不再泊车（内核不切 auto
+    /// 模式，模式仍是 ask）。剧本一场两调用：恰好一次泊车、一次
+    /// `🛡 bash policy: allowed_session`、两条 `✓ bash` 执行结果，回合完成且
+    /// 审批读模型为空。
+    #[cfg(unix)]
     #[tokio::test]
     #[ignore = "process-level e2e; run with -- --ignored or invoke testsuite-e2e"]
-    async fn permission_loop_allow_session_switches_auto() {
-        let sb = Sandbox::new("testsuite_e2e", "perm-loop-session");
+    async fn permission_loop_allow_session_absorbs_the_signature() {
+        let scenario = serde_json::json!([
+            { "kind": "tool_use", "tool": "bash", "input": { "command": "mkdir -p .sebas-probe" } },
+            { "kind": "tool_use", "tool": "bash", "input": { "command": "mkdir -p .sebas-probe" } },
+            { "kind": "text", "text": "loop done" }
+        ]);
+        let (sb, _fake, _core) =
+            spawn_pi_fake_provider_stack("perm-loop-session", Some(("perm.json", scenario))).await;
         let cli = http_client();
-        let _core = sb.spawn_core();
-        wait_reachable(&cli, &sb).await;
+        let mut ws = ws_subscribe(&sb).await;
         let project_id = scene_project_id(&cli, &sb).await;
-        let (status, body) = post_json(
-            &cli,
-            &format!("{}/api/sessions", sb.webui_url()),
-            serde_json::json!({ "project_id": project_id, "prompt": "perm", "agent": "claude" }),
-        )
-        .await
-        .expect("create session");
-        assert_eq!(status, 201, "create session: {body}");
-        let key = body["key"].as_str().expect("key").to_string();
-
-        let detail = drive_single_perm_turn(&cli, &sb, &key, "allow_session").await;
-        assert_eq!(
-            detail["status_slug"].as_str(),
-            Some("done"),
-            "the first allowed turn must settle Done: {detail}"
-        );
-
-        // 第二回合：mode 已 auto → fake-claude 跳过 hook 直接执行。泊住的回合
-        // 永远写不出第二个 tool_result，所以「第二个 marker 到账」同时就是
-        // 「未再泊车」的对账——mode 没切上时这里 40s 超时爆掉。
-        let (status, body) = post_json(
-            &cli,
-            &format!("{}/api/sessions/{key}/message", sb.webui_url()),
-            serde_json::json!({ "message": "perm" }),
-        )
-        .await
-        .expect("submit second perm");
-        assert_eq!(status, 200, "second message must be accepted: {body}");
-
+        let key = pi_create_session(&cli, &sb, &project_id, "run the tool twice", None).await;
         let detail_url = format!("{}/api/sessions/{key}", sb.webui_url());
-        wait_for(
-            "second perm turn to complete without parking",
+
+        // 第一次破坏面调用泊车：经 webui 审批面答 allow_session。
+        let approvals_url = format!("{}/api/sessions/{key}/approvals", sb.webui_url());
+        let notice = wait_for(
+            "parked kernel permission approval",
             Duration::from_secs(40),
             &sb.path,
             {
                 let cli = cli.clone();
-                let url = detail_url.clone();
+                let url = approvals_url.clone();
                 move || {
                     let cli = cli.clone();
                     let url = url.clone();
@@ -5349,38 +4608,81 @@ mod streaming_and_transcript {
                             .json::<serde_json::Value>()
                             .await
                             .ok()?;
-                        let markers = v["entries"]
-                            .as_array()?
-                            .iter()
-                            .filter(|e| {
-                                e["content"]
-                                    .as_str()
-                                    .is_some_and(|c| c.contains("perm done"))
-                            })
-                            .count();
-                        (markers >= 2).then_some(v)
+                        v["approvals"].as_array()?.first().cloned()
                     })
                 }
             },
         )
         .await;
+        let request_id = notice["request_id"]
+            .as_str()
+            .expect("request_id")
+            .to_string();
+        let (status, body) = post_json(
+            &cli,
+            &format!("{}/api/permissions/{request_id}/answer", sb.webui_url()),
+            serde_json::json!({ "decision": { "decision": "allow_session" } }),
+        )
+        .await
+        .expect("answer parked approval");
+        assert_eq!(status, 200, "answer must be delivered: {body}");
+
+        // 同一回合继续：第二次同签名调用被会话 allowlist 吸收，回合完成。
+        let trace = drive_pi_turn(&mut ws, &key, Duration::from_secs(60)).await;
+        let joined = trace.joined();
+        assert!(
+            joined.contains("loop done"),
+            "the turn must close on the scripted text: {joined}"
+        );
+
+        let entries = fetch_session_entries(&cli, &detail_url)
+            .await
+            .expect("session entries");
+        let transcript: String = entries.iter().map(|(_, c)| c.as_str()).collect();
+        assert_eq!(
+            transcript
+                .matches("🛡 **bash** policy: allowed_session")
+                .count(),
+            1,
+            "exactly one signature absorption is recorded: {transcript}"
+        );
+        assert_eq!(
+            transcript.matches("✓ **bash**").count(),
+            2,
+            "both calls (the answered one and the absorbed one) must execute: {transcript}"
+        );
+
+        // 审批读模型清空；内核的 allow_session 不切模式（仍是 ask）。
         let approvals: serde_json::Value = cli
-            .get(format!("{}/api/sessions/{key}/approvals", sb.webui_url()))
+            .get(&approvals_url)
             .send()
             .await
-            .expect("approvals after the second turn")
+            .expect("approvals after the turn")
             .json()
             .await
             .expect("approvals json");
         assert_eq!(
             approvals["approvals"].as_array().map(|a| a.len()),
             Some(0),
-            "allow_session must switch the session to auto, leaving no parked approval: {approvals}"
+            "allow_session must leave no parked approval: {approvals}"
+        );
+        let (_st, detail) = get_json_status(&cli, &detail_url)
+            .await
+            .expect("session detail");
+        assert_eq!(
+            detail["status_slug"].as_str(),
+            Some("done"),
+            "the turn must settle done: {detail}"
+        );
+        assert_eq!(
+            detail["desired_mode"].as_str(),
+            Some("ask"),
+            "allow_session absorbs the signature; it does not switch the mode: {detail}"
         );
     }
 
     /// fix-webui-streaming-liveness 6.1：claude 会话流式 e2e（回合进行中分多次帧
-    /// 到达，非一次整块）。fake-claude "drip" 场景以 400ms 间隔发 3 个
+    /// 到达，非一次整块）。ACP 桩 "drip" 场景按 `--delta-gap-ms` 间隔发 3 个
     /// partial-stream 文本块——每个都落在独立的 core-channel 合并窗（250ms）里，
     /// webui WS 因此收到**多帧**；首帧到达时刻的 HTTP 快照证明内容在回合内可见
     /// （状态仍 working），最终 transcript 与帧序列对账一致且**逐字各一次**——
@@ -5682,17 +4984,16 @@ mod streaming_and_transcript {
         let _ = ws.close(None).await;
     }
 
-    /// add-conversation-streaming-journey（进程级补测，默认场景半边）：`--delta-gap-ms`
-    /// 的作用面是**默认场景**（`emit_default_text` 的两段 "hello "/"world"）与 drip
-    /// 触发词前两段间距。缺省（0）时两段背靠背发出、落在同一 250ms 合并窗里，webui
-    /// 面通常只见**一帧**；本用例置 700ms，断言两段正文以**两个分开的帧**、相隔
-    /// ≥ 400ms 到达——这是 task 1.1「默认场景相邻文本 delta 之间 sleep N」经 argv
-    /// 到桩、再经整条后端链路可见的进程级证据（桩单测只覆盖到 stdout 帧序/时序）。
+    /// add-conversation-streaming-journey（进程级补测，own-sebas-agent 5.2 改指
+    /// 通用 ACP 方言）：`--delta-gap-ms` 的作用面是 stub 的滴流剧本（`drip`
+    /// 触发词：`drip0 `、`drip1 `、`drip2 ` 三段，段间取 flag）。本用例置
+    /// 900ms，断言三段正文以**三个分开的帧**、相隔 ≥ 700ms 到达——这是 argv
+    /// 到桩、再经整条后端链路可见的进程级时序证据（桩单测只覆盖 stdout 帧序）。
     #[tokio::test]
     #[ignore = "process-level e2e; run with -- --ignored or invoke testsuite-e2e"]
-    async fn claude_delta_gap_spaces_the_default_scenario_deltas() {
-        let sb = Sandbox::new("testsuite_e2e", "delta-gap-default");
-        sb.append_acp_args(&["--delta-gap-ms", "700"]);
+    async fn claude_delta_gap_spaces_the_drip_scenario_deltas() {
+        let sb = Sandbox::new("testsuite_e2e", "delta-gap-drip");
+        sb.append_acp_args(&["--delta-gap-ms", "900"]);
         let cli = http_client();
         let _core = sb.spawn_core();
         wait_reachable(&cli, &sb).await;
@@ -5708,15 +5009,15 @@ mod streaming_and_transcript {
         })
         .await;
 
-        // "gap please" 不是任何触发词 → 走 default 场景（hello/world 两段）。
+        // "drip" 是滴流触发词 → 三段正文按 --delta-gap-ms 分帧发出。
         let project_id = scene_project_id(&cli, &sb).await;
         let (status, body) = post_json(
-        &cli,
-        &format!("{}/api/sessions", sb.webui_url()),
-        serde_json::json!({ "project_id": project_id.clone(), "prompt": "gap please", "agent": "claude" }),
-    )
-    .await
-    .expect("create session");
+            &cli,
+            &format!("{}/api/sessions", sb.webui_url()),
+            serde_json::json!({ "project_id": project_id, "prompt": "drip", "agent": "claude" }),
+        )
+        .await
+        .expect("create session");
         assert_eq!(status, 201, "create session: {body}");
         let key = body["key"].as_str().expect("key").to_string();
         let detail_url = format!("{}/api/sessions/{key}", sb.webui_url());
@@ -5742,7 +5043,7 @@ mod streaming_and_transcript {
         loop {
             tokio::select! {
                 _ = tokio::time::sleep_until(deadline) => {
-                    panic!("timed out waiting for the default-scenario turn; arrivals so far: {arrivals:?}")
+                    panic!("timed out waiting for the drip turn; arrivals so far: {arrivals:?}")
                 }
                 done = &mut done_rx => {
                     let done = done.expect("done watcher alive");
@@ -5775,12 +5076,12 @@ mod streaming_and_transcript {
             .flat_map(|(_, texts)| texts.iter().cloned())
             .collect();
         assert_eq!(
-            all, "hello world",
-            "default scenario text must be intact and each chunk once: {arrivals:?}"
+            all, "drip0 drip1 drip2 ",
+            "drip chunks must be intact, in order, each once: {arrivals:?}"
         );
         assert!(
-            arrivals.len() >= 2,
-            "with --delta-gap-ms 700 the two default-scenario deltas must land in separate frames (0 = back-to-back coalesced): {arrivals:?}"
+            arrivals.len() >= 3,
+            "with --delta-gap-ms 900 the three drip chunks must land in separate frames (0 = back-to-back coalesced): {arrivals:?}"
         );
         let spread = arrivals
             .last()
@@ -5788,8 +5089,8 @@ mod streaming_and_transcript {
             .0
             .duration_since(arrivals.first().expect("arrivals").0);
         assert!(
-            spread >= Duration::from_millis(400),
-            "the two default-scenario deltas must be temporally separated, got {spread:?}: {arrivals:?}"
+            spread >= Duration::from_millis(700),
+            "the drip chunks must be temporally separated by the gap flag, got {spread:?}: {arrivals:?}"
         );
         let _ = ws.close(None).await;
     }
@@ -5870,6 +5171,8 @@ mod streaming_and_transcript {
             .json()
             .await
             .expect("final json");
+        // 内核在回合末尾追加 `🗒 turn summary — …` 元信息条目（不是模型输出）；
+        // 精确相等前按条目边界剔除它，其余正文仍逐字对账。
         let transcript: String = detail["entries"]
             .as_array()
             .map(|b| {
@@ -5877,6 +5180,7 @@ mod streaming_and_transcript {
                     .filter(|e| e["kind"].as_str() == Some("content"))
                     .filter(|e| e["element_type"].as_str() == Some("markdown"))
                     .filter_map(|e| e["content"].as_str())
+                    .filter(|c| !c.starts_with("🗒 turn summary"))
                     .collect::<Vec<_>>()
                     .join("")
             })
@@ -6179,37 +5483,76 @@ mod streaming_and_transcript {
     // fix-webui-qa-defects-round4 的进程级回归：升级击杀保留会话（1.2/1.3）、
     // 接收回执阶段可取消（2.3/2.4）、归档恢复命名来源保留（3.1）。单元/路由层
     // 契约已由 sebas-dispatch / sebas-webui 各自的测试钉住；这里补「真 core 子
-    // 进程 + 真 fake-claude 驱动」一层的 API 面证据。浏览器级 GUI 旅程由
+    // 进程 + ACP 桩驱动」一层的 API 面证据。浏览器级 GUI 旅程由
     // testsuite-webui 承担（review 阶段单独执行，不在本套件）。
     // ---------------------------------------------------------------------------
-    /// （round4 1.2/1.3，session-lifecycle「Escalation kill keeps the session
-    /// browsable」+ acp-driver「Escalation finalizes the turn without erasing the
-    /// session」）P0 进程级复现：fake-claude 在 `hang` 后沉默（活着、探测照答），
-    /// `SEBAS_HANG_TIMEOUT_SECS=2` 让击杀阶梯秒级走完；`--ignore-interrupt` 让
-    /// fake 扛住 interrupt → 驱动必走完整阶梯（interrupt×3 → disconnect →
-    /// drop ≈SIGKILL）并以 terminal Error 收尾。修复前该会话从 /api/sessions
-    /// 整行消失、详情 404；修复后必须：列表含行（dormant）、详情 200 且末回合
-    /// 是携带升级原因的错误条目、击杀前产物保留可回看、排队提交经
-    /// `session.pending_dropped` 逐条如实上报后清空、全程无 `session.removed`。
+    /// （round4 1.2/1.3；own-sebas-agent 5.2 改写成 ACP 时代的**子进程中途
+    /// 死亡**）session-lifecycle「Terminal error teardown」+ acp-driver「a
+    /// session that dies without an explicit kill surfaces exactly one
+    /// Error{terminal:true}」的进程级证据：stub 的 `stall` 剧本先出一帧
+    /// `stalling...` 后沉默（进程仍健康），测试侧随后 SIGKILL 该子进程——
+    /// 回合以 terminal Error 收尾（**不**经停滞看门狗），会话退役成 dormant。
+    /// 必须：列表含行（dormant，行名仍锚首条 prompt）、详情 200 且末回合是
+    /// 携带死因的错误条目、死亡前的产物保留可回看、排队提交经
+    /// `session.pending_dropped` 逐条如实上报后清空、全程无 `session.removed`，
+    /// 且没有合成「回合停滞被强制收尾」条目（收尾原因是子进程死亡）。
+    #[cfg(unix)]
     #[tokio::test]
     #[ignore = "process-level e2e; run with -- --ignored or invoke testsuite-e2e"]
-    async fn escalation_kill_keeps_the_session_on_the_api_surface() {
-        let sb = Sandbox::new("testsuite_e2e", "escalation-kill");
-        sb.append_acp_args(&["--ignore-interrupt"]);
+    async fn child_death_mid_turn_keeps_the_session_on_the_api_surface() {
+        /// PIDs whose parent is `parent` (parsed from /proc/<pid>/stat).
+        fn children_of(parent: u32) -> Vec<u32> {
+            let mut out = Vec::new();
+            let Ok(entries) = std::fs::read_dir("/proc") else {
+                return out;
+            };
+            for entry in entries.flatten() {
+                let Some(pid) = entry
+                    .file_name()
+                    .to_str()
+                    .and_then(|s| s.parse::<u32>().ok())
+                else {
+                    continue;
+                };
+                let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+                    continue;
+                };
+                // `pid (comm) state ppid ...` — comm may contain spaces/parens.
+                let Some((_, rest)) = stat.rsplit_once(')') else {
+                    continue;
+                };
+                let mut fields = rest.split_whitespace();
+                let _state = fields.next();
+                if fields.next().and_then(|s| s.parse::<u32>().ok()) == Some(parent) {
+                    out.push(pid);
+                }
+            }
+            out
+        }
+
+        /// The stub ACP child of `core_pid` (cmdline names fake-acp-agent).
+        fn acp_child_of(core_pid: u32) -> Option<u32> {
+            children_of(core_pid).into_iter().find(|pid| {
+                std::fs::read(format!("/proc/{pid}/cmdline"))
+                    .map(|raw| String::from_utf8_lossy(&raw).contains("fake-acp-agent"))
+                    .unwrap_or(false)
+            })
+        }
+
+        let sb = Sandbox::new("testsuite_e2e", "child-death");
         let cli = http_client();
-        // 2s hang 阈值：阶梯 ≈ 2s 探测 + 3×2s interrupt 宽限 + 5s SIGKILL 宽限
-        // ≈ 13s；给 90s 余量等退役（首回合的正常输出远快于阈值，不误杀）。
-        let _core = sb.spawn_core_extra(&[("SEBAS_HANG_TIMEOUT_SECS", "2")]);
+        let core = sb.spawn_core();
+        let core_pid = core.id().expect("core pid");
         wait_reachable(&cli, &sb).await;
 
-        // 先落一个完整回合：击杀前的产出必须保留（spec「the operator can see
-        // what happened and what was produced before the hang」）。
+        // 先落一个完整回合：死亡前的产出必须保留（spec「the operator can see
+        // what happened and what was produced before」）。
         let project_id = scene_project_id(&cli, &sb).await;
         let (status, body) = post_json(
             &cli,
             &format!("{}/api/sessions", sb.webui_url()),
             serde_json::json!({
-                "project_id": project_id.clone(),
+                "project_id": project_id,
                 "prompt": "hello",
                 "agent": "claude"
             }),
@@ -6222,32 +5565,59 @@ mod streaming_and_transcript {
         wait_turn_done(&cli, &sb, &detail_url).await;
         let (_status, before) = get_json_status(&cli, &detail_url)
             .await
-            .expect("detail before the hang");
+            .expect("detail before the stall");
         let entries_before = before["entries"].as_array().expect("entries").len();
         assert!(
             entries_before > 0,
             "the first turn must have landed: {before}"
         );
 
-        // hang 提交：fake 永不再出帧 → 接收回执相位一直挂着，直到阶梯击杀。
+        // stall 提交：stub 出一帧 `stalling...` 后对回合完全沉默（进程仍活着）。
         let (status, body) = post_json(
             &cli,
             &format!("{detail_url}/message"),
-            serde_json::json!({ "message": "hang" }),
+            serde_json::json!({ "message": "stall" }),
         )
         .await
-        .expect("hang message");
-        assert_eq!(status, 200, "hang message: {body}");
+        .expect("stall message");
+        assert_eq!(status, 200, "stall message: {body}");
+        wait_for(
+            "the stalled turn to be in flight with its first frame",
+            Duration::from_secs(30),
+            &sb.path.clone(),
+            {
+                let cli = cli.clone();
+                let url = detail_url.clone();
+                move || {
+                    let cli = cli.clone();
+                    let url = url.clone();
+                    Box::pin(async move {
+                        let v = cli
+                            .get(&url)
+                            .send()
+                            .await
+                            .ok()?
+                            .json::<serde_json::Value>()
+                            .await
+                            .ok()?;
+                        let working = v["status_slug"].as_str() == Some("working");
+                        let framed = v["entries"].as_array().is_some_and(|entries| {
+                            entries
+                                .iter()
+                                .any(|e| e["content"].as_str() == Some("stalling..."))
+                        });
+                        (working && framed).then_some(())
+                    })
+                }
+            },
+        )
+        .await;
 
         // WS 先连上再排队提交：pending_dropped 帧 = not-executed 上报的进程级
-        // 证据（上报发生在退役之前，同一连接 wire 保序，必在 dormant Updated
-        // 之前到达）。阶梯静默窗 ≈ 11-13s，超过 next_ws_frame 的 15s 单帧超时
-        // 余量太窄——这里用放宽版读帧（唯一 deadline 由本任务掌控）。
+        // 证据（上报发生在退役之前，同一连接 wire 保序）。
         let mut ws: WsStream = ws_connect(&sb.webui_url()).await;
         let ws_task = tokio::spawn(async move {
             use futures_util::StreamExt;
-            // 放宽版读帧：唯一 deadline 由调用方给定（阶梯静默窗 ≈ 11-13s，
-            // next_ws_frame 的 15s 单帧超时余量太窄）。
             async fn read_frame(
                 ws: &mut WsStream,
                 deadline: tokio::time::Instant,
@@ -6267,7 +5637,7 @@ mod streaming_and_transcript {
             }
             let mut dropped_frame = None;
             let mut removed_frame = None;
-            let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
             loop {
                 // pending_dropped 之后再排 5s：给（不该出现的）session.removed
                 // 留出到达窗口，然后收尾。
@@ -6293,18 +5663,18 @@ mod streaming_and_transcript {
             (dropped_frame, removed_frame)
         });
 
-        // 击杀前排队第二条提交：接收回执相位 = 在飞 → 必须入队（200），且在
-        // 详情 pending 里可见（seed_card 在提交返回前同步落账，无竞态窗口）。
+        // 死亡前排队第二条提交：接收回执相位 = 在飞 → 必须入队（200），且在
+        // 详情 pending 里可见。
         let (status, body) = post_json(
             &cli,
             &format!("{detail_url}/message"),
-            serde_json::json!({ "message": "queued while hung" }),
+            serde_json::json!({ "message": "queued while stalled" }),
         )
         .await
-        .expect("queue during hang");
+        .expect("queue during the stall");
         assert_eq!(
             status, 200,
-            "a submission during the hang must be accepted: {body}"
+            "a submission during the stall must be accepted: {body}"
         );
         wait_for(
             "the queued submission to show up in the detail pending view",
@@ -6332,10 +5702,26 @@ mod streaming_and_transcript {
         )
         .await;
 
-        // 等阶梯走完、terminal Error 退役：行转 dormant（修复前：整行消失）。
+        // 子进程中途死亡：SIGKILL 该 ACP 子进程（无优雅路径参与）。驱动必须以
+        // terminal Error 收尾，而不是等停滞看门狗。
+        let child = wait_for(
+            "the ACP child process to be discoverable",
+            Duration::from_secs(15),
+            &sb.path.clone(),
+            move || Box::pin(async move { acp_child_of(core_pid) }),
+        )
+        .await;
+        let killed = std::process::Command::new("kill")
+            .arg("-KILL")
+            .arg(child.to_string())
+            .status()
+            .expect("run kill");
+        assert!(killed.success(), "SIGKILL of the ACP child must succeed");
+
+        // terminal Error 退役：行转 dormant（修复前：整行消失）。
         wait_for(
-            "the escalation kill to retire the row to dormant",
-            Duration::from_secs(90),
+            "the child death to retire the row to dormant",
+            Duration::from_secs(60),
             &sb.path.clone(),
             {
                 let cli = cli.clone();
@@ -6359,55 +5745,62 @@ mod streaming_and_transcript {
         )
         .await;
 
-        // 列表仍含该行（dormant 态），行名保留首 prompt 预览——不退化为短 id。
+        // 列表仍含该行（dormant 态），行名保留首 prompt 预览。
         let (_status, list) = get_json_status(&cli, &format!("{}/api/sessions", sb.webui_url()))
             .await
-            .expect("session list after the kill");
+            .expect("session list after the death");
         let row = list["recent_sessions"]
             .as_array()
             .expect("rows")
             .iter()
             .find(|r| r["encoded_key"].as_str() == Some(key.as_str()))
-            .unwrap_or_else(|| panic!("the killed session must stay listed: {list}"));
+            .unwrap_or_else(|| panic!("the dead session must stay listed: {list}"));
         assert_eq!(
             row["status"], "dormant",
             "the retired row reports dormant: {row}"
         );
-        // （fix-webui-qa-round6 2.1 回归更新）行名恒锚**首条** prompt："hang" 是
-        // 第二条消息，绝不移动行名（旧断言钉的是 user_prompt 漂移行为——正是
-        // 本 change 删除的缺陷形态；修复后实际值就是首条 "hello"）。
         assert_eq!(
             row["prompt_preview"], "hello",
-            "the row name must survive card-state teardown anchored to the first prompt: {row}"
+            "the row name must survive teardown anchored to the first prompt: {row}"
         );
 
-        // 详情 200：击杀前产物保留 + hang 的 prompt 条目 + 携带升级原因的错误
-        // 条目收尾；pending 已随退役清空。
+        // 详情 200：死亡前产物保留 + stall 的 prompt/首帧 + terminal 错误条目
+        // 收尾；pending 已随退役清空。
         let (status, after) = get_json_status(&cli, &detail_url)
             .await
-            .expect("detail after the kill");
+            .expect("detail after the death");
         assert_eq!(status, 200, "the retired session must stay retrievable");
         let entries = after["entries"].as_array().expect("entries");
         assert!(
             entries.len() >= entries_before + 2,
-            "pre-kill transcript + the hang prompt + the error entry must all be there: {after}"
+            "pre-death transcript + the stall prompt + the error entry must all be there: {after}"
         );
         assert!(
             entries[..entries_before]
                 .iter()
                 .any(|e| e["kind"].as_str() == Some("prompt")),
-            "the pre-kill turn must remain browsable: {after}"
+            "the pre-death turn must remain browsable: {after}"
         );
-        let last = entries.last().expect("non-empty after the kill");
+        let last = entries.last().expect("non-empty after the death");
         assert_eq!(
             last["element_type"], "error",
-            "the killed turn must be finalized with a visible error entry: {after}"
+            "the dead turn must be finalized with a visible error entry: {after}"
         );
         assert!(
             last["content"]
                 .as_str()
-                .is_some_and(|c| c.contains("agent hung")),
-            "the escalation cause must ride the error entry: {last:?}"
+                .is_some_and(|c| c.contains("SIGKILL") && c.contains("exited")),
+            "the death cause must ride the error entry: {last:?}"
+        );
+        assert!(
+            !after["entries"].as_array().is_some_and(|entries| {
+                entries.iter().any(|e| {
+                    e["content"]
+                        .as_str()
+                        .is_some_and(|c| c.contains("回合停滞被强制收尾"))
+                })
+            }),
+            "the child death must be finalized by the terminal error, not the stall watchdog: {after}"
         );
         assert!(
             after["pending"].as_array().is_some_and(Vec::is_empty),
@@ -6425,7 +5818,7 @@ mod streaming_and_transcript {
             "{dropped_frame}"
         );
         assert_eq!(
-            dropped_frame["params"]["dropped"][0]["text"], "queued while hung",
+            dropped_frame["params"]["dropped"][0]["text"], "queued while stalled",
             "the queued submission must be reported as not executed: {dropped_frame}"
         );
         assert!(
@@ -6433,24 +5826,23 @@ mod streaming_and_transcript {
             "a session.removed frame must NOT be broadcast for a terminal teardown: {removed_frame:?}"
         );
 
-        // 驱动日志：阶梯确实走过（不是别的原因杀的）。
+        // 收尾原因不是停滞后看门狗：core.log 没有强收记录。
         let core_log = std::fs::read_to_string(&sb.core_log).unwrap_or_default();
         assert!(
-            core_log.contains("escalating (interrupt 1/3)"),
-            "the kill ladder must have run: {}",
+            !core_log.contains("turn stalled"),
+            "the death must not be finalized by the stall watchdog: {}",
             sb.core_log.display()
         );
 
-        // 「下一消息 fresh spawn」：对退役记录再发一条消息——既有 Dormant→resume
-        // 路径（load 被拒时诚实回退）孵化全新会话并完成完整回合；保留记录 ≠
-        // 留下一个不能再说话的坑。
+        // 「下一消息 fresh spawn」：对退役记录再发一条消息——Dormant→resume
+        // 路径孵化全新会话并完成完整回合（保留记录 ≠ 不能再说话）。
         let (status, body) = post_json(
             &cli,
             &format!("{detail_url}/message"),
             serde_json::json!({ "message": "hello again" }),
         )
         .await
-        .expect("follow-up after the kill");
+        .expect("follow-up after the death");
         assert_eq!(
             status, 200,
             "the retired record must stay messageable (fresh spawn): {body}"
@@ -6809,41 +6201,56 @@ mod streaming_and_transcript {
         );
     }
 
-    /// 3.4（embed-pi-agent-runtime 6.3 迁移）：上游返回空 assistant 消息时，
-    /// pi 自行重试；重试命中剧本的终文本后回合正常收尾，不把空消息当正文上屏。
-    ///
-    /// 原 fake-pi 路径的「零输出 → 域层 notice」面**未覆盖**：embedded 驱动
-    /// 不透传 pi 的 session_summary 事件，且 fake 上游的空消息触发 pi 重试
-    /// 而非静默收尾（见 verification/REPORT.md）。
+    /// 3.4（own-sebas-agent 5.2 改指内核）：上游返回空 assistant 消息时，内核
+    /// **不重试**（单次模型调用），回合正常收尾并补域层零输出 notice——空应答
+    /// 绝不当正文上屏。
     #[cfg(unix)]
     #[tokio::test]
     #[ignore = "process-level e2e; run with -- --ignored or invoke testsuite-e2e"]
-    async fn native_empty_upstream_answer_is_retried_and_settles() {
-        use sebas_provider::fake_provider::FINAL_TEXT;
-
-        let (sb, _fake, _core) = spawn_pi_fake_provider_stack(
-            "test-model-empty",
-            Some((
-                "empty.json",
-                serde_json::json!([
-                    { "text": "" },
-                    { "kind": "text", "text": FINAL_TEXT }
-                ]),
-            )),
-        )
-        .await;
+    async fn native_empty_upstream_answer_surfaces_the_zero_output_notice() {
+        let (sb, _fake, _core) = spawn_pi_fake_provider_stack("test-model-empty", None).await;
         let cli = http_client();
         let mut ws = ws_subscribe(&sb).await;
         let project_id = scene_project_id(&cli, &sb).await;
 
-        let key = pi_create_session(&cli, &sb, &project_id, "say nothing", None).await;
+        let key =
+            pi_create_session(&cli, &sb, &project_id, "say nothing", Some("test/empty")).await;
         let trace = drive_pi_turn(&mut ws, &key, Duration::from_secs(60)).await;
 
-        // 空应答不被当正文上屏；重试后的终文本落账。
+        // 零输出回合：恰好一条域层零输出 notice，且没有被伪造成正文。
+        let notices: Vec<&String> = trace
+            .entries
+            .iter()
+            .filter(|(t, _)| t == "notice")
+            .map(|(_, c)| c)
+            .collect();
+        assert_eq!(
+            notices.len(),
+            1,
+            "a zero-output turn projects exactly one notice: {:?}",
+            trace.entries
+        );
         assert!(
-            !trace.joined().is_empty() && trace.joined().contains(FINAL_TEXT),
-            "the retried turn converges on the final text: {}",
+            notices[0].contains("回合已结束且无输出"),
+            "the zero-output notice carries the domain wording: {}",
+            notices[0]
+        );
+        assert!(
+            !trace.joined().contains("I'm test provider"),
+            "an empty answer must not be fabricated into text: {}",
             trace.joined()
+        );
+
+        // 单次模型调用即收尾（不重试）：回合摘要如实记 1 model calls。
+        let entries =
+            fetch_session_entries(&cli, &format!("{}/api/sessions/{key}", sb.webui_url()))
+                .await
+                .expect("session entries");
+        assert!(
+            entries
+                .iter()
+                .any(|(_, c)| c.contains("🗒 turn summary — 1 model calls")),
+            "the kernel does not retry an empty upstream answer: {entries:?}"
         );
         let detail: serde_json::Value = cli
             .get(format!("{}/api/sessions/{key}", sb.webui_url()))
@@ -6856,7 +6263,7 @@ mod streaming_and_transcript {
         assert_eq!(
             detail["status_slug"].as_str(),
             Some("done"),
-            "the retried turn settles done: {detail}"
+            "the empty turn settles done: {detail}"
         );
     }
 
@@ -6934,13 +6341,12 @@ mod streaming_and_transcript {
         );
     }
 
-    /// 3.8（embed-pi-agent-runtime 6.3 迁移）：上游 5xx 的失败如实呈现（错误
-    /// 进转录、不伪装成功），会话按非终局错误语义留在工作台，其后仍能完成一次
-    /// 正常回合。
-    ///
-    /// fake 上游剧本注入 `500`；pi 驱动把它映射为非终态 `Error`（会话存活），
-    /// 引擎落一条 `element_type = "error"` 条目。用量面读 core 本地账本（pi
-    /// 回合不经 router），失败行 status=500 且 error 文案在场。
+    /// 3.8（own-sebas-agent 5.2 改指内核）：上游 5xx 的失败如实呈现——内核把
+    /// `test/error` 的场景错误落成一条 `⚠ HTTP 500 …` markdown 条目（不是
+    /// `element_type = "error"`：内置执行体的可见错误文案统一走 `⚠` 正文），
+    /// 回合按失败终态收尾且**不重试**（单次模型调用）。会话留可在工作台，其
+    /// 后仍能完成一次正常回合；用量面读 core 本地账本（失败行 status=500 且
+    /// error 文案在场）。
     #[cfg(unix)]
     #[tokio::test]
     #[ignore = "process-level e2e; run with -- --ignored or invoke testsuite-e2e"]
@@ -6963,20 +6369,40 @@ mod streaming_and_transcript {
             .map(|(_, c)| c.as_str())
             .collect::<Vec<_>>()
             .join("\n");
-        // 失败不伪装成功：没有正文回显。
+        // 失败不伪装成功：没有正文回显，也没有场景模型的正常答复文案。
         assert!(
-            !report.contains("pi echo:"),
+            !report.contains("no tools requested") && !report.contains("tool loop complete"),
             "a failed turn must not fabricate an answer: {report}"
         );
         assert!(
             entries
                 .iter()
-                .any(|(t, c)| t == "error" && c.contains("HTTP 500")),
-            "the upstream failure is reported as an error entry: {entries:?}"
+                .any(|(t, c)| t == "markdown" && c.starts_with("⚠ ") && c.contains("HTTP 500")),
+            "the upstream failure is reported as a visible error line: {entries:?}"
         );
         assert!(
             report.contains("api_error"),
             "the upstream error body is preserved: {report}"
+        );
+        // 不重试：回合摘要只记 1 次模型调用。
+        assert!(
+            entries
+                .iter()
+                .any(|(_, c)| c.contains("🗒 turn summary — 1 model calls")),
+            "the kernel must not retry the failed model call: {entries:?}"
+        );
+        let detail: serde_json::Value = cli
+            .get(format!("{}/api/sessions/{key}", sb.webui_url()))
+            .send()
+            .await
+            .expect("session detail")
+            .json()
+            .await
+            .expect("detail json");
+        assert_eq!(
+            detail["status_slug"].as_str(),
+            Some("failed"),
+            "the failed turn settles failed: {detail}"
         );
 
         // 非终局错误：同一会话仍能完成一次正常回合（可用性）。
@@ -6988,8 +6414,8 @@ mod streaming_and_transcript {
             recovered.joined()
         );
 
-        // 用量面：失败也如实入账（status 500 + 错误文案）——pi 回合落 core 本地
-        // 账本（`usage_local.db`，不经 router）。
+        // 用量面：失败也如实入账（status 500 + 错误文案）——内核回合落 core
+        // 本地账本（`usage_local.db`，不经 router）。
         let rows = read_local_usage_rows(&sb.path.join("usage_local.db"));
         let failed_rows: Vec<_> = rows.iter().filter(|r| r.status == 500).collect();
         assert!(
@@ -7235,10 +6661,10 @@ mod streaming_and_transcript {
 mod scenario_projection {
     use super::*;
 
-    // ── close-acceptance-blind-spots 1.3：fake-claude 全行为 mock 的进程级 e2e ──
+    // ── close-acceptance-blind-spots 1.3：ACP 桩全行为 mock 的进程级 e2e ──
     //
-    // 场景用例即桩的验收（design Risks）：桩的行为由真实 core+webui 子进程反向
-    // 断言，桩坏了套件红、不静默假绿。全部走一次性沙箱，零真模型调用。
+    // 场景用例即桩的验收（design Risks）：桩的 wire 行为由真实 core+webui 子进程
+    // 反向断言，桩坏了套件红、不静默假绿。全部走一次性沙箱，零真模型调用。
     /// spec 场景「工具环场景」（close-acceptance-blind-spots 1.3）：tool-loop
     /// 桩发出 tool_use → 泊车审批由**测试侧**经 webui HTTP 应答 allow_once →
     /// tool_result → 环后正文 → Done。投影按 position 单调读出
@@ -7349,18 +6775,57 @@ mod scenario_projection {
             "projection must read tool_use → execution → post-tool text in order"
         );
 
-        // journal 逐行携带场景名（D4）：桩进程写下的每一行都点名 tool-loop。
+        // 桩侧的 ACP wire 契约（journal 为据，own-sebas-agent 5.2 的方言）：
+        // 一次 `session/request_permission`（id = `toolu_loop-<n>`，点名 Bash 与
+        // `echo loop`）、一次 allow 决定、一条 `loop done` 工具结果，以及操作者
+        // prompt 原文。
         let lines = read_jsonl(&journal);
         assert!(
             !lines.is_empty(),
             "stub journal must have lines: {}",
             journal.display()
         );
+        let perm = lines
+            .iter()
+            .find(|l| l["method"].as_str() == Some("session/request_permission"))
+            .unwrap_or_else(|| panic!("a permission request must be journaled: {lines:?}"));
+        let req_id = perm["request_id"]
+            .as_str()
+            .expect("journal request_id")
+            .to_string();
         assert!(
-            lines
-                .iter()
-                .all(|l| l["scenario"].as_str() == Some("tool-loop")),
-            "every journal line must name the scenario: {lines:?}"
+            req_id.starts_with("toolu_loop-"),
+            "the tool-loop id follows the ACP session-unique contract: {perm}"
+        );
+        assert_eq!(perm["tool_name"].as_str(), Some("Bash"), "{perm}");
+        assert_eq!(
+            perm["args"]["command"].as_str(),
+            Some("echo loop"),
+            "{perm}"
+        );
+        let decision = lines
+            .iter()
+            .find(|l| {
+                l["method"].as_str() == Some("permission_decision")
+                    && l["request_id"].as_str() == Some(req_id.as_str())
+            })
+            .unwrap_or_else(|| panic!("the decision must be journaled: {lines:?}"));
+        assert_eq!(decision["decision"].as_str(), Some("allow"), "{decision}");
+        let result = lines
+            .iter()
+            .find(|l| {
+                l["method"].as_str() == Some("tool_result")
+                    && l["tool_call_id"].as_str() == Some(req_id.as_str())
+            })
+            .unwrap_or_else(|| panic!("the tool result must be journaled: {lines:?}"));
+        assert_eq!(result["status"].as_str(), Some("completed"), "{result}");
+        assert_eq!(result["text"].as_str(), Some("loop done"), "{result}");
+        assert!(
+            lines.iter().any(|l| {
+                l["method"].as_str() == Some("session/prompt")
+                    && l["prompt"].as_str() == Some("run the loop")
+            }),
+            "the operator prompt rides the journal verbatim: {lines:?}"
         );
     }
 
@@ -7485,68 +6950,52 @@ mod scenario_projection {
         .await;
     }
 
-    /// 错误响应场景（close-acceptance-blind-spots 1.3）：error 桩以 is_error
-    /// result 帧模拟上游错误后退出——投影出现点名错误文案的 error 条目，会话
-    /// 落终态（failed；映射随会话死亡 retired 后即 dormant），绝不静默。
+    /// 错误响应场景（close-acceptance-blind-spots 1.3；own-sebas-agent 5.2 改指
+    /// 内核 + `test/error`）：上游 5xx 在转录里如实呈现为一条可见失败行
+    /// （`⚠ HTTP 500 …`，保留 `api_error` 正文），回合落终态 failed，绝不静默。
+    #[cfg(unix)]
     #[tokio::test]
     #[ignore = "process-level e2e; run with -- --ignored or invoke testsuite-e2e"]
     async fn error_scenario_projects_an_error_entry() {
-        let sb = Sandbox::new("testsuite_e2e", "fake-error");
-        sb.append_acp_args(&["--scenario", "error"]);
+        let (sb, _fake, _core) =
+            spawn_pi_fake_provider_stack("test-model-error-projection", None).await;
         let cli = http_client();
-        let _core = sb.spawn_core();
-        wait_reachable(&cli, &sb).await;
-
+        let mut ws = ws_subscribe(&sb).await;
         let project_id = scene_project_id(&cli, &sb).await;
-        let (status, body) = post_json(
-        &cli,
-        &format!("{}/api/sessions", sb.webui_url()),
-        serde_json::json!({ "project_id": project_id.clone(), "prompt": "explode please", "agent": "claude" }),
-    )
-    .await
-    .expect("create session");
-        assert_eq!(status, 201, "create session: {body}");
-        let key = body["key"].as_str().expect("key").to_string();
-        let detail_url = format!("{}/api/sessions/{key}", sb.webui_url());
-        let hint = sb.path.clone();
 
-        wait_for(
-            "the upstream error entry to land in the projection",
-            Duration::from_secs(30),
-            &hint,
-            {
-                let cli = cli.clone();
-                let url = detail_url.clone();
-                move || {
-                    let cli = cli.clone();
-                    let url = url.clone();
-                    Box::pin(async move {
-                        let v = cli
-                            .get(&url)
-                            .send()
-                            .await
-                            .ok()?
-                            .json::<serde_json::Value>()
-                            .await
-                            .ok()?;
-                        let errored = v["entries"].as_array().is_some_and(|entries| {
-                            entries.iter().any(|e| {
-                                e["element_type"].as_str() == Some("error")
-                                    && e["content"]
-                                        .as_str()
-                                        .is_some_and(|c| c.contains("upstream error (fake)"))
-                            })
-                        });
-                        // 终态：映射收尾前瞬间是 failed，随会话死亡 retired 成
-                        // dormant（两个词都不是 working）——都在场才断言通过。
-                        let terminal =
-                            matches!(v["status_slug"].as_str(), Some("failed") | Some("dormant"));
-                        (errored && terminal).then_some(v)
-                    })
-                }
-            },
-        )
-        .await;
+        let key =
+            pi_create_session(&cli, &sb, &project_id, "explode please", Some("test/error")).await;
+        let _turn = drive_pi_turn(&mut ws, &key, Duration::from_secs(45)).await;
+
+        let entries = wait_entry_containing(&cli, &sb, &key, "HTTP 500").await;
+        let report = entries
+            .iter()
+            .map(|(_, c)| c.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            entries
+                .iter()
+                .any(|(t, c)| t == "markdown" && c.starts_with("⚠ ") && c.contains("HTTP 500")),
+            "the upstream error must land as a visible failure line: {entries:?}"
+        );
+        assert!(
+            report.contains("api_error"),
+            "the upstream error body is preserved: {report}"
+        );
+        let detail: serde_json::Value = cli
+            .get(format!("{}/api/sessions/{key}", sb.webui_url()))
+            .send()
+            .await
+            .expect("session detail")
+            .json()
+            .await
+            .expect("detail json");
+        assert_eq!(
+            detail["status_slug"].as_str(),
+            Some("failed"),
+            "the failed turn settles failed: {detail}"
+        );
     }
 
     /// 场景参数错误路径（close-acceptance-blind-spots 1.4 的进程级半边）：未知
@@ -7612,17 +7061,14 @@ mod scenario_projection {
     //
     // 「并行审批」的驱动侧契约（桩的 wire 形态 + 驱动的泊车/决策路由）。全程经
     // webui 用户面（HTTP API：创建会话 / 读泊车审批 / 应答决定）驱动，不读内核
-    // 内部状态；子进程是 fake-claude 桩，零真实上游外呼。
+    // 内部状态；子进程是 ACP 桩（fake-acp-agent），零真实上游外呼。
     //
-    // ⚠ 实测事实（fix-webui-qa-round2 D-C5 补丁后已**反转**，如实改账）：上游
-    // cc-agent-sdk 0.1.7 曾在 hook 回调分发处跨 await 持有回调表锁（第二条
-    // hook_callback 的回调要等第一条决定返回），本仓 vendor 补丁（`query_full.rs`
-    // 「clone 后先放锁再 await」）放开了并发——两条 hook_callback **同时在飞、
-    // 同时泊车**自此成为常态（driver 单测 `out_of_order_decisions_route_to...`
-    // 与 GUI 手测均实证）。早先「一次只泊一条」的观察只对补丁前的上游成立；
-    // `parallel_scenario_reverse_order_answers_route_to_their_own_tool` 据此把
-    // 「同一读模型快照同时列出两条 + 倒序应答各归其位」钉进进程级。本组用例
-    // 断言「两个 request_id 各自独立泊车与决策、推进、终态正确」。
+    // 桩的 `parallel` 剧本在同一条 `session/prompt` 应答里**连续**发两个
+    // `session/request_permission`（`tc-par-<n>` / `tc-par-<n+1>`），驱动因此
+    // 同时泊两条、同一读模型快照同时列出两条；决定按 request_id/tool_call_id
+    // 路由，与应答次序无关——`parallel_scenario_reverse_order_answers_route_to_their_own_tool`
+    // 据此把「倒序应答各归其位」钉进进程级。本组用例断言「两个 request_id
+    // 各自独立泊车与决策、推进、终态正确」。
 
     /// 驱动一个 `parallel` 回合：按 `decisions`（工具名 → 决定）逐一「等新泊车 →
     /// 应答」。工具名匹配（而非泊车次序）保证即使 SDK 未来放开并发、或两条回调
@@ -7744,12 +7190,14 @@ mod scenario_projection {
         )
     }
 
-    /// add-acp-stream-approval-journeys 2.1（spec「并行权限环 journey 全绿」）：
-    /// `parallel` 触发词会话提交一回合——驱动桩连发两个 hook_callback，驱动侧
-    /// 两个审批请求各自独立泊车（两个不同 request_id，各自点名自己的工具与参数）、
-    /// 经 webui 读模型逐一应答后回合推进至 Done，两条工具结果如实呈现。
-    /// journal 单独钉死桩侧的 wire 契约：两条 hook_callback 帧在**任何决定回来
-    /// 之前**就连发完毕（第二个发出时第一个仍待批）。
+    /// add-acp-stream-approval-journeys 2.1（spec「并行权限环 journey 全绿」；
+    /// own-sebas-agent 5.2 改指通用 ACP 方言）：`parallel` 触发词会话提交一
+    /// 回合——stub 在一个回合里连发两个工具调用与两条
+    /// `session/request_permission`，驱动侧两个审批请求各自独立泊车（两个
+    /// 不同 request_id，各自点名自己的工具与参数）、经 webui 读模型逐一应答后
+    /// 回合推进至 Done，两条工具结果如实呈现。journal 单独钉死桩侧的 wire
+    /// 契约：两条 `session/request_permission` 行在**任何
+    /// `permission_decision` 回来之前**就已写完（第二个发出时第一个仍待批）。
     #[tokio::test]
     #[ignore = "process-level e2e; run with -- --ignored or invoke testsuite-e2e"]
     async fn parallel_scenario_parks_each_approval_and_settles_the_turn() {
@@ -7830,81 +7278,103 @@ mod scenario_projection {
             "turn must settle Done: {detail}"
         );
 
-        // 桩的 wire 契约（journal 为据）：两条 hook_callback 帧连发——第二条落
-        // journal 时第一条尚无任何决定回来。
+        // 桩的 wire 契约（journal 为据）：两条 `session/request_permission`
+        // 行先写完（并发在飞），随后才是两条 `permission_decision`。
         let lines = read_jsonl(&journal);
         assert!(
             !lines.is_empty(),
             "stub journal must have lines: {}",
             journal.display()
         );
-        let is_hook_out = |l: &serde_json::Value| {
-            l["dir"] == "out"
-                && l["msg"]["type"] == "control_request"
-                && l["msg"]["request"]["subtype"] == "hook_callback"
-        };
-        let hook_lines: Vec<usize> = lines
+        let perm_idx: Vec<usize> = lines
             .iter()
             .enumerate()
-            .filter(|(_, l)| is_hook_out(l))
+            .filter(|(_, l)| l["method"].as_str() == Some("session/request_permission"))
             .map(|(i, _)| i)
             .collect();
         assert_eq!(
-            hook_lines.len(),
+            perm_idx.len(),
             2,
-            "exactly two hook_callback frames: {lines:?}"
+            "exactly two permission requests: {lines:?}"
         );
         let first_decision = lines
             .iter()
-            .position(|l| {
-                l["dir"] == "in"
-                    && l["msg"]["type"] == "control_response"
-                    && l["msg"]["response"]["response"]["hookSpecificOutput"]["permissionDecision"]
-                        .is_string()
-            })
-            .expect("a hook decision must reach the stub");
+            .position(|l| l["method"].as_str() == Some("permission_decision"))
+            .expect("a decision must be journaled");
         assert!(
-            hook_lines[1] < first_decision,
-            "the second hook_callback must be on the wire while the first is still undecided: {lines:?}"
+            perm_idx[1] < first_decision,
+            "the second request must be on the wire while the first is still undecided: {lines:?}"
         );
-        let hook_ids: Vec<&str> = lines
+        let perm_ids: Vec<&str> = lines
             .iter()
-            .filter(|l| is_hook_out(l))
-            .filter_map(|l| l["msg"]["request_id"].as_str())
+            .filter(|l| l["method"].as_str() == Some("session/request_permission"))
+            .filter_map(|l| l["request_id"].as_str())
             .collect();
         assert_ne!(
-            hook_ids[0], hook_ids[1],
-            "the two hook requests need distinct ids"
+            perm_ids[0], perm_ids[1],
+            "the two requests need distinct session-unique ids"
         );
-        let hook_tools: Vec<&str> = lines
+        assert!(
+            perm_ids.iter().all(|i| i.starts_with("tc-par-")),
+            "parallel ids follow the ACP session-unique contract: {perm_ids:?}"
+        );
+        let perm_tools: Vec<&str> = lines
             .iter()
-            .filter(|l| is_hook_out(l))
-            .filter_map(|l| l["msg"]["request"]["input"]["tool_name"].as_str())
+            .filter(|l| l["method"].as_str() == Some("session/request_permission"))
+            .filter_map(|l| l["tool_name"].as_str())
             .collect();
         assert!(
-            hook_tools.contains(&"Bash") && hook_tools.contains(&"Read"),
-            "each hook_callback names its own tool: {hook_tools:?}"
+            perm_tools.contains(&"Bash") && perm_tools.contains(&"Read"),
+            "each request names its own tool: {perm_tools:?}"
+        );
+        let perm_args: Vec<&serde_json::Value> = lines
+            .iter()
+            .filter(|l| l["method"].as_str() == Some("session/request_permission"))
+            .map(|l| &l["args"])
+            .collect();
+        assert!(
+            perm_args
+                .iter()
+                .any(|a| a["command"].as_str() == Some("echo first"))
+                && perm_args
+                    .iter()
+                    .any(|a| a["file_path"].as_str() == Some("/tmp/fake-parallel.txt")),
+            "each request carries its own args: {perm_args:?}"
+        );
+        let decisions: Vec<&str> = lines
+            .iter()
+            .filter(|l| l["method"].as_str() == Some("permission_decision"))
+            .filter_map(|l| l["decision"].as_str())
+            .collect();
+        assert_eq!(
+            decisions,
+            vec!["allow", "allow"],
+            "both decisions are journaled as allow: {lines:?}"
+        );
+        let results: Vec<(&str, &str)> = lines
+            .iter()
+            .filter(|l| l["method"].as_str() == Some("tool_result"))
+            .filter_map(|l| {
+                Some((
+                    l["tool_call_id"].as_str()?,
+                    l["text"].as_str().unwrap_or_default(),
+                ))
+            })
+            .collect();
+        assert_eq!(results.len(), 2, "two tool results: {lines:?}");
+        assert!(
+            results.iter().any(|(_, text)| *text == "Bash ok")
+                && results.iter().any(|(_, text)| *text == "Read ok"),
+            "each tool result belongs to its own tool: {results:?}"
         );
 
-        // 零真实上游外呼：回合由桩驱动（argv 里就是 fake-claude），沙箱里没有
-        // router/上游；journal 里记到了 `parallel` 触发词这一操作者输入。
-        let trigger_seen = lines.iter().any(|l| {
-            l["dir"] == "in"
-                && l["msg"]["type"] == "user"
-                && match l.pointer("/msg/message/content") {
-                    Some(serde_json::Value::String(s)) => s == "parallel",
-                    Some(serde_json::Value::Array(b)) => {
-                        b.iter()
-                            .filter_map(|x| x["text"].as_str())
-                            .collect::<Vec<_>>()
-                            .join(" ")
-                            == "parallel"
-                    }
-                    _ => false,
-                }
-        });
+        // 零真实上游外呼：回合由桩驱动（沙箱里没有 router/上游）；journal 里
+        // 记到了 `parallel` 触发词这一操作者输入。
         assert!(
-            trigger_seen,
+            lines.iter().any(|l| {
+                l["method"].as_str() == Some("session/prompt")
+                    && l["prompt"].as_str() == Some("parallel")
+            }),
             "the `parallel` trigger word must be recorded in the journal: {lines:?}"
         );
     }
@@ -8163,7 +7633,7 @@ mod scenario_projection {
     }
 
     /// fix-webui-qa-round6 1.1（permission-flow「每一轮工具环的审批请求都到达审批
-    /// 面」/「第二轮审批不丢（进程级）」）：同一 fake-claude 会话两轮 `perm`——
+    /// 面」/「第二轮审批不丢（进程级）」）：同一 ACP 会话两轮 `perm`——
     /// 首轮经读模型应答 allow_once 落定后，第二轮 `perm` 的待批**必须**再次出现
     /// 在 approvals 读模型并可用同一面应答。回归钉：审批注册在「上一轮已有决策」
     /// 后失效（第二轮 hook_callback 不再登记、读模型空表、回合永久 Waiting 仅
@@ -8281,8 +7751,9 @@ mod scenario_projection {
                     Box::pin(async move {
                         let row = parked_row_of().await?;
                         // fix-webui-qa-round6 1.2：第二轮的 request_id 必须是**新的
-                        // 一个**（桩的 tool_use_id 每轮复用 tc-1；修复后 driver 以会
-                        // 话内序号消歧，同 key 撞已决墓碑的旧缺陷在此当场爆）。
+                        // 一个**。ACP 契约要求 tool_call_id 在会话内唯一（stub 自
+                        // 3f42eb1 起按会话内单调序号发 `tc-<n>`），同 key 撞已决
+                        // 墓碑的旧缺陷在此当场爆。
                         let id = row["request_id"].as_str()?;
                         (id != first_id).then_some(row)
                     })
@@ -8387,12 +7858,12 @@ mod scenario_projection {
         .ok()
     }
 
-    /// fix-webui-qa-round9 1.4（session-transcript-durability，进程级）：fake-claude
+    /// fix-webui-qa-round9 1.4（session-transcript-durability，进程级）：ACP
     /// `perm` 泊车审批中**强杀** core（无任何优雅退出路径参与——support 的树杀
-    /// 包装：Windows `taskkill /T /F`、unix SIGKILL 进程组，fake-claude 子进程随
-    /// 树同死）→ 按原参数重启 → 三面状态自 checkpoint 回放：转录与会话级 usage
-    /// 恢复（usage 非「未上报」）、待批审批在读模型恢复呈现且可决定、决定送达
-    /// （core.log 留痕行出现 + 泊车登记解除）。
+    /// 包装：Windows `taskkill /T /F`、unix SIGKILL 进程组，子进程随树同死）→
+    /// 按原参数重启 → 三面状态自 checkpoint 回放：转录恢复、会话级 usage 如实
+    /// 保持「未上报」（通用 ACP 无 token 上报，null 绝不以 0 冒充）、待批审批
+    /// 在读模型恢复呈现且可决定、决定送达（core.log 留痕行出现 + 泊车登记解除）。
     ///
     /// 已知语义按实际断言（截断诚实，不为「走完回合」伪造前提）：原回合的
     /// tool_result 因 ACP 子进程已死不可达——决定被接受并留痕，但转录**不**
@@ -8407,8 +7878,8 @@ mod scenario_projection {
         wait_reachable(&cli, &sb).await;
         let project_id = scene_project_id(&cli, &sb).await;
 
-        // 1) 首轮 "hello" 完整走完：fake-claude 成功回合 #1 的 usage 恒为
-        //    in 100 / out 10——重启后「非未上报」断言的基准值。
+        // 1) 首轮 "hello" 完整走完。通用 ACP 不上报 token 用量：快照 usage
+        //    是 null（「未上报」），重启后回放也保持这一语义。
         let (status, body) = post_json(
             &cli,
             &format!("{}/api/sessions", sb.webui_url()),
@@ -8427,14 +7898,9 @@ mod scenario_projection {
             .as_str()
             .expect("active session carries a routing id (= checkpoint row key)")
             .to_string();
-        let usage = &done["usage"];
-        assert_eq!(
-            [
-                usage["total_input"].as_u64(),
-                usage["total_output"].as_u64()
-            ],
-            [Some(100), Some(10)],
-            "first successful turn must carry the stub's turn-1 usage: {done}"
+        assert!(
+            done["usage"].is_null(),
+            "a generic ACP turn reports no usage (未上报, never 0): {done}"
         );
 
         // 2) 第二轮 "perm"：泊车出现在审批读模型（完整语义行）。
@@ -8522,7 +7988,7 @@ mod scenario_projection {
         // 「usage 非未上报」跨轮保留是上报的缺口，见 review 报告。
         let expect_usage_reported = checkpoint.usage_reported;
 
-        // 4) 强杀 core（fake-claude 子进程随树同死——tool_result 从此不可达）。
+        // 4) 强杀 core（ACP 桩子进程随树同死——tool_result 从此不可达）。
         let pid = core.id().expect("core pid");
         support::kill_tree(pid);
 
@@ -8575,8 +8041,9 @@ mod scenario_projection {
                             .collect::<Vec<_>>()
                             .join("");
                         let usage = &v["usage"];
+                        // own-sebas-agent 5.2：stub 的默认答复是 `echo:<session_id>`。
                         (text.contains("hello")
-                            && text.contains("world")
+                            && text.contains("echo:")
                             && *usage == expected_usage)
                             .then_some(v)
                     })
@@ -8712,15 +8179,15 @@ mod scenario_projection {
 
 // ── add-agent-settings-and-session-titles：agent 目录 journey（5.2）──────────
 //
-// 「UI 添加 agent → 立即建会话 → fake-claude 完成一回合」的进程级旅程。
+// 「UI 添加 agent → 立即建会话 → ACP 桩完成一回合」的进程级旅程。
 // 本 change 阶段只交付测试代码（进程级环境由 testsuite-e2e 装配，跑通验收
 // 留待后续阶段）：
 //
 // 1. config `[acp.agents.claude]` 种子导入 → GET /api/agents 立即列出
 //    （catalog 无 driver 泄漏，native 恒在）；同 id 再 create → 409（store 赢）。
-// 2. POST /api/agents 新建 store-only agent（fake-claude 桩）→ 免重启立即可见
-//    且探测 reachable。
-// 3. 立即以它建会话（带 prompt）→ spawn 动态解析 → fake-claude 完成一回合。
+// 2. POST /api/agents 新建 store-only agent（fake-acp-agent 桩）→ 免重启立即
+//    可见且探测 reachable。
+// 3. 立即以它建会话（带 prompt）→ spawn 动态解析 → ACP 桩完成一回合。
 // 4. DELETE 后：catalog 消失；再用它建会话 → spawn-failed（typed
 //    unknown-agent，拒绝原因点名 id），已建会话不受影响。
 mod agent_catalog {
@@ -8833,18 +8300,26 @@ mod agent_catalog {
             "unset launch fields stay absent (键缺省 = 未设置): {listed}"
         );
 
-        // config 种子的 claude 行（Claude 变体定义带 sessions_dir 缺省值）：
-        // 富化面同样生效——spawn 关键字段可被编辑表单回填。
+        // config 种子的 claude 行（own-sebas-agent 6.2：`[acp.agents.claude]`
+        // 的 `command = [fake-acp-agent]`）：富化面同样生效——driver 与
+        // argv[0]（path）可被编辑表单回填；argv 剩余项（空）也随行透传。
         let (_status, catalog) = get_json_status(&cli, &agents_url).await.expect("catalog");
         let claude_row = catalog["agents"]
             .as_array()
             .and_then(|a| a.iter().find(|a| a["id"] == "claude").cloned())
             .expect("config seed claude row");
+        assert_eq!(
+            claude_row["driver_raw"], "acp",
+            "the seeded claude row reports its driver: {claude_row}"
+        );
+        assert_eq!(
+            claude_row["path_raw"],
+            fake.as_str(),
+            "the seeded command's argv[0] rides the row as path_raw: {claude_row}"
+        );
         assert!(
-            claude_row
-                .get("sessions_dir")
-                .is_some_and(|v| v.is_string()),
-            "claude seed row carries its sessions_dir: {claude_row}"
+            claude_row.get("sessions_dir").is_none(),
+            "the ACP-era seed carries no claude sessions_dir fallback: {claude_row}"
         );
         // native 是内置保留 id（无 store 行）：不得被富化出 launch 键。
         let native_row = catalog["agents"]
@@ -9132,8 +8607,9 @@ mod agent_catalog {
         let agents_url = format!("{}/api/agents", sb.webui_url());
         let fake = forward_slash(&support::fake_acp_agent_bin());
 
-        // 1) config 种子行（Sandbox 模板的 [acp.agents.claude] path）：启动
-        //    导入 agents 表后，path 原样随 catalog 行下发。
+        // 1) config 种子行（Sandbox 模板的 `[acp.agents.claude]`，`command`
+        //    的 argv[0] 即存储 path）：启动导入 agents 表后，path 原样随
+        //    catalog 行下发。
         let (status, body) = get_json_status(&cli, &agents_url).await.expect("catalog");
         assert_eq!(status, 200, "{body}");
         let claude = body["agents"]
@@ -9145,8 +8621,7 @@ mod agent_catalog {
             "config-seeded path must ride the catalog as path_raw: {claude}"
         );
 
-        // 2) UI 建 store 行（带显式 path）→ path_raw 在场；无 path 的行 →
-        //    不加键（前端以内置缺省预填）。
+        // 2a) UI 建 store 行（带显式 path）→ path_raw 在场。
         let (status, body) = post_json(
             &cli,
             &agents_url,
@@ -9155,6 +8630,10 @@ mod agent_catalog {
         .await
         .expect("create agent with path");
         assert_eq!(status, 201, "{body}");
+
+        // 2b) 无 path 的 ACP 行是 typed 400：驱动形态只剩 ACP，argv[0] 就是
+        //     command 与磁盘上的可执行体——空 path 无法 spawn，写入面按
+        //     「put:」业务拒绝点名缺失字段（不是 500，也不是静默落行）。
         let (status, body) = post_json(
             &cli,
             &agents_url,
@@ -9162,11 +8641,23 @@ mod agent_catalog {
         )
         .await
         .expect("create agent without path");
-        assert_eq!(status, 201, "{body}");
+        assert_eq!(
+            status, 400,
+            "a pathless acp agent is a typed rejection: {body}"
+        );
+        let cause = body["error"].as_str().unwrap_or_default();
+        assert!(
+            cause.contains("path") && cause.contains("acp"),
+            "the rejection must name the missing field and the driver: {body}"
+        );
+        assert!(
+            cause.contains("argv[0]"),
+            "the rejection must point at the command vocabulary: {body}"
+        );
 
         let hint = sb.path.clone();
         let catalog = wait_for(
-            "both new store rows to appear in the catalog",
+            "the new store row to appear in the catalog",
             Duration::from_secs(15),
             &hint,
             {
@@ -9189,7 +8680,7 @@ mod agent_catalog {
                             .iter()
                             .filter_map(|a| a["id"].as_str())
                             .collect();
-                        (ids.contains(&"stub-path") && ids.contains(&"plain-no-path")).then_some(v)
+                        ids.contains(&"stub-path").then_some(v)
                     })
                 }
             },
@@ -9208,9 +8699,8 @@ mod agent_catalog {
             row("stub-path")
         );
         assert!(
-            row("plain-no-path").get("path_raw").is_none(),
-            "a store row without an explicit path carries no path_raw key: {}",
-            row("plain-no-path")
+            !catalog.to_string().contains("plain-no-path"),
+            "the rejected pathless row must not be stored: {catalog}"
         );
     }
 }
@@ -9807,30 +9297,34 @@ exit 0
             "the catalog reflects the upgraded probe: {catalog}"
         );
 
-        // config 种子受尊重（spec「config 种子定义同受尊重」的进程级半边）：
-        // 沙箱 config.toml 的 `[acp.agents.claude]` 已被 core 种子导入 store，
-        // 安装 claude 因此**不建新行**（agent_created=false）——即便私有前缀
-        // 的 bin 真的装出来了，既有定义也不被覆盖。
+        // 已退役配方（own-sebas-agent 5.5）：`claude` / `pi` 的安装配方从
+        // 封闭表移除——驱动形态只剩 ACP，一键装 Claude Code 的行既无 argv
+        // 语义也无人消费。请求按未知 recipe typed 400，且沙箱里已被 config
+        // 种子导入的 `claude` 行保持原样（退役不等于改写存量定义）。
         let (status, body) = post_json(
             &cli,
             &format!("{}/api/agents/install", sb.webui_url()),
             serde_json::json!({ "recipe": "claude" }),
         )
         .await
-        .expect("install claude against a config-seeded id");
-        assert_eq!(status, 200, "install succeeds: {body}");
-        assert_eq!(body["installed"], true, "{body}");
+        .expect("install a retired recipe");
         assert_eq!(
-            body["agent_created"], false,
-            "the config-seeded claude id must not be re-created: {body}"
+            status, 400,
+            "a retired recipe is a typed rejection, not an install: {body}"
+        );
+        assert!(
+            body["error"]
+                .as_str()
+                .is_some_and(|e| e.contains("已退役") && e.contains("claude")),
+            "the rejection names the retired recipe: {body}"
         );
         let (_, catalog) = get_json_status(&cli, &agents_url).await.expect("catalog");
-        // 原 config 种子行（fake-claude path）保持不动。
+        // 原 config 种子行（fake-acp-agent path）保持不动。
         let claude_row = catalog_row(&catalog, "claude");
         let fake = forward_slash(&support::fake_acp_agent_bin());
         assert_eq!(
             claude_row["path_raw"], fake,
-            "the seeded claude path is not overwritten by the install: {claude_row}"
+            "the seeded claude path is not overwritten by the retired install: {claude_row}"
         );
     }
 
@@ -9852,7 +9346,7 @@ exit 0
         let (status, body) = post_json(
             &cli,
             &format!("{}/api/agents/install", sb.webui_url()),
-            serde_json::json!({ "recipe": "claude" }),
+            serde_json::json!({ "recipe": "opencode" }),
         )
         .await
         .expect("POST /api/agents/install");
@@ -9867,15 +9361,15 @@ exit 0
     }
 }
 
-// ── embed-pi-agent-runtime 6.3：内置 `native`（PI）槽位的进程级旅程 ───────────
+// ── embed-pi-agent-runtime 6.3 / own-sebas-agent 5.2：内置 `sebas` 槽位 ───────
 // ─────────────────────────────────────────────────────────────────────────────
 //
-// 内置槽位执行体在 core 进程内 embedded 运行 pi（display `PI`），不再依赖外部
-// pi / Node。本组用 `sebas fake-provider` 作 LLM 上游（内置 agent-loop 确定性
-// 规则），经 BFF 登记 provider 接线——无需真实凭据即可确定性复现。单进程装配
-// 下 in-process webui 恒随工作台进程，catalog 的 native 行可达性直接来自同一
-// 进程的 execution_bodies。
-mod builtin_pi_agent {
+// 内置槽位执行体是**进程内内核**（slug `sebas`，恒在、只读词表），不依赖
+// 外部 agent 二进制或 Node。本组用 `sebas fake-provider` 作 LLM 上游（内置
+// agent-loop 确定性规则），经 BFF 登记 provider 接线——无需真实凭据即可确定性
+// 复现。单进程装配下 in-process webui 恒随工作台进程，catalog 的 `sebas` 行
+// 可达性直接来自同一进程的 execution_bodies。
+mod builtin_sebas_agent {
     use super::*;
 
     /// 从 core 日志等 in-process webui 健康。
@@ -9906,8 +9400,8 @@ mod builtin_pi_agent {
         .await;
     }
 
-    /// 等 native 行出现在 catalog 且 `reachable` 符合期望，返回该行。
-    async fn wait_native_row(
+    /// 等 `sebas` 行出现在 catalog 且 `reachable` 符合期望，返回该行。
+    async fn wait_sebas_row(
         cli: &reqwest::Client,
         url: &str,
         hint: &Path,
@@ -9917,7 +9411,7 @@ mod builtin_pi_agent {
         let url = url.to_string();
         let hint = hint.to_path_buf();
         wait_for(
-            "the native (PI) row to reach the expected availability",
+            "the built-in sebas row to reach the expected availability",
             Duration::from_secs(25),
             &hint,
             move || {
@@ -9943,35 +9437,35 @@ mod builtin_pi_agent {
         .await
     }
 
-    /// task 6.3 第二条：**未配置任何 provider** 的沙箱 → native 行
-    /// reachable=false，cause 指配置面（Settings → Models），不提安装/二进制/
-    /// env 变量（embedded pi 无需安装）。
+    /// **未配置任何 provider** 的沙箱 → `sebas` 行 reachable=false，cause 指
+    /// 配置面（「设置 → 模型」），不提安装/二进制/env 变量（进程内内核无需
+    /// 安装，也不读内核专用的 env 凭据）。
     #[cfg(unix)]
     #[tokio::test]
     #[ignore = "process-level e2e; run with -- --ignored or invoke testsuite-e2e"]
-    async fn native_slot_is_unavailable_without_a_provider() {
-        let sb = Sandbox::new("testsuite_e2e", "builtin-pi-absent");
+    async fn sebas_slot_is_unavailable_without_a_provider() {
+        let sb = Sandbox::new("testsuite_e2e", "builtin-sebas-absent");
         let cli = http_client();
         let (_core, dashboard_port) = sb.spawn_core_inprocess_webui(&[]);
         let dashboard = format!("http://127.0.0.1:{dashboard_port}");
         wait_dashboard_health(&cli, &dashboard, &sb.path).await;
 
         let agents_url = format!("{dashboard}/api/agents");
-        let native = wait_native_row(&cli, &agents_url, &sb.path, false).await;
-        assert_eq!(native["display"], "sebas", "{native}");
-        let cause = native["cause"].as_str().unwrap_or_default();
+        let row = wait_sebas_row(&cli, &agents_url, &sb.path, false).await;
+        assert_eq!(row["display"], "sebas", "{row}");
+        let cause = row["cause"].as_str().unwrap_or_default();
         assert!(
-            cause.contains("provider") && cause.contains("Settings → Models"),
-            "the cause must point at the provider configuration surface: {native}"
+            cause.contains("provider") && cause.contains("设置 → 模型"),
+            "the cause must point at the provider configuration surface: {row}"
         );
         assert!(
-            !cause.contains("安装") && !cause.contains("pi 可执行"),
-            "embedded pi never asks for an install: {native}"
+            !cause.contains("安装") && !cause.contains("可执行"),
+            "the in-process kernel never asks for an install: {row}"
         );
         assert!(
             !cause.contains("SEBAS_AGENT_PROVIDER_API_KEY")
                 && !cause.contains("SEBAS_AGENT_ROUTER_URL"),
-            "the cause must not name the retired kernel env vars: {native}"
+            "the cause must not name the retired kernel env vars: {row}"
         );
     }
 }
@@ -9979,9 +9473,9 @@ mod builtin_pi_agent {
 // ═══════════════════════════════════════════════════════════════════════════
 // agent-task-center 10.1：任务中心进程级旅程
 //
-// 真实 core + 独立 webui 进程 + 真实 `bd`（≥ 1.3.4）+ fake-claude 桩：
+// 真实 core + 独立 webui 进程 + 真实 `bd`（≥ 1.3.4）+ ACP 桩：
 // 项目注册 → 任务面板首访（惰性 `bd init`）→ 建任务 → 人认领 → 从任务开
-// 会话（`task_id` 透传）→ fake-claude 回合正常完成 → 关闭会话触发引擎终态
+// 会话（`task_id` 透传）→ ACP 桩回合正常完成 → 关闭会话触发引擎终态
 // 联动（任务自动进评审）→ reviewer 关闭 → 任务落 done 区。
 //
 // 隔离红线（11.3）：`bd init` 会**向上发现祖先 `.beads`**——沙箱根在仓库
@@ -10196,7 +9690,7 @@ mod task_center {
         let key = session["key"].as_str().expect("session key").to_string();
         let detail_url = format!("{}/api/sessions/{key}", sb.webui_url());
 
-        // 8) fake-claude 回合正常完成；会话详情回显 task_id（9.1 回链数据源）。
+        // 8) ACP 桩回合正常完成；会话详情回显 task_id（9.1 回链数据源）。
         wait_turn_done(&cli, &sb, &detail_url).await;
         let (status, detail) = get_json_status(&cli, &detail_url)
             .await
