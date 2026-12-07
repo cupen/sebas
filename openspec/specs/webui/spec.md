@@ -1449,7 +1449,11 @@ position, disposition (`staging` | `turn`) and priority flag.
   "sebas"`) plus one entry per agents-store row (`id` = the store row id —
   config-seeded or UI-created, `display` = its display name), each with
   `reachable`, an optional `cause` when unreachable, and an optional
-  `version`; no `driver` or backend-implementation field appears in the
+  `version`; a store-row entry additionally carries its stored launch
+  definition under the `driver_raw`, `display_raw`, `path_raw`, `args`,
+  `work_dir`, `sessions_dir`, and `models` keys (each key present only when
+  the stored row sets it) so the edit form can prefill stored values, and no
+  probe-surface `driver` or backend-implementation field appears in the
   payload
 
 #### Scenario: agents CRUD mutations reach the store
