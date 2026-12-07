@@ -879,15 +879,20 @@ def _register_native_provider(port, base_url):
     """把 fake 上游登记进状态库（BFF POST /api/providers）。
 
     config 的 `[provider.*]` 只是表单种子（面上是 `config_providers`），而
-    embedded pi 的可达性/凭据解析只枚举状态库 provider 行——这正是 e2e /
-    验收套件在启动后走 BFF 登记的原因。name 与 `defaults.json` 的
-    `default_selection` 对齐（`piup`）。返回 True = 201 落库。"""
+    内置 `sebas` 内核的可达性/凭据/模型面只读状态库 provider 行——这正是
+    e2e / 验收套件在启动后走 BFF 登记的原因。name 与 `defaults.json` 的
+    `default_selection` 对齐（`sebasup`，与验收套件同一中性名）；`models`
+    就是会话菜单与切模型的目标集（内核只认这里的模型面），`default_model`
+    钉 `test/text`（既有旅程以它为「切换前的当前模型」）。返回 True = 201
+    落库。"""
     body = json.dumps(
         {
-            "name": "piup",
+            "name": "sebasup",
             "protocol": "anthropic",
             "base_url_anthropic": base_url,
             "api_key": "sk-fake-provider-dummy",
+            "models": list(_NATIVE_SCENARIO_MODELS),
+            "default_model": "test/text",
         }
     ).encode()
     req = urllib.request.Request(
@@ -1027,13 +1032,13 @@ def _run_webui_sandbox(port, keep, reuse, human, native=False):
                 print("error: fake-provider 未就绪；日志尾部：", flush=True)
                 print(_tail_lines(fake_log_path), flush=True)
                 raise SystemExit(1)
-            # 场景目录的模型清单与默认模型（composer 模型菜单的数据源）。
-            env["SEBAS_AGENT_MODELS"] = ",".join(_NATIVE_SCENARIO_MODELS)
-            env["SEBAS_AGENT_MODEL"] = "test/text"
-            # embedded pi 只枚举 default_selection 指向的 provider——首启经
-            # legacy defaults.json 把 `piup` 定为默认（启动后由 BFF 落库）。
+            # 场景模型的目录与默认模型随 provider 登记行一次给全（内核的
+            # 模型面只来自注册表；SEBAS_AGENT_MODELS 随 embedded pi 退休）。
+            # 首启经 legacy defaults.json 把 `sebasup` 定为默认 provider——
+            # 登记行在启动后才落库，导入只记选择；默认模型取注册表的
+            # `default_model`（test/text）。
             with open(os.path.join(work, "defaults.json"), "w") as f:
-                json.dump({"provider": "piup"}, f)
+                json.dump({"provider": "sebasup"}, f)
 
         _write_sandbox_config(work, fake_bin, port, fake_acp_bin=fake_acp_bin)
 
