@@ -794,9 +794,15 @@ def _write_sandbox_config(work, fake_bin, port, fake_acp_bin=None):
     `[acp.agents.fakeacp]` wires the generic-ACP fake (sebas-acp's
     fake-acp-agent) as an extra agent kind so model-selection journeys
     can drive configOptions reflection: it advertises `bad-model`/`ok-model`
-    (initial = first) and rejects `set_config_option` for `bad-model`."""
+    (initial = first) and rejects `set_config_option` for `bad-model`.
+
+    own-sebas-agent 5.4：`driver = "claude"` / `path` / `args` / `sessions_dir`
+    / `work_dir` 在解析期被 typed 拒绝——四个 agent 一律是通用 ACP 驱动 +
+    `command` argv。agent **id** 保持不变（~20 条旅程按它建会话）；桩换成
+    工作区构建的 `fake-acp-agent`。`fake_bin` 参数保留给 relay 5d-2 清理
+    （届时连同 `fake-claude` 构建产物一起删除），本函数不再写它。"""
+    del fake_bin  # 5d-2 removes the parameter along with tests/bin/fake-claude.rs
     cfg = _cfg_path(work)
-    fake = _cfg_path(os.path.abspath(fake_bin))
     fake_acp = _cfg_path(os.path.abspath(fake_acp_bin)) if fake_acp_bin else None
     fakeacp_toml = ""
     if fake_acp:
@@ -805,47 +811,40 @@ def _write_sandbox_config(work, fake_bin, port, fake_acp_bin=None):
 driver = "acp"
 command = ["{fake_acp}", "--journal", "{cfg}/fakeacp-journal.jsonl", "--model-options", "bad-model,ok-model", "--reject-model", "bad-model"]
 """
-    text = f"""[acp.agents.claude]
-driver = "claude"
-path = "{fake}"
+    text = f"""# `--default-reply "hello world"`：桩缺省回复是 `echo:<session_id>`，浏览器
+# 旅程按固定正文断言（会话流、未读徽标、行名……），固定回复让文本稳定。
+# 触发词脚本（stream / perm / parallel / table / flood …）不受影响。
+[acp.agents.claude]
+driver = "acp"
 # workbench-turn-queue：慢档让 turn 在内容帧之后停留 800ms（driver 的
-# watchdog 探测超时 1.5s，800ms 同步 sleep 仍可应答）——浏览器旅程因此有
+# watchdog 探测超时 1.5s，异步 sleep 期间连接仍可应答）——浏览器旅程因此有
 # 确定性的 WORKING 窗口可提交忙中消息；其余旅程的轮询超时远大于此，无感。
 # session-slash-commands 5.3：广告 goal/compact 命令表，composer 命令面板
 # 旅程的数据源；空表会话走「诚实退化」分支由既有旅程（非 `/` 输入）覆盖。
-args = ["--slow-ms", "800", "--advertise-commands"]
-sessions_dir = "{cfg}/claude-sessions"
-work_dir = "{cfg}/work"
+# `--commands "goal:<condition>,compact"`（而非 `--advertise-commands` 简写）
+# 让 goal 带上参数提示 `<condition>`——补全行「命令名 + 参数提示」断言的载体。
+command = ["{fake_acp}", "--default-reply", "hello world", "--slow-ms", "800", "--commands", "goal:<condition>,compact"]
 
-# close-acceptance-blind-spots 8.1 后续：第二个 claude 驱动 agent，以
+# close-acceptance-blind-spots 8.1 后续：第二个 ACP agent，以
 # `--scenario empty` 跑零输出回合——空回合 notice 的浏览器级真链路载体。
 [acp.agents.claude-empty]
-driver = "claude"
-path = "{fake}"
-args = ["--scenario", "empty", "--slow-ms", "800"]
-sessions_dir = "{cfg}/claude-empty-sessions"
-work_dir = "{cfg}/work"
+driver = "acp"
+command = ["{fake_acp}", "--scenario", "empty", "--slow-ms", "800"]
 
-# add-conversation-streaming-journey：第三个 claude 驱动 agent。`--delta-gap-ms
+# add-conversation-streaming-journey：第三个 ACP agent。`--delta-gap-ms
 # 500` 让桩按 500ms 间隔逐段发正文 delta（相邻帧间静默 < driver 的 1.5s
 # 挂起探测预算）——浏览器旅程「对话流实时上屏」的确定性窗口。
 [acp.agents.claude-stream]
-driver = "claude"
-path = "{fake}"
-args = ["--delta-gap-ms", "500"]
-sessions_dir = "{cfg}/claude-stream-sessions"
-work_dir = "{cfg}/work"
+driver = "acp"
+command = ["{fake_acp}", "--delta-gap-ms", "500"]
 
-# add-acp-stream-approval-journeys 3.1/3.3：第四个 claude 驱动 agent。
+# add-acp-stream-approval-journeys 3.1/3.3：第四个 ACP agent。
 # `--scenario thinking` 让桩在一个回合里交替发 thinking 与正文段——
 # 「thinking 过程折叠真链路呈现」的数据源。`parallel` 用例走既有 claude 档
 # + 触发词，零装配改动。
 [acp.agents.claude-thinking]
-driver = "claude"
-path = "{fake}"
-args = ["--scenario", "thinking", "--slow-ms", "800"]
-sessions_dir = "{cfg}/claude-thinking-sessions"
-work_dir = "{cfg}/work"
+driver = "acp"
+command = ["{fake_acp}", "--scenario", "thinking", "--slow-ms", "800"]
 {fakeacp_toml}
 [media]
 download_dir = "{cfg}/downloads"
