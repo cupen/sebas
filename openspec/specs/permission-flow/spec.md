@@ -1,7 +1,7 @@
 # permission-flow Specification
 
 ## Purpose
-Governs the full round-trip of a Claude tool-permission request: from the agent's PreToolUse hook, through the workbench approval card with Allow-once / Allow-session / Deny buttons, back to the hook response that unblocks the tool call. Defines how per-session mode gating and allowlists suppress repeat prompts and how stale clicks, session ends, and unanswered requests stay fail-closed.
+Governs the full round-trip of a tool-permission request: from the gated tool call raised by the built-in `sebas` agent's policy gate or by an ACP driver, through the workbench approval card with Allow-once / Allow-session / Deny buttons, back to the execution body that unblocks the tool call. Defines how per-session mode gating suppresses repeat prompts and how stale clicks, session ends, and unanswered requests stay fail-closed.
 
 ## Requirements
 

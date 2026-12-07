@@ -1,7 +1,7 @@
 # agent-settings Specification
 
 ## Purpose
-Settings 里的 agent 目录管理：agent 定义住进 settings.db 并经 UI 全权增删改，config.toml 降级为种子源，agent 增删改免重启即时生效，builtIn（native，即 sebas agent）恒在。
+Settings 里的 agent 目录管理：agent 定义住进 settings.db 并经 UI 全权增删改，config.toml 降级为种子源，agent 增删改免重启即时生效，内置 `sebas` 条目恒在（不落库、不可删）。
 
 ## Requirements
 

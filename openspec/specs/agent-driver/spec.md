@@ -2,7 +2,7 @@
 
 ## Purpose
 
-把 sebas 的三方 coding-agent 接入从 Claude Code 单实现抽象成驱动层：`AgentDriver` trait + 两类实现——Claude 专用驱动（保留 `cc-agent-sdk`，换取 Claude 专有能力如 token 用量计数）与通用 ACP 驱动（用 `agent-client-protocol` v1 驱动任意原生 ACP agent）。下游 webui 只消费统一的 `AcpEvent`/`AcpCommand` 防腐层词表，因此逐个新增三方 agent 只改配置、不改代码。权限往返跨驱动统一进入 webui 审查卡。
+把 sebas 的三方 coding-agent 接入抽象成驱动层：`AgentDriver` trait 只描述驱动一个第三方 coding-agent 子进程的契约（`spawn(config)` 产出会话句柄，事件流出、命令流入、按需取消），当前唯一实现是通用 ACP 驱动（用 `agent-client-protocol` v1 驱动任意原生 ACP agent）。驱动事件与命令的防腐层词表由域层的 `sebas-domain::driver::{DriverEvent, DriverCommand}` 承载，下游 webui 只消费该词表，因此逐个新增三方 agent 只改配置、不改代码。内置 `sebas` agent 不走驱动——它在进程内执行、经会话后端缝接入；权限往返统一进入 webui 审查卡。
 
 ## Requirements
 

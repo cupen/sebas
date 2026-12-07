@@ -1,7 +1,7 @@
 # local-usage-capture Specification
 
 ## Purpose
-本地用量落账：ACP 与 native 回合的 usage 持久化、请求计数、本地库归属与保留期。本地账本是工作台唯一的数据源（本阶段无 router），由工作台进程独占写入。
+本地用量落账：ACP 与内置 `sebas` 回合的 usage 持久化、请求计数、本地库归属与保留期。本地账本是工作台唯一的数据源（本阶段无 router），由工作台进程独占写入。
 
 ## Requirements
 

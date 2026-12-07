@@ -1,7 +1,7 @@
 # acp-driver Specification
 
 ## Purpose
-Owns the lifecycle of one Claude Code subprocess per sebas session: spawn, resume, streaming event pump, interrupt-and-heal, hang detection with escalating kill, and a guaranteed single terminal event on death. Provides a stable `AcpCommand` / `AcpEvent` vocabulary to the session backend so the engine underneath (currently `cc-agent-sdk` over stream-json + control protocol) can be replaced without changing the backend contract.
+Owns the lifecycle of one ACP agent subprocess per sebas session: spawn, resume through `session/load`, streaming event pump, cancel through the ACP cancel notification, and a guaranteed single terminal event on death. Speaks `agent-client-protocol` v1 over stdio to any ACP agent, and translates its protocol traffic into the neutral driver-vocabulary events and commands the session backend consumes, so the agent underneath can be replaced without changing the backend contract. Enforcement of the protocol boundary and the neutral driver vocabulary belongs to `agent-driver`; the routing-id ↔ agent-session-id correspondence is owned by a separate capability.
 
 ## Requirements
 

@@ -2,9 +2,11 @@
 
 ## Purpose
 Covers the provider lifecycle as surfaced to the user: the provider
-management surface (mode switching, CRUD forms, model probing, secret masking)
-and the spawn-time translation of the provider modes (Off / Direct) into the
-env handed to the ACP child process.
+management surface (CRUD forms, presets and defaults, model probing, secret
+masking) and the in-process resolution the built-in `sebas` agent uses to
+reach the selected provider. Provider mode is persisted state with no
+spawn-time consumer: no ACP child receives provider-derived environment
+variables or arguments.
 
 ## Requirements
 

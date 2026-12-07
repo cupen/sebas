@@ -187,3 +187,19 @@ The cross-driver permission decision set (`allow_once` / `allow_session` / `deny
 - **WHEN** a decision value this build does not know arrives on the wire
 - **THEN** the message is accepted and the unknown decision is surfaced
 - **AND** no parked approval is silently resolved by a decision that could not be interpreted
+
+### Requirement: Legacy `[acp.claude]` block is rejected
+
+Configurations using the legacy `[acp.claude]` table SHALL be rejected at parse time. The TOML deserializer reports the offending `[acp.claude]` line; the loader does not rewrite the block into `[acp.agents.claude]` and does not pick a default on the user's behalf. Configurations that declare only `[acp.agents.<kind>]` tables SHALL continue to load: the `driver` tag MUST be `acp` (the retired `claude` / `pi` tags are rejected at parse time, see the driver abstraction requirement), and no implicit single-agent default is inferred — with no explicit `default` the default kind is the built-in `sebas` slot.
+
+#### Scenario: Legacy `[acp.claude]` block fails parse
+
+- **WHEN** the TOML config contains `[acp.claude]`
+- **THEN** parsing fails with an error naming the `[acp.claude]` line and the loader does not produce a `Config`
+
+#### Scenario: New `[acp.agents.claude]` block loads
+
+- **WHEN** the TOML config contains
+  `[acp.agents.claude] driver = "acp" command = ["claude-acp", "acp"]`
+- **THEN** parsing succeeds and `cfg.acp.agents["claude"]` is set
+- **AND** with no other agent configured and no `default` set, `cfg.acp.default` stays unset and the default kind is the built-in `sebas` slot (no implicit single-agent inference)
