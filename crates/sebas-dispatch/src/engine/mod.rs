@@ -1424,7 +1424,7 @@ impl DispatchHandle {
     }
 
     /// seed_card：SpawnAcp 臂发完 root 卡后调用（dispatch_out）。
-    /// 幂等：已存在则保留（防 SpawnAcp 重入冲掉已累积状态）。openspec/specs/feishu-cards/spec.md。
+    /// 幂等：已存在则保留（防 SpawnAcp 重入冲掉已累积状态）。openspec/drafts/specs/feishu-cards/spec.md。
     ///
     /// （fix-webui-qa-round2 1.2，D-B215）空 prompt = 激活语义（聚焦即拉起 /
     /// resume 拉起），**不是开轮**：既不起停滞时钟、也不向转录注入空 prompt
@@ -1474,7 +1474,7 @@ impl DispatchHandle {
     }
 
     /// apply_event：纯状态变更（FSM emoji + apply_event_to_card append/截断/总量）。
-    /// 不发 Out。session 无 CardState 时 lazy seed（prompt="" 兜底）。openspec/specs/feishu-cards/spec.md。
+    /// 不发 Out。session 无 CardState 时 lazy seed（prompt="" 兜底）。openspec/drafts/specs/feishu-cards/spec.md。
     ///
     /// 返回 `Some(新 emoji)` 表示 FSM 发生转移 —— 由调用方决定是否发
     /// `Out::React`（本方法保持纯状态契约），见 `emit_reaction`。
@@ -1772,7 +1772,7 @@ impl DispatchHandle {
                     }
                     return None;
                 }
-                // FSM（openspec/specs/feishu-cards/spec.md）
+                // FSM（openspec/drafts/specs/feishu-cards/spec.md）
                 let next = next_emoji(&st.status_emoji, event);
                 if let Some(e) = next {
                     st.status_emoji = e.into();
@@ -1894,7 +1894,7 @@ impl DispatchHandle {
     }
 
     /// flush_card：快照 → 累积中立卡（turn chrome + body）→ Out::UpdateCard。
-    /// 无 CardState 则 no-op。openspec/specs/feishu-cards/spec.md。节流契约保证 flush 只在 debounce 到点或
+    /// 无 CardState 则 no-op。openspec/drafts/specs/feishu-cards/spec.md。节流契约保证 flush 只在 debounce 到点或
     /// Finished/terminal 即时被调，故不维护 dirty flag。
     pub async fn flush_card(&self, session_id: &str) {
         let Some(st) = self.card_states.snapshot(session_id).await else {
@@ -2011,7 +2011,7 @@ impl DispatchHandle {
         true
     }
 
-    /// drop_card：session 死亡/通道关时清 CardState（防无界增长）。openspec/specs/feishu-cards/spec.md。
+    /// drop_card：session 死亡/通道关时清 CardState（防无界增长）。openspec/drafts/specs/feishu-cards/spec.md。
     ///
     /// （fix-webui-qa-round12 2.1，design D2）清除前把会话累计 usage 登记
     /// 进 key 键幸存者表——映射仍在场（Active）的死亡路径（死亡确认 /
@@ -3415,7 +3415,7 @@ fn extract_session_id(event: &DriverEvent) -> &str {
     }
 }
 
-/// status emoji FSM（openspec/specs/feishu-cards/spec.md）。返回 Some(新emoji_type) 表示转移；None 表示
+/// status emoji FSM（openspec/drafts/specs/feishu-cards/spec.md）。返回 Some(新emoji_type) 表示转移；None 表示
 /// 不变。seed=SEED（"Typing"）；首个流式事件 -> WORKING（"OnIt"）；
 /// Finished -> DONE（"DONE"）；terminal Error -> FAILED（"CrossMark"）；
 /// 已 WORKING/DONE/FAILED 不回退 SEED。

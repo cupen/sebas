@@ -1,4 +1,4 @@
-//! DriverEvent → 中立卡片元素的累积翻译（openspec/specs/feishu-cards/spec.md）。
+//! DriverEvent → 中立卡片元素的累积翻译（openspec/drafts/specs/feishu-cards/spec.md）。
 //!
 //! 属于业务编排层：feishu 的形状（`CardElement` 等）收敛到 adapter，router
 //! 只累积**中立** `ChannelElement`（`sebas-channels`），feishu 适配器把累积
@@ -88,7 +88,7 @@ impl CardInput {
     }
 }
 
-/// 把一个事件累积进 body（openspec/specs/feishu-cards/spec.md）。复活 ThinkingDelta/ToolEnd/ToolProgress。
+/// 把一个事件累积进 body（openspec/drafts/specs/feishu-cards/spec.md）。复活 ThinkingDelta/ToolEnd/ToolProgress。
 /// fold_long_output=true 时：ToolStart 折叠成一个 collapsible_panel（默认收起），
 /// ToolProgress/ToolEnd 都收进对应工具面板，卡片里每个工具只占一行；
 /// tool result 默认屏蔽（max_tool_output_chars=0），>0 时结果也收进面板。
@@ -486,7 +486,7 @@ const TOOL_RESULT_HARD_LIMIT_CHARS: usize = 10240;
 /// 也用于 `card_needs_rotation` 的换卡阈值判断（80% ≈ 64 元素）。
 pub(crate) const MAX_ELEMENTS: usize = 80;
 
-/// 总量兜底常量（openspec/specs/feishu-cards/spec.md）：body 累积字符上限。
+/// 总量兜底常量（openspec/drafts/specs/feishu-cards/spec.md）：body 累积字符上限。
 /// 也用于 `card_needs_rotation` 的换卡阈值判断（80% ≈ 19200 字符）。
 pub(crate) const TOTAL_BUDGET: usize = 24000;
 
@@ -502,7 +502,7 @@ fn cap_chars(s: &str, limit: usize) -> String {
     }
 }
 
-/// 总量兜底（openspec/specs/feishu-cards/spec.md）：body 累积字符 > 24000 或递归元素总数 > 80
+/// 总量兜底（openspec/drafts/specs/feishu-cards/spec.md）：body 累积字符 > 24000 或递归元素总数 > 80
 /// 时丢最旧元素；最旧是 Hr 则连后一个一起丢。CollapsiblePanel 优先从内部丢，
 /// 避免整个面板被一次性丢弃。
 fn enforce_total_budget(body: &mut Vec<ChannelElement>, _cfg: &CardConfig) {

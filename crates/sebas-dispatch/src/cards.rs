@@ -20,7 +20,7 @@
 
 use serde::{Deserialize, Serialize};
 
-/// 卡片流配置（原 `[card]` TOML 段，见 openspec/specs/feishu-cards/spec.md）。
+/// 卡片流配置（原 `[card]` TOML 段，见 openspec/drafts/specs/feishu-cards/spec.md）。
 /// 由 feishu adapter 持有的渲染配置拷贝而来；router 用它解释累积规则。
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]

@@ -194,7 +194,7 @@ mod tests {
         assert!(line_has_citation("// Spec 2026-08-17 §2.2: in-band signal"));
         assert!(line_has_citation("/// 幂等（spec §4.2）。"));
         assert!(line_has_citation("/// see openspec/specs/watchdog/spec.md §7")); // fabricated §N
-        assert!(!line_has_citation("openspec/specs/feishu-cards/spec.md"));
+        assert!(!line_has_citation("openspec/drafts/specs/feishu-cards/spec.md"));
         assert!(!line_has_citation("docs/design-history.md ADR-1"));
         assert!(!line_has_citation("special 2026-08-17 date-ish text")); // "special " ≠ "spec "
         assert!(!line_has_citation("the specs/2026 folder listing"));

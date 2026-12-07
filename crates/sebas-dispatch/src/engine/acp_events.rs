@@ -101,7 +101,7 @@ impl DispatchHandle {
                 }
             }
             DriverEvent::Error { terminal: true, .. } => {
-                // terminal Error 并入累积模型（openspec/specs/feishu-cards/spec.md）：apply_event（置 ❌ + append
+                // terminal Error 并入累积模型（openspec/drafts/specs/feishu-cards/spec.md）：apply_event（置 ❌ + append
                 // 错误正文，保留死前 transcript）→ flush_card → retire_to_record
                 // → drop_card。**不** emit_reaction —— 终态视觉由 card body 表达
                 // （card_events::apply_event_to_card 把 ❌ 错误行 push 到 body），

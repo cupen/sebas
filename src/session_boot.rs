@@ -225,7 +225,7 @@ pub async fn flush_pending_prompts(
 }
 
 /// Drain ACP events for one session, accumulating them into CardState and
-/// flushing a single UpdateCard at most once per 150 ms (openspec/specs/feishu-cards/spec.md 节流契约)。
+/// flushing a single UpdateCard at most once per 150 ms (openspec/drafts/specs/feishu-cards/spec.md 节流契约)。
 ///
 /// - 流式事件（TextDelta/ThinkingDelta/ToolStart/ToolProgress/ToolEnd/非
 ///   terminal Error）: `apply_event`（状态）+ 标脏；interval tick 到点若脏
@@ -239,7 +239,7 @@ pub async fn flush_pending_prompts(
 /// `rx` 在 `acp_spawn_and_activate` 里于任何慢 I/O 之前克隆，故即便 agent
 /// 首次 prompt 即崩（D6）、wrapper 急切移除表项，终端事件仍能经此克隆抵达。
 ///
-/// 机制选择（150ms debounce 节流契约见 openspec/specs/feishu-cards/spec.md，
+/// 机制选择（150ms debounce 节流契约见 openspec/drafts/specs/feishu-cards/spec.md，
 /// 选型背景见 docs/design-history.md ADR-2）：用
 /// `tokio::time::interval(150ms) + dirty bool`，而非 spec 建议的
 /// `Option<Sleep> + select + pending()` —— 后者在 select 跨臂借用 `&mut`

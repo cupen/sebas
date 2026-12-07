@@ -1,4 +1,4 @@
-//! 卡片流累积状态（openspec/specs/feishu-cards/spec.md）。纯状态，并行于
+//! 卡片流累积状态（openspec/drafts/specs/feishu-cards/spec.md）。纯状态，并行于
 //! `MsgIdMap`：`session_id -> CardState`。渲染与 FSM 在 router.rs，累积用的
 //! 是**中立**元素词汇（sebas-channels），feishu 适配器把累积结果渲染成
 //! 飞书卡片 JSON（decouple-feishu-channel task 3：router 只产中立呈现）。
@@ -67,7 +67,7 @@ impl CardState {
         }
     }
 
-    /// 早到事件兜底：prompt=""，emoji SEED，空 body（openspec/specs/feishu-cards/spec.md lazy seed）。
+    /// 早到事件兜底：prompt=""，emoji SEED，空 body（openspec/drafts/specs/feishu-cards/spec.md lazy seed）。
     pub fn lazy() -> Self {
         Self {
             user_prompt: String::new(),

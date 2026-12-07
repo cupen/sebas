@@ -80,7 +80,7 @@ const POLL: Duration = Duration::from_secs(2);
 // ---------------------------------------------------------------------------
 // Sandbox scene: one throwaway dir under target/tests/ holding the config and
 // every piece of sebas state. Same recipe as tests/support/mod.rs's Sandbox,
-// with real agent CLIs instead of the fake-claude stub and a bare core owning
+// with real agent CLIs instead of the fake-acp-agent stub and a bare core owning
 // an in-process webui (`--webui-port`) instead of the detached pair.
 // ---------------------------------------------------------------------------
 
