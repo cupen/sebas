@@ -348,21 +348,20 @@ pub fn is_valid_driver(driver: &str) -> bool {
 }
 
 impl AgentDefinition {
-    /// launch argv：`[path, args..]`（path 即 command[0]）。`path` 缺省视为
-    /// 空 argv（catalog 探测报 `empty command`）。
+    /// launch argv：`[path, args..]`（path 即 command[0]）。`path` 缺省或空白
+    /// 视为空 argv（catalog 探测报 `empty command`）——args 单独不成 argv，
+    /// 否则会以首个 flag 当可执行文件去 spawn。
     pub fn command(&self) -> Vec<String> {
-        let head = self
+        let Some(head) = self
             .path
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .unwrap_or_default();
-        let mut v = vec![head];
+        else {
+            return Vec::new();
+        };
+        let mut v = vec![head.to_string()];
         v.extend(self.args.iter().cloned());
-        if v[0].is_empty() {
-            v.remove(0);
-        }
         v
     }
 
