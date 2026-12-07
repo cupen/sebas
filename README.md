@@ -2,7 +2,7 @@
 
 **忠诚的 AI 同事，永不下班。**
 
-sebas 是一个单进程 Agent 工作台：Web UI 与会话核心跑在同一个 `sebas` 进程里，按项目管理多个 Agent 会话，驱动 Claude Code / pi / 任意 ACP Agent 持续为你工作。
+sebas 是一个单进程 Agent 工作台：Web UI 与会话核心跑在同一个 `sebas` 进程里，按项目管理多个 Agent 会话，内置 `sebas` 内核或任意 ACP Agent 持续为你工作。
 
 工位上打开浏览器，与 AI 同事并肩协作；多项目、多会话并行，互不干扰。
 
@@ -24,7 +24,7 @@ sebas 是一个单进程 Agent 工作台：Web UI 与会话核心跑在同一个
 
 - **Agent 工作台**：一个 `sebas` 进程 = 会话核心 + Web UI；按项目组织会话，多会话并行、互不干扰。
 - **权限审批**：工具权限请求以按钮形式呈现，支持允许一次 / 允许本会话 / 拒绝（Auto 档直通）。
-- **三种 Agent 执行体**：`claude`（Claude Code CLI 桥）、`pi`（**进程内**嵌入式运行时，无需安装）、`acp`（任意 Agent Client Protocol CLI）。
+- **两种 Agent 执行体**：`sebas`（**进程内**自研内核，无需安装任何二进制）、`acp`（任意 Agent Client Protocol CLI，如 `opencode`）。
 - **Provider 注册表**：Anthropic / OpenAI 双协议直连上游（DeepSeek、Kimi、GLM 等），端点与密钥只存在状态库；前端模型目录与本地用量账本同源。
 - **项目与任务**：项目注册 / 目录浏览 / 会话归属；任务中心用 beads（`bd`）做存储，看板与认领竞速由 sebas 薄封装。
 - **Skills 仓**：agentskills 布局的本地 skill 仓，`sebas skills list|add|remove|sync` 与 Settings → Skills 同源。
@@ -35,7 +35,7 @@ sebas 是一个单进程 Agent 工作台：Web UI 与会话核心跑在同一个
 
 ## 快速开始
 
-前置条件：Rust 工具链（1.97+）。若要真正把任务派给 Agent，需安装 `claude` CLI；`driver = "pi"` 的会话不需要任何额外二进制。
+前置条件：Rust 工具链（1.97+）。内置 `sebas` 内核的会话不需要任何额外二进制；要用 ACP 执行体时，才需要对应的 Agent CLI。
 
 ```bash
 # 1. 克隆并准备配置（无必填项）
@@ -108,14 +108,14 @@ Environment=SEBAS_HOME=/var/lib/sebas
 WantedBy=multi-user.target
 ```
 
-运行账户需要能读 `claude`（若用 acp/claude 执行体）并写 `SEBAS_HOME`。非 loopback 绑定
+运行账户需要能写 `SEBAS_HOME`；用 ACP 执行体时还需能读对应的 Agent CLI。非 loopback 绑定
 （`--host 0.0.0.0`）会在就绪日志打一条「无访问控制」警告——产品没有登录面，公网访问请置于
 带认证的反向代理 / VPN 之后。
 
 ### Docker
 
-镜像以单进程工作台启动（`CMD ["-c", "/app/config.toml"]`）；缺少 `claude` 只影响 claude/acp
-执行体，`pi` 执行体与 Web UI 照常可用：
+镜像以单进程工作台启动（`CMD ["-c", "/app/config.toml"]`）；镜像不带任何 Agent CLI，只影响
+acp 执行体，内置 `sebas` 内核与 Web UI 照常可用：
 
 ```bash
 docker run -d --name sebas \
@@ -133,8 +133,8 @@ docker run -d --name sebas \
 ## 模型与 Provider
 
 Provider 真相只有状态库注册表：Settings → Models（或 BFF `POST /api/providers`）登记的
-provider 带协议、端点与密钥，`driver = "pi"` 的会话在创建时把密钥经内存 `AuthStorage`
-注入嵌入式运行时（不落盘、不进 env、不进 argv）。`config.toml` 的 `[provider.*]` 段只是
+provider 带协议、端点与密钥，内置 `sebas` 内核的会话在创建时把密钥经内存注入内核
+（不落盘、不进子进程 env、不进 argv）。`config.toml` 的 `[provider.*]` 段只是
 表单种子。
 
 ### 本地假上游（`sebas fake-provider`，测试与演示用）
@@ -170,7 +170,7 @@ sebas fake-provider --listen 127.0.0.1:0 --scenario /tmp/scenario.json
 │ sebas（单进程工作台）                                │
 │  sebas-webui    HTTP API + WS + React 前端           │
 │  sebas-dispatch 会话映射 · 命令 · 权限状态机 · 编排  │
-│  执行体：claude (ACP 子进程) · pi (进程内) · native  │
+│  执行体：sebas (进程内内核) · acp (ACP 子进程)   │
 │  状态：settings.db / projects.db（单写 actor）       │
 └──────────────────────┬──────────────────────────────┘
                        ▼  直连（provider 注册表：Anthropic / OpenAI）
@@ -186,14 +186,16 @@ sebas fake-provider --listen 127.0.0.1:0 --scenario /tmp/scenario.json
 ```
 sebas/
 ├── src/                  # 主二进制：单进程装配、CLI、会话、状态、skills、用量账本
-├── sebas-channels/       # 通道中立抽象（本期无 IM 实现）
-├── sebas-webui/          # WebUI：React 前端 + HTTP API + WS（无登录面）
-├── sebas-dispatch/       # 会话分发领域层：会话映射、命令、权限状态机
-├── sebas-acp/            # ACP 桥：驱动 Claude Code 等外部 Agent
-├── sebas-pi-embedded/    # 进程内 pi 运行时（EmbeddedPiDriver）
-├── sebas-provider/       # provider 目录 / 透传 wire / 场景模型 / fake-provider
-├── sebas-agent/          # 原生 Agent 内核
-├── sebas-domain/ sebas-db/ sebas-models/ sebas-schema-derive/  # 共享域层与持久层
+├── crates/               # 工作区 crate（libactor + sebas-*）
+│   ├── sebas-agent/      # 内置 Agent 内核（进程内，`agent = "sebas"`）
+│   ├── sebas-llm/        # Anthropic / OpenAI wire + `LlmClient`（叶子 crate）
+│   ├── sebas-acp/        # 通用 ACP 驱动（任何 ACP CLI 都能接）
+│   ├── sebas-webui/      # WebUI：React 前端 + HTTP API + WS（无登录面）
+│   ├── sebas-dispatch/   # 会话调度与状态（映射、命令、权限状态机）
+│   ├── sebas-provider/   # provider 目录 / 场景模型 / `sebas fake-provider`
+│   ├── sebas-channels/   # 通道中立抽象（本期无 IM 实现）
+│   └── sebas-domain/ sebas-db/ sebas-models/ sebas-schema-derive/ libactor/
+├── drafts/               # 停放区（claude 桥、v1 内核、xtask），不在 workspace members
 ├── config/               # 配置文件示例（单进程形态）
 ├── tests/                # 集成测试（fake-acp-agent 桩 + fake-provider 上游）
 │   └── testsuite-webui/  # 浏览器级 UI 旅程（Playwright + Chromium）
@@ -207,4 +209,4 @@ sebas/
 - **浏览器级 UI 旅程**：`invoke testsuite-webui`。一键构建（dist 自动重建）→ 装配一次性单进程沙箱（fake-acp-agent 桩 + 按需 `sebas fake-provider`，不触碰真实 `~/.sebas` 与 9797）→ 运行全部旅程 → 按运行结果清理。
   - 单旅程：`invoke testsuite-webui --case <spec 文件名>`（如 `--case first-paint`）。
   - 任一用例失败会保留沙箱现场，并在输出中打印路径（含后端日志），便于复现：`TESTSUITE_REUSE=1 TESTSUITE_KEEP=1 invoke testsuite-webui --case <name>`。
-- **QA 验收**：`python qa/run.py`（七层：镜像 → 后端 → 前端 → 进程旅程 → 验收旅程 → GUI → 产物冒烟）。
+- **验收账本**：`tests/acceptance/COVERAGE.md`（能力 → 旅程 → 用例对照，含豁免与缺口）。`qa/` 目录已删除，现行验收就是上面三个 `invoke testsuite-*` 入口加前端 `pnpm test`。
