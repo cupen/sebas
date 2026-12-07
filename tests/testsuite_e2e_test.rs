@@ -1,9 +1,10 @@
 //! Process-level e2e for the single-process workbench
 //! (lean-workbench-phase1 D1/D10): one bare `sebas` child serves the HTTP/WS
-//! surface, owns the session engine, and spawns the agent children (fake-claude
-//! stub by default; a real claude-code binary for the gated agent-loop
-//! journeys). `sebas fake-provider` is spawned as an independent upstream when a
-//! journey needs the `test/<scenario>` scenario models.
+//! surface, owns the session engine, and spawns the agent children (the
+//! workspace-built `fake-acp-agent` ACP stub by default; a real claude-code
+//! binary for the gated agent-loop journeys). `sebas fake-provider` is
+//! spawned as an independent upstream when a journey needs the
+//! `test/<scenario>` scenario models.
 //!
 //! Every case runs in a throwaway sandbox (`support::Sandbox`) — config file,
 //! state DBs, skills dir and every log inside it; the webui binds a probed free
@@ -472,9 +473,11 @@ async fn pi_create_session(
         .expect("create native(PI) session");
     assert_eq!(status, 201, "native spawn must not be rejected: {resp}");
     let key = resp["key"].as_str().expect("session key").to_string();
+    // own-sebas-agent 5.2：内置 `sebas` 槽位的会话走 native 派发通道
+    // （`feishu%00agent-…`），不再是早期的 `web-` 形态。
     assert!(
-        key.starts_with("web") && !key.contains("agent-"),
-        "the native slot runs on pi under a web-form key: {key}"
+        key.starts_with("feishu%00agent-"),
+        "the built-in sebas slot runs under the native channel key: {key}"
     );
     key
 }
@@ -3172,8 +3175,8 @@ mod mode_and_model {
         )
         .await;
 
-        let content =
-            std::fs::read_to_string(sb.path.join("fake-claude-journal.jsonl")).expect("journal");
+        let content = std::fs::read_to_string(sb.path.join("fake-acp-agent-journal.jsonl"))
+            .expect("journal");
         let argvs: Vec<Vec<String>> = content
             .lines()
             .filter(|l| l.contains("\"dir\":\"meta\""))
@@ -3704,14 +3707,12 @@ mod mode_and_model {
         let sb = Sandbox::new("testsuite_e2e", "claude-slot-mapping");
         // 映射会话的 config 种子：opus/sonnet 启用、sonnet 默认。
         sb.set_agent_claude_models(&[("opus", "opus-x"), ("sonnet", "sonnet-y")], "sonnet");
-        // 未配映射的对照 claude agent（同 fake 桩路径，无 models 键）。
+        // 未配映射的对照 claude agent（同 ACP 桩路径，无 models 键）。
         {
             let toml = std::fs::read_to_string(&sb.config_path).expect("read config");
             let plain = format!(
-                "\n[acp.agents.claude-plain]\ndriver = \"claude\"\npath = \"{}\"\nsessions_dir = \"{}\"\nwork_dir = \"{}\"\n",
-                forward_slash(Path::new(env!("CARGO_BIN_EXE_fake-claude"))),
-                forward_slash(&sb.path.join("claude-sessions")),
-                forward_slash(&sb.path.join("work")),
+                "\n[acp.agents.claude-plain]\ndriver = \"acp\"\ncommand = [\"{}\"]\n",
+                forward_slash(&support::fake_acp_agent_bin()),
             );
             std::fs::write(&sb.config_path, toml + &plain).expect("write config");
         }
@@ -7247,7 +7248,7 @@ mod scenario_projection {
     #[ignore = "process-level e2e; run with -- --ignored or invoke testsuite-e2e"]
     async fn tool_loop_scenario_projects_tool_use_execution_and_post_tool_text() {
         let sb = Sandbox::new("testsuite_e2e", "fake-tool-loop");
-        let journal = sb.path.join("fake-claude-journal.jsonl");
+        let journal = sb.path.join("fake-acp-agent-journal.jsonl");
         sb.append_acp_args(&[
             "--scenario",
             "tool-loop",
@@ -7753,7 +7754,7 @@ mod scenario_projection {
     #[ignore = "process-level e2e; run with -- --ignored or invoke testsuite-e2e"]
     async fn parallel_scenario_parks_each_approval_and_settles_the_turn() {
         let sb = Sandbox::new("testsuite_e2e", "fake-parallel");
-        let journal = sb.path.join("fake-claude-journal.jsonl");
+        let journal = sb.path.join("fake-acp-agent-journal.jsonl");
         sb.append_acp_args(&["--journal", &support::forward_slash(&journal)]);
         let cli = http_client();
         let _core = sb.spawn_core();
@@ -8171,7 +8172,7 @@ mod scenario_projection {
     #[ignore = "process-level e2e; run with -- --ignored or invoke testsuite-e2e"]
     async fn second_turn_permission_request_still_parks_and_is_decidable() {
         let sb = Sandbox::new("testsuite_e2e", "fake-perm-second-turn");
-        let journal = sb.path.join("fake-claude-journal.jsonl");
+        let journal = sb.path.join("fake-acp-agent-journal.jsonl");
         sb.append_acp_args(&["--journal", &support::forward_slash(&journal)]);
         let cli = http_client();
         let _core = sb.spawn_core_extra(&[("RUST_LOG", "debug")]);
@@ -8764,20 +8765,20 @@ mod agent_catalog {
         let (status, body) = post_json(
             &cli,
             &agents_url,
-            serde_json::json!({"id": "claude", "driver": "claude", "path": "claude"}),
+            serde_json::json!({"id": "claude", "driver": "acp", "path": "claude"}),
         )
         .await
         .expect("duplicate create");
         assert_eq!(status, 409, "store wins on the same id: {body}");
 
-        // 2) UI（BFF）添加 store-only agent：fake-claude 桩。
-        let fake = forward_slash(Path::new(env!("CARGO_BIN_EXE_fake-claude")));
+        // 2) UI（BFF）添加 store-only agent：fake-acp-agent 桩。
+        let fake = forward_slash(&support::fake_acp_agent_bin());
         let (status, body) = post_json(
             &cli,
             &agents_url,
             serde_json::json!({
                 "id": "stub",
-                "driver": "claude",
+                "driver": "acp",
                 "path": fake,
                 "display": "Stub Agent",
             }),
@@ -9129,7 +9130,7 @@ mod agent_catalog {
         let _core = sb.spawn_core();
         wait_reachable(&cli, &sb).await;
         let agents_url = format!("{}/api/agents", sb.webui_url());
-        let fake = forward_slash(Path::new(env!("CARGO_BIN_EXE_fake-claude")));
+        let fake = forward_slash(&support::fake_acp_agent_bin());
 
         // 1) config 种子行（Sandbox 模板的 [acp.agents.claude] path）：启动
         //    导入 agents 表后，path 原样随 catalog 行下发。
@@ -9149,7 +9150,7 @@ mod agent_catalog {
         let (status, body) = post_json(
             &cli,
             &agents_url,
-            serde_json::json!({"id": "stub-path", "driver": "claude", "path": fake}),
+            serde_json::json!({"id": "stub-path", "driver": "acp", "path": fake}),
         )
         .await
         .expect("create agent with path");
@@ -9157,7 +9158,7 @@ mod agent_catalog {
         let (status, body) = post_json(
             &cli,
             &agents_url,
-            serde_json::json!({"id": "plain-no-path", "driver": "claude"}),
+            serde_json::json!({"id": "plain-no-path", "driver": "acp"}),
         )
         .await
         .expect("create agent without path");
@@ -9826,7 +9827,7 @@ exit 0
         let (_, catalog) = get_json_status(&cli, &agents_url).await.expect("catalog");
         // 原 config 种子行（fake-claude path）保持不动。
         let claude_row = catalog_row(&catalog, "claude");
-        let fake = forward_slash(Path::new(env!("CARGO_BIN_EXE_fake-claude")));
+        let fake = forward_slash(&support::fake_acp_agent_bin());
         assert_eq!(
             claude_row["path_raw"], fake,
             "the seeded claude path is not overwritten by the install: {claude_row}"
@@ -9957,7 +9958,7 @@ mod builtin_pi_agent {
 
         let agents_url = format!("{dashboard}/api/agents");
         let native = wait_native_row(&cli, &agents_url, &sb.path, false).await;
-        assert_eq!(native["display"], "PI", "{native}");
+        assert_eq!(native["display"], "sebas", "{native}");
         let cause = native["cause"].as_str().unwrap_or_default();
         assert!(
             cause.contains("provider") && cause.contains("Settings → Models"),

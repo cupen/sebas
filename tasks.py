@@ -420,11 +420,12 @@ def start(c, port=5274, backend_port=9877, sandbox=None, session="sebas-dev"):
     cfg = _cfg_path(sandbox)
     if not os.path.exists(config):
         with open(config, "w", encoding="utf-8") as f:
+            # own-sebas-agent 6.2：claude 桥退役——`driver = "claude"` 在解析期
+            # 被 typed 拒绝。开发沙箱的 claude 档改走通用 ACP 驱动 + 工作区
+            # 构建的 fake-acp-agent 桩（claude 键名保留，既有旅程按它建会话）。
             f.write(f"""[acp.agents.claude]
-driver = "claude"
-path = "{_cfg_path(os.path.abspath(_sandbox_bin("fake-claude")))}"
-sessions_dir = "{cfg}/claude-sessions"
-work_dir = "{cfg}/work"
+driver = "acp"
+command = ["{_cfg_path(os.path.abspath(_sandbox_bin("fake-acp-agent")))}"]
 
 [media]
 download_dir = "{cfg}/downloads"

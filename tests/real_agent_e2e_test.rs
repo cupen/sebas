@@ -191,13 +191,14 @@ impl Scene {
             r#"[feishu]
 enabled = false
 
-# Real claude CLI: the Claude Agent SDK spawns it; auth comes from claude's
-# own login state under $HOME (NOT sandboxed, explicitly authorized).
+# Real claude CLI as a generic ACP executable. own-sebas-agent retired the
+# claude bridge (`driver = "claude"` is rejected at parse); this journey now
+# spawns `claude` through the generic ACP driver's `command` argv. Auth comes
+# from claude's own login state under $HOME (NOT sandboxed, explicitly
+# authorized).
 [acp.agents.claude]
-driver = "claude"
-path = "claude"
-sessions_dir = "{claude_sessions}"
-work_dir = "{work}"
+driver = "acp"
+command = ["claude"]
 
 # opencode's native Agent Client Protocol server mode.
 [acp.agents.opencode]
@@ -227,8 +228,6 @@ base_url_anthropic = "https://api.anthropic.com"
 listen = "127.0.0.1:{router_port}"
 usage_db = "{usage}"
 "#,
-            claude_sessions = fs_string(&path.join("claude-sessions")),
-            work = fs_string(&path.join("work")),
             downloads = fs_string(&path.join("downloads")),
             usage = fs_string(&path.join("usage.db")),
             // Written ONLY when the token env var is set: router validate
