@@ -542,99 +542,6 @@ port = {webui_port}
         std::fs::write(&self.config_path, patched).expect("write config");
     }
 
-    /// （add-agent-mode-selection）给 fake ACP agent 加 `--journal`，让每个
-    /// spawn 的 argv 与 in/out 帧都落盘——argv 断言（mode 是否进了子进程
-    /// 参数）与运行时切换断言（mode_change 记录）的数据源。必须在 spawn
-    /// 之前调用。
-    pub fn journal_fake_agent(&self) -> std::path::PathBuf {
-        let journal = self.path.join("fake-acp-agent-journal.jsonl");
-        // TOML basic strings treat `\` as an escape — the path must go in with
-        // forward slashes (same convention as the base config), or Windows
-        // workbenches die at startup on a parse error.
-        self.append_acp_args(&["--journal", &forward_slash(&journal)]);
-        journal
-    }
-
-    /// （session-slash-commands 5.2）给 fake ACP agent 加 `--advertise-commands`
-    /// + `--journal`。必须在 spawn 之前调用；返回 journal 路径。
-    pub fn advertising_journal_fake_agent(&self) -> std::path::PathBuf {
-        let journal = self.path.join("fake-acp-agent-journal.jsonl");
-        self.append_acp_args(&[
-            "--advertise-commands",
-            "--journal",
-            &forward_slash(&journal),
-        ]);
-        journal
-    }
-
-    /// fake-provider-upstream 3.2：给 sandbox config 追加 `[provider.<name>]`
-    /// 段（哑 key + `base_url_anthropic` 指向 fake 上游 + models 列表），让
-    /// provider 直连路径拨到本地假上游。既有段逐字不变——必须在 spawn 之前
-    /// 调用。
-    pub fn enable_fake_provider(&self, base_url: &str) {
-        let config = std::fs::read_to_string(&self.config_path)
-            .unwrap_or_else(|e| panic!("read config {}: {e}", self.config_path.display()));
-        assert!(
-            !config.contains("[provider.fake]"),
-            "enable_fake_provider called twice"
-        );
-        let patched = format!(
-            "{config}\n# fake-provider-upstream：本地 Anthropic 线协议假上游（可拨，\n\
-             # 零外呼）。哑上游 key——journal 会明文记 header，绝不可指向生产。\n\
-             [provider.fake]\napi_key = \"sk-fake-upstream-dummy\"\n\
-             base_url_anthropic = \"{base_url}\"\nmodels = [\"test\", \"test/text\", \"test/tool-use\", \"test/thinking\", \"test/full\", \"test/empty\", \"test/long\", \"test/error\", \"test/tools-parallel\"]\n"
-        );
-        std::fs::write(&self.config_path, patched).expect("write config");
-    }
-
-    /// fake-provider-upstream 3.5：把 `[acp.agents.claude]` 的 `command`
-    /// 换成单个可执行文件（并丢掉桩专属旗标），让 agent-loop 旅程跑外部
-    /// 执行体。必须在 spawn core 之前调用。
-    ///
-    /// own-sebas-agent 6.2：claude 桥退役后，本方法只剩「换成另一个 ACP
-    /// 可执行体」的机械语义——仍被 `agent_loop_journey_claude_over_fake_upstream`
-    /// / `test_model_scenario_journey_with_real_claude_code` 两个真实 CLI
-    /// 旅程消费（relay 5d 决定去留）。
-    pub fn set_agent_claude_path(&self, path: &str) {
-        let toml = std::fs::read_to_string(&self.config_path)
-            .unwrap_or_else(|e| panic!("read config {}: {e}", self.config_path.display()));
-        let mut lines: Vec<String> = toml.lines().map(str::to_string).collect();
-        let start = lines
-            .iter()
-            .position(|l| l.trim() == "[acp.agents.claude]")
-            .unwrap_or_else(|| panic!("[acp.agents.claude] section not found"));
-        let end = lines[start + 1..]
-            .iter()
-            .position(|l| l.trim_start().starts_with('['))
-            .map(|i| i + start + 1)
-            .unwrap_or(lines.len());
-        let mut section: Vec<String> = vec![lines[start].clone()];
-        for line in &lines[start + 1..end] {
-            let key = line.split('=').next().unwrap_or("").trim();
-            if key == "command" {
-                continue;
-            }
-            section.push(line.clone());
-        }
-        section.push(format!(
-            "command = [\"{}\"]",
-            forward_slash(Path::new(path))
-        ));
-        let mut rebuilt: Vec<String> = lines[..start].to_vec();
-        rebuilt.extend(section);
-        rebuilt.extend(lines[end..].to_vec());
-        lines = rebuilt;
-        std::fs::write(&self.config_path, lines.join("\n") + "\n").expect("write config");
-    }
-
-    /// （embed-pi-agent-runtime 6.3）**已退休的装配**：内置 pi 槽位曾需要
-    /// `[acp.agents.pi] driver = "pi" sessions_dir = …` 钉会话落点。
-    ///
-    /// own-sebas-agent 5.3 起 `driver = "pi"` 在解析期被 typed 拒绝，内置
-    /// `sebas` 内核也不从 `[acp.agents.*]` 读会话目录。方法保留为空操作，
-    /// 让 relay 5c 的验收套件（仍调用它）继续编译；调用点由 5c 清理。
-    pub fn set_agent_pi_sessions_dir(&self, _sessions_dir: &str) {}
-
     /// fake-provider-upstream 3.1：spawn 一个**真 `sebas fake-provider` 子进程**
     /// （CARGO_BIN_EXE_sebas + 动词 + 随机端口 + journal 落在 sandbox 内），
     /// 解析 ready 行拿到实际地址；拆卸由 `kill_on_drop` + SandboxDir 的进程组
@@ -1272,27 +1179,6 @@ mod tests {
     }
 
     #[test]
-    fn enable_fake_provider_patches_config() {
-        // fake-provider-upstream 3.2：模板追加 `[provider.fake]`（哑 key + 指向
-        // fake 的 base_url + 场景模型列表）；既有段不动。
-        let sb = Sandbox::new("self", "fake-provider-patch");
-        let before = std::fs::read_to_string(&sb.config_path).expect("base config");
-        sb.enable_fake_provider("http://127.0.0.1:12345");
-        let after = std::fs::read_to_string(&sb.config_path).expect("patched config");
-
-        assert!(after.starts_with(&before), "既有配置只能追加，不能改写");
-        assert!(after.contains("[provider.fake]"));
-        assert!(after.contains("api_key = \"sk-fake-upstream-dummy\""));
-        assert!(after.contains("base_url_anthropic = \"http://127.0.0.1:12345\""));
-        assert!(after.contains("\"test/tool-use\""));
-        assert_eq!(
-            after.matches("[provider.fake]").count(),
-            1,
-            "stanza must appear exactly once"
-        );
-    }
-
-    #[test]
     fn base_config_is_single_process_and_isolated() {
         // lean-workbench-phase1 D10：模板只钉单进程需要的边界——config 里不再
         // 有 `[service.core]` channel / `[router]` listen、也没有通道密钥。
@@ -1313,22 +1199,6 @@ mod tests {
                 "single-process config must not carry {retired}: {cfg}"
             );
         }
-    }
-
-    #[test]
-    fn set_agent_claude_path_rewrites_only_that_section() {
-        // fake-provider-upstream 3.5：外部执行体取代桩，同段的 driver 保留，
-        // 树里不留 fake-acp-agent 路径。
-        let sb = Sandbox::new("self", "claude-path");
-        sb.set_agent_claude_path("/opt/bin/claude");
-        let cfg = std::fs::read_to_string(&sb.config_path).expect("config");
-        assert!(cfg.contains("[acp.agents.claude]"));
-        assert!(cfg.contains("command = [\"/opt/bin/claude\"]"));
-        assert!(
-            !cfg.contains("fake-acp-agent"),
-            "the stub path must be gone: {cfg}"
-        );
-        assert!(cfg.contains("driver = \"acp\""));
     }
 
     #[test]
