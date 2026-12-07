@@ -172,13 +172,14 @@ dead-core 9895); all of it lives in tasks.py.
    is free. Every artifact (state DBs, logs, sessions, usage ledger) lives
    inside `<SB>`, so deleting the dir is complete.
 
-`GET /api/summary` no longer carries a `reachability` block (no core
-channel); `execution_bodies` still reports per-body availability under the
-keys `acp` and `sebas`. The `sebas` body is `ok: false` until a provider is
-registered — report that honestly. The `acp` body reports the ACP side's
-reachability and can read `ok: true` even with an empty agent catalogue
-(known 偏差，bd `sebas-ewgp`) — 「有没有可用 agent」以 `/api/agents` 与实际
-建会话为准。
+`GET /api/summary` carries a `reachability` block (the core-connection
+indicator, same word list the UI banner uses); `execution_bodies` is an
+**array** of `{name, ok, cause}` objects reporting per-body availability,
+where `name` is `"acp"` or `"sebas"` and `cause` is `null` when the body is
+available. The `sebas` body is `ok: false` until a provider is registered —
+report that honestly. The `acp` body reports the ACP side's reachability and
+can read `ok: true` even with an empty agent catalogue (known 偏差，bd
+`sebas-ewgp`) — 「有没有可用 agent」以 `/api/agents` 与实际建会话为准。
 
 ### Sandbox debug recipe (proven end-to-end, agent-runnable)
 

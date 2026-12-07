@@ -256,7 +256,7 @@ pub fn spawn_acp_pump(
     spawn_acp_pump_with_idle(rx, router, session_id, None, None);
 }
 
-/// `spawn_acp_pump` + `[acp.claude] idle_kill_secs`（sebas-9pz ②）：在会话
+/// `spawn_acp_pump` + `[acp.agents.<name>] idle_kill_secs`（sebas-9pz ②）：在会话
 /// **完全没有事件**超过 `idle_timeout` 时杀死子进程并撤卡。任意事件
 /// （TextDelta/ToolStart/…/Finished/PermissionRequest）都会重置计时器。
 ///

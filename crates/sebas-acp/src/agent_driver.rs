@@ -1,13 +1,13 @@
 //! The [`AgentDriver`] abstraction: a seam that lets `SessionManager` drive
 //! any third-party coding-agent subprocess without knowing its wire protocol.
 //!
-//! Two implementations exist today:
-//! - [`crate::claude::driver::ClaudeDriver`] — the dedicated Claude Code
-//!   driver, kept on `cc-agent-sdk` for Claude-specific depth (token usage).
-//! - [`crate::acp_driver::AcpDriver`] — the generic ACP driver, speaking Agent
-//!   Client Protocol v1 to any native-ACP agent (`gemini --acp`, etc.).
+//! One implementation ships today: [`crate::acp_driver::AcpDriver`] — the
+//! generic ACP driver, speaking Agent Client Protocol v1 to any native-ACP
+//! agent (`gemini --acp`, etc.). The former dedicated Claude Code driver
+//! (built on `cc-agent-sdk`) is parked in `drafts/claude-bridge/` and is not
+//! part of this crate.
 //!
-//! Both emit the crate-level [`crate::session::DriverEvent`]/[`DriverCommand`]
+//! Drivers emit the crate-level [`crate::session::DriverEvent`]/[`DriverCommand`]
 //! vocabulary, so nothing downstream branches on which driver is bound to a
 //! session.
 

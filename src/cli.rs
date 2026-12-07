@@ -328,7 +328,7 @@ mod tests {
         assert_eq!(resolve_config(&cli.config), "./config.toml");
     }
 
-    /// 保留子命令照常解析（fake-provider / agent-kinds / agent-bench / skills）。
+    /// 保留子命令照常解析（fake-provider / agent-kinds / skills）。
     #[test]
     fn retained_subcommands_still_parse() {
         let cli = Cli::try_parse_from([

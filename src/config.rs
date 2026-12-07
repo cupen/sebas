@@ -315,8 +315,8 @@ pub struct DispatchConfig {
     /// （fix-pending-queue-liveness 1.2）回合停滞看门狗阈值（秒）：WORKING
     /// 会话在无泊车审批、且持续该时长**没有任何事件**到达时，引擎强制把回合
     /// 收尾到终态、drain 待执行队列，并发出 warn 通知。`0` = 关闭看门狗。
-    /// 默认 600（10 分钟）：驱动自带的 hang 升级链先于它触发，看门狗只兜
-    /// 驱动判不了的场景。
+    /// 默认 600（10 分钟）：通用 ACP 驱动没有 hang 升级链，静默子进程只能
+    /// 靠本看门狗兜底收尾。
     #[serde(default = "default_turn_stall_timeout")]
     pub turn_stall_timeout: u64,
     /// （fix-webui-qa-round9 1.2，session-transcript-durability）会话面
