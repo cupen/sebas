@@ -251,7 +251,7 @@ impl DispatchNativeBridge {
                             .take()
                             .unwrap_or((crate::usage_local::TURN_STATUS_FINISHED, None));
                         sink.record(usage.unwrap_or_default().into_turn_record(
-                            crate::usage_local::PROTOCOL_NATIVE,
+                            crate::usage_local::PROTOCOL_SEBAS,
                             status,
                             turn_ms,
                             error,
@@ -525,7 +525,7 @@ mod tests {
         .expect("spawn sink");
         let rows = bridge_turn_rows(Some(sink), &db).await;
         assert_eq!(rows.len(), 1, "直连回合恰好一行, got {}", rows.len());
-        assert_eq!(rows[0].protocol, "native");
+        assert_eq!(rows[0].protocol, "sebas");
         assert_eq!(rows[0].input_tokens, Some(3));
         assert_eq!(rows[0].output_tokens, Some(9));
         assert_eq!(rows[0].status, 200, "Finished = 完成");

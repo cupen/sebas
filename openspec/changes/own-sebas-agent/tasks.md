@@ -18,7 +18,7 @@
 
 - [x] 1.1 `crates/` 归一：把仓库根的 `sebas-*` crate（11 个；`sebas-pi-embedded` 由 1.5 删除，故实际搬 10 个）`git mv` 进 `crates/`，同步 path 依赖与 workspace `members`；验证 `cargo check --workspace` 通过，且 `cargo tree -p libactor`、`cargo tree -p sebas-db` 仍不含 `sebas-*`（既有机械断言测试通过）
 - [x] 1.2 停放 `xtask`（它写已删除的 `sebas-router`）到 `drafts/xtask/`：从 workspace `members` 移除并清理引用；验证 `cargo check --workspace` 通过、`git status` 显示为纯移动
-- [ ] 1.3 停放 claude 桥：`sebas-acp/src/claude/` 与 `vendor/cc-agent-sdk` 整包 `git mv` 到 `drafts/claude-bridge/`，并把消费侧接线拆到可编译（`src/spawn_env.rs` 的 posture 检测与 `src/run.rs` 调用点、`driver = "claude"` 的解析分支、`spawn_overrides` 的 claude 分支）；配方与表单形态的收敛留给 5.5。验证 `cargo check --workspace` 通过、`cargo tree` 不再出现 `cc-agent-sdk`
+- [x] 1.3 停放 claude 桥：`sebas-acp/src/claude/` 与 `vendor/cc-agent-sdk` 整包 `git mv` 到 `drafts/claude-bridge/`，并把消费侧接线拆到可编译（`src/spawn_env.rs` 的 posture 检测与 `src/run.rs` 调用点、`driver = "claude"` 的解析分支、`spawn_overrides` 的 claude 分支）；配方与表单形态的收敛留给 5.5。验证 `cargo check --workspace` 通过、`cargo tree` 不再出现 `cc-agent-sdk`
 - [x] 1.4 停放旧内核：`crates/sebas-agent`（v1，含 `bench.rs`）整包 `git mv` 到 `drafts/sebas-agent-v1/` 作重写对照；验证 `drafts/sebas-agent-v1/` 不在 workspace `members` 内、`git status` 显示为纯移动
 - [x] 1.5 删 pi：删 `vendor/pi_agent_rust`、`sebas-pi-embedded` 及其消费侧接线（`src/run.rs` 的 `EmbeddedPiDriver` 装配、内置 pi 槽位）、`[patch.crates-io]`、workspace `exclude` 与 MSRV/nightly pin；验证 `cargo check --workspace` 通过且 `cargo tree` 不再出现 `pi_agent_rust` / `asupersync`
 - [x] 1.6 布局相关引用同步：AGENTS.md crate 表、`tasks.py`、`Dockerfile`、`config/config.toml.example` 中因搬迁而失效的**路径**（语义改写留给 7.4）；验证 `cargo test --workspace --no-run` 通过
@@ -45,10 +45,10 @@
 ## 5. 接线与命名迁移
 
 - [x] 5.1 `SebasBackend` 接线：内核事件直接翻译成产品事件（不经驱动词表），多会话/转录落账/审批卡/排队仍留在根 crate；验证 webui session 相关单测与 `cargo test -p sebas` 通过
-- [ ] 5.2 命名迁移 `native` → `sebas`：kind slug、`execution_bodies` 键、`/api/agents` 内置条目、账本 `protocol` 值（读时兼容旧 `native`，历史行不回写）；验证 `grep -rn '"native"' src crates` 只剩兼容读路径，且账本读旧行的单测通过
-- [ ] 5.3 退休 driver 标签 fail-fast：`driver = "pi"` / `driver = "claude"` 在解析期 typed 拒绝并点名；验证配置解析单测
-- [ ] 5.4 内置槽位可达性只看 provider 注册表：空注册表 → 不可达，cause 指向 Settings → Models 且不暴露环境变量名；验证 `/api/summary` 与 agent 目录端点单测
-- [ ] 5.5 agent 目录与 Settings 收敛：内置 `sebas` 只读恒在、driver 形态仅 `opencode` + 自定义 ACP、安装配方仅 `opencode`、删除「配方运行时前置」机制；验证 agent-settings 相关单测与 `POST /api/agents` 行为
+- [x] 5.2 命名迁移 `native` → `sebas`：kind slug、`execution_bodies` 键、`/api/agents` 内置条目、账本 `protocol` 值（读时兼容旧 `native`，历史行不回写）；验证 `grep -rn '"native"' src crates` 只剩兼容读路径，且账本读旧行的单测通过
+- [x] 5.3 退休 driver 标签 fail-fast：`driver = "pi"` / `driver = "claude"` 在解析期 typed 拒绝并点名；验证配置解析单测
+- [x] 5.4 内置槽位可达性只看 provider 注册表：空注册表 → 不可达，cause 指向 Settings → Models 且不暴露环境变量名；验证 `/api/summary` 与 agent 目录端点单测
+- [x] 5.5 agent 目录与 Settings 收敛：内置 `sebas` 只读恒在、driver 形态仅 `opencode` + 自定义 ACP、安装配方仅 `opencode`、删除「配方运行时前置」机制；验证 agent-settings 相关单测与 `POST /api/agents` 行为
 
 ## 6. 套件桩迁移
 

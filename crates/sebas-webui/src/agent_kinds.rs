@@ -16,13 +16,13 @@ use serde::Serialize;
 #[derive(Debug, Clone, Serialize)]
 pub struct AgentKindInfo {
     /// The agent id on the wire: the `[acp.agents.*]` config key, or the
-    /// reserved `"native"` for the built-in kernel.
+    /// reserved `"sebas"` for the built-in kernel.
     pub id: String,
     /// Product display name (config `display` field, derived from the driver
     /// when absent). Presentation only — never a wire identifier.
     pub display: String,
     /// Whether the agent can serve new sessions right now (binary probe for
-    /// ACP agents; credential check for the native kernel).
+    /// ACP agents; provider resolution for the built-in sebas kernel).
     pub reachable: bool,
     /// Failure cause when unreachable (e.g. `"command not found"`).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -38,14 +38,12 @@ pub struct AgentKindInfo {
     pub display_raw: Option<String>,
 }
 
-/// A configured agent to probe: its id, full launch argv, driver tag
-/// (configuration-layer only) and the optional explicit display name.
+/// A configured third-party agent to probe: its id, full launch argv and the
+/// optional explicit display name.
 #[derive(Debug, Clone)]
 pub struct AgentKindSource {
     pub slug: String,
     pub command: Vec<String>,
-    /// 静态 launch 策略标签（配置层；不上 wire，display 兜底不再读它）。
-    pub driver: String,
     pub display: Option<String>,
 }
 
@@ -58,20 +56,12 @@ impl AgentKindSource {
     }
 }
 
-/// pi 驱动的行在探测面上的占位 cause（embed-pi-agent-runtime 5.2）：pi 是
-/// 进程内执行体，不存在可探测的二进制；可用性由 provider 注册表决定，catalog
-/// 装配层用内置槽位状态覆盖本行。
-pub const PI_EMBEDDED_CAUSE: &str =
-    "pi 已内置（进程内执行体）：可用性取决于 provider 配置（Settings → Models）";
-
 /// Probe one agent kind: presence via PATH/executable-bit check (the same
 /// semantics as `config.rs::check_binary_reachable` — `command` is a shell
 /// builtin, not a standalone binary, so we scan PATH directly), version via
 /// `<exe> --version`. Pure-ish (no config knowledge); the binary crate
 /// supplies the argv from `cfg.acp.agents`.
 ///
-/// `driver="pi"` 的行走内置执行体口径（5.2）：**不探测任何二进制**，直接
-/// 返回与 binary 无关的占位状态。
 pub async fn discover_agent(source: &AgentKindSource) -> AgentKindInfo {
     let slug = source.slug.as_str();
     let display = source
@@ -79,16 +69,6 @@ pub async fn discover_agent(source: &AgentKindSource) -> AgentKindInfo {
         .clone()
         .unwrap_or_else(|| source.fallback_display());
     let display_raw = source.display.clone();
-    if source.driver == "pi" {
-        return AgentKindInfo {
-            id: slug.to_string(),
-            display,
-            reachable: false,
-            cause: Some(PI_EMBEDDED_CAUSE.to_string()),
-            version: None,
-            display_raw,
-        };
-    }
     let command = source.command.as_slice();
     let Some(exe) = command.first().filter(|e| !e.is_empty()) else {
         return AgentKindInfo {
@@ -257,62 +237,29 @@ pub async fn discover_all(sources: &[AgentKindSource]) -> Vec<AgentKindInfo> {
     out
 }
 
-/// path 缺省时按 driver 取默认二进制名：claude → `DEFAULT_CLAUDE_PATH`；其余
-/// （acp / pi）→ 空串。常量复用 sebas-models，避免再写一份字面量。
-///
-/// （embed-pi-agent-runtime 5.2）pi 没有可探测的默认二进制——内置执行体在
-/// 进程内运行，path/args 已不参与启动。
-fn default_path_for_driver(driver: &str) -> String {
-    match driver {
-        "claude" => sebas_models::agent::DEFAULT_CLAUDE_PATH.to_string(),
-        _ => String::new(),
-    }
-}
-
-/// agents 域快照条目（`AgentRow::to_item` 投影）→ 探测源（
-/// add-agent-settings-and-session-titles 3.2）：path 缺省按 driver 取默认
-/// 二进制名——claude → `"claude"`，acp → 空串（无通用默认，catalog 报
-/// `empty command`）。`driver` 是配置层标签，只进探测源、不上 catalog wire。
-///
-/// （5.2）pi 行返回**无命令**：内置执行体不探测二进制，可用性由 provider
-/// 注册表决定（装配层覆盖）。
+/// agents 域快照条目（`AgentRow::to_item` 投影）→ 探测源
+/// （add-agent-settings-and-session-titles 3.2）：path 缺省视为空 argv
+/// （catalog 报 `empty command`）。`driver` 是配置层标签，只进 store 行、
+/// 不参与探测（own-sebas-agent 5.3 起驱动形态只剩 ACP）。
 pub fn source_from_store_item(item: &serde_json::Value) -> Option<AgentKindSource> {
     let id = item.get("id")?.as_str()?.to_string();
-    let driver = item
-        .get("driver")
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or("acp")
-        .to_string();
     let display = item
         .get("display")
         .and_then(serde_json::Value::as_str)
         .map(str::to_string);
-    if driver == "pi" {
-        return Some(AgentKindSource {
-            slug: id,
-            command: Vec::new(),
-            driver,
-            display,
-        });
-    }
     let path = item
         .get("path")
         .and_then(serde_json::Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .unwrap_or_else(|| default_path_for_driver(&driver));
-    let mut command = vec![path];
+        .map(str::to_string);
+    let mut command: Vec<String> = path.into_iter().collect();
     if let Some(args) = item.get("args").and_then(serde_json::Value::as_array) {
         command.extend(args.iter().filter_map(|a| a.as_str()).map(str::to_string));
-    }
-    if command[0].is_empty() {
-        command.remove(0);
     }
     Some(AgentKindSource {
         slug: id,
         command,
-        driver,
         display,
     })
 }
@@ -331,12 +278,6 @@ pub trait AgentKindProvider: Send + Sync {
             .into_iter()
             .map(|kind| kind.id)
             .collect()
-    }
-    /// （embed-pi-agent-runtime 5.2）`driver="pi"` 的 agent id 集合：这些行是
-    /// 进程内执行体，catalog 的可达性由内置槽位（provider 注册表）状态覆盖，
-    /// 不做二进制探测。默认空集——测试 provider 无 pi 行。
-    async fn pi_agent_ids(&self) -> Vec<String> {
-        Vec::new()
     }
     /// The kind a new session gets when the operator does not request one:
     /// config `[acp] default` at the assembly point, with the same historical
@@ -359,12 +300,12 @@ impl ConfigAgentKindProvider {
     pub fn new(sources: Vec<AgentKindSource>) -> Self {
         Self {
             sources,
-            default_kind: "claude".to_string(),
+            default_kind: "sebas".to_string(),
         }
     }
 
     /// Config-driven production form（webui_cmd / run 装配点）：显式传入
-    /// `cfg.acp.default_kind().to_string()`。
+    /// `cfg.acp.default_kind().to_string()`（缺省即内置 `sebas`）。
     pub fn with_default_kind(sources: Vec<AgentKindSource>, default_kind: String) -> Self {
         Self {
             sources,
@@ -386,14 +327,6 @@ impl AgentKindProvider for ConfigAgentKindProvider {
             .collect()
     }
 
-    async fn pi_agent_ids(&self) -> Vec<String> {
-        self.sources
-            .iter()
-            .filter(|source| source.driver == "pi")
-            .map(|source| source.slug.clone())
-            .collect()
-    }
-
     fn default_agent_kind(&self) -> String {
         self.default_kind.clone()
     }
@@ -409,7 +342,6 @@ mod tests {
         AgentKindSource {
             slug: slug.to_string(),
             command: command.iter().map(|c| c.to_string()).collect(),
-            driver: "acp".to_string(),
             display: None,
         }
     }
@@ -431,16 +363,14 @@ mod tests {
     }
 
     /// fix-webui-qa-defects 7.1：display 兜底——显式配置优先；缺省一律
-    /// 回退 agent id（不再按 driver 推导——多个 claude 驱动的 agent 曾
-    /// 三项同名 "Claude Code"）。
+    /// 回退 agent id。
     #[tokio::test]
     async fn display_falls_back_to_the_agent_id() {
-        let mut src = source("myclaude", &["definitely-not-on-path-xyz"]);
-        src.driver = "claude".to_string();
+        let src = source("myagent", &["definitely-not-on-path-xyz"]);
         assert_eq!(
             discover_agent(&src).await.display,
-            "myclaude",
-            "no display config must fall back to the agent id, not a driver label"
+            "myagent",
+            "no display config must fall back to the agent id"
         );
 
         let mut src = source("codex", &["definitely-not-on-path-xyz"]);
@@ -458,48 +388,10 @@ mod tests {
         assert!(info.cause.is_none());
     }
 
-    /// （embed-pi-agent-runtime 5.2）pi 驱动是进程内执行体：即便 command 指向
-    /// 一个可执行文件也不得探测它（不 spawn `--version`），结果恒为占位状态。
-    #[tokio::test]
-    async fn pi_driver_is_not_binary_probed() {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = tempfile::tempdir().unwrap();
-        let marker = dir.path().join("probed.marker");
-        let script = dir.path().join("fake-pi");
-        std::fs::write(
-            &script,
-            format!("#!/bin/sh\ntouch {}\nexit 0\n", marker.display()),
-        )
-        .unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-
-        let mut src = source("pi", &[script.to_str().unwrap()]);
-        src.driver = "pi".to_string();
-        let info = discover_agent(&src).await;
-        assert!(!info.reachable, "pi 行不做二进制可达性判定: {info:?}");
-        assert_eq!(info.cause.as_deref(), Some(PI_EMBEDDED_CAUSE));
-        assert!(info.version.is_none());
-        assert!(
-            !marker.exists(),
-            "pi 行不得 spawn 任何二进制做探测: {}",
-            marker.display()
-        );
-    }
-
-    /// store 快照条目 → 探测源：claude 缺 path 回退内置 `claude`；acp 组装
-    /// 完整 argv；pi 行无命令（内置执行体不探测二进制）；空 argv 如实保留
-    /// （探测报 empty command）。
+    /// store 快照条目 → 探测源：path + args 组装完整 argv；缺 path 保留空
+    /// argv（探测报 empty command）。
     #[test]
     fn store_item_maps_to_probe_source() {
-        let claude = serde_json::json!({"id": "seeded", "driver": "claude"});
-        let src = source_from_store_item(&claude).unwrap();
-        assert_eq!(
-            src.command,
-            vec!["claude".to_string()],
-            "claude 缺 path 走内置"
-        );
-        assert_eq!(src.driver, "claude");
-
         let acp = serde_json::json!({
             "id": "cursor",
             "driver": "acp",
@@ -523,31 +415,6 @@ mod tests {
         );
     }
 
-    /// （5.2）pi 行返回无命令：path/args 仍解析但不再参与启动，也不回退默认
-    /// 二进制名；claude / acp 行为不变。
-    #[test]
-    fn pi_store_item_has_no_command() {
-        for item in [
-            serde_json::json!({"id": "pi", "driver": "pi"}),
-            serde_json::json!({"id": "pi", "driver": "pi", "path": "/opt/pi", "args": ["--x"]}),
-        ] {
-            let src = source_from_store_item(&item).unwrap();
-            assert!(src.command.is_empty(), "pi 行无命令: {src:?}");
-        assert_eq!(src.driver, "pi");
-        }
-
-        // acp 维持空串回退（无通用默认）。
-        let acp = serde_json::json!({"id": "x", "driver": "acp"});
-        assert!(source_from_store_item(&acp).unwrap().command.is_empty());
-
-        // claude 行为不变。
-        let claude = serde_json::json!({"id": "c", "driver": "claude"});
-        assert_eq!(
-            source_from_store_item(&claude).unwrap().command,
-            vec!["claude".to_string()]
-        );
-    }
-
     /// opencode (`opencode acp`) 走现有 `discover_agent` 探测应兼容：二进制在
     /// PATH 时报告 reachable + 裸版本号（add-opencode-acp 的接入契约）。
     /// 二进制缺失时该测试自动跳过（不入失败），CI 无 opencode 也绿。
@@ -563,9 +430,6 @@ mod tests {
             "reachable opencode has no cause: {info:?}"
         );
         let v = info.version.as_deref().unwrap_or_default();
-        // opencode `--version` 曾输出裸 semver（`1.18.25`）；≥2.x 起改为
-        // `opencode v2.0.8` 前缀形。探测契约（add-opencode-acp）只要求
-        // reachable + 非空版本串——断言「含数字的非空版本」，两种形态都过。
         assert!(
             !v.is_empty() && v.chars().any(|c| c.is_ascii_digit()),
             "opencode version should be a non-empty version string, got {v:?}"

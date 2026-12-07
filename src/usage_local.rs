@@ -59,7 +59,8 @@ use tokio::sync::mpsc;
 
 /// 回合终态 → 记录的 `status`（domain 常量原位再导出：本 crate 既有引用面）。
 pub use sebas_domain::usage::{
-    PROTOCOL_ACP, PROTOCOL_NATIVE, TURN_STATUS_CANCELLED, TURN_STATUS_FAILED, TURN_STATUS_FINISHED,
+    LEGACY_PROTOCOL_NATIVE, PROTOCOL_ACP, PROTOCOL_SEBAS, TURN_STATUS_CANCELLED,
+    TURN_STATUS_FAILED, TURN_STATUS_FINISHED,
 };
 
 // ---- 行 struct（写入者 = core，归属本模块）----
@@ -116,10 +117,17 @@ impl From<&UsageRecord> for LocalUsageRow {
 
 impl From<LocalUsageRow> for UsageRecord {
     fn from(r: LocalUsageRow) -> Self {
+        // own-sebas-agent 5.2：旧行上的 `native` 读时归一为 `sebas`（历史行
+        // 不重写）。
+        let protocol = if r.protocol == LEGACY_PROTOCOL_NATIVE {
+            PROTOCOL_SEBAS.to_string()
+        } else {
+            r.protocol
+        };
         UsageRecord {
             ts: r.ts,
             key: r.key,
-            protocol: r.protocol,
+            protocol,
             model: r.model,
             provider: r.provider,
             upstream_model: r.upstream_model,
@@ -558,7 +566,7 @@ mod tests {
         let rec1 = sample_record("2026-08-07T00:00:00+00:00");
         let mut rec2 = rec1.clone();
         rec2.model = Some("second".into());
-        rec2.protocol = PROTOCOL_NATIVE.to_string();
+        rec2.protocol = LEGACY_PROTOCOL_NATIVE.to_string();
         sink.record(rec1);
         sink.record(rec2);
 
@@ -569,7 +577,15 @@ mod tests {
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].model.as_deref(), Some("claude-sonnet"));
         assert_eq!(rows[1].model.as_deref(), Some("second"));
-        assert_eq!(rows[1].protocol, "native");
+        assert_eq!(
+            rows[1].protocol, LEGACY_PROTOCOL_NATIVE,
+            "历史行保持原样，不回写"
+        );
+        assert_eq!(
+            UsageRecord::from(rows[1].clone()).protocol,
+            PROTOCOL_SEBAS,
+            "旧 native 行读时归一为 sebas"
+        );
         assert!(rows[0].id.unwrap() < rows[1].id.unwrap(), "id 严格递增");
     }
 

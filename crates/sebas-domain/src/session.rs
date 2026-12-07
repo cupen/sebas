@@ -160,7 +160,7 @@ pub struct SessionInfo {
     /// `None` = 尚无 usage 事件。`#[serde(default)]` 兼容旧快照/旧事件。
     #[serde(default)]
     pub usage: Option<AppUsage>,
-    /// （wire-webui-sebas-agent-e2e D4）会话所属执行体：`"acp"` / `"native"`，
+    /// （wire-webui-sebas-agent-e2e D4）会话所属执行体：`"acp"` / `"sebas"`，
     /// 由复合后端在快照/事件中转时打标。`#[serde(default)]` 兼容旧报文
     /// （缺字段 = 未打标，展示层回退到 agent_kind / 默认执行体）。
     #[serde(default)]

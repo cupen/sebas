@@ -1,4 +1,4 @@
-use sebas_acp::claude::session::DriverEvent;
+use sebas_acp::session::DriverEvent;
 use sebas_channels::{ChannelEvent, ChannelKey};
 use sebas_dispatch::engine::{DispatchHandle, Out};
 use sebas_dispatch::state::{Mapping, SessionMap};
@@ -263,7 +263,7 @@ async fn tool_entries_carry_tool_use_id_and_structured_titles() {
 // 回合，命令产出自然独立成段。
 #[tokio::test]
 async fn compact_command_leaves_a_transcript_receipt_before_forwarding() {
-    use sebas_acp::claude::session::DriverCommand;
+    use sebas_acp::session::DriverCommand;
 
     let (router, mut out_rx) = DispatchHandle::new(SessionMap::new());
     let key = ChannelKey::new("web", "compact-receipt");

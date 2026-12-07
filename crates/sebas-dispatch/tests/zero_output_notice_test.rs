@@ -10,7 +10,7 @@
 //! 纯引擎路径（不拉子进程）：映射直插 + seed_card / dispatch_acp_event
 //! 驱动，与 turn_stall_test.rs 同一 harness。
 
-use sebas_acp::claude::session::DriverEvent;
+use sebas_acp::session::DriverEvent;
 use sebas_channels::ChannelKey;
 use sebas_dispatch::engine::{DispatchHandle, TurnStreamEvent};
 use sebas_dispatch::state::{Mapping, SessionMap};

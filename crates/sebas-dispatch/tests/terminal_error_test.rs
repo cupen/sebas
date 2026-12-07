@@ -1,7 +1,7 @@
 //! Terminal DriverEvent::Error: the router must remove the session mapping and
 //! emit an ❌ UpdateCard. Non-terminal errors keep the existing behaviour.
 
-use sebas_acp::claude::session::DriverEvent;
+use sebas_acp::session::DriverEvent;
 use sebas_channels::ChannelKey;
 use sebas_dispatch::cards::CardConfig;
 use sebas_dispatch::engine::{DispatchHandle, Out};

@@ -102,12 +102,3 @@ path = "src/main.rs"
 [[bin]]
 name = "fake-claude"
 path = "tests/bin/fake-claude.rs"
-
-# （fix-webui-qa-round2 1.5，D-C5）vendor 补丁：cc-agent-sdk 0.1.7 的
-# hook_callback 处理在 await hook future 期间持有 hook_callbacks 注册表
-# 锁——并行 tool_use 的第二个 PreToolUse 请求被串行阻塞到第一个审批出结果
-# （GUI 验收 D-C5「并行审批一次只渲染一张卡」的根因）。0.1.7 是 crates.io
-# 最新版（无上游修复可升），故 vendor 一份并做最小修复：克隆回调后、
-# await 之前先放锁。除该处与注释外与 0.1.7 逐字节一致。
-[patch.crates-io]
-cc-agent-sdk = { path = "vendor/cc-agent-sdk" }

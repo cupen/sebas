@@ -183,7 +183,7 @@ fn append_frame_texts(ev: &serde_json::Value) -> Vec<String> {
 // embed-pi-agent-runtime 6.3：内置 `native`（PI）槽位已在 core 进程内 embedded
 // 运行。旅程不再装配 fake pi 桩，改用 `sebas fake-provider` 作为 LLM 上游：
 // 起单进程工作台 → 经 BFF `POST /api/providers` 登记 anthropic provider（端点
-// 指 fake 的 addr）→ 建 `agent = "native"` 会话。回合形状由 fake 内置规则驱动
+// 指 fake 的 addr）→ 建 `agent = "sebas"` 会话。回合形状由 fake 内置规则驱动
 // （带 tools 无 tool_result → tool_use；有 → 终文本）。
 // ---------------------------------------------------------------------------
 
@@ -462,7 +462,7 @@ async fn pi_create_session(
     let mut body = serde_json::json!({
         "project_id": project_id,
         "prompt": prompt,
-        "agent": "native",
+        "agent": "sebas",
     });
     if let Some(m) = model {
         body["model"] = serde_json::Value::String(m.to_string());
@@ -8747,7 +8747,7 @@ mod agent_catalog {
             .filter_map(|a| a["id"].as_str().map(str::to_string))
             .collect();
         assert!(
-            ids.iter().any(|i| i == "native"),
+            ids.iter().any(|i| i == "sebas"),
             "native is always present: {body}"
         );
         assert!(
@@ -8848,7 +8848,7 @@ mod agent_catalog {
         // native 是内置保留 id（无 store 行）：不得被富化出 launch 键。
         let native_row = catalog["agents"]
             .as_array()
-            .and_then(|a| a.iter().find(|a| a["id"] == "native").cloned())
+            .and_then(|a| a.iter().find(|a| a["id"] == "sebas").cloned())
             .expect("native row");
         assert!(
             native_row.get("sessions_dir").is_none() && native_row.get("display_raw").is_none(),
@@ -9031,7 +9031,7 @@ mod agent_catalog {
             "seeded claude must probe: {claude}"
         );
         assert!(
-            find(&body, "native").is_object(),
+            find(&body, "sebas").is_object(),
             "native survives the restart: {body}"
         );
 
@@ -9934,7 +9934,7 @@ mod builtin_pi_agent {
                     v["agents"]
                         .as_array()?
                         .iter()
-                        .find(|a| a["id"] == "native" && a["reachable"] == reachable)
+                        .find(|a| a["id"] == "sebas" && a["reachable"] == reachable)
                         .cloned()
                 })
             },

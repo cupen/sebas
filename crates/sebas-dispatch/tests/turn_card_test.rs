@@ -7,7 +7,7 @@
 
 use std::time::Duration;
 
-use sebas_acp::claude::session::DriverEvent;
+use sebas_acp::session::DriverEvent;
 use sebas_channels::{ChannelEvent, ChannelKey};
 use sebas_dispatch::engine::{DispatchHandle, Out};
 use sebas_dispatch::state::{Mapping, SessionMap};

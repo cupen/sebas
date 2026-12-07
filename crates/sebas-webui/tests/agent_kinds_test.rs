@@ -44,7 +44,7 @@ fn info(id: &str, reachable: bool, cause: Option<&str>, version: Option<&str>) -
 }
 
 async fn app_with(kinds: Vec<AgentKindInfo>) -> axum::Router {
-    app_with_default(kinds, "claude".to_string()).await
+    app_with_default(kinds, "sebas".to_string()).await
 }
 
 async fn app_with_default(kinds: Vec<AgentKindInfo>, default_kind: String) -> axum::Router {
@@ -94,10 +94,10 @@ async fn agents_catalog_returns_canned_agents_with_optional_fields() {
     assert_eq!(agents.len(), 3);
     let native = agents
         .iter()
-        .find(|a| a["id"] == "native")
+        .find(|a| a["id"] == "sebas")
         .expect("native row");
-    // （make-pi-the-builtin-agent D6）内置槽位 display 改 `PI`（执行体改指 pi）。
-    assert_eq!(native["display"], "PI");
+    // 内置槽位 display 改 `sebas`（own-sebas-agent 5.2）。
+    assert_eq!(native["display"], "sebas");
 
     let claude = agents
         .iter()
@@ -131,27 +131,27 @@ async fn agents_catalog_returns_canned_agents_with_optional_fields() {
 }
 
 #[tokio::test]
-async fn agents_catalog_still_lists_native_when_no_provider_entries() {
+async fn agents_catalog_still_lists_sebas_when_no_provider_entries() {
     let app = app_with(vec![]).await;
     let (status, v) = get_json(&app, "/api/agents").await;
     assert_eq!(status, StatusCode::OK);
     let agents = v["agents"].as_array().unwrap();
-    assert_eq!(agents.len(), 1, "native row is always present");
-    assert_eq!(agents[0]["id"], "native");
+    assert_eq!(agents.len(), 1, "sebas row is always present");
+    assert_eq!(agents[0]["id"], "sebas");
 }
 
-/// （embed-pi-agent-runtime 4.5/5.2）内置槽位（native/PI）可用性以执行体
-/// 上报为唯一真源：`execution_bodies.native`（驱动侧按 provider 注册表判定）
+/// （embed-pi-agent-runtime 4.5/5.2）内置槽位（sebas）可用性以执行体
+/// 上报为唯一真源：`execution_bodies.sebas`（驱动侧按 provider 注册表判定）
 /// → catalog 的 `reachable` / `cause` 原样透传。cause 只指向配置面
 /// （Settings → Models），不提安装 / 二进制 / env 变量名。
 #[tokio::test]
-async fn native_availability_follows_the_execution_body() {
+async fn sebas_availability_follows_the_execution_body() {
     use sebas_webui::session_backend::{ExecutionBodyStatus, FakeBackend};
 
-    // 未配置 provider 时的如实上报（src/agent_backend.rs native_body）。
+    // 未配置 provider 时的如实上报（src/agent_backend.rs sebas_body）。
     let fake = Arc::new(FakeBackend::new());
     fake.set_execution_bodies(Some(vec![ExecutionBodyStatus {
-        name: "native".into(),
+        name: "sebas".into(),
         ok: false,
         cause: Some("未配置 provider — 到 Settings → Models 配置".into()),
     }]));
@@ -163,7 +163,7 @@ async fn native_availability_follows_the_execution_body() {
         WebUiOptions {
             agent_kinds: Arc::new(CannedProvider {
                 kinds: vec![],
-                default_kind: "claude".to_string(),
+                default_kind: "sebas".to_string(),
             }),
             ..Default::default()
         },
@@ -174,8 +174,8 @@ async fn native_availability_follows_the_execution_body() {
         .as_array()
         .unwrap()
         .iter()
-        .find(|a| a["id"] == "native")
-        .expect("native row always present");
+        .find(|a| a["id"] == "sebas")
+        .expect("sebas row always present");
     assert_eq!(native["reachable"], false, "{native}");
     let cause = native["cause"].as_str().unwrap_or_default();
     assert!(cause.contains("Settings → Models"), "{native}");
@@ -183,7 +183,7 @@ async fn native_availability_follows_the_execution_body() {
 
     // 有可用 provider → 执行体上报可达，catalog 行可达且无 cause。
     fake.set_execution_bodies(Some(vec![ExecutionBodyStatus {
-        name: "native".into(),
+        name: "sebas".into(),
         ok: true,
         cause: None,
     }]));
@@ -192,8 +192,8 @@ async fn native_availability_follows_the_execution_body() {
         .as_array()
         .unwrap()
         .iter()
-        .find(|a| a["id"] == "native")
-        .expect("native row always present");
+        .find(|a| a["id"] == "sebas")
+        .expect("sebas row always present");
     assert_eq!(native["reachable"], true, "{native}");
     assert!(native.get("cause").is_none(), "{native}");
 }
@@ -265,7 +265,7 @@ mod store_row_probe {
             WebUiOptions {
                 agent_kinds: Arc::new(CannedProvider {
                     kinds: vec![],
-                    default_kind: "claude".to_string(),
+                    default_kind: "sebas".to_string(),
                 }),
                 ..Default::default()
             },

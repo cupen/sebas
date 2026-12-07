@@ -10,7 +10,7 @@
 //! id — no dedup, no dropped second notification (the engine overwrites the
 //! old table per event).
 
-use sebas_acp::claude::manager::SessionManager;
+use sebas_acp::manager::SessionManager;
 use sebas_acp::session::{DriverCommand, DriverEvent};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -29,7 +29,7 @@ fn acp_manager(startup_timeout: Duration) -> SessionManager {
     let mut agents = HashMap::new();
     agents.insert(
         "acp".to_string(),
-        sebas_acp::claude::manager::AgentEntry {
+        sebas_acp::manager::AgentEntry {
             driver: Arc::new(sebas_acp::AcpDriver),
             startup_timeout,
         },

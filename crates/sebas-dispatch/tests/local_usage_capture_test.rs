@@ -7,7 +7,7 @@
 //!   （不以全零冒充「已上报 0」）；
 //! - 钩子未装配（im-only router / 单测）时结算静默零动作。
 
-use sebas_acp::claude::session::DriverEvent;
+use sebas_acp::session::DriverEvent;
 use sebas_dispatch::engine::DispatchHandle;
 use sebas_dispatch::state::SessionMap;
 use sebas_domain::usage::UsageRecord;

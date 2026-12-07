@@ -5,7 +5,7 @@
 //! `answer_permission` 把决策映射回 `DriverCommand::PermissionReply` 并经
 //! `Out::SendAcp` 回路由（`Escalate` 降级 `AllowOnce`）。
 
-use sebas_acp::claude::session::{DriverCommand, DriverEvent, Decision};
+use sebas_acp::session::{DriverCommand, DriverEvent, Decision};
 use sebas_channels::ChannelKey;
 use sebas_dispatch::engine::Out;
 use sebas_dispatch::state::{Mapping, SessionMap};

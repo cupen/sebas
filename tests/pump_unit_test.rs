@@ -4,7 +4,7 @@
 //! 不依赖 fake-claude 二进制。
 
 use sebas::run::spawn_acp_pump;
-use sebas_acp::claude::session::DriverEvent;
+use sebas_acp::session::DriverEvent;
 use sebas_dispatch::engine::{DispatchHandle, Out};
 use sebas_dispatch::state::{Mapping, SessionMap};
 use std::sync::Arc;

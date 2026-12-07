@@ -29,6 +29,11 @@ pub mod error;
 pub mod fake_provider_cmd;
 pub mod native_dispatch_bridge;
 pub mod provider;
+/// 内置 `sebas` 内核的 provider 注册表解析（端点 / 凭据 / 模型面与可用性）。
+pub mod provider_resolution;
+/// 内置 `sebas` 内核装配面的**活** provider 槽位（注册表在进程启动后变化
+/// 时整体替换，可用性与 spawn 同源）。
+pub(crate) mod provider_slot;
 pub mod run;
 pub mod sebas_state;
 mod session_boot;
@@ -37,7 +42,6 @@ pub mod skills;
 /// `sebas skills` 命令行面（add-agent-skills 4.1–4.4；core 逻辑在
 /// [`skills`]，这里是薄壳）。
 pub mod skills_cmd;
-pub mod spawn_env;
 /// 本地回合用量账本（add-local-usage-statistics：usage_local.db 的行 struct、
 /// 单写 sink、双算规避门控与 source 三口径查询编排）。
 pub mod usage_local;

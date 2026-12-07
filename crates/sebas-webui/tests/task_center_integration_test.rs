@@ -124,7 +124,6 @@ async fn full_task_lifecycle_over_http_and_ws() {
                 vec![sebas_webui::agent_kinds::AgentKindSource {
                     slug: "claude".into(),
                     command: vec!["claude".into()],
-                    driver: "claude".into(),
                     display: None,
                 }],
             )),

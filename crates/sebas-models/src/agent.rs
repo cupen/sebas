@@ -163,7 +163,7 @@ impl ModelSlotMapping {
     }
 }
 
-/// 会话模型词汇里的显式缺省条目（与 `sebas_acp::claude::DEFAULT_CLAUDE_MODEL`
+/// 会话模型词汇里的显式缺省条目（与 `sebas_acp::DEFAULT_CLAUDE_MODEL`
 /// 同词——两处都是「回到 CLI 默认模型」的语义，此处避免 sebas-models 依赖
 /// sebas-acp 而本地镜像一份常量）。
 pub const DEFAULT_CLAUDE_MODEL_ALIAS: &str = "default";
@@ -320,22 +320,14 @@ fn default_idle_kill() -> u64 {
     172800
 }
 
-/// 与根 crate `config.rs` 的缺省值同源（`default_claude_path`）。
-pub const DEFAULT_CLAUDE_PATH: &str = "claude";
-
-/// 与根 crate `config.rs` 的缺省值同源（`default_pi_path`）。
-pub const DEFAULT_PI_PATH: &str = "pi";
-
-/// 与根 crate `config.rs` 的缺省值同源（`default_pi_sessions_dir`）。
-pub const DEFAULT_PI_SESSIONS_DIR: &str = "~/.pi/agent/sessions";
-
 /// agents 表行上保留的内置内核 id（mutation 层拒绝 put/delete）。
-pub const RESERVED_NATIVE_ID: &str = "native";
+/// own-sebas-agent 5.2：内置体 wire id 由 `native` 改名为 `sebas`。
+pub const RESERVED_SEBAS_ID: &str = "sebas";
 
 impl Default for AgentDefinition {
     fn default() -> Self {
         Self {
-            driver: "claude".to_string(),
+            driver: "acp".to_string(),
             path: None,
             args: Vec::new(),
             display: None,
@@ -348,17 +340,16 @@ impl Default for AgentDefinition {
     }
 }
 
-/// 驱动标签的封闭集（决策 4：驱动实现仍封闭于 `claude` | `acp`；opencode
-/// 是表单预设，存储为 `driver=acp` + command argv。add-pi-driver 追加 `pi`
-/// ——pi 走自有 headless RPC，不是通用 ACP）。
+/// 驱动标签的封闭集：只剩通用 ACP 驱动（opencode 是表单预设，存储为
+/// `driver = "acp"` + command argv）。`claude` / `pi` 已退休，store 写入面
+/// 同样拒绝（own-sebas-agent 5.3）。
 pub fn is_valid_driver(driver: &str) -> bool {
-    driver == "claude" || driver == "acp" || driver == "pi"
+    driver == "acp"
 }
 
 impl AgentDefinition {
-    /// launch argv：claude → `[path, args..]`；acp → `[path, args..]`（path
-    /// 即 command[0]）。`path` 缺省时 claude 回退 `"claude"`、acp 视为空
-    /// argv（catalog 探测报 `empty command`）。
+    /// launch argv：`[path, args..]`（path 即 command[0]）。`path` 缺省视为
+    /// 空 argv（catalog 探测报 `empty command`）。
     pub fn command(&self) -> Vec<String> {
         let head = self
             .path
@@ -366,15 +357,7 @@ impl AgentDefinition {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string)
-            .unwrap_or_else(|| {
-                if self.driver == "claude" {
-                    DEFAULT_CLAUDE_PATH.to_string()
-                } else if self.driver == "pi" {
-                    DEFAULT_PI_PATH.to_string()
-                } else {
-                    String::new()
-                }
-            });
+            .unwrap_or_default();
         let mut v = vec![head];
         v.extend(self.args.iter().cloned());
         if v[0].is_empty() {
@@ -615,16 +598,13 @@ mod tests {
         );
     }
 
-    /// launch argv 形状：claude 缺 path 回退内置 `"claude"`；acp 缺 path →
-    /// 空 argv。
+    /// launch argv 形状：缺 path → 空 argv（不再有 driver 专属回退二进制）。
     #[test]
     fn command_shapes_follow_driver() {
-        let mut def = definition("claude", None, &["--model", "opus"]);
-        assert_eq!(def.command(), vec!["claude".to_string(), "--model".into(), "opus".into()]);
-        def.path = Some("  ".into());
-        assert_eq!(def.command()[0], "claude", "空白 path 视同缺省");
         let acp = definition("acp", None, &[]);
         assert!(acp.command().is_empty(), "acp 无 command[0] = 空 argv");
+        let blank = definition("acp", Some("  "), &["--model", "opus"]);
+        assert!(blank.command().is_empty(), "空白 path 视同缺省");
         assert_eq!(AgentRow::from_definition("x", &definition("acp", Some("cursor-agent"), &["acp"]), "ui").to_definition().command(),
             vec!["cursor-agent".to_string(), "acp".to_string()]);
     }
@@ -632,10 +612,11 @@ mod tests {
     /// 驱动标签封闭集 + 保留 id。
     #[test]
     fn driver_tag_set_is_closed() {
-        assert!(is_valid_driver("claude"));
         assert!(is_valid_driver("acp"));
+        assert!(!is_valid_driver("claude"), "claude 驱动已退休");
+        assert!(!is_valid_driver("pi"), "pi 驱动已退休");
         assert!(!is_valid_driver("gemini"));
-        assert_eq!(RESERVED_NATIVE_ID, "native");
+        assert_eq!(RESERVED_SEBAS_ID, "sebas");
     }
 
     /// 快照条目投影：launch 槽位与 put 载荷同词表（数组保持数组），身份与

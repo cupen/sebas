@@ -6,7 +6,7 @@
 //! - 上报过的会话投影**会话累计量**：随 UsageUpdate 落账、不随 Finished
 //!   清零（回合缓冲 `st.usage` 的 feishu footer 语义不动）。
 
-use sebas_acp::claude::session::DriverEvent;
+use sebas_acp::session::DriverEvent;
 use sebas_channels::ChannelKey;
 use sebas_dispatch::engine::DispatchHandle;
 use sebas_dispatch::state::{Mapping, SessionMap};

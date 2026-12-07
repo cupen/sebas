@@ -1,6 +1,6 @@
 //! CardStateMap 存储语义单测（FSM/累积在 card_state_test 的后续测试 + Task 5 覆盖）。
 
-use sebas_acp::claude::session::DriverEvent;
+use sebas_acp::session::DriverEvent;
 use sebas_channels::card::ChannelElement as CardElement;
 use sebas_dispatch::card_state::{CardState, CardStateMap};
 use sebas_dispatch::cards::CardConfig;
@@ -515,7 +515,7 @@ async fn permission_card_click_emits_resolved_card_flip() {
     match &o1 {
         Out::SendAcp {
             cmd:
-                sebas_acp::claude::session::DriverCommand::PermissionReply {
+                sebas_acp::session::DriverCommand::PermissionReply {
                     request_id,
                     decision,
                     ..
@@ -525,7 +525,7 @@ async fn permission_card_click_emits_resolved_card_flip() {
             assert_eq!(request_id, "req-1");
             assert!(matches!(
                 decision,
-                sebas_acp::claude::session::Decision::AllowOnce
+                sebas_acp::session::Decision::AllowOnce
             ));
         }
         other => panic!("expected SendAcp PermissionReply, got {other:?}"),
@@ -611,12 +611,12 @@ fn render_resolved_card_includes_label() {
 // （聊天级 allowlist 已退役：签名匹配/grant_all 存储与「命中即放行」路径
 // 全部删除，自动放行一律由 driver 层 mode 门控执法。）
 
-use sebas_acp::claude::session::{DriverCommand, Decision};
+use sebas_acp::session::{DriverCommand, Decision};
 use serde_json::json;
 
 #[tokio::test]
 async fn allow_session_click_replies_then_switches_mode_to_auto() {
-    use sebas_acp::claude::session::DriverEvent;
+    use sebas_acp::session::DriverEvent;
     use sebas_channels::{ChannelAction, ChannelEvent, ChannelKey};
     use sebas_dispatch::engine::{DispatchHandle, Out};
     use sebas_dispatch::state::{Mapping, SessionMap};
@@ -781,7 +781,7 @@ async fn allow_session_click_replies_then_switches_mode_to_auto() {
 
 #[tokio::test]
 async fn allow_session_click_failure_keeps_allow_and_reports_honestly() {
-    use sebas_acp::claude::session::DriverEvent;
+    use sebas_acp::session::DriverEvent;
     use sebas_channels::{ChannelAction, ChannelEvent, ChannelKey};
     use sebas_dispatch::engine::{DispatchHandle, Out};
     use sebas_dispatch::state::{Mapping, SessionMap};
@@ -897,7 +897,7 @@ async fn later_requests_still_render_cards_after_allow_session() {
     // allowlist 路径不复存在：点击「本会话不再询问」后，dispatch 侧不再
     // 自动放行任何请求——后续 PermissionRequest 照常出卡（自动放行由
     // driver 层 mode 门控在 hook 里执法，根本不产生请求）。
-    use sebas_acp::claude::session::DriverEvent;
+    use sebas_acp::session::DriverEvent;
     use sebas_channels::{ChannelAction, ChannelEvent, ChannelKey};
     use sebas_dispatch::engine::{DispatchHandle, Out};
     use sebas_dispatch::state::{Mapping, SessionMap};
@@ -1064,7 +1064,7 @@ async fn permission_request_without_grant_still_renders_card() {
 // （浏览器旅程 slash-commands 的 +2 断言稳定失败即此根因）。
 #[tokio::test]
 async fn webui_compact_flips_card_state_so_followup_enqueues() {
-    use sebas_acp::claude::session::DriverCommand;
+    use sebas_acp::session::DriverCommand;
     use sebas_dispatch::state::Mapping;
 
     let map = SessionMap::new();

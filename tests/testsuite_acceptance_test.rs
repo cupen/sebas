@@ -501,7 +501,7 @@ mod model_and_provider {
     }
 
     /// Built-in-slot (native/PI) journey（embed-pi-agent-runtime 6.3）：
-    /// `agent: "native"` 的会话跑**进程内** pi（无子进程、无 pi 安装），provider
+    /// `agent: "sebas"` 的会话跑**进程内**内核（无子进程、无安装），provider
     /// 经 BFF 登记、密钥只在内存注入，上游是 `sebas fake-provider`。
     /// 断言：native 槽位会话 key 为 web 形态、工具环收敛到 fake 上游终文本、
     /// 模型面来自 provider 注册表。
@@ -579,7 +579,7 @@ mod model_and_provider {
             &format!("{dashboard_url}/api/sessions"),
             serde_json::json!({
                 "prompt": "hello",
-                "agent": "native",
+                "agent": "sebas",
                 "project_id": project_id,
             }),
         )

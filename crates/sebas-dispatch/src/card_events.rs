@@ -5,7 +5,7 @@
 //! 结果按 spec 渲染成飞书 card JSON（decouple-feishu-channel task 3）。
 
 use crate::cards::CardConfig;
-use sebas_acp::claude::session::DriverEvent;
+use sebas_acp::session::DriverEvent;
 use sebas_channels::card::{ChannelElement, CollapsiblePanel, DivText, RichText};
 
 /// 卡片累积的中立输入（extract-im-service）：core 内的 `DriverEvent` 与 im

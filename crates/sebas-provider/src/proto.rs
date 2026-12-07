@@ -7,7 +7,7 @@
 //! `crate::config::ProviderConfig::url_for`），wire 格式仍同族。
 //!
 //! Renamed from `Protocol` to disambiguate from
-//! `sebas_acp::claude::AgentProtocol` (which carries the same meaning but at the
+//! `sebas_acp::AgentProtocol` (which carries the same meaning but at the
 //! agent→upstream seam, not the router→upstream seam).
 
 use serde::{Deserialize, Serialize};

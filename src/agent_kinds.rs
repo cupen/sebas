@@ -22,12 +22,10 @@ pub async fn run(args: ListArgs) -> Result<()> {
 
     // add-agent-settings-and-session-titles 3.2：目录 = **union**（与
     // webui `GET /api/agents` 同源）——store 行优先（store 是唯一权威，
-    // 同 id 的 config 条目被取代），config-only 条目随后。
+    // 同 id 的 config 条目被取代），config-only 条目随后；内置 `sebas`
+    // 槽位恒在首行。
     let store_rows = crate::agent_store::load_store_rows_readonly();
     let mut sources: Vec<sebas_webui::agent_kinds::AgentKindSource> = Vec::new();
-    // （embed-pi-agent-runtime 5.2）pi 是进程内执行体：探测源不给命令，且
-    // 可达性按 provider 注册表判定（与 webui catalog 同口径）。
-    let mut pi_ids: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     // 墓碑行不进目录，但同 id 的 config 条目也一并排除（与 webui catalog
     // 同语义：删除对 config 种子 agent 同样生效）。
     let tombstoned: std::collections::BTreeSet<String> = store_rows
@@ -37,17 +35,9 @@ pub async fn run(args: ListArgs) -> Result<()> {
         .collect();
     for row in store_rows.iter().filter(|r| !r.is_deleted()) {
         let def = row.to_definition();
-        if def.driver == "pi" {
-            pi_ids.insert(row.id.clone());
-        }
         sources.push(sebas_webui::agent_kinds::AgentKindSource {
             slug: row.id.clone(),
-            command: if def.driver == "pi" {
-                Vec::new()
-            } else {
-                def.command()
-            },
-            driver: def.driver,
+            command: def.command(),
             display: def.display,
         });
     }
@@ -58,35 +48,29 @@ pub async fn run(args: ListArgs) -> Result<()> {
         if existing.contains(slug) || tombstoned.contains(slug) {
             continue;
         }
-        if def.driver == "pi" {
-            pi_ids.insert(slug.clone());
-        }
         sources.push(sebas_webui::agent_kinds::AgentKindSource {
             slug: slug.clone(),
-            command: if def.driver == "pi" {
-                Vec::new()
-            } else {
-                def.command()
-            },
-            driver: def.driver.clone(),
+            command: def.command(),
             display: def.display.clone(),
         });
     }
 
     let mut kinds: Vec<AgentKindInfo> = Vec::new();
+    // 内置 `sebas` 槽位：按 provider 注册表判定可用性（与 core 执行体同一
+    // 口径）。CLI 进程没有进程级 state engine：只读打开 settings.db 取快照；
+    // 库不可用 = 空注册表。
+    let persisted = crate::agent_store::load_persisted_state_readonly().unwrap_or_default();
+    let (ok, cause) = crate::provider_resolution::registry_ready(&persisted);
+    kinds.push(AgentKindInfo {
+        id: "sebas".into(),
+        display: "sebas".into(),
+        reachable: ok,
+        cause,
+        version: None,
+        display_raw: None,
+    });
     for src in &sources {
         kinds.push(discover_agent(src).await);
-    }
-    if !pi_ids.is_empty() {
-        // provider 注册表判定。CLI 进程没有进程级 state engine：只读打开
-        // settings.db 取快照（3c-fix），与 core 执行体共用
-        // `native_provider_ready_with` 同一口径；库不可用 = 空注册表。
-        let persisted = crate::agent_store::load_persisted_state_readonly().unwrap_or_default();
-        let (ok, cause) = crate::spawn_env::native_provider_ready_with(&persisted);
-        for kind in kinds.iter_mut().filter(|k| pi_ids.contains(&k.id)) {
-            kind.reachable = ok;
-            kind.cause.clone_from(&cause);
-        }
     }
 
     if args.json {
@@ -129,7 +113,6 @@ mod tests {
         let info = discover_agent(&sebas_webui::agent_kinds::AgentKindSource {
             slug: "gemini".into(),
             command: vec!["sebas-nonexistent-binary-xyz-12345".into()],
-            driver: "acp".into(),
             display: None,
         })
         .await;
@@ -143,12 +126,12 @@ mod tests {
     fn format_table_renders_slug_reachability_version_cause() {
         let kinds = vec![
             AgentKindInfo {
-                id: "claude".into(),
-                display: "Claude Code".into(),
+                id: "opencode".into(),
+                display: "OpenCode".into(),
                 reachable: true,
                 cause: None,
-                version: Some("claude v1.2.3".into()),
-                display_raw: Some("Claude Code".into()),
+                version: Some("opencode v2.0.8".into()),
+                display_raw: Some("OpenCode".into()),
             },
             AgentKindInfo {
                 id: "gemini".into(),
@@ -162,7 +145,7 @@ mod tests {
         assert_eq!(
             format_table(&kinds),
             vec![
-                "claude true claude v1.2.3 -".to_string(),
+                "opencode true opencode v2.0.8 -".to_string(),
                 "gemini false - command not found".to_string(),
             ]
         );

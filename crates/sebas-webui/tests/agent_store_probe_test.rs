@@ -32,7 +32,7 @@ impl AgentKindProvider for EmptyProvider {
     }
 
     fn default_agent_kind(&self) -> String {
-        "claude".to_string()
+        "sebas".to_string()
     }
 }
 
@@ -68,7 +68,7 @@ async fn app_after_gui_create(agent_payload: serde_json::Value) -> axum::Router 
     let engine = sebas_dispatch::state_store::engine().expect("fixture engine");
     sebas_dispatch::state_store::agents_mutation(
         engine,
-        &serde_json::json!({ "op": "put", "id": "claude-error", "agent": agent_payload }),
+        &serde_json::json!({ "op": "put", "id": "acp-probe", "agent": agent_payload }),
     )
     .await
     .expect("agents put");
@@ -97,7 +97,7 @@ fn agents_row<'a>(v: &'a Value, id: &str) -> &'a Value {
 }
 
 fn store_row(v: &Value) -> &Value {
-    agents_row(v, "claude-error")
+    agents_row(v, "acp-probe")
 }
 
 /// spec 场景「GUI-created agent with an absolute Windows path is reachable」：
@@ -107,9 +107,9 @@ async fn gui_created_agent_with_existing_path_is_reachable_through_the_store() {
     let exe = existing_executable();
     let forward = exe.to_string_lossy().replace('\\', "/");
     let app = app_after_gui_create(serde_json::json!({
-        "driver": "claude",
+        "driver": "acp",
         "path": forward,
-        "args": ["--scenario", "error"],
+        "args": ["acp"],
     }))
     .await;
     let (_, v) = get_json(&app, "/api/agents").await;
@@ -128,7 +128,7 @@ async fn gui_created_agent_with_existing_path_is_reachable_through_the_store() {
 async fn gui_created_agent_with_backslash_path_is_reachable() {
     let exe = existing_executable();
     let app = app_after_gui_create(serde_json::json!({
-        "driver": "claude",
+        "driver": "acp",
         "path": exe.to_string_lossy(),
     }))
     .await;
@@ -147,7 +147,7 @@ async fn gui_created_agent_with_missing_path_stays_honestly_unreachable() {
         "/definitely/not/here/fake-claude".to_string()
     };
     let app = app_after_gui_create(serde_json::json!({
-        "driver": "claude",
+        "driver": "acp",
         "path": missing,
     }))
     .await;
@@ -157,38 +157,18 @@ async fn gui_created_agent_with_missing_path_stays_honestly_unreachable() {
     assert_eq!(row["cause"], "command not found", "honest cause: {row}");
 }
 
-/// （embed-pi-agent-runtime 4.5/5.2 集成）`driver = "pi"` 的 store 行在
-/// catalog 中的可达性与内置 `native` 执行体**同源**：不探测行上的
-/// `path`/`args`，而是取执行体上报（provider 注册表判定）。同一 Router 实例
-/// 上切换两态，验证「配置好 provider 后下一次刷新即可达、无需重装配」。
+/// （own-sebas-agent 5.2/5.4）内置 `sebas` 行的可达性与执行体**同源**：
+/// 不探测二进制，而是取 provider 注册表判定。同一 Router 实例上切换两态，
+/// 验证「配置好 provider 后下一次刷新即可达、无需重装配」。
 #[tokio::test]
-async fn pi_store_row_reachability_mirrors_the_native_execution_body() {
+async fn builtin_sebas_row_reachability_mirrors_the_execution_body() {
     use sebas_webui::session_backend::ExecutionBodyStatus;
 
     let _engine = sebas_dispatch::test_engine::install_fresh();
-    let engine = sebas_dispatch::state_store::engine().expect("fixture engine");
-    sebas_dispatch::state_store::agents_mutation(
-        engine,
-        &serde_json::json!({
-            "op": "put",
-            "id": "pi",
-            // path/args 指向不存在的位置：pi 行的可用性绝不能被二进制探测左右。
-            "agent": {
-                "driver": "pi",
-                "path": "/definitely/absent/pi",
-                "args": ["--provider", "anthropic"],
-            },
-        }),
-    )
-    .await
-    .expect("agents put");
-    let rows = engine.load_agents().await.expect("agents load");
-    let snapshot = sebas_models::agent::AgentRow::snapshot_value(&rows);
 
     let fake = Arc::new(sebas_webui::session_backend::FakeBackend::new());
-    fake.set_state_domain("agents", Some(snapshot));
     fake.set_execution_bodies(Some(vec![ExecutionBodyStatus {
-        name: "native".into(),
+        name: "sebas".into(),
         ok: false,
         cause: Some("未配置 provider — 到 Settings → Models 配置".into()),
     }]));
@@ -202,30 +182,30 @@ async fn pi_store_row_reachability_mirrors_the_native_execution_body() {
         },
     );
 
-    // 空 provider 注册表：pi 行如实不可达，cause 与 native 逐字同源。
+    // 空 provider 注册表：内置行如实不可达，cause 与执行体逐字同源。
     let (_, v) = get_json(&app, "/api/agents").await;
-    let pi = agents_row(&v, "pi");
-    assert_eq!(pi["reachable"], false, "{pi}");
+    let sebas = agents_row(&v, "sebas");
+    assert_eq!(sebas["reachable"], false, "{sebas}");
     assert_eq!(
-        pi["cause"], "未配置 provider — 到 Settings → Models 配置",
-        "pi row must reuse the native execution-body cause: {pi}"
+        sebas["cause"], "未配置 provider — 到 Settings → Models 配置",
+        "builtin row must reuse the execution-body cause: {sebas}"
     );
     assert!(
-        pi.get("version").is_none(),
-        "no binary probe → no version on a pi row: {pi}"
+        sebas.get("version").is_none(),
+        "no binary probe → no version on the builtin row: {sebas}"
     );
 
     // 配好 provider（执行体转可达）：同实例下一次刷新即达标，无需重装配。
     fake.set_execution_bodies(Some(vec![ExecutionBodyStatus {
-        name: "native".into(),
+        name: "sebas".into(),
         ok: true,
         cause: None,
     }]));
     let (_, v) = get_json(&app, "/api/agents").await;
-    let pi = agents_row(&v, "pi");
-    assert_eq!(pi["reachable"], true, "{pi}");
+    let sebas = agents_row(&v, "sebas");
+    assert_eq!(sebas["reachable"], true, "{sebas}");
     assert!(
-        pi.get("cause").is_none(),
-        "reachable pi row must omit cause: {pi}"
+        sebas.get("cause").is_none(),
+        "reachable builtin row must omit cause: {sebas}"
     );
 }

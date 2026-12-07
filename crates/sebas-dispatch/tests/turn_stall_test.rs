@@ -10,7 +10,7 @@
 //! 纯引擎路径（不拉子进程）：映射直插 + seed_card / apply_event 驱动相位，
 //! 时钟经 `rewind_last_event_for_test` 回拨模拟长停滞。
 
-use sebas_acp::claude::session::DriverEvent;
+use sebas_acp::session::DriverEvent;
 use sebas_channels::{ChannelEvent, ChannelKey};
 use sebas_dispatch::card_state::phase;
 use sebas_dispatch::engine::{DispatchHandle, Out, SessionEvent};
@@ -95,7 +95,7 @@ async fn stalled_turn_force_settles_drains_and_notifies() {
         match out {
             Some(Out::SendCard { .. }) => saw_card = true,
             Some(Out::SendAcp {
-                cmd: sebas_acp::claude::session::DriverCommand::ContinueSession { prompt, .. },
+                cmd: sebas_acp::session::DriverCommand::ContinueSession { prompt, .. },
                 ..
             }) => {
                 continue_prompt = Some(prompt);
@@ -203,7 +203,7 @@ async fn parked_permission_is_exempt_until_it_resolves() {
     router
         .emit(Out::SendAcp {
             session_id: "s-parked".into(),
-            cmd: sebas_acp::claude::session::DriverCommand::PermissionReply {
+            cmd: sebas_acp::session::DriverCommand::PermissionReply {
                 session_id: "s-parked".into(),
                 request_id: "req-1".into(),
                 decision: sebas_acp::Decision::AllowOnce,
@@ -384,7 +384,7 @@ async fn seed_phase_stall_is_also_force_settled_and_drains() {
             .ok()
             .flatten();
         if let Some(Out::SendAcp {
-            cmd: sebas_acp::claude::session::DriverCommand::ContinueSession { prompt, .. },
+            cmd: sebas_acp::session::DriverCommand::ContinueSession { prompt, .. },
             ..
         }) = out
         {
@@ -720,7 +720,7 @@ async fn parked_entry_and_exit_each_publish_updated_with_parked_count() {
     router
         .emit(Out::SendAcp {
             session_id: "s-parked-flip".into(),
-            cmd: sebas_acp::claude::session::DriverCommand::PermissionReply {
+            cmd: sebas_acp::session::DriverCommand::PermissionReply {
                 session_id: "s-parked-flip".into(),
                 request_id: "req-flip-1".into(),
                 decision: sebas_acp::Decision::AllowOnce,

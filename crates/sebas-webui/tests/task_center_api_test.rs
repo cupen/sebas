@@ -202,7 +202,6 @@ async fn spawn_app_with(
             .map(|slug| sebas_webui::agent_kinds::AgentKindSource {
                 slug: (*slug).to_string(),
                 command: vec![(*slug).to_string()],
-                driver: "claude".to_string(),
                 display: None,
             })
             .collect(),

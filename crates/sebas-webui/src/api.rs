@@ -101,7 +101,7 @@ pub async fn summary(State(state): State<WebUiState>) -> Response {
         "active_session_key": focused.as_ref().map(encode_session_key),
         "reachability": reachability_payload(&reachability),
         // wire-webui-sebas-agent-e2e：双执行体的逐体可用性。前端 composer 按
-        // 此渲染（缺凭据的 native 禁选 + cause 标注）；后端不区分执行体时
+        // 此渲染（缺 provider 的 sebas 禁选 + cause 标注）；后端不区分执行体时
         // 省略该段（前端降级为只看整体 reachability）。
         "execution_bodies": state
             .backend
@@ -678,9 +678,9 @@ pub async fn env_vars() -> Response {
 /// add-agent-settings-and-session-titles 3.2 改 **union**）：agents 库全行
 /// （config 种子行与 Settings 创建行同权，store 是唯一权威——同 id 的 config
 /// 注册表条目被 store 行取代）+ config-only 条目（store 暂不可达时的降级
-/// 面）+ 内置内核 `"native"` 一行（可用性来自执行体自身的凭据上报，与 ACP
-/// 的 binary 探测语义不同源，如实区分）。每行探测 reachable/cause/version；
-/// `driver` 是配置层概念，不在响应中出现。
+/// 面）+ 内置 `"sebas"` 一行（可用性来自执行体自身的 provider 注册表上报，
+/// 与 ACP 的 binary 探测语义不同源，如实区分）。每行探测
+/// reachable/cause/version；`driver` 是配置层概念，不在响应中出现。
 pub async fn agent_kinds(State(state): State<WebUiState>) -> Response {
     let mut agents = state.agent_kinds.agent_kinds().await;
     // store union：同 id store 行赢（config 只是种子源）；store 行按 id
@@ -723,36 +723,19 @@ pub async fn agent_kinds(State(state): State<WebUiState>) -> Response {
             agents.push(crate::agent_kinds::discover_agent(src).await);
         }
     }
-    let native = state
+    // 内置 `sebas` 槽位（own-sebas-agent 5.2）：恒在目录首行，可用性来自
+    // 执行体自身按 provider 注册表的报告（与 `/api/summary` 的
+    // `execution_bodies` 同源，报可达与可创建不漂移）。
+    let builtin = state
         .backend
         .execution_bodies()
         .await
-        .and_then(|bodies| bodies.into_iter().find(|b| b.name == "native"));
-    // （embed-pi-agent-runtime 5.2）`driver="pi"` 的行是进程内执行体：可达性
-    // 与内置槽位同源（provider 注册表），不探测二进制。config 侧由 provider
-    // 标记，store 侧看行上的 driver。
-    let mut pi_ids: std::collections::BTreeSet<String> =
-        state.agent_kinds.pi_agent_ids().await.into_iter().collect();
-    for row in &store_rows {
-        if row.get("driver").and_then(serde_json::Value::as_str) == Some("pi")
-            && let Some(id) = row.get("id").and_then(serde_json::Value::as_str)
-        {
-            pi_ids.insert(id.to_string());
-        }
-    }
-    if let Some(native) = &native {
-        for agent in agents.iter_mut().filter(|a| pi_ids.contains(&a.id)) {
-            agent.reachable = native.ok;
-            agent.cause.clone_from(&native.cause);
-        }
-    }
+        .and_then(|bodies| bodies.into_iter().find(|b| b.name == "sebas"));
     agents.push(crate::agent_kinds::AgentKindInfo {
-        id: "native".into(),
-        // （make-pi-the-builtin-agent D6）内置槽位 display 改 `PI`：槽位执行体
-        // 已从自研内核改指 pi driver，display 如实反映。
-        display: "PI".into(),
-        reachable: native.as_ref().map(|n| n.ok).unwrap_or(false),
-        cause: native.and_then(|n| n.cause),
+        id: "sebas".into(),
+        display: "sebas".into(),
+        reachable: builtin.as_ref().map(|b| b.ok).unwrap_or(false),
+        cause: builtin.and_then(|b| b.cause),
         version: None,
         display_raw: None,
     });
@@ -771,7 +754,7 @@ pub async fn agent_kinds(State(state): State<WebUiState>) -> Response {
 /// catalog 探测行 × store 行快照的富化（纯函数，[`agent_kinds`] 的装配半边）：
 /// 按 id 把 store 行的 launch 定义字段（driver/display/path/args/work_dir/
 /// sessions_dir 的原始值）加到对应 catalog 行上——键缺省 = 未设置。内置
-/// `native` 行与 config-only 行不在 store 快照里，原样透传。
+/// 内置 `sebas` 行与 config-only 行不在 store 快照里，原样透传。
 pub(crate) fn enrich_agent_catalog_rows(
     agents: Vec<crate::agent_kinds::AgentKindInfo>,
     store_rows: &[serde_json::Value],
@@ -841,7 +824,7 @@ pub struct CreateSessionRequest {
     #[serde(default)]
     pub project_id: Option<String>,
     /// 必填：目标 agent id——`[acp.agents.*]` 配置键名（如 `claudecode`、
-    /// `codex`）或保留值 `"native"`（内置内核）。旧 `backend` 字段与
+    /// `codex`）或保留值 `"sebas"`（内置内核）。旧 `backend` 字段与
     /// driver 名不再是合法 wire（会话创建后 agent 不可变，故创建时必须
     /// 显式选定）。
     pub agent: String,
@@ -903,11 +886,11 @@ pub async fn create_session(
     Json(req): Json<CreateSessionRequest>,
 ) -> Response {
     // wire 词汇（workbench-agent-wire-fix D2）：agent 必填且只认 agent id
-    // （配置键名 / "native"）；旧 `backend` 字段显式拒绝，帮助调用方迁移。
+    // （配置键名 / "sebas"）；旧 `backend` 字段显式拒绝，帮助调用方迁移。
     if req.agent.is_empty() || req.agent.contains(':') {
         return api_error(
             StatusCode::BAD_REQUEST,
-            "agent 字段必填，且必须是配置的 agent id 或 \"native\"",
+            "agent 字段必填，且必须是配置的 agent id 或 \"sebas\"",
         );
     }
     // project_id → 内部工作目录路径 + 所属执行节点（path/node 都不是 wire
@@ -3075,10 +3058,10 @@ mod agent_catalog_enrichment_tests {
 
     #[test]
     fn store_path_is_passed_through_as_path_raw() {
-        let agents = vec![kind("myclaude"), kind("native")];
+        let agents = vec![kind("myagent"), kind("sebas")];
         let store_rows = vec![serde_json::json!({
-            "id": "myclaude",
-            "driver": "claude",
+            "id": "myagent",
+            "driver": "acp",
             "path": "D:/tools/claude-custom.exe",
         })];
         let enriched = enrich_agent_catalog_rows(agents, &store_rows);
@@ -3090,19 +3073,18 @@ mod agent_catalog_enrichment_tests {
         );
         assert_eq!(
             row.get("driver_raw").and_then(|v| v.as_str()),
-            Some("claude")
+            Some("acp")
         );
-        // 不在 store 快照里的行（内置 native）原样透传，无加键。
+        // 不在 store 快照里的行（内置 sebas）原样透传，无加键。
         assert!(enriched[1].get("path_raw").is_none());
     }
 
     #[test]
     fn rows_without_an_explicit_path_carry_no_path_raw_key() {
-        // store 行缺 path 键（claude 缺省语义归探测侧兜底）：不加键——前端
-        // 以内置缺省 `claude` 预填，语义与 server 侧 source_from_store_item
-        // 的回退一致。
+        // store 行缺 path 键：不加键——探测侧报 `empty command`，前端不以
+        // 任何内置二进制预填。
         let agents = vec![kind("plain")];
-        let store_rows = vec![serde_json::json!({ "id": "plain", "driver": "claude" })];
+        let store_rows = vec![serde_json::json!({ "id": "plain", "driver": "acp" })];
         let enriched = enrich_agent_catalog_rows(agents, &store_rows);
         assert!(enriched[0].get("path_raw").is_none());
         assert!(enriched[0].get("driver_raw").is_some());

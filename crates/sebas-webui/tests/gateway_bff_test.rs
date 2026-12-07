@@ -648,7 +648,7 @@ async fn agents_crud_round_trips_through_the_store() {
 }
 
 /// 非法 payload 400：缺 driver / 非法 driver / 未知字段 / acp 缺 path；
-/// native 保留 id 拒绝写（create/update/delete 全部拒绝）。
+/// sebas 保留 id 拒绝写（create/update/delete 全部拒绝）。
 #[tokio::test]
 async fn agents_mutations_reject_invalid_payloads_and_native() {
     let _g = reset_store().await;
@@ -665,23 +665,23 @@ async fn agents_mutations_reject_invalid_payloads_and_native() {
     }
     assert!(mem.agents.lock().unwrap().is_empty(), "拒绝不落行");
 
-    // native：create / update / delete 一律拒绝（400）。
+    // sebas：create / update / delete 一律拒绝（400）。
     let (status, body) = json_request(
         &app,
         "POST",
         "/api/agents",
-        Some(r#"{"id":"native","driver":"acp","path":"x"}"#.into()),
+        Some(r#"{"id":"sebas","driver":"acp","path":"x"}"#.into()),
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
 
-    // 先放一个普通行进去，再对 native 的 PUT/DELETE 断言（native 无行也可，
+    // 先放一个普通行进去，再对 sebas 的 PUT/DELETE 断言（sebas 无行也可，
     // 拒绝在 handler 就发生）。
     let (status, _) = json_request(
         &app,
         "POST",
         "/api/agents",
-        Some(r#"{"id":"claude","driver":"claude","path":"claude"}"#.into()),
+        Some(r#"{"id":"opencode","driver":"acp","path":"opencode","args":["acp"]}"#.into()),
     )
     .await;
     assert_eq!(status, StatusCode::CREATED);
@@ -689,16 +689,16 @@ async fn agents_mutations_reject_invalid_payloads_and_native() {
     let (status, body) = json_request(
         &app,
         "PUT",
-        "/api/agents/native",
+        "/api/agents/sebas",
         Some(r#"{"display":"hijack"}"#.into()),
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
-    assert!(body.contains("native"), "拒绝点名 native: {body}");
+    assert!(body.contains("sebas"), "拒绝点名 sebas: {body}");
 
-    let (status, body) = json_request(&app, "DELETE", "/api/agents/native", None).await;
+    let (status, body) = json_request(&app, "DELETE", "/api/agents/sebas", None).await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
-    assert!(body.contains("native"), "拒绝点名 native: {body}");
+    assert!(body.contains("sebas"), "拒绝点名 sebas: {body}");
 
     // 缺 id 字段的 create → 400。
     let (status, _) = json_request(&app, "POST", "/api/agents", Some(r#"{"driver":"acp","path":"x"}"#.into())).await;

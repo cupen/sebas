@@ -11,7 +11,7 @@ use super::{DispatchHandle, Out, TurnEntry, compose_media_prompt, text_from_capt
 use crate::cards::{CardConfig, ThinkingDisplay};
 use crate::cards_ui;
 use crate::commands::{Command, RouterAction, parse_command};
-use sebas_acp::claude::session::{DriverCommand, Decision};
+use sebas_acp::session::{DriverCommand, Decision};
 use sebas_channels::card::ChannelCard;
 use sebas_channels::{ChannelAction, ChannelEvent, ChannelKey};
 use sebas_domain::session::{SessionMode, SessionPhase};

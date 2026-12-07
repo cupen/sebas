@@ -4,7 +4,7 @@
 
 use super::{DispatchHandle, Out, SessionEvent, extract_session_id};
 use crate::cards_ui;
-use sebas_acp::claude::session::DriverEvent;
+use sebas_acp::session::DriverEvent;
 
 impl DispatchHandle {
     /// Dispatch an inbound `DriverEvent`, extracting the session_id from the

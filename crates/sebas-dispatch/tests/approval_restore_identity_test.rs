@@ -22,7 +22,7 @@ async fn card_phase(router: &DispatchHandle, session_id: &str) -> Option<String>
         .map(|st| st.status_emoji)
 }
 
-use sebas_acp::claude::session::{DriverCommand, DriverEvent, Decision};
+use sebas_acp::session::{DriverCommand, DriverEvent, Decision};
 use sebas_channels::ChannelKey;
 use sebas_dispatch::card_state::phase;
 use sebas_dispatch::engine::{DispatchHandle, Out};

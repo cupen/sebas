@@ -170,7 +170,7 @@ mod tests {
             agent_kind: Some("claude".into()),
             usage: None,
             // wire-webui-sebas-agent-e2e D4：执行体标签随快照/事件往返。
-            backend: Some("native".into()),
+            backend: Some("sebas".into()),
             // workbench-turn-queue D6：pending 视图随 SessionInfo 往返。
             pending: vec![crate::state::PendingSubmission {
                 id: 7,

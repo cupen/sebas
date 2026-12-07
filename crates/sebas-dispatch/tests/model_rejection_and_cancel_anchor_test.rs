@@ -8,7 +8,7 @@
 //!   Finished），陈旧标记不得注入后续无关回合的呈现（虚假「操作者中断」）；
 //! - 无回合可标（从未开轮）的 `/cancel` 不打标。
 
-use sebas_acp::claude::session::DriverEvent;
+use sebas_acp::session::DriverEvent;
 use sebas_acp::MODEL_UNCHANGED_MARKER;
 use sebas_channels::ChannelKey;
 use sebas_dispatch::card_state::phase;

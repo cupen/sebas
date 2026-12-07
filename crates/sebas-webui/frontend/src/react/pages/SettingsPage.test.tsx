@@ -168,28 +168,28 @@ describe('ModelsPanel', () => {
 
 describe('AgentsPanel', () => {
   const agents: AgentKindInfo[] = [
-    { id: 'native', display: 'PI', reachable: true },
+    { id: 'sebas', display: 'sebas', reachable: true },
     {
-      id: 'claude',
-      display: 'claude',
+      id: 'opencode',
+      display: 'opencode',
       display_raw: null,
       reachable: true,
-      driver_raw: 'claude',
-      path_raw: 'claude',
-      args: ['--flag'],
+      driver_raw: 'acp',
+      path_raw: 'opencode',
+      args: ['acp', '--flag'],
       work_dir: '/tmp/work',
       sessions_dir: null,
     },
   ]
 
-  it('hides write controls from members and never offers native deletion', async () => {
+  it('hides write controls from members and never offers builtin deletion', async () => {
     render(<AgentsPanel role="member" load={async () => ({ agents })} />)
-    expect(await screen.findByText('内置 · PI')).toBeTruthy()
+    expect(await screen.findByText('内置 · sebas')).toBeTruthy()
     expect(screen.queryByRole('button', { name: '新建 agent' })).toBeNull()
     expect(screen.queryByRole('button', { name: /删\s*除/ })).toBeNull()
   })
 
-  it('creates a claude agent with the real launch payload', async () => {
+  it('creates an opencode agent with the real ACP launch payload', async () => {
     const create = vi.fn(async () => ({}))
     render(
       <AgentsPanel
@@ -199,19 +199,18 @@ describe('AgentsPanel', () => {
       />,
     )
     fireEvent.click(await screen.findByRole('button', { name: '新建 agent' }))
-    fireEvent.change(screen.getByLabelText('agent id'), { target: { value: 'myclaude' } })
+    fireEvent.change(screen.getByLabelText('agent id'), { target: { value: 'mine' } })
     fireEvent.change(screen.getByLabelText('agent 显示名'), { target: { value: 'Mine' } })
     fireEvent.change(screen.getByLabelText('启动参数'), { target: { value: '--verbose' } })
     fireEvent.change(screen.getByLabelText('工作目录'), { target: { value: '/tmp/w' } })
     fireEvent.click(screen.getByRole('button', { name: /创\s*建/ }))
     await waitFor(() =>
-      expect(create).toHaveBeenCalledWith('myclaude', {
-        driver: 'claude',
-        path: 'claude',
-        args: ['--verbose'],
+      expect(create).toHaveBeenCalledWith('mine', {
+        driver: 'acp',
+        path: 'opencode',
+        args: ['acp', '--verbose'],
         display: 'Mine',
         work_dir: '/tmp/w',
-        sessions_dir: null,
       }),
     )
   })
@@ -221,17 +220,16 @@ describe('AgentsPanel', () => {
     render(
       <AgentsPanel role="admin" load={async () => ({ agents })} update={update} />,
     )
-    await screen.findByText('claude')
+    await screen.findByText('opencode')
     fireEvent.click(screen.getByRole('button', { name: /编\s*辑/ }))
     expect((screen.getByLabelText('agent id') as HTMLInputElement).disabled).toBe(true)
     fireEvent.change(screen.getByLabelText('agent 显示名'), { target: { value: 'Renamed' } })
     fireEvent.click(screen.getByRole('button', { name: /保\s*存/ }))
     await waitFor(() =>
-      expect(update).toHaveBeenCalledWith('claude', {
+      expect(update).toHaveBeenCalledWith('opencode', {
         display: 'Renamed',
-        args: ['--flag'],
+        args: ['acp', '--flag'],
         work_dir: '/tmp/work',
-        sessions_dir: null,
       }),
     )
   })

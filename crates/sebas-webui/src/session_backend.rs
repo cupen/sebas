@@ -87,11 +87,11 @@ fn default_true() -> bool {
     true
 }
 
-/// （wire-webui-sebas-agent-e2e）单个执行体（acp / native）的可用性：
+/// （wire-webui-sebas-agent-e2e）单个执行体（acp / sebas）的可用性：
 /// composer 据此禁选并标注 cause。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExecutionBodyStatus {
-    /// `"acp"` | `"native"`（未来可扩展）。
+    /// `"acp"` | `"sebas"`（未来可扩展）。
     pub name: String,
     pub ok: bool,
     /// 不可用时的原因（如实透传给 UI）。
@@ -317,7 +317,7 @@ pub trait SessionBackend: Send + Sync {
     }
 
     /// Create a session pinned to `agent`（workbench-agent-wire-fix D2：
-    /// `[acp.agents.*]` 配置键名或 `"native"`；必填，无隐式默认）。`model`
+    /// `[acp.agents.*]` 配置键名或 `"sebas"`；必填，无隐式默认）。`model`
     /// （add-acp-model-selection）是创建时请求的模型 id：会话建立后、首个
     /// prompt 前应用（失败报非致命错误、会话仍可对话）。
     ///
@@ -441,7 +441,7 @@ pub trait SessionBackend: Send + Sync {
 // ─── In-process implementation (task 2.2) ──────────────────────────────────
 
 /// The agent id IS the kind（workbench-agent-wire-fix D2）：wire 直接携带
-/// `[acp.agents.*]` 配置键名——无 driver 前缀、无命名空间。`"native"` 到
+/// `[acp.agents.*]` 配置键名——无 driver 前缀、无命名空间。`"sebas"` 到
 /// 不了这里（复合后端先行路由）。
 fn agent_kind_of(agent: &str) -> String {
     agent.to_string()
@@ -2086,7 +2086,7 @@ mod tests {
         let (router, _rx) = sebas_dispatch::DispatchHandle::new(map);
         let backend = InProcessBackend::new(router);
 
-        // 空表快照 = 空 agents 数组（catalog 只余内置 native 的前提）。
+        // 空表快照 = 空 agents 数组（catalog 只余内置 sebas 的前提）。
         let empty = backend.state_snapshot("agents").await.unwrap();
         assert_eq!(
             empty
@@ -2144,20 +2144,20 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn in_process_backend_agents_put_rejects_native_and_bad_driver() {
+    async fn in_process_backend_agents_put_rejects_sebas_and_bad_driver() {
         let _engine = sebas_dispatch::test_engine::install_fresh();
         let map = sebas_dispatch::SessionMap::new();
         let (router, _rx) = sebas_dispatch::DispatchHandle::new(map);
         let backend = InProcessBackend::new(router);
 
-        let native_err = backend
+        let sebas_err = backend
             .state_mutate(
                 "agents",
-                serde_json::json!({"op": "put", "id": "native", "agent": {"driver": "acp", "path": "x"}}),
+                serde_json::json!({"op": "put", "id": "sebas", "agent": {"driver": "acp", "path": "x"}}),
             )
             .await
             .unwrap_err();
-        assert!(native_err.contains("native"), "{native_err}");
+        assert!(sebas_err.contains("sebas"), "{sebas_err}");
 
         let driver_err = backend
             .state_mutate(
@@ -2166,7 +2166,7 @@ mod tests {
             )
             .await
             .unwrap_err();
-        assert!(driver_err.contains("claude | acp"), "{driver_err}");
+        assert!(driver_err.contains("acp"), "{driver_err}");
     }
 
     // 2.3 验收：fake 能驱动每个 trait 方法（无子进程 / socket）。
@@ -2289,19 +2289,19 @@ mod tests {
     #[test]
     fn backend_unavailable_rejection_serializes_round_trip() {
         let r = SessionRejection::BackendUnavailable {
-            backend: "native".into(),
-            cause: "needs SEBAS_AGENT_PROVIDER_API_KEY".into(),
+            backend: "sebas".into(),
+            cause: "未配置模型 provider".into(),
         };
         let json = serde_json::to_string(&r).unwrap();
         assert_eq!(
             json,
-            r#"{"code":"backend_unavailable","backend":"native","cause":"needs SEBAS_AGENT_PROVIDER_API_KEY"}"#
+            r#"{"code":"backend_unavailable","backend":"sebas","cause":"未配置模型 provider"}"#
         );
         let back: SessionRejection = serde_json::from_str(&json).unwrap();
         assert_eq!(back, r);
         assert_eq!(
             r.to_string(),
-            "执行体不可用: native — needs SEBAS_AGENT_PROVIDER_API_KEY"
+            "执行体不可用: sebas — 未配置模型 provider"
         );
     }
 

@@ -112,7 +112,7 @@ export interface SessionRow {
    * 列表的数据源。
    */
   task_id?: string | null
-  /** （wire-webui-sebas-agent-e2e）会话所属执行体（"acp"/"native"）；null = 未打标。 */
+  /** （wire-webui-sebas-agent-e2e）会话所属执行体（"acp"/"sebas"）；null = 未打标。 */
   backend?: string | null
   /** （workbench-turn-queue 7.4）待生效提交条数（Rail 关闭确认文案用）。 */
   pending_count: number
@@ -164,7 +164,7 @@ export interface SessionSummary {
   available_models: string[] | null
   /** 创建时绑定的执行后端 kind（add-composer-agent-binding）；null = 默认 kind。 */
   agent_kind: string | null
-  /** （wire-webui-sebas-agent-e2e）会话所属执行体（"acp"/"native"）；null = 未打标。 */
+  /** （wire-webui-sebas-agent-e2e）会话所属执行体（"acp"/"sebas"）；null = 未打标。 */
   backend?: string | null
   /**
    * （fix-webui-approval-restore-and-session-identity 4.1）绑定项目的稳定 id
@@ -315,7 +315,7 @@ export interface RouterInfo {
  * （`/name`），`description` 是面板说明，`hint` 是参数提示（claude 的
  * `argumentHint` / ACP 的 `UnstructuredCommandInput.hint`）。命令表真源是
  * agent 自己的广告（claude 握手 / 通用 ACP `available_commands_update`），
- * 前端绝不硬编码；空表 = 无命令表面（native 等），不是错误。
+ * 前端绝不硬编码；空表 = 无命令表面（内置 sebas 等），不是错误。
  */
 export interface AvailableCommandInfo {
   name: string
@@ -421,7 +421,7 @@ export interface SessionDetail {
    * 会话头「Task bd-XX」回链的数据源。
    */
   task_id?: string | null
-  /** （wire-webui-sebas-agent-e2e）会话所属执行体（"acp"/"native"）；null = 未打标。 */
+  /** （wire-webui-sebas-agent-e2e）会话所属执行体（"acp"/"sebas"）；null = 未打标。 */
   backend?: string | null
   /**
    * （fix-webui-qa-defects-round3 4.2）绑定项目的稳定 id——与 summary 行的
@@ -481,7 +481,7 @@ export interface ReachabilityInfo {
 }
 
 /**
- * wire-webui-sebas-agent-e2e: 双执行体的逐体可用性。`native` 不可用时 composer
+ * wire-webui-sebas-agent-e2e: 双执行体的逐体可用性。`sebas` 不可用时 composer
  * 渲染该选项为 disabled + cause（不让操作员提交后才看到失败）。后端不区分
  * 执行体时省略该段（`execution_bodies?: …`）。
  */
@@ -552,7 +552,7 @@ export interface About {
 /**
  * One agent in the catalog (`GET /api/agents`，workbench-agent-wire-fix
  * 3.1/3.2) — the single availability source. `id` is the wire vocabulary
- * (`[acp.agents.*]` config key or the reserved `"native"`); `display` is
+ * (`[acp.agents.*]` config key or the reserved `"sebas"`); `display` is
  * presentation only. Driver concepts never appear here.
  */
 /**
@@ -717,16 +717,16 @@ export interface UsageTimeseries {
 }
 
 /**
- * Execution-backend hint sent with `POST /api/sessions`. `"native"` spawns the
+ * Execution-backend hint sent with `POST /api/sessions`. `"sebas"` spawns the
  * built-in kernel; `"acp"` (the default) spawns the configured default
  * third-party agent; `"acp:<slug>"` selects a specific configured agent kind.
  * Single-backend seams ignore the field.
  */
-export type BackendHint = 'acp' | `acp:${string}` | 'native'
+export type BackendHint = 'acp' | `acp:${string}` | 'sebas'
 
 /** Parsed form of a [`BackendHint`]: the driver plus the optional kind slug. */
 export interface ParsedBackendHint {
-  driver: 'acp' | 'native'
+  driver: 'acp' | 'sebas'
   /** Agent kind slug for `acp:<slug>`; absent for the default `acp`. */
   slug?: string
 }
@@ -737,7 +737,7 @@ export interface ParsedBackendHint {
  * third-party agent, mirroring the backend's "empty kind = default" rule.
  */
 export function parseBackendHint(hint: string): ParsedBackendHint {
-  if (hint === 'native') return { driver: 'native' }
+  if (hint === 'sebas') return { driver: 'sebas' }
   if (hint.startsWith('acp:')) {
     const slug = hint.slice('acp:'.length)
     return slug ? { driver: 'acp', slug } : { driver: 'acp' }
@@ -1085,7 +1085,7 @@ export const api = {
    * agents 增删改（add-agent-settings-and-session-titles 4.1/5.3）：写经
    * core 状态库的 agents 域，免重启生效。create 需要完整 launch 定义；
    * update 是部分更新（只提交改动字段）；delete 即删（core 侧清项目默认
-   * 引用）。`native` 是内置内核保留 id，一律拒绝。业务拒绝（已存在 409 /
+   * 引用）。`sebas` 是内置内核保留 id，一律拒绝。业务拒绝（已存在 409 /
    * 不存在 404 / 非法载荷 400）文案取响应 error 字段；core 不可达 503。
    */
   agentsCreate: (id: string, agent: AgentLaunchPayload) =>
@@ -1201,7 +1201,7 @@ export const api = {
   // Session mutations
   /**
    * Create a session（workbench-agent-wire-fix D2）：`agent` 必填（agent id
-   * 或 "native"）；项目以 `project_id` 引用。会话创建后 agent 不可变。
+   * 或 "sebas"）；项目以 `project_id` 引用。会话创建后 agent 不可变。
    */
   createSession: (opts: {
     agent: string

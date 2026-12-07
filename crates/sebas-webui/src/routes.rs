@@ -801,7 +801,7 @@ pub async fn agent_create(
 }
 
 /// PUT /api/agents/{id}：部分更新（合并语义见 [`merge_agent_item`]）。
-/// 未知 id → 404；`native` 是内置内核保留 id → 拒绝。
+/// 未知 id → 404；`sebas` 是内置内核保留 id → 拒绝。
 pub async fn agent_update(
     State(state): State<WebUiState>,
     Path(id): Path<String>,
@@ -811,10 +811,10 @@ pub async fn agent_update(
         return err_503_core_unreachable();
     };
     let id = id.trim().to_string();
-    // native 是内置内核保留 id：身份判断先于存在性（不可占用也不可伪装成
+    // sebas 是内置内核保留 id：身份判断先于存在性（不可占用也不可伪装成
     // 「不存在」——那会让探测面把保留 id 当普通未知条目）。
-    if id == "native" {
-        return bad_request("put: 'native' 是内置内核保留 id，不可占用").into_response();
+    if id == "sebas" {
+        return bad_request("put: 'sebas' 是内置内核保留 id，不可占用").into_response();
     }
     let Some(stored) = stored_agents(&snapshot)
         .into_iter()
@@ -844,7 +844,7 @@ pub async fn agent_update(
 }
 
 /// DELETE /api/agents/{id}：删除 + core 侧清除项目默认引用（删除守卫在
-/// agents 域 mutation 内）。未知 id → 404；`native` → 400。
+/// agents 域 mutation 内）。未知 id → 404；`sebas` → 400。
 pub async fn agent_delete(
     State(state): State<WebUiState>,
     Path(id): Path<String>,
@@ -853,8 +853,8 @@ pub async fn agent_delete(
         return err_503_core_unreachable();
     };
     let id = id.trim().to_string();
-    if id == "native" {
-        return bad_request("delete: 'native' 是内置内核，不可删除").into_response();
+    if id == "sebas" {
+        return bad_request("delete: 'sebas' 是内置内核，不可删除").into_response();
     }
     if !stored_agents(&snapshot)
         .iter()
@@ -888,15 +888,15 @@ pub async fn agent_delete(
 /// 6. 按 spawn 解析口径（store ∪ config，扣除墓碑）判缺失，无定义才建标准行
 ///    （已有定义一律不动，`agent_created=false`）。
 ///
-/// `recipe=pi` 不是安装配方（pi 已内置为进程内执行体），在配方查找前即
-/// typed 400（embed-pi-agent-runtime 5.4）。
+/// 配方清单只剩 `opencode`：`pi` / `claude` 在配方查找前即 typed 400
+/// （own-sebas-agent 5.5；两端驱动均已退役）。
 pub async fn agent_install(
     State(state): State<WebUiState>,
     axum::Json(body): axum::Json<serde_json::Value>,
 ) -> axum::response::Response {
     use crate::agent_install as install;
 
-    // 1. 配方解析（封闭表；未知即拒绝，不 spawn）。pi 已内置，不再是配方。
+    // 1. 配方解析（封闭表；未知即拒绝，不 spawn）。
     let Some(name) = body
         .get("recipe")
         .and_then(serde_json::Value::as_str)
@@ -906,10 +906,10 @@ pub async fn agent_install(
     else {
         return bad_request("缺少 recipe 字段").into_response();
     };
-    if name == "pi" {
-        return bad_request(
-            "pi 已内置（进程内执行体），无需安装：到 Settings → Models 配置 provider 即可",
-        )
+    if name == "pi" || name == "claude" {
+        return bad_request(&format!(
+            "recipe '{name}' 已退役：仅支持内置安装配方（opencode）"
+        ))
         .into_response();
     }
     let Some(recipe) = install::recipe(&name) else {

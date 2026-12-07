@@ -96,7 +96,7 @@ async fn phase_transition_publishes_updated_with_phase() {
     // TextDelta does not transition the FSM (SEED → WORKING only on... actually
     // TextDelta moves SEED → WORKING per next_emoji). Drive one TextDelta and
     // assert an Updated event carrying the WORKING phase arrives.
-    use sebas_acp::claude::session::DriverEvent;
+    use sebas_acp::session::DriverEvent;
     router
         .apply_event(
             "s-b",
@@ -195,7 +195,7 @@ async fn applying_events_to_snapshot_reproduces_router_state() {
 /// returns only entries at or after the requested position.
 #[tokio::test]
 async fn turns_are_incremental_by_position() {
-    use sebas_acp::claude::session::DriverEvent;
+    use sebas_acp::session::DriverEvent;
     let map = SessionMap::new();
     let (router, _rx) = DispatchHandle::new(map);
     let k = key("t");
@@ -234,7 +234,7 @@ async fn turns_are_incremental_by_position() {
 /// 的正文另起一段。徽标口径（段）与 seam 口径（轮）在此分别钉住。
 #[tokio::test]
 async fn session_info_projects_visible_reply_segment_count() {
-    use sebas_acp::claude::session::DriverEvent;
+    use sebas_acp::session::DriverEvent;
     let map = SessionMap::new();
     let (router, _rx) = DispatchHandle::new(map);
     let k = key("cnt");
@@ -306,7 +306,7 @@ async fn session_info_projects_visible_reply_segment_count() {
 /// 检索结果里工具与正文可区分——不再靠内容前缀当契约。
 #[tokio::test]
 async fn tool_events_are_labelled_tool_in_turn_content() {
-    use sebas_acp::claude::session::DriverEvent;
+    use sebas_acp::session::DriverEvent;
     let map = SessionMap::new();
     let (router, _rx) = DispatchHandle::new(map);
     let k = key("tool");
@@ -390,7 +390,7 @@ async fn tool_events_are_labelled_tool_in_turn_content() {
 #[tokio::test]
 async fn available_commands_materializes_into_snapshot_and_reread_overwrites() {
     use sebas_acp::AvailableCommand;
-    use sebas_acp::claude::session::DriverEvent;
+    use sebas_acp::session::DriverEvent;
 
     let map = SessionMap::new();
     let (router, _rx) = DispatchHandle::new(map);
@@ -471,7 +471,7 @@ async fn available_commands_materializes_into_snapshot_and_reread_overwrites() {
 /// 这里钉住 Updated 事件携带新表——WS `session.updated` 的载荷数据源）。
 #[tokio::test]
 async fn available_commands_rides_the_updated_event() {
-    use sebas_acp::claude::session::DriverEvent;
+    use sebas_acp::session::DriverEvent;
 
     let map = SessionMap::new();
     let (router, _rx) = DispatchHandle::new(map);

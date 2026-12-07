@@ -2,7 +2,7 @@
 //! 缺 rid/未知 decision，slash 转发臂，Media 组合 prompt，dispatch_acp_event
 //! 全事件类型，MsgIdMap 存取，terminal error 清理。
 
-use sebas_acp::claude::session::{DriverCommand, DriverEvent};
+use sebas_acp::session::{DriverCommand, DriverEvent};
 use sebas_channels::{ChannelAction, ChannelEvent, ChannelKey};
 use sebas_dispatch::engine::{DispatchHandle, Out, compose_media_prompt};
 use sebas_dispatch::state::{Mapping, SessionMap};

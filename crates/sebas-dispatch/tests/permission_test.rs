@@ -1,4 +1,4 @@
-use sebas_acp::claude::session::{DriverCommand, DriverEvent, Decision};
+use sebas_acp::session::{DriverCommand, DriverEvent, Decision};
 use sebas_channels::{ChannelAction, ChannelEvent, ChannelKey};
 use sebas_dispatch::engine::{DispatchHandle, Out};
 use sebas_dispatch::state::Mapping;

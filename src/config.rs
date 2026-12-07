@@ -108,7 +108,7 @@ pub struct WorkspaceConfig {
 
 /// Wrapper for all ACP agent configs. TOML section `[acp.<agent>]` nests here.
 /// Multi-agent: `default` names the kind used when a session does not request
-/// one; `agents` maps an open kind slug to its driver-backed config.
+/// one; `agents` maps an open kind slug to its launch definition.
 /// `deny_unknown_fields` rejects legacy blocks like `[acp.claude]` at parse
 /// time instead of silently dropping them.
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -120,169 +120,109 @@ pub struct AcpConfig {
     pub agents: std::collections::HashMap<String, AgentConfig>,
 }
 
-/// One configured agent, tagged by driver. `Claude` drives the dedicated
-/// Claude Code path; `Acp` drives any native-ACP agent via a launch command.
-#[derive(Debug, Clone, Deserialize)]
-#[serde(tag = "driver", rename_all = "snake_case")]
+/// One configured third-party agent. Only the generic ACP driver remains: the
+/// former `claude` / `pi` driver tags are retired and rejected at parse time
+/// with an error naming the tag (own-sebas-agent 5.3).
+#[derive(Debug, Clone)]
 pub enum AgentConfig {
-    Claude(AcpClaudeConfig),
     Acp {
         command: Vec<String>,
-        #[serde(default = "default_startup_timeout")]
         startup_timeout_secs: u64,
-        #[serde(default = "default_idle_kill")]
         idle_kill_secs: u64,
         /// 产品展示名（可选，仅用于 UI 呈现；缺省 = agent 键名本身）。
-        #[serde(default)]
         display: Option<String>,
     },
 }
 
-impl AgentConfig {
-    /// 本定义的完整 launch argv（claude → path + args；acp → command）。
-    pub fn command(&self) -> Vec<String> {
-        match self {
-            AgentConfig::Claude(c) => {
-                let mut v = vec![c.path.clone()];
-                v.extend(c.args.clone());
-                v
+impl<'de> Deserialize<'de> for AgentConfig {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        use serde::de::Error as _;
+        let raw = toml::Value::deserialize(deserializer)?;
+        let driver = raw
+            .get("driver")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| {
+                D::Error::custom(
+                    "agent 定义缺少 `driver` 键：仅支持 driver = \"acp\"（第三方 ACP agent）",
+                )
+            })?;
+        match driver {
+            "acp" => {
+                /// 字段面（`driver` 由外层先取；其余逐项反序列化）。
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct AcpAgentFields {
+                    #[allow(dead_code)]
+                    driver: String,
+                    command: Vec<String>,
+                    #[serde(default = "default_startup_timeout")]
+                    startup_timeout_secs: u64,
+                    #[serde(default = "default_idle_kill")]
+                    idle_kill_secs: u64,
+                    #[serde(default)]
+                    display: Option<String>,
+                }
+                let fields = AcpAgentFields::deserialize(raw).map_err(D::Error::custom)?;
+                Ok(AgentConfig::Acp {
+                    command: fields.command,
+                    startup_timeout_secs: fields.startup_timeout_secs,
+                    idle_kill_secs: fields.idle_kill_secs,
+                    display: fields.display,
+                })
             }
-            AgentConfig::Acp { command, .. } => command.clone(),
+            "claude" | "pi" => Err(D::Error::custom(format!(
+                "driver = \"{driver}\" 已退休：claude / pi 驱动已从产品移除，\
+                 请改用 driver = \"acp\" 并给出 command"
+            ))),
+            other => Err(D::Error::custom(format!(
+                "driver = \"{other}\" 不受支持：仅支持 driver = \"acp\""
+            ))),
         }
     }
+}
 
-    /// 静态 launch 策略标签：`"claude"` / `"acp"`。
+impl AgentConfig {
+    /// 本定义的完整 launch argv（acp → command）。
+    pub fn command(&self) -> Vec<String> {
+        let AgentConfig::Acp { command, .. } = self;
+        command.clone()
+    }
+
+    /// 静态 launch 策略标签：恒为 `"acp"`（驱动形态已收敛）。
     pub fn driver_tag(&self) -> &'static str {
-        match self {
-            AgentConfig::Claude(_) => "claude",
-            AgentConfig::Acp { .. } => "acp",
-        }
+        "acp"
     }
 
     /// 产品展示名（可选 display 字段；缺省 None 由 catalog 层按 id 推导）。
     pub fn display(&self) -> Option<String> {
-        match self {
-            AgentConfig::Claude(c) => c.display.clone(),
-            AgentConfig::Acp { display, .. } => display.clone(),
-        }
+        let AgentConfig::Acp { display, .. } = self;
+        display.clone()
     }
 
-    /// The configured work directory.
+    /// The configured work directory (ACP agents self-manage their cwd).
     pub fn work_dir(&self) -> Option<String> {
-        match self {
-            AgentConfig::Claude(c) => c.work_dir.clone(),
-            AgentConfig::Acp { .. } => None,
-        }
+        None
     }
 
     /// The startup timeout for this agent definition.
     pub fn startup_timeout(&self) -> std::time::Duration {
-        let secs = match self {
-            AgentConfig::Claude(c) => c.startup_timeout_secs,
-            AgentConfig::Acp {
-                startup_timeout_secs,
-                ..
-            } => *startup_timeout_secs,
-        };
-        std::time::Duration::from_secs(secs.max(1))
+        let AgentConfig::Acp {
+            startup_timeout_secs,
+            ..
+        } = self;
+        std::time::Duration::from_secs((*startup_timeout_secs).max(1))
     }
 
     /// The idle-kill timeout for this agent definition (0 = never expire).
     pub fn idle_kill_secs(&self) -> u64 {
-        match self {
-            AgentConfig::Claude(c) => c.idle_kill_secs,
-            AgentConfig::Acp { idle_kill_secs, .. } => *idle_kill_secs,
-        }
+        let AgentConfig::Acp { idle_kill_secs, .. } = self;
+        *idle_kill_secs
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
-pub struct AcpClaudeConfig {
-    #[serde(default = "default_claude_path")]
-    pub path: String,
-    #[serde(default)]
-    pub args: Vec<String>,
-    /// 产品展示名（workbench-agent-wire-fix 3.1，可选）：仅用于 UI 呈现，
-    /// 不是 wire 标识；缺省由目录层回退 agent id 本身
-    /// （fix-webui-qa-defects 7.1：不再按 driver 推导 "Claude Code"）。
-    #[serde(default)]
-    pub display: Option<String>,
-    #[serde(default = "default_sessions_dir")]
-    pub sessions_dir: String,
-    #[serde(default)]
-    pub work_dir: Option<String>,
-    #[serde(default = "default_startup_timeout")]
-    pub startup_timeout_secs: u64,
-    #[serde(default = "default_idle_kill")]
-    pub idle_kill_secs: u64,
-    /// （add-claude-model-slots 1.2）claude 模型档位映射：结构化 TOML table
-    /// ——键为档位名（`fable`/`opus`/`sonnet`/`haiku`）+ `default` 键。`None`
-    /// （键缺省）= 未配置（回退内置别名表）。旧裸数组形态（`models = [...]`）
-    /// 在解析期以点名 `models` 键的错误拒绝（不静默容忍）。
-    #[serde(default, deserialize_with = "deserialize_claude_models")]
-    pub models: Option<sebas_models::agent::ModelSlotMapping>,
-}
-
-impl Default for AcpClaudeConfig {
-    fn default() -> Self {
-        Self {
-            path: default_claude_path(),
-            args: vec![],
-            display: None,
-            sessions_dir: default_sessions_dir(),
-            work_dir: None,
-            startup_timeout_secs: default_startup_timeout(),
-            idle_kill_secs: default_idle_kill(),
-            models: None,
-        }
-    }
-}
-
-impl AcpClaudeConfig {
-    /// （add-claude-model-slots 1.2/D3）本 agent 实例生效的模型词汇，单一
-    /// 归一出处：有映射 → `default` + 启用档（强弱序）；无映射 → 内置别名表。
-    pub fn resolved_models(&self) -> Vec<String> {
-        match &self.models {
-            Some(m) => m.resolved_aliases(),
-            None => sebas_acp::claude::builtin_claude_models(),
-        }
-    }
-}
-
-/// （add-claude-model-slots 1.2）`[acp.agents.<id>]` 的 `models` 键反序列化：
-/// 只接受结构化映射 table；旧裸数组在解析期以点名 `models` 键的错误拒绝。
-fn deserialize_claude_models<'de, D>(
-    deserializer: D,
-) -> std::result::Result<Option<sebas_models::agent::ModelSlotMapping>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    use serde::de::Error as _;
-    let raw = toml::Value::deserialize(deserializer)?;
-    let json = serde_json::to_value(&raw).map_err(D::Error::custom)?;
-    match json {
-        serde_json::Value::Object(_) => serde_json::from_value::<
-            sebas_models::agent::ModelSlotMapping,
-        >(json)
-            .map(Some)
-            .map_err(|e| {
-                D::Error::custom(format!(
-                    "`models` 键形态非法：{e}（期望档位名 fable/opus/sonnet/haiku + default 键）"
-                ))
-            }),
-        other => Err(D::Error::custom(format!(
-            "`models` 键期望结构化映射 table（档位名 fable/opus/sonnet/haiku + default 键），\
-             得到 {other}；旧裸数组形态已不再支持"
-        ))),
-    }
-}
-
-fn default_claude_path() -> String {
-    "claude".into()
-}
-fn default_sessions_dir() -> String {
-    "~/.claude/sessions".into()
-}
 fn default_startup_timeout() -> u64 {
     30
 }
@@ -293,17 +233,15 @@ fn default_idle_kill() -> u64 {
 impl AcpConfig {
     /// The kind used when a session does not request one.
     ///
-    /// Resolution order (add-pi-driver D6 / own-sebas-agent 5.1): an explicit
-    /// `default` always wins; with no explicit default and exactly one
-    /// configured agent that agent is the implicit default; with **no agents
-    /// at all** the built-in `native` slot is the default (in-process kernel,
-    /// no external binary).
+    /// An explicit `default` always wins; with no explicit default the built-in
+    /// `sebas` kernel slot is the product default. There is no implicit
+    /// single-agent inference and no binary probing (own-sebas-agent 5.3).
     pub fn default_kind(&self) -> &str {
         self.default.as_deref().unwrap_or(DEFAULT_FALLBACK_KIND)
     }
 
     /// The executable (argv[0]) of the default agent, for reachability checks.
-    /// Only meaningful for external drivers; the built-in `native` slot has no
+    /// Only meaningful for external drivers; the built-in `sebas` slot has no
     /// binary to probe.
     fn default_kind_binary(&self) -> String {
         self.command_for(self.default_kind())
@@ -322,8 +260,8 @@ impl AcpConfig {
         self.agents.get(kind).map(AgentConfig::command)
     }
 
-    /// 静态 launch 策略标签（配置层概念，不上 wire；workbench-agent-wire-fix
-    /// D3/A）：`"claude"` 或 `"acp"`。未知 kind 返回空串。
+    /// 静态 launch 策略标签（配置层概念，不上 wire）：恒为 `"acp"`。
+    /// 未知 kind 返回空串。
     pub fn driver_tag_of(&self, kind: &str) -> String {
         self.agents
             .get(kind)
@@ -336,7 +274,7 @@ impl AcpConfig {
         self.agents.get(kind).and_then(AgentConfig::display)
     }
 
-    /// The configured work directory for an agent kind (Claude only for now).
+    /// The configured work directory for an agent kind (ACP agents self-manage cwd).
     pub fn work_dir_for(&self, kind: &str) -> Option<String> {
         self.agents.get(kind).and_then(AgentConfig::work_dir)
     }
@@ -357,57 +295,11 @@ impl AcpConfig {
             .unwrap_or_else(default_idle_kill)
     }
 
-    /// Resolve the implicit default when no explicit `default` is set.
-    /// Resolution order:
-    ///
-    /// 1. exactly one agent configured → that agent;
-    /// 2. several agents configured → the first of the priority chain
-    ///    (built-in `native` → `claude`) that **is configured**; if neither is,
-    ///    the alphabetically-first configured agent (deterministic — never leaves
-    ///    a multi-agent config without a default, which would otherwise fail
-    ///    startup by probing an unconfigured binary);
-    /// 3. no agents configured → the built-in in-process kernel slot: never
-    ///    probe a binary, always resolve to [`DEFAULT_FALLBACK_KIND`].
-    ///    Availability is reported separately by the provider registry, not by
-    ///    startup validation.
-    ///
-    /// Idempotent; called once in `parse`.
-    fn apply_implicit_default(&mut self) {
-        if self.default.is_some() {
-            return;
-        }
-        if self.agents.len() == 1 {
-            let only = self.agents.keys().next().cloned().unwrap_or_default();
-            if !only.is_empty() {
-                self.default = Some(only);
-            }
-            return;
-        }
-        if !self.agents.is_empty() {
-            // 多 agent：优先链中「已配置」者，否则取字典序最小的已配置 agent
-            // （确定性），绝不留下未设 default 的多 agent 配置。
-            let chosen = DEFAULT_FALLBACK_KINDS
-                .iter()
-                .find(|k| self.agents.contains_key(**k))
-                .map(|k| (*k).to_string())
-                .or_else(|| self.agents.keys().min().cloned());
-            if let Some(kind) = chosen {
-                self.default = Some(kind);
-            }
-            return;
-        }
-        tracing::info!(
-            kind = DEFAULT_FALLBACK_KIND,
-            "no agent configured; default resolves to the built-in in-process kernel slot"
-        );
-        self.default = Some(DEFAULT_FALLBACK_KIND.to_string());
-    }
 }
 
-/// 多 agent 未设 default 时的优先链（内置 `native` 优先，claude 兜底）。
-pub const DEFAULT_FALLBACK_KINDS: [&str; 2] = ["native", "claude"];
-/// 零 agent 配置的兜底 kind：内置 `native` 槽位是进程内内核，恒存在。
-pub const DEFAULT_FALLBACK_KIND: &str = "native";
+/// 未设显式 `default` 时的产品默认 kind：内置 `sebas` 内核槽位（进程内，
+/// 恒在、不需配置条目、不探测任何第三方二进制）。
+pub const DEFAULT_FALLBACK_KIND: &str = "sebas";
 
 /// persist-session-map 3.3（design D5）：`[dispatch]` 段显式拒绝未知键——
 /// 退休的 `state_file` 残留在配置里会以未知键**报错**启动失败，而不是
@@ -423,8 +315,8 @@ pub struct DispatchConfig {
     /// （fix-pending-queue-liveness 1.2）回合停滞看门狗阈值（秒）：WORKING
     /// 会话在无泊车审批、且持续该时长**没有任何事件**到达时，引擎强制把回合
     /// 收尾到终态、drain 待执行队列，并发出 warn 通知。`0` = 关闭看门狗。
-    /// 默认 600（10 分钟）：claude 驱动自带的 hang 升级链（5m 静默 →
-    /// interrupt ×3 → SIGTERM）先于它触发，看门狗只兜驱动判不了的场景。
+    /// 默认 600（10 分钟）：驱动自带的 hang 升级链先于它触发，看门狗只兜
+    /// 驱动判不了的场景。
     #[serde(default = "default_turn_stall_timeout")]
     pub turn_stall_timeout: u64,
     /// （fix-webui-qa-round9 1.2，session-transcript-durability）会话面
@@ -708,7 +600,6 @@ impl Config {
         warn_retired_config_keys(s);
         let mut cfg: Config =
             toml::from_str(s).map_err(|e| SebasError::Config(format!("toml parse: {e}")))?;
-        cfg.acp.apply_implicit_default();
         cfg.apply_env_overrides();
         cfg.validate()?;
         Ok(cfg.with_expanded_paths())
@@ -727,47 +618,13 @@ impl Config {
     }
 
     fn validate(&self) -> Result<()> {
-        self.validate_agent_args()?;
-        Ok(())
-    }
-
-    /// claude-driver agent 的 `args` argv 保真（fix-webui-qa-defects 6.1，
-    /// design D4）：内部 flag-map 无法表达位置参数，运行期只会 warn 后丢弃
-    /// ——「配置写了、子进程没收到」的静默失效。解析期直接拒绝：点名参数
-    /// 并给出键值形式示例。判定与 driver 的 `args_to_extra_args` 配对规则
-    /// 同构（`--flag` 后紧跟的非 `--` 令牌是它的值；其余无 `--` 前缀令牌
-    /// 一律按位置参数拒绝——含单 `-` 形态，driver 的键化同样表达不了）。
-    fn validate_agent_args(&self) -> Result<()> {
-        for (name, agent) in &self.acp.agents {
-            let AgentConfig::Claude(cfg) = agent else {
-                continue;
-            };
-            let args = &cfg.args;
-            let mut i = 0;
-            while i < args.len() {
-                if args[i].starts_with("--") {
-                    // 键值配对：跳过 `--flag` 与它消费的值（非 `--` 前缀）。
-                    if matches!(args.get(i + 1), Some(v) if !v.starts_with("--")) {
-                        i += 2;
-                    } else {
-                        i += 1;
-                    }
-                    continue;
-                }
-                return Err(SebasError::Config(format!(
-                    "[acp.agents.{name}] args 含位置参数 {:?}：\
-                     位置参数不会到达子进程 argv（会被静默丢弃），\
-                     请改用键值形式（如 args = [\"--scenario\", \"thinking\"]）",
-                    args[i]
-                )));
-            }
-        }
+        // 驱动形态已收敛为 ACP：command 本就是 argv 数组，无 flag-map 失效面。
         Ok(())
     }
 
     /// Environmental startup checks (openspec/specs/cli-service/spec.md) that need a real
     /// filesystem and PATH — kept OUT of `parse` so unit tests can
-    /// validate pure config on hosts without a claude binary. `run::run`
+    /// validate pure config on hosts without any agent binary. `run::run`
     /// calls this before touching the network or spawning anything.
     ///
     /// 1. 目录可写性：media.download_dir、log.file 父目录（缺失则创建；
@@ -785,7 +642,7 @@ impl Config {
         {
             check_dir_writable(parent, "log.file 父目录")?;
         }
-        // 内置 `native` 槽位是进程内内核：不依赖任何外部二进制，
+        // 内置 `sebas` 槽位是进程内内核：不依赖任何外部二进制，
         // 「主机没有任何三方 agent 二进制也能起 core」是 spec 的硬要求。
         let default_kind = self.acp.default_kind();
         if default_kind != DEFAULT_FALLBACK_KIND {
@@ -795,14 +652,6 @@ impl Config {
     }
 
     fn with_expanded_paths(mut self) -> Self {
-        for agent in self.acp.agents.values_mut() {
-            if let AgentConfig::Claude(c) = agent {
-                c.sessions_dir = expand_tilde(&c.sessions_dir);
-                if let Some(ref wd) = c.work_dir {
-                    c.work_dir = Some(expand_tilde(wd));
-                }
-            }
-        }
         self.media.download_dir = expand_tilde(&self.media.download_dir);
         if let Some(ref d) = self.skills.dir {
             self.skills.dir = Some(expand_tilde(d));
@@ -904,8 +753,8 @@ fn check_binary_reachable(path: &str) -> Result<()> {
     };
     if !found {
         return Err(SebasError::Config(format!(
-            "找不到 ACP agent 二进制 '{path}'。请安装该 CLI（claude 需以 ACP 模式运行的包装），\
-             或在 [acp.agents.<name>] path/command 配置可执行文件的绝对路径。"
+            "找不到 ACP agent 二进制 '{path}'。请安装该 CLI（需支持 ACP 模式），\
+             或在 [acp.agents.<name>] command 配置可执行文件的绝对路径。"
         )));
     }
     Ok(())
@@ -926,97 +775,35 @@ pub use sebas_domain::prim::expand_tilde;
 mod tests {
     use super::*;
 
-    // ── fix-webui-qa-defects 6.1（design D4）：claude args argv 保真 ────────
+    // ── own-sebas-agent 5.3：退休 driver 标签在解析期 typed 拒绝 ───────────
 
     #[test]
-    fn positional_claude_arg_is_rejected_at_parse_time() {
+    fn retired_claude_driver_tag_is_rejected_naming_the_tag() {
         let err = Config::parse(
-            "[acp.agents.claude]
-driver = \"claude\"
-args = [\"thinking\"]
-",
+            "[acp.agents.x]\ndriver = \"claude\"\npath = \"/bin/true\"\n",
         )
-        .expect_err("位置参数必须在解析期拒绝");
+        .expect_err("driver = claude 必须解析失败");
         let msg = format!("{err}");
-        assert!(msg.contains("thinking"), "错误点名参数: {msg}");
-        assert!(
-            msg.contains("--scenario") && msg.contains("thinking"),
-            "错误给出键值形式示例: {msg}"
-        );
-        assert!(msg.contains("acp.agents.claude"), "错误点名配置键: {msg}");
+        assert!(msg.contains("claude"), "错误必须点名标签: {msg}");
+        assert!(msg.contains("已退休"), "错误必须说明已退休: {msg}");
     }
 
     #[test]
-    fn keyed_claude_args_parse() {
+    fn retired_pi_driver_tag_is_rejected_naming_the_tag() {
+        let err = Config::parse("[acp.agents.x]\ndriver = \"pi\"\n")
+            .expect_err("driver = pi 必须解析失败");
+        let msg = format!("{err}");
+        assert!(msg.contains("pi"), "错误必须点名标签: {msg}");
+    }
+
+    #[test]
+    fn acp_driver_agent_parses_with_arbitrary_argv() {
         let cfg = Config::parse(
-            "[acp.agents.claude]
-driver = \"claude\"
-args = [\"--scenario\", \"thinking\"]
-",
+            "[acp.agents.open]\ndriver = \"acp\"\ncommand = [\"opencode\", \"acp\", \"positional-ok\"]\n",
         )
-        .expect("键值形式的 args 必须通过解析");
-        let AgentConfig::Claude(c) = cfg.acp.agents.get("claude").expect("agent present") else {
-            panic!("claude agent");
-        };
-        assert_eq!(
-            c.args,
-            vec!["--scenario".to_string(), "thinking".to_string()]
-        );
-    }
-
-    #[test]
-    fn mixed_args_flag_value_and_trailing_flags_parse() {
-        // `--flag value` 消费值对；值以 `--` 开头时不消费（与 driver 的
-        // flag-map 配对规则同构，值归属下一个 flag）。
-        let cfg = Config::parse(
-            "[acp.agents.claude]
-driver = \"claude\"
-args = [\"--verbose\", \"--model\", \"opus\"]
-",
-        )
-        .expect("混排 args 必须通过解析");
-        let AgentConfig::Claude(c) = cfg.acp.agents.get("claude").unwrap() else {
-            panic!("claude agent");
-        };
-        assert_eq!(c.args.len(), 3);
-    }
-
-    #[test]
-    fn positional_after_a_value_pair_is_also_rejected() {
-        let err = Config::parse(
-            "[acp.agents.claude]
-driver = \"claude\"
-args = [\"--model\", \"opus\", \"thinking\"]
-",
-        )
-        .expect_err("值对之后的位置参数同样拒绝");
-        assert!(format!("{err}").contains("thinking"));
-    }
-
-    #[test]
-    fn acp_driver_agent_args_are_not_checked() {
-        // 通用 ACP driver 的 command 本就是 argv 数组，无 flag-map 问题。
-        let cfg = Config::parse(
-            "[acp.agents.open]
-driver = \"acp\"
-command = [\"opencode\", \"positional-ok\"]
-",
-        )
-        .expect("acp driver 不受 args 检查约束");
-        assert!(cfg.acp.agents.contains_key("open"));
-    }
-
-    #[test]
-    fn legacy_positional_configs_now_fail_loudly_instead_of_silently_dropping() {
-        // 释放说明点名（design Risks）：此前静默失效的配置现在启动报错。
-        let err = Config::parse(
-            "[acp.agents.claude]
-driver = \"claude\"
-args = [\"verbose\"]
-",
-        )
-        .expect_err("无 -- 前缀的旧配置必须显式报错");
-        assert!(format!("{err}").contains("verbose"));
+        .expect("acp agent 必须通过解析");
+        let AgentConfig::Acp { command, .. } = cfg.acp.agents.get("open").expect("agent present");
+        assert_eq!(command.last().map(String::as_str), Some("positional-ok"));
     }
 
     #[test]
@@ -1369,52 +1156,33 @@ port = 9798
         assert!(msg.contains("foobar") || msg.contains("driver"), "{msg}");
     }
 
-    /// 单 agent 隐式默认：只配一个 acp agent 时它就是默认。
+    /// 未设 default：即使配置了单个 ACP agent 也不做隐式推断——产品默认
+    /// 恒为内置 `sebas`（own-sebas-agent「Product default agent is sebas」）。
     #[test]
-    fn single_agent_becomes_the_implicit_default() {
+    fn no_explicit_default_resolves_to_builtin_sebas() {
         let cfg = Config::parse(
             "[acp.agents.fakeacp]\ndriver = \"acp\"\ncommand = [\"/bin/true\"]\n",
         )
         .expect("single-agent config parses");
-        assert_eq!(cfg.acp.default_kind(), "fakeacp");
+        assert_eq!(cfg.acp.default_kind(), DEFAULT_FALLBACK_KIND);
+        assert_eq!(cfg.acp.default_kind(), "sebas");
     }
 
-    /// 显式 default 永远优先于任何回退。
+    /// 显式 default 永远优先于回退。
     #[test]
     fn explicit_default_wins_over_fallback() {
         let cfg = Config::parse(
-            "[acp]\ndefault = \"claude\"\n\n[acp.agents.claude]\ndriver = \"claude\"\npath = \"/bin/true\"\n\n[acp.agents.fakeacp]\ndriver = \"acp\"\ncommand = [\"/bin/true\"]\n",
+            "[acp]\ndefault = \"fakeacp\"\n\n[acp.agents.fakeacp]\ndriver = \"acp\"\ncommand = [\"/bin/true\"]\n",
         )
-        .expect("two-agent config parses");
-        assert_eq!(cfg.acp.default_kind(), "claude");
+        .expect("explicit-default config parses");
+        assert_eq!(cfg.acp.default_kind(), "fakeacp");
     }
 
-    /// 零 agent 时 `apply_implicit_default` 一定写入 default（内置槽位），
-    /// 使 `default_kind()` 有确定答案——缺省不再是空。
+    /// 零 agent：默认解析为内置 `sebas` 槽位，不探测任何二进制。
     #[test]
-    fn zero_agent_config_resolves_a_fallback_default() {
-        let mut acp = AcpConfig::default();
-        acp.apply_implicit_default();
-        assert!(
-            acp.default.is_some(),
-            "zero-agent fallback must set a default"
-        );
-        assert_eq!(acp.default_kind(), DEFAULT_FALLBACK_KIND);
-        assert_eq!(acp.default_kind(), "native");
-    }
-
-    /// 多 agent 且未设 default：优先链中的已配置者胜出，绝不留下未设
-    /// default 的多 agent 配置。
-    #[test]
-    fn multi_agent_without_default_prefers_a_configured_chain_member() {
-        let cfg = Config::parse(
-            "[acp.agents.claude]\ndriver = \"claude\"\npath = \"/bin/true\"\n\n[acp.agents.fakeacp]\ndriver = \"acp\"\ncommand = [\"/bin/true\"]\n",
-        )
-        .expect("multi-agent config without default parses");
-        assert_eq!(
-            cfg.acp.default_kind(),
-            "claude",
-            "多 agent 缺省应落到优先链中的已配置者"
-        );
+    fn zero_agent_config_resolves_to_builtin_sebas() {
+        let cfg = Config::parse("").expect("empty config parses");
+        assert_eq!(cfg.acp.default_kind(), DEFAULT_FALLBACK_KIND);
+        assert_eq!(cfg.acp.default_kind(), "sebas");
     }
 }

@@ -64,14 +64,14 @@ describe('api wire shapes', () => {
     vi.stubGlobal('fetch', fetchMock)
     fetchMock.mockResolvedValue(okResponse({ key: 'oc_k' }))
 
-    await api.createSession({ prompt: 'do things', projectId: 'proj-abc123def456', agent: 'native' })
+    await api.createSession({ prompt: 'do things', projectId: 'proj-abc123def456', agent: 'sebas' })
 
     const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit]
     expect(url).toBe('/api/sessions')
     expect(JSON.parse(String(init.body))).toEqual({
       prompt: 'do things',
       project_id: 'proj-abc123def456',
-      agent: 'native',
+      agent: 'sebas',
       model: null,
     })
 
@@ -115,8 +115,8 @@ describe('api wire shapes', () => {
     expect(parseBackendHint('acp:gemini')).toEqual({ driver: 'acp', slug: 'gemini' })
   })
 
-  it('parseBackendHint recognises native', () => {
-    expect(parseBackendHint('native')).toEqual({ driver: 'native' })
+  it('parseBackendHint recognises sebas', () => {
+    expect(parseBackendHint('sebas')).toEqual({ driver: 'sebas' })
   })
 
   it('agentInstall posts {recipe} to /api/agents/install (add-agent-auto-install 3.1)', async () => {

@@ -5,7 +5,7 @@
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use http_body_util::BodyExt;
-use sebas_acp::claude::DriverEvent;
+use sebas_acp::DriverEvent;
 use sebas_channels::ChannelKey;
 use sebas_dispatch::engine::DispatchHandle;
 use sebas_dispatch::state::{Mapping, SessionMap};
@@ -358,7 +358,7 @@ async fn cancel_working_session_returns_200() {
     // The Out::SendAcp Cancel instruction was emitted toward the driver.
     match rx.try_recv() {
         Ok(sebas_dispatch::engine::Out::SendAcp {
-            cmd: sebas_acp::claude::session::DriverCommand::Cancel { session_id },
+            cmd: sebas_acp::session::DriverCommand::Cancel { session_id },
             ..
         }) => assert_eq!(session_id, "s1"),
         other => panic!("expected SendAcp Cancel, got {other:?}"),

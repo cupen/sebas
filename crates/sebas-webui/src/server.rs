@@ -615,9 +615,9 @@ mod summary_bodies_tests {
                 cause: None,
             },
             ExecutionBodyStatus {
-                name: "native".into(),
+                name: "sebas".into(),
                 ok: false,
-                cause: Some("no provider credentials".into()),
+                cause: Some("未配置模型 provider".into()),
             },
         ]));
         let app = build_router(
@@ -635,9 +635,9 @@ mod summary_bodies_tests {
         assert_eq!(bodies[0]["name"], "acp");
         assert_eq!(bodies[0]["ok"], true);
         assert!(bodies[0]["cause"].is_null());
-        assert_eq!(bodies[1]["name"], "native");
+        assert_eq!(bodies[1]["name"], "sebas");
         assert_eq!(bodies[1]["ok"], false);
-        assert_eq!(bodies[1]["cause"], "no provider credentials");
+        assert_eq!(bodies[1]["cause"], "未配置模型 provider");
     }
 
     #[tokio::test]

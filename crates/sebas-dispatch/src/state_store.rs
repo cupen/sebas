@@ -974,7 +974,7 @@ pub fn validate_agent_definition(item: &Item) -> Result<sebas_models::agent::Age
         .ok_or_else(|| "put: agent 缺少 driver 字段".to_string())?;
     if !sebas_models::agent::is_valid_driver(driver) {
         return Err(format!(
-            "put: agent driver '{driver}' 非法（只支持 claude | acp）"
+            "put: agent driver '{driver}' 非法（只支持 acp）"
         ));
     }
     let string_slot = |field: &str| -> Result<Option<String>, String> {
@@ -1057,13 +1057,13 @@ pub fn validate_agent_definition(item: &Item) -> Result<sebas_models::agent::Age
 ///   失败即整体报错不留悬空引用）。
 ///
 /// `native` 是内置内核保留 id：不落表、不可写、不可删（spec「built-in
-/// `native` kernel … without being stored or deletable」），两个 op 都显式
+/// `sebas` kernel … without being stored or deletable」），两个 op 都显式
 /// 拒绝。
 pub async fn agents_mutation(
     engine: &(dyn StateStoreEngine + Send + Sync),
     payload: &Value,
 ) -> Result<(), String> {
-    use sebas_models::agent::RESERVED_NATIVE_ID;
+    use sebas_models::agent::RESERVED_SEBAS_ID;
     let op = payload
         .get("op")
         .and_then(Value::as_str)
@@ -1076,8 +1076,8 @@ pub async fn agents_mutation(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .ok_or_else(|| "put: 缺少 id 字段".to_string())?;
-            if id == RESERVED_NATIVE_ID {
-                return Err(format!("put: '{RESERVED_NATIVE_ID}' 是内置内核保留 id，不可占用"));
+            if id == RESERVED_SEBAS_ID {
+                return Err(format!("put: '{RESERVED_SEBAS_ID}' 是内置内核保留 id，不可占用"));
             }
             let item = payload
                 .get("agent")
@@ -1107,9 +1107,9 @@ pub async fn agents_mutation(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .ok_or_else(|| "delete: 缺少 id 字段".to_string())?;
-            if id == RESERVED_NATIVE_ID {
+            if id == RESERVED_SEBAS_ID {
                 return Err(format!(
-                    "delete: '{RESERVED_NATIVE_ID}' 是内置内核，不可删除"
+                    "delete: '{RESERVED_SEBAS_ID}' 是内置内核，不可删除"
                 ));
             }
             // 删除守卫（先清默认）：projects 侧引用清干净后再删行。
@@ -1507,10 +1507,10 @@ mod tests {
 
         // 非法 payload 家族：全部拒绝且不落行。
         assert!(
-            put(&engine, "native", agent_item("acp", "x", &[]))
+            put(&engine, "sebas", agent_item("acp", "x", &[]))
                 .await
                 .unwrap_err()
-                .contains("native"),
+                .contains("sebas"),
             "保留 id 拒绝写"
         );
         assert!(put(&engine, "g", agent_item("gemini", "x", &[])).await.is_err());
@@ -1542,8 +1542,9 @@ mod tests {
             .put_agent(AgentRow::from_definition(
                 "claude",
                 &AgentDefinition {
-                    driver: "claude".into(),
-                    path: Some("claude".into()),
+                    driver: "acp".into(),
+                    path: Some("opencode".into()),
+                    args: vec!["acp".into()],
                     ..Default::default()
                 },
                 "seed",
@@ -1558,7 +1559,7 @@ mod tests {
             &serde_json::json!({
                 "op": "put",
                 "id": "claude",
-                "agent": agent_item("claude", "claude", &[]),
+                "agent": agent_item("acp", "opencode", &["acp"]),
             }),
         )
         .await
@@ -1569,11 +1570,10 @@ mod tests {
         assert_eq!(rows[0].created_at, seeded_at, "首次创建时刻保留");
     }
 
-    /// （add-claude-model-slots 1.3）models 档位映射 mutation 校验：合法映射
-    /// 落行；default 落在停用档 / 无 default / 旧裸数组 / 非 claude driver
-    /// 携带——全部 typed 拒绝且不落行。
+    /// claude 驱动退休后模型档位映射不再可达：acp 条目携带 `models`
+    /// 一律 typed 拒绝且不落行（空对象等价未配置）。
     #[tokio::test]
-    async fn agents_mutation_validates_model_slot_mapping() {
+    async fn agents_mutation_rejects_model_slots_on_acp() {
         async fn put(
             engine: &crate::test_engine::MemoryEngine,
             id: &str,
@@ -1587,58 +1587,6 @@ mod tests {
         }
         let engine = crate::test_engine::MemoryEngine::new();
 
-        // 合法映射（fable/opus/sonnet，sonnet 默认）。
-        put(
-            &engine,
-            "claude",
-            serde_json::json!({
-                "driver": "claude",
-                "path": "claude",
-                "models": {"fable": "glm-5.3", "opus": "opus[1m]", "sonnet": "sonnet", "default": "sonnet"}
-            }),
-        )
-        .await
-        .expect("valid claude mapping");
-        let rows = engine.load_agents().await.unwrap();
-        let def = rows[0].to_definition();
-        let m = def.models.as_ref().expect("mapping persisted");
-        assert_eq!(m.default_model(), Some("sonnet"));
-        assert_eq!(m.weakest_model(), Some("sonnet"));
-
-        // default 落在停用档 → 拒绝，错误点名档位。
-        let err = put(
-            &engine,
-            "c2",
-            serde_json::json!({"driver": "claude", "path": "claude",
-                "models": {"opus": "o", "default": "haiku"}}),
-        )
-        .await
-        .unwrap_err();
-        assert!(err.contains("haiku"), "错误须点名越界档位：{err}");
-
-        // 无 default → 拒绝。
-        assert!(
-            put(
-                &engine,
-                "c3",
-                serde_json::json!({"driver": "claude", "path": "claude", "models": {"opus": "o"}}),
-            )
-            .await
-            .is_err(),
-            "缺 default 必须拒绝"
-        );
-
-        // 旧裸数组形态 → typed 拒绝（不静默降级）。
-        let err = put(
-            &engine,
-            "c4",
-            serde_json::json!({"driver": "claude", "path": "claude", "models": ["opus", "sonnet"]}),
-        )
-        .await
-        .unwrap_err();
-        assert!(err.contains("models"), "错误须点名 models 字段：{err}");
-
-        // 非 claude driver 携带 models → 拒绝。
         let err = put(
             &engine,
             "oc",
@@ -1649,28 +1597,27 @@ mod tests {
         .unwrap_err();
         assert!(err.contains("claude"), "错误须说明仅 claude 可携带：{err}");
 
+        // 旧裸数组形态同样 typed 拒绝（不静默降级）。
+        let err = put(
+            &engine,
+            "oc2",
+            serde_json::json!({"driver": "acp", "path": "opencode", "models": ["opus"]}),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("models"), "错误须点名 models 字段：{err}");
+
         // 空对象等价未配置。
         put(
             &engine,
-            "c5",
-            serde_json::json!({"driver": "claude", "path": "claude", "models": {}}),
+            "oc3",
+            serde_json::json!({"driver": "acp", "path": "opencode", "models": {}}),
         )
         .await
         .expect("empty mapping is None");
-        let c5 = engine
-            .load_agents()
-            .await
-            .unwrap()
-            .into_iter()
-            .find(|r| r.id == "c5")
-            .unwrap();
-        assert!(c5.to_definition().models.is_none());
-
-        assert_eq!(
-            engine.load_agents().await.unwrap().len(),
-            2,
-            "拒绝不落行（仅 claude 与 c5 两行）"
-        );
+        let rows = engine.load_agents().await.unwrap();
+        assert_eq!(rows.len(), 1, "拒绝不落行（仅 oc3 一行）");
+        assert!(rows[0].to_definition().models.is_none());
     }
 
     /// delete → 行消失，且引用该 id 的项目默认被清（删除守卫）；未知 id
@@ -1713,7 +1660,7 @@ mod tests {
             "项目默认被删除守卫清除"
         );
 
-        // 未知 id / native 保留 id 的 delete 如实拒绝。
+        // 未知 id / sebas 保留 id 的 delete 如实拒绝。
         let err = agents_mutation(
             &engine,
             &serde_json::json!({"op": "delete", "id": "ghost"}),
@@ -1722,7 +1669,7 @@ mod tests {
         .unwrap_err();
         assert!(err.contains("ghost") && err.contains("不存在"), "{err}");
         assert!(
-            agents_mutation(&engine, &serde_json::json!({"op": "delete", "id": "native"}))
+            agents_mutation(&engine, &serde_json::json!({"op": "delete", "id": "sebas"}))
                 .await
                 .is_err()
         );

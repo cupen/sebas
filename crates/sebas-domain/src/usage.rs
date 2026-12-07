@@ -74,7 +74,11 @@ pub const TURN_STATUS_FAILED: u16 = 500;
 
 /// 本地行 `protocol` 列的执行体标签（写入侧打标，查询面不解释）。
 pub const PROTOCOL_ACP: &str = "acp";
-pub const PROTOCOL_NATIVE: &str = "native";
+/// 内置 `sebas` 内核（own-sebas-agent 5.2）。历史行上的旧值 `native` 在读取
+/// 时归一为 `sebas`（[`crate::usage::LEGACY_PROTOCOL_NATIVE`]），不改写旧行。
+pub const PROTOCOL_SEBAS: &str = "sebas";
+/// 内置执行体的历史标签（读时兼容用；新行不再写入）。
+pub const LEGACY_PROTOCOL_NATIVE: &str = "native";
 
 /// 用量库保留期配置（三个闸；`0` 分别表示关闭）。
 ///

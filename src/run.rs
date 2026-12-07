@@ -21,7 +21,7 @@ use crate::config::Config;
 use crate::dispatch::dispatch_out_without_feishu;
 use crate::error::Result;
 use sebas_acp::AgentDriver;
-use sebas_acp::claude::manager::{AgentEntry, SessionManager};
+use sebas_acp::manager::{AgentEntry, SessionManager};
 use sebas_dispatch::engine::DispatchHandle;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -216,12 +216,6 @@ pub async fn run(
         }
     };
 
-    // close-acceptance-blind-spots 盲区 2：env posture 启动告警——继承自
-    // shell 且不被 cover 语义覆盖的 ANTHROPIC_* 逐变量 WARN 点名（只报告，
-    // 不篡改 env，design D1）。放在 state store 初始化之后：provider 解析
-    // 与 spawn 路径同源（库权威）。
-    crate::spawn_env::warn_inherited_provider_env();
-
     // TOML `[card]` 是唯一引导值。
     //
     // retire-legacy-state-json 4.1：`settings.json` 已退休——card 配置的唯一
@@ -255,13 +249,14 @@ pub async fn run(
         build_agent_registry(&cfg).await,
     ));
     let provider_forms = crate::provider::build_form(&raw_config);
-    // 原生内核装配面（own-sebas-agent 5.1）：webui 与 native 直连桥共享
-    // 同一个执行面（LLM 通道 / 工具面 / 审批 hub / 策略配置）。凭据缺失时
-    // 装配仍可建，spawn 时按 cause 拒绝并诚实降级。可用模型与默认模型同样
-    // 在装配期确定（`SEBAS_AGENT_MODELS` / `SEBAS_AGENT_MODEL`）。
+    // 内置 `sebas` 内核装配面（own-sebas-agent 5.4）：webui 与直连桥共享
+    // 同一个执行面（LLM 通道 / 工具面 / 审批 hub / 策略配置）。端点、凭据与
+    // 模型面一律来自 provider 注册表——与 `/api/summary` 的可用性判定同源。
+    // 空注册表时装配仍可建，spawn 时按操作者语言 cause 拒绝并诚实降级。
     let native_assembly = crate::agent_backend::KernelAssembly::from_env(
         cfg.acp.startup_timeout_for(cfg.acp.default_kind()),
-    );
+    )
+    .await;
     // 先建 router（native = None），再构造桥（桥需要 router 句柄），最后注入——
     // 解决桥↔router 循环依赖。
     let (router, mut out_rx) = DispatchHandle::new_with_provider_form(
@@ -451,21 +446,10 @@ pub async fn run(
     agent_slugs.sort_by_key(|s| s.as_str() != default_kind.as_str());
     let agent_kinds: Vec<sebas_webui::agent_kinds::AgentKindSource> = agent_slugs
         .into_iter()
-        .map(|slug| {
-            let driver = cfg.acp.driver_tag_of(slug);
-            // （embed-pi-agent-runtime 5.2）pi 是进程内执行体：不给探测源
-            // 命令，catalog 不探测任何二进制（可用性由 provider 注册表）。
-            let command = if driver == "pi" {
-                Vec::new()
-            } else {
-                cfg.acp.command_for(slug).unwrap_or_default()
-            };
-            sebas_webui::agent_kinds::AgentKindSource {
-                slug: slug.clone(),
-                command,
-                driver,
-                display: cfg.acp.display_for(slug),
-            }
+        .map(|slug| sebas_webui::agent_kinds::AgentKindSource {
+            slug: slug.clone(),
+            command: cfg.acp.command_for(slug).unwrap_or_default(),
+            display: cfg.acp.display_for(slug),
         })
         .collect();
     // add-workspace-root：恒有值的单一机器级边界，env（SEBAS_WORKSPACE_ROOT）

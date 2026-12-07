@@ -1,4 +1,4 @@
-use sebas_acp::claude::session::DriverEvent;
+use sebas_acp::session::DriverEvent;
 
 #[test]
 fn parses_full_session_stream() {

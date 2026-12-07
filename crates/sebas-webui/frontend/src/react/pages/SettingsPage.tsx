@@ -15,14 +15,11 @@ import {
 import {
   api,
   errorText,
-  MODEL_SLOTS,
   type About,
   type AgentKindInfo,
   type AgentLaunchPayload,
   type ConfigSeededProvider,
   type EnvVarEntry,
-  type ModelSlot,
-  type ModelSlotMapping,
   type ProviderAdmin,
   type ProviderModelEntry,
   type ProviderPayload,
@@ -664,14 +661,9 @@ export function ModelsPanel({
 
 // ─── Agents ─────────────────────────────────────────────────────────────────
 
-const INSTALL_RECIPES = [
-  { name: 'Claude Code', recipe: 'claude-code' },
-  { name: 'Codex', recipe: 'codex' },
-  { name: 'OpenCode', recipe: 'opencode' },
-] as const
+const INSTALL_RECIPES = [{ name: 'OpenCode', recipe: 'opencode' }] as const
 
 const AGENT_SHAPES = [
-  { value: 'claude', label: 'Claude（claude 驱动）' },
   { value: 'opencode', label: 'OpenCode（ACP 预设）' },
   { value: 'custom', label: '自定义 ACP 命令' },
 ] as const
@@ -680,70 +672,18 @@ interface AgentForm {
   mode: 'create' | 'edit'
   id: string
   display: string
-  shape: 'keep' | 'claude' | 'opencode' | 'custom'
-  driver: string
-  path: string
+  shape: 'keep' | 'opencode' | 'custom'
   command: string
   args: string
   workDir: string
-  sessionsDir: string
-  slots: Record<ModelSlot, string>
-  defaultSlot: ModelSlot
-}
-
-type SlotState = Record<ModelSlot, string>
-
-function emptySlots(): SlotState {
-  return { fable: '', opus: '', sonnet: '', haiku: '' }
-}
-
-function slotsFromMapping(mapping: ModelSlotMapping | undefined): {
-  slots: SlotState
-  defaultSlot: ModelSlot
-} {
-  const slots = emptySlots()
-  if (mapping) {
-    for (const slot of MODEL_SLOTS) {
-      if (mapping[slot]) slots[slot] = mapping[slot]!
-    }
-  }
-  const enabled = MODEL_SLOTS.filter((slot) => slots[slot] !== '')
-  return {
-    slots,
-    defaultSlot: mapping?.default ?? enabled[0] ?? 'sonnet',
-  }
-}
-
-function isClaudeForm(form: AgentForm): boolean {
-  return form.shape === 'claude' || (form.shape === 'keep' && form.driver === 'claude')
-}
-
-/** Empty draft slot state is "not configured": leave the stored mapping alone. */
-function slotMappingFor(form: AgentForm): ModelSlotMapping | null {
-  const enabled = MODEL_SLOTS.filter((slot) => form.slots[slot] !== '')
-  if (enabled.length === 0) return null
-  const mapping: ModelSlotMapping = { default: form.defaultSlot }
-  for (const slot of enabled) mapping[slot] = form.slots[slot]
-  return mapping
 }
 
 function agentPayload(form: AgentForm): Partial<AgentLaunchPayload> {
   const display = form.display.trim() || null
   const args = form.args.trim() ? form.args.trim().split(/\s+/) : null
   const workDir = form.workDir.trim() || null
-  const sessionsDir = form.sessionsDir.trim() || null
   if (form.mode === 'edit' && form.shape === 'keep') {
-    return { display, args, work_dir: workDir, sessions_dir: sessionsDir }
-  }
-  if (form.shape === 'claude') {
-    return {
-      driver: 'claude',
-      path: form.path.trim() || 'claude',
-      args,
-      display,
-      work_dir: workDir,
-      sessions_dir: sessionsDir,
-    }
+    return { display, args, work_dir: workDir }
   }
   if (form.shape === 'opencode') {
     return {
@@ -768,7 +708,6 @@ function agentPayload(form: AgentForm): Partial<AgentLaunchPayload> {
 export function AgentsPanel({
   role,
   load = api.agents,
-  loadProviders = api.providers,
   install = api.agentInstall,
   remove = api.agentsDelete,
   create = api.agentsCreate,
@@ -776,14 +715,12 @@ export function AgentsPanel({
 }: {
   role: Role | null
   load?: () => Promise<{ agents: AgentKindInfo[] }>
-  loadProviders?: () => Promise<{ providers: ProviderAdmin[] }>
   install?: (recipe: string) => Promise<unknown>
   remove?: (id: string) => Promise<unknown>
   create?: (id: string, agent: AgentLaunchPayload) => Promise<unknown>
   update?: (id: string, patch: Partial<AgentLaunchPayload>) => Promise<unknown>
 }) {
   const [agents, setAgents] = useState<AgentKindInfo[] | null>(null)
-  const [modelOptions, setModelOptions] = useState<string[]>([])
   const [error, setError] = useState<string | null>(null)
   const [action, setAction] = useState<{ ok: boolean; text: string } | null>(null)
   const [busy, setBusy] = useState<string | null>(null)
@@ -805,26 +742,6 @@ export function AgentsPanel({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [load])
 
-  useEffect(() => {
-    let cancelled = false
-    loadProviders()
-      .then((response) => {
-        if (cancelled) return
-        const ids = new Set<string>()
-        for (const provider of response.providers) {
-          for (const model of provider.models ?? []) ids.add(model.id)
-        }
-        setModelOptions([...ids])
-      })
-      .catch(() => {
-        /* catalog is optional: the slot selectors stay empty */
-      })
-    return () => {
-      cancelled = true
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [loadProviders])
-
   async function run(key: string, text: string, fn: () => Promise<unknown>): Promise<void> {
     setBusy(key)
     setAction(null)
@@ -839,8 +756,8 @@ export function AgentsPanel({
     }
   }
 
-  const builtin = agents?.find((agent) => agent.id === 'native') ?? null
-  const managed = (agents ?? []).filter((agent) => agent.id !== 'native')
+  const builtin = agents?.find((agent) => agent.id === 'sebas') ?? null
+  const managed = (agents ?? []).filter((agent) => agent.id !== 'sebas')
   const catalogIds = new Set(managed.map((agent) => agent.id))
   const recipes = INSTALL_RECIPES.filter(
     (recipe) =>
@@ -852,39 +769,27 @@ export function AgentsPanel({
 
   function openCreate(): void {
     setFormError(null)
-    const slots = slotsFromMapping(undefined)
     setForm({
       mode: 'create',
       id: '',
       display: '',
-      shape: 'claude',
-      driver: 'claude',
-      path: 'claude',
+      shape: 'opencode',
       command: 'opencode acp',
       args: '',
       workDir: '',
-      sessionsDir: '',
-      slots: slots.slots,
-      defaultSlot: slots.defaultSlot,
     })
   }
 
   function openEdit(agent: AgentKindInfo): void {
     setFormError(null)
-    const slots = slotsFromMapping(agent.models)
     setForm({
       mode: 'edit',
       id: agent.id,
       display: agent.display_raw ?? (agent.display !== agent.id ? agent.display : ''),
       shape: 'keep',
-      driver: agent.driver_raw ?? 'acp',
-      path: agent.path_raw ?? 'claude',
       command: 'opencode acp',
       args: (agent.args ?? []).join(' '),
       workDir: agent.work_dir ?? '',
-      sessionsDir: agent.sessions_dir ?? '',
-      slots: slots.slots,
-      defaultSlot: slots.defaultSlot,
     })
   }
 
@@ -895,8 +800,8 @@ export function AgentsPanel({
       setFormError('agent id 必填')
       return
     }
-    if (id === 'native') {
-      setFormError('"native" 是内置 agent 保留 id，不可占用')
+    if (id === 'sebas') {
+      setFormError('"sebas" 是内置 agent 保留 id，不可占用')
       return
     }
     if (form.shape === 'custom' && form.command.trim() === '') {
@@ -904,16 +809,6 @@ export function AgentsPanel({
       return
     }
     const payload = agentPayload(form)
-    if (isClaudeForm(form)) {
-      const mapping = slotMappingFor(form)
-      if (mapping !== null) {
-        if (!MODEL_SLOTS.includes(mapping.default) || form.slots[mapping.default] === '') {
-          setFormError('默认档位必须落在已启用且有模型的档位上')
-          return
-        }
-        payload.models = mapping
-      }
-    }
     setBusy('save')
     setFormError(null)
     try {
@@ -933,6 +828,17 @@ export function AgentsPanel({
     }
   }
 
+  function confirmDelete(agent: AgentKindInfo): void {
+    Modal.confirm({
+      title: `删除 agent ${agent.id}？`,
+      content: '仅影响新建会话；已创建的会话继续运行到生命周期结束。',
+      okText: '删除',
+      okButtonProps: { danger: true },
+      cancelText: '取消',
+      onOk: () => run(agent.id, 'Agent 已删除', () => remove(agent.id)),
+    })
+  }
+
   const shapeOptions =
     form?.mode === 'edit'
       ? [{ value: 'keep', label: '保持现有启动定义' }, ...AGENT_SHAPES]
@@ -940,7 +846,10 @@ export function AgentsPanel({
 
   return (
     <>
-      <SectionHead title="Agent" hint="目录真源；内置 PI agent 不可删除，其余条目增删改免重启。" />
+      <SectionHead
+        title="Agent"
+        hint="目录真源；内置 sebas agent 只读、不可删除，其余条目增删改免重启。"
+      />
       {error !== null ? <LoadError message={error} /> : null}
       {action !== null ? (
         <Alert type={action.ok ? 'success' : 'error'} showIcon title={action.text} />
@@ -968,11 +877,11 @@ export function AgentsPanel({
       {builtin !== null ? (
         <div className={styles.row}>
           <div>
-            <strong>{builtin.id}</strong> <Tag color="blue">内置 · PI</Tag>{' '}
+            <strong>{builtin.id}</strong> <Tag color="blue">内置 · sebas</Tag>{' '}
             <Tag color={builtin.reachable ? 'green' : 'default'}>
               {builtin.reachable ? '可达' : (builtin.cause ?? '不可达')}
             </Tag>
-            <span className={styles.meta}>内置 agent，不可删除</span>
+            <span className={styles.meta}>内置 agent，只读，不可删除</span>
           </div>
         </div>
       ) : null}
@@ -989,7 +898,7 @@ export function AgentsPanel({
             </Tag>
             <span className={styles.meta}>
               {agent.version ? `${agent.version} · ` : ''}
-              {agent.reachable ? (agent.driver_raw ?? '已安装') : (agent.cause ?? '未知原因')}
+              {agent.reachable ? 'ACP' : (agent.cause ?? '未知原因')}
               {agent.work_dir ? ` · ${agent.work_dir}` : ''}
             </span>
           </div>
@@ -1002,7 +911,7 @@ export function AgentsPanel({
                 size="small"
                 danger
                 loading={busy === agent.id}
-                onClick={() => void run(agent.id, 'Agent 已删除', () => remove(agent.id))}
+                onClick={() => confirmDelete(agent)}
               >
                 删除
               </Button>
@@ -1043,7 +952,7 @@ export function AgentsPanel({
           <Space orientation="vertical" className={styles.form}>
             <Input
               aria-label="agent id"
-              placeholder="id（必填，保留 id native 不可用）"
+              placeholder="id（必填，保留 id sebas 不可用）"
               disabled={form.mode === 'edit'}
               value={form.id}
               onChange={(event) => setForm({ ...form, id: event.target.value })}
@@ -1058,36 +967,9 @@ export function AgentsPanel({
               aria-label="启动定义"
               value={form.shape}
               options={shapeOptions.map((option) => ({ ...option }))}
-              onChange={(value) =>
-                setForm({
-                  ...form,
-                  shape: value as AgentForm['shape'],
-                  driver:
-                    value === 'claude' || (value === 'keep' && form.driver === 'claude')
-                      ? 'claude'
-                      : value === 'keep'
-                        ? form.driver
-                        : 'acp',
-                })
-              }
+              onChange={(value) => setForm({ ...form, shape: value as AgentForm['shape'] })}
             />
-            {form.shape === 'claude' ? (
-              <>
-                <Input
-                  aria-label="claude 路径"
-                  placeholder="claude 路径（默认 claude）"
-                  value={form.path}
-                  onChange={(event) => setForm({ ...form, path: event.target.value })}
-                />
-                <Input
-                  aria-label="sessions 目录"
-                  placeholder="sessions 目录（可选）"
-                  value={form.sessionsDir}
-                  onChange={(event) => setForm({ ...form, sessionsDir: event.target.value })}
-                />
-              </>
-            ) : null}
-            {form.shape === 'opencode' ? null : form.shape === 'custom' ? (
+            {form.shape === 'custom' ? (
               <Input
                 aria-label="ACP 命令"
                 placeholder="ACP 命令（argv[0] + 参数）"
@@ -1107,56 +989,6 @@ export function AgentsPanel({
               value={form.workDir}
               onChange={(event) => setForm({ ...form, workDir: event.target.value })}
             />
-            {isClaudeForm(form) ? (
-              <fieldset className={styles.slotGroup} aria-label="模型档位">
-                <legend className={styles.slotLegend}>模型档位</legend>
-                {MODEL_SLOTS.map((slot) => (
-                  <fieldset key={slot} className={styles.slotRow} aria-label={slot}>
-                    <legend className={styles.slotName}>{slot}</legend>
-                    <label className={styles.slotToggle}>
-                      <input
-                        type="checkbox"
-                        aria-label={`启用 ${slot}`}
-                        checked={form.slots[slot] !== ''}
-                        onChange={(event) =>
-                          setForm({
-                            ...form,
-                            slots: {
-                              ...form.slots,
-                              [slot]: event.target.checked ? (modelOptions[0] ?? '') : '',
-                            },
-                          })
-                        }
-                      />
-                      启用
-                    </label>
-                    <Select
-                      aria-label={`${slot} 模型`}
-                      size="small"
-                      animation=""
-                      transitionName=""
-                      value={form.slots[slot] || undefined}
-                      placeholder="选择模型"
-                      options={modelOptions.map((model) => ({ value: model, label: model }))}
-                      onChange={(model) =>
-                        setForm({ ...form, slots: { ...form.slots, [slot]: model } })
-                      }
-                    />
-                    <label className={styles.slotToggle}>
-                      <input
-                        type="radio"
-                        name={`agent-default-${form.id}`}
-                        aria-label={`${slot} 默认`}
-                        disabled={form.slots[slot] === ''}
-                        checked={form.defaultSlot === slot}
-                        onChange={() => setForm({ ...form, defaultSlot: slot })}
-                      />
-                      默认
-                    </label>
-                  </fieldset>
-                ))}
-              </fieldset>
-            ) : null}
             {formError !== null ? <Alert type="error" showIcon title={formError} /> : null}
           </Space>
         ) : null}

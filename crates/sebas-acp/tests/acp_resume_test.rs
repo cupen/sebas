@@ -10,7 +10,7 @@
 //! - `unavailable` → does not advertise load_session
 //! - `--hang-init` → never answers `initialize` (handshake timeout)
 
-use sebas_acp::claude::manager::SessionManager;
+use sebas_acp::manager::SessionManager;
 use sebas_acp::session::DriverEvent;
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -29,7 +29,7 @@ fn acp_manager(startup_timeout: Duration) -> SessionManager {
     let mut agents = HashMap::new();
     agents.insert(
         "acp".to_string(),
-        sebas_acp::claude::manager::AgentEntry {
+        sebas_acp::manager::AgentEntry {
             driver: Arc::new(sebas_acp::AcpDriver),
             startup_timeout,
         },

@@ -2,8 +2,8 @@
 //!
 //! Driver-agnostic: the manager holds a registry of [`crate::AgentDriver`]s
 //! keyed by an open kind slug, and routes each session to the driver bound to
-//! its kind. The dedicated Claude driver lives in `crate::claude::driver`; the
-//! generic ACP driver in `crate::acp_driver`. The public surface
+//! its kind. The only third-party driver is the generic ACP driver in
+//! `crate::acp_driver`. The public surface
 //! (`SessionManager`, `SessionStart`, `SpawnOutcome`, `DriverCommand`/`DriverEvent`)
 //! keeps its semantics — only the spawn entry points gain a `kind` argument.
 
@@ -94,51 +94,18 @@ impl SessionManager {
             .insert(kind.to_string(), entry);
     }
 
-    /// Convenience: a single-Claude registry with the given startup timeout.
+    /// Convenience: single-generic-ACP registry with the given startup timeout.
     /// Used by the integration tests and simple single-agent deployments.
-    pub fn claude_only(startup_timeout: std::time::Duration) -> Self {
+    pub fn acp_only(startup_timeout: std::time::Duration) -> Self {
         let mut agents = HashMap::new();
         agents.insert(
-            "claude".to_string(),
+            "acp".to_string(),
             AgentEntry {
-                driver: Arc::new(super::driver::ClaudeDriver::default()),
+                driver: Arc::new(crate::AcpDriver),
                 startup_timeout,
             },
         );
-        Self::new("claude".to_string(), agents)
-    }
-
-    /// Convenience: spawn the dedicated Claude driver with `path` as the
-    /// binary and `args` appended. Delegates to the kind-keyed
-    /// [`SessionManager::create_session`] under the `"claude"` kind.
-    pub async fn create_claude_session(
-        &self,
-        path: &str,
-        args: Vec<String>,
-        work_dir: Option<String>,
-        extra_env: Vec<(String, String)>,
-        prompt: String,
-    ) -> anyhow::Result<String> {
-        let mut command = vec![path.to_string()];
-        command.extend(args);
-        self.create_session("claude", command, work_dir, extra_env, prompt)
-            .await
-    }
-
-    /// Convenience: resume the dedicated Claude driver with `path`/`args`,
-    /// delegating to [`SessionManager::resume_session`] under `"claude"`.
-    pub async fn resume_claude_session(
-        &self,
-        path: &str,
-        args: Vec<String>,
-        work_dir: Option<String>,
-        extra_env: Vec<(String, String)>,
-        old_session_id: &str,
-    ) -> anyhow::Result<SpawnOutcome> {
-        let mut command = vec![path.to_string()];
-        command.extend(args);
-        self.resume_session("claude", command, work_dir, extra_env, old_session_id, None)
-            .await
+        Self::new("acp".to_string(), agents)
     }
 
     /// Resolve a kind slug (empty means the configured default).

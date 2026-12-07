@@ -220,7 +220,7 @@ impl AgentKindProvider for SeedProvider {
     }
 
     fn default_agent_kind(&self) -> String {
-        "claude".to_string()
+        "sebas".to_string()
     }
 }
 
@@ -387,23 +387,23 @@ async fn install_opencode_seeds_a_reachable_catalog_row_under_the_private_prefix
     assert!(oc.work_dir.is_none(), "留空走默认: {oc:?}");
 }
 
-// ── spec：pi 已内置（进程内执行体），不是安装配方（5.4）────────────────────
+// ── spec：claude / pi 已退役，不是安装配方（5.3/5.5）────────────────────
 
 #[tokio::test]
-async fn pi_recipe_is_a_typed_400_saying_it_is_builtin() {
+async fn retired_recipe_is_a_typed_400() {
     let f = Fixture::new(true);
     let (app, _rx) = test_app(empty_provider());
 
     let (status, v) = post_install(&app, serde_json::json!({"recipe": "pi"})).await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{v}");
     let err = v["error"].as_str().unwrap_or_default();
-    assert!(err.contains("pi 已内置"), "error says pi is builtin: {err}");
+    assert!(err.contains("已退役"), "error says pi is retired: {err}");
     assert!(
-        err.contains("Settings → Models"),
-        "error points at the provider config surface: {err}"
+        err.contains("opencode"),
+        "error names the only recipe: {err}"
     );
     // 在 npm 探测 / 安装之前就拒绝：无 argv 日志、无落行、无私有前缀。
-    assert!(!f.argv_log().exists(), "pi must not run npm");
+    assert!(!f.argv_log().exists(), "retired recipe must not run npm");
     assert!(stored_ids().await.is_empty(), "no row for a retired recipe");
     assert!(
         !f.home().join("agent-tools").exists(),
@@ -420,7 +420,7 @@ async fn old_node_on_path_does_not_block_install() {
     f.set_path(Some("v0.1.0"));
     let (app, _rx) = test_app(empty_provider());
 
-    let (status, v) = post_install(&app, serde_json::json!({"recipe": "claude"})).await;
+    let (status, v) = post_install(&app, serde_json::json!({"recipe": "opencode"})).await;
     assert_eq!(status, StatusCode::OK, "{v}");
     assert_eq!(v["installed"], true, "{v}");
     assert_eq!(v["agent_created"], true, "{v}");
@@ -438,7 +438,7 @@ async fn missing_npm_is_a_typed_400_with_node_guidance_and_no_store_change() {
     let f = Fixture::new(false);
     let (app, _rx) = test_app(empty_provider());
 
-    let (status, v) = post_install(&app, serde_json::json!({"recipe": "claude"})).await;
+    let (status, v) = post_install(&app, serde_json::json!({"recipe": "opencode"})).await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{v}");
     let err = v["error"].as_str().unwrap_or_default();
     assert!(err.contains("npm"), "error names npm: {err}");
@@ -506,14 +506,14 @@ async fn reinstalling_the_same_recipe_upgrades_to_the_latest_version() {
     let (app, _rx) = test_app(empty_provider());
 
     // 首装：建行，版本 9.9.9。
-    let (status, v) = post_install(&app, serde_json::json!({"recipe": "claude"})).await;
+    let (status, v) = post_install(&app, serde_json::json!({"recipe": "opencode"})).await;
     assert_eq!(status, StatusCode::OK, "{v}");
     assert_eq!(v["agent_created"], true, "{v}");
     assert_eq!(v["version"], "9.9.9", "{v}");
 
     // 「npm」升级到新版本（重写假 bin 的版本），再次安装。
     f.write_fake_npm("ok", "10.0.0");
-    let (status, v) = post_install(&app, serde_json::json!({"recipe": "claude"})).await;
+    let (status, v) = post_install(&app, serde_json::json!({"recipe": "opencode"})).await;
     assert_eq!(status, StatusCode::OK, "reinstall is not a 409: {v}");
     assert_eq!(v["installed"], true, "{v}");
     assert_eq!(
@@ -525,7 +525,7 @@ async fn reinstalling_the_same_recipe_upgrades_to_the_latest_version() {
     // 目录刷新后版本为新探测值。
     let (_, catalog) = get_json(&app, "/api/agents").await;
     assert_eq!(
-        agent_row(&catalog, "claude")["version"],
+        agent_row(&catalog, "opencode")["version"],
         "10.0.0",
         "{catalog}"
     );
@@ -540,21 +540,21 @@ async fn reinstalling_the_same_recipe_upgrades_to_the_latest_version() {
 #[tokio::test]
 async fn existing_store_row_is_left_untouched() {
     let f = Fixture::new(true);
-    // 操作员已在 store 手工维护 claude 行（自定义 path）。
+    // 操作员已在 store 手工维护 opencode 行（自定义 path）。
     let engine = sebas_dispatch::state_store::engine().expect("engine");
     sebas_dispatch::state_store::agents_mutation(
         engine,
         &serde_json::json!({
             "op": "put",
-            "id": "claude",
-            "agent": {"driver": "claude", "path": "/bin/sh"}
+            "id": "opencode",
+            "agent": {"driver": "acp", "path": "/bin/sh"}
         }),
     )
     .await
-    .expect("seed manual claude row");
+    .expect("seed manual opencode row");
 
     let (app, _rx) = test_app(empty_provider());
-    let (status, v) = post_install(&app, serde_json::json!({"recipe": "claude"})).await;
+    let (status, v) = post_install(&app, serde_json::json!({"recipe": "opencode"})).await;
     assert_eq!(status, StatusCode::OK, "{v}");
     assert_eq!(
         v["installed"], true,
@@ -568,13 +568,13 @@ async fn existing_store_row_is_left_untouched() {
     // 原行保持不动（自定义 path 未被私有前缀路径覆盖）。
     let (_, catalog) = get_json(&app, "/api/agents").await;
     assert_eq!(
-        agent_row(&catalog, "claude")["path_raw"],
+        agent_row(&catalog, "opencode")["path_raw"],
         "/bin/sh",
         "manual path survives the install: {catalog}"
     );
     let rows = engine.load_agents().await.expect("agents load");
-    let claude = rows.iter().find(|r| r.id == "claude").expect("row");
-    assert_eq!(claude.path.as_deref(), Some("/bin/sh"), "{claude:?}");
+    let opencode = rows.iter().find(|r| r.id == "opencode").expect("row");
+    assert_eq!(opencode.path.as_deref(), Some("/bin/sh"), "{opencode:?}");
     let _ = f;
 }
 
@@ -584,11 +584,11 @@ async fn existing_store_row_is_left_untouched() {
 async fn config_seed_definition_is_respected_and_no_store_row_is_created() {
     let f = Fixture::new(true);
     let provider: Arc<dyn AgentKindProvider> = Arc::new(SeedProvider {
-        ids: vec!["claude".to_string()],
+        ids: vec!["opencode".to_string()],
     });
     let (app, _rx) = test_app(provider);
 
-    let (status, v) = post_install(&app, serde_json::json!({"recipe": "claude"})).await;
+    let (status, v) = post_install(&app, serde_json::json!({"recipe": "opencode"})).await;
     assert_eq!(status, StatusCode::OK, "{v}");
     assert_eq!(v["installed"], true, "{v}");
     assert_eq!(
@@ -608,8 +608,8 @@ async fn config_seed_definition_is_respected_and_no_store_row_is_created() {
 async fn concurrent_same_recipe_install_is_a_409() {
     let _f = Fixture::new(true);
     let (app, _rx) = test_app(empty_provider());
-    let held = sebas_webui::agent_install::try_acquire("claude").expect("hold claude slot");
-    let (status, v) = post_install(&app, serde_json::json!({"recipe": "claude"})).await;
+    let held = sebas_webui::agent_install::try_acquire("opencode").expect("hold opencode slot");
+    let (status, v) = post_install(&app, serde_json::json!({"recipe": "opencode"})).await;
     assert_eq!(status, StatusCode::CONFLICT, "{v}");
     assert!(
         v["error"].as_str().unwrap_or_default().contains("正在安装"),
@@ -632,7 +632,7 @@ async fn non_loopback_origin_is_rejected_with_403() {
                 .uri("/api/agents/install")
                 .header("content-type", "application/json")
                 .header("origin", "http://evil.example")
-                .body(Body::from(r#"{"recipe":"claude"}"#))
+                .body(Body::from(r#"{"recipe":"opencode"}"#))
                 .unwrap(),
         )
         .await

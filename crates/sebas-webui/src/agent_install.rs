@@ -5,9 +5,8 @@
 //! [`crate::routes::agent_install`]）：
 //! - **落点私有**（D2）：`<SEBAS_HOME>/agent-tools/<recipe>`，npm
 //!   `install --global --prefix <prefix> <pkg>`；零特权、不污染操作员全局。
-//! - **配方封闭**（D5）：静态表只认 claude / opencode，不接受任意包名输入。
-//!   内置执行体（pi）随进程内嵌，不提供 install 配方（embed-pi-agent-runtime
-//!   5.1）。
+//! - **配方封闭**（D5 / own-sebas-agent 5.5）：静态表只剩 `opencode`（npm 包
+//!   `opencode-ai`），不接受任意包名输入。claude / pi 配方已退役。
 //! - **同步执行 + 超时**（D3）：`tokio::time::timeout` 包 npm 子进程，
 //!   per-recipe in-flight 锁防重入。
 //! - **探测复用**：安装后用 [`crate::agent_kinds::discover_agent`] 同一口径
@@ -30,37 +29,25 @@ const NPM_PROBE_TIMEOUT_SECS: u64 = 10;
 /// 一条内置安装配方（design D5）：请求只认 `recipe` 名，包名/bin 名硬编码。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Recipe {
-    /// 配方名，也是 agents store 的 id（claude / opencode）。
+    /// 配方名，也是 agents store 的 id（只剩 `opencode`）。
     pub name: &'static str,
     /// 官方 npm 包名。
     pub package: &'static str,
     /// 包提供的可执行文件名（bin shim 基名）。
     pub bin: &'static str,
-    /// launch 驱动标签（封闭 `claude` | `acp`）。
-    pub driver: &'static str,
-    /// 启动参数（claude 驱动为空；opencode 首词 `acp`）。
+    /// 启动参数（acp 驱动首词 `acp`）。
     pub args: &'static [&'static str],
 }
 
-/// 封闭配方表（design D5）：清单之外的 recipe 一律 typed 拒绝，不 spawn。
-/// pi 已内置（进程内执行体），不再是安装配方。
-pub const RECIPES: &[Recipe] = &[
-    Recipe {
-        name: "claude",
-        package: "@anthropic-ai/claude-code",
-        bin: "claude",
-        driver: "claude",
-        args: &[],
-    },
-    Recipe {
-        name: "opencode",
-        package: "opencode-ai",
-        bin: "opencode",
-        driver: "acp",
-        // 与前端表单 opencode 形态同口径：args 首词 `acp`。
-        args: &["acp"],
-    },
-];
+/// 封闭配方表（design D5 / own-sebas-agent 5.5）：清单之外的 recipe 一律
+/// typed 拒绝，不 spawn。唯一配方是 `opencode`（npm `opencode-ai`）。
+pub const RECIPES: &[Recipe] = &[Recipe {
+    name: "opencode",
+    package: "opencode-ai",
+    bin: "opencode",
+    // 与前端表单 opencode 形态同口径：args 首词 `acp`。
+    args: &["acp"],
+}];
 
 /// 按名查配方；未知名 → None（调用方 typed 拒绝）。
 pub fn recipe(name: &str) -> Option<&'static Recipe> {
@@ -100,7 +87,7 @@ pub fn recipe_bin_path(recipe: &'static Recipe) -> PathBuf {
 pub fn recipe_agent_definition(recipe: &'static Recipe, bin_abs: &Path) -> serde_json::Value {
     let path = bin_abs.to_string_lossy().to_string();
     let mut def = serde_json::Map::new();
-    def.insert("driver".into(), serde_json::json!(recipe.driver));
+    def.insert("driver".into(), serde_json::json!("acp"));
     def.insert("path".into(), serde_json::json!(path));
     if !recipe.args.is_empty() {
         def.insert("args".into(), serde_json::json!(recipe.args));
@@ -119,7 +106,6 @@ pub async fn probe_recipe_bin(
     let info = discover_agent(&AgentKindSource {
         slug: recipe.name.to_string(),
         command,
-        driver: recipe.driver.to_string(),
         display: None,
     })
     .await;
@@ -411,26 +397,27 @@ mod tests {
     #[test]
     fn install_prefix_derives_under_the_home() {
         let home = Path::new("/home/op/.sebas");
-        let prefix = install_prefix_under(home, "claude");
-        assert_eq!(prefix, home.join("agent-tools").join("claude"));
+        let prefix = install_prefix_under(home, "opencode");
+        assert_eq!(prefix, home.join("agent-tools").join("opencode"));
         assert!(prefix.starts_with(home), "{prefix:?}");
     }
 
     #[test]
     fn bin_path_has_platform_shape() {
-        let prefix = Path::new("/tmp/agent-tools/claude");
-        let bin = bin_path(prefix, "claude");
+        let prefix = Path::new("/tmp/agent-tools/opencode");
+        let bin = bin_path(prefix, "opencode");
         #[cfg(unix)]
-        assert_eq!(bin, prefix.join("bin").join("claude"));
+        assert_eq!(bin, prefix.join("bin").join("opencode"));
         #[cfg(windows)]
-        assert_eq!(bin, prefix.join("claude.cmd"));
+        assert_eq!(bin, prefix.join("opencode.cmd"));
     }
 
     #[test]
     fn unknown_recipe_is_rejected_without_a_match() {
-        assert!(recipe("claude").is_some());
+        assert_eq!(RECIPES.len(), 1, "配方清单收敛为 opencode");
         assert!(recipe("opencode").is_some());
-        // 5.1：pi 已内置（进程内执行体），不再是安装配方。
+        // 5.5：claude / pi 配方随各自驱动退役。
+        assert!(recipe("claude").is_none(), "claude 安装配方已退役");
         assert!(recipe("pi").is_none(), "pi 安装配方已退役");
         assert!(recipe("malicious-pkg").is_none());
         assert!(recipe("").is_none());
@@ -438,30 +425,18 @@ mod tests {
 
     #[test]
     fn recipe_templates_have_the_expected_shape() {
-        let bin = Path::new("/home/op/.sebas/agent-tools/claude/bin/claude");
-
-        let claude = recipe_agent_definition(recipe("claude").unwrap(), bin);
-        assert_eq!(claude["driver"], "claude");
-        assert_eq!(claude["path"], bin.to_string_lossy().as_ref());
-        assert!(claude.get("args").is_none(), "claude 驱动无 args: {claude}");
-        assert!(claude.get("sessions_dir").is_none(), "留空走默认: {claude}");
-        assert!(claude.get("work_dir").is_none(), "留空走默认: {claude}");
-
         let opencode_bin = Path::new("/home/op/.sebas/agent-tools/opencode/bin/opencode");
         let oc = recipe_agent_definition(recipe("opencode").unwrap(), opencode_bin);
-        assert_eq!(oc["driver"], "acp");
+        assert_eq!(oc["driver"], "acp", "存储 driver 统一为 acp: {oc}");
         assert_eq!(oc["path"], opencode_bin.to_string_lossy().as_ref());
         assert_eq!(oc["args"], serde_json::json!(["acp"]), "首词 acp: {oc}");
+        assert!(oc.get("sessions_dir").is_none(), "留空走默认: {oc}");
+        assert!(oc.get("work_dir").is_none(), "留空走默认: {oc}");
     }
 
     #[test]
     fn recipe_package_names_are_the_official_ones() {
-        assert_eq!(
-            recipe("claude").unwrap().package,
-            "@anthropic-ai/claude-code"
-        );
         assert_eq!(recipe("opencode").unwrap().package, "opencode-ai");
-        assert_eq!(recipe("claude").unwrap().bin, "claude");
         assert_eq!(recipe("opencode").unwrap().bin, "opencode");
     }
 
@@ -475,7 +450,7 @@ mod tests {
             let obj = def.as_object().expect("definition object");
             let validated = sebas_dispatch::state_store::validate_agent_definition(obj);
             let parsed = validated.unwrap_or_else(|e| panic!("recipe {} rejected: {e}", r.name));
-            assert_eq!(parsed.driver, r.driver, "recipe {}", r.name);
+            assert_eq!(parsed.driver, "acp", "recipe {}", r.name);
             assert_eq!(parsed.args, r.args, "recipe {}", r.name);
             assert!(parsed.sessions_dir.is_none(), "留空走默认");
             assert!(parsed.work_dir.is_none(), "留空走默认");
@@ -499,7 +474,6 @@ case "{mode}" in
     prefix="$4"
     pkg="$5"
     case "$pkg" in
-      "@anthropic-ai/claude-code") name=claude ;;
       "opencode-ai") name=opencode ;;
       *) name=pkg ;;
     esac
@@ -535,7 +509,7 @@ exit 0
         let prefix = tmp.path().join("prefix");
         let log = tmp.path().join("argv.log");
         let npm = fake_npm(tmp.path(), "ok", &log);
-        let recipe = recipe("claude").unwrap();
+        let recipe = recipe("opencode").unwrap();
 
         assert!(npm_available_at(&npm, Duration::from_secs(5)).await);
         run_npm_install_at(&npm, &prefix, recipe.package, Duration::from_secs(5))
@@ -556,7 +530,7 @@ exit 0
             "prefix must ride argv: {argv:?}"
         );
         assert!(
-            argv.iter().any(|a| a == "@anthropic-ai/claude-code"),
+            argv.iter().any(|a| a == "opencode-ai"),
             "package must ride argv: {argv:?}"
         );
 
@@ -613,7 +587,7 @@ exit 0
         let prefix = tmp.path().join("prefix");
         let log = tmp.path().join("argv.log");
         let npm = fake_npm(tmp.path(), "hang", &log);
-        let recipe = recipe("claude").unwrap();
+        let recipe = recipe("opencode").unwrap();
 
         let outcome =
             run_npm_install_at(&npm, &prefix, recipe.package, Duration::from_millis(300)).await;
@@ -635,7 +609,7 @@ exit 0
             let outcome = run_npm_install_at(
                 missing,
                 Path::new("/tmp/prefix"),
-                "@anthropic-ai/claude-code",
+                "opencode-ai",
                 Duration::from_millis(200),
             )
             .await;
@@ -656,12 +630,12 @@ exit 0
 
     #[test]
     fn concurrent_same_recipe_install_is_refused() {
-        let first = try_acquire("claude").expect("first acquire wins");
-        assert!(try_acquire("claude").is_none(), "同配方并发 → 拒绝");
-        // 不同配方互不阻塞。
-        let other = try_acquire("opencode").expect("other recipe independent");
+        let first = try_acquire("opencode").expect("first acquire wins");
+        assert!(try_acquire("opencode").is_none(), "同配方并发 → 拒绝");
+        // 不同 name 互不阻塞（锁按 name 分区）。
+        let other = try_acquire("other").expect("other name independent");
         drop(first);
-        assert!(try_acquire("claude").is_some(), "释放后可再占用");
+        assert!(try_acquire("opencode").is_some(), "释放后可再占用");
         drop(other);
     }
 
@@ -710,14 +684,13 @@ exit 0
     fn snapshot_id_extraction_matches_the_store_shape() {
         let snapshot = serde_json::json!({
             "agents": [
-                {"id": "claude", "driver": "claude"},
                 {"id": "opencode", "driver": "acp"}
             ],
             "deleted_ids": ["gone"]
         });
         assert_eq!(
             store_ids_from_snapshot(&snapshot),
-            ids(&["claude", "opencode"])
+            ids(&["opencode"])
         );
         assert_eq!(deleted_ids_from_snapshot(&snapshot), ids(&["gone"]));
         assert!(store_ids_from_snapshot(&serde_json::json!({})).is_empty());
@@ -809,8 +782,8 @@ exit 0
     #[tokio::test]
     async fn concurrent_same_recipe_is_a_409() {
         let app = fake_app();
-        let held = try_acquire("claude").expect("hold claude slot");
-        let (status, v) = post_install(&app, serde_json::json!({"recipe": "claude"})).await;
+        let held = try_acquire("opencode").expect("hold opencode slot");
+        let (status, v) = post_install(&app, serde_json::json!({"recipe": "opencode"})).await;
         assert_eq!(status, axum::http::StatusCode::CONFLICT, "{v}");
         assert!(
             v["error"].as_str().unwrap_or_default().contains("正在安装"),
