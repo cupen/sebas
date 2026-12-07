@@ -2,8 +2,9 @@
 
 浏览器级旅程套件：真实 chromium 驱动单进程 workbench（`sebas -c <config> --host
 --port`，web UI 进程内，无登录 / 鉴权、无独立 router / watchdog），被测后端是
-`invoke testsuite-webui-server`（tasks.py）装配的一次性沙箱（fake-claude /
-fake-acp-agent / fake-provider 桩）。绝不触碰真实 `~/.sebas` 与端口 9797。
+`invoke testsuite-webui-server`（tasks.py）装配的一次性沙箱（fake-acp-agent /
+fake-provider 桩；四个 agent id 保留，启动定义统一 `driver = "acp"` +
+`command`）。绝不触碰真实 `~/.sebas` 与端口 9797。
 
 ## 一键运行
 
@@ -19,7 +20,7 @@ invoke testsuite-webui-sandbox          # 人工 GUI 沙箱（端口 9879，前�
 直接跑（仓库根）：
 
 ```bash
-cargo build --bin sebas --bin fake-claude
+cargo build -p sebas -p sebas-acp --bin sebas --bin fake-acp-agent
 pnpm install --dir tests/testsuite-webui
 pnpm --dir tests/testsuite-webui exec playwright install chromium
 pnpm --dir tests/testsuite-webui exec playwright test
@@ -29,7 +30,7 @@ pnpm --dir tests/testsuite-webui exec playwright test
 
 | 装配 | 端口 | 配置 | 姿态 |
 |---|---|---|---|
-| 主套件 | 9899 | `playwright.config.ts` | 单进程 workbench + fake-claude / fake-acp-agent；Vite 5294 代理 |
+| 主套件 | 9899 | `playwright.config.ts` | 单进程 workbench + fake-acp-agent；Vite 5294 代理 |
 | native | 9894 | `playwright.native.config.ts` | `TESTSUITE_NATIVE=1`，native 内核指向 fake-provider 上游，场景模型 `test/*` |
 | React | 9893 | `playwright.react.config.ts` | 生产入口 `/`（Vite 5290），`testMatch` = `react-.*.spec.ts` |
 | dead-core | 9895 | `playwright.dead-core.config.ts` | `TESTSUITE_ALLOW_CORE_DEATH=1`，用例 SIGKILL 唯一进程并断言 SPA 诚实降级 |
@@ -47,7 +48,7 @@ pnpm --dir tests/testsuite-webui exec playwright test
 
 | 旅程域 | spec 文件 | 覆盖 |
 |---|---|---|
-| 首屏 / 免登录直达 | `first-paint.spec.ts`、`auth-off.spec.ts` | 首屏结构、诚实 reachability、PI 内置槽位的配置面说明、无门禁直达 |
+| 首屏 / 免登录直达 | `first-paint.spec.ts`、`auth-off.spec.ts` | 首屏结构、诚实 reachability、内置 `sebas` 槽位的配置面说明、无门禁直达 |
 | 会话往返与转录 | `session-roundtrip.spec.ts`、`conversation.spec.ts`、`dialog.spec.ts`、`streaming.spec.ts`、`conversation-streaming.spec.ts` | 首回合、重载恢复、多轮连续、输入守卫、流式聚合与实时增量 |
 | 错误与零输出 | `errors.spec.ts`、`empty-turn-notice.spec.ts`、`error-toast.spec.ts` | refuse / crash / spawn 失败、零输出 notice、toast 寿命 |
 | 审批卡片 | `permission.spec.ts`、`approval-restore.spec.ts`、`approval-reconcile.spec.ts`、`parallel-permissions.spec.ts`、`parallel-approval-routing.spec.ts` | 拒绝 / 单次允许 / 会话级允许、读模型恢复、相位对账、并行卡片独立路由 |
@@ -80,7 +81,7 @@ pnpm --dir tests/testsuite-webui exec playwright test
 
 > `qa-round7-transcript-layout.spec.ts` 固定 1280×720 视口（「scrollWidth 不
 > 超视口」需要确定性宽度）；agent 侧富 markdown（宽表格 + 长行代码块 + CJK
-> 长句）由 fake-claude 触发词 `table` 提供。
+> 长句）由 fake-acp-agent 触发词 `table` 提供。
 
 > `qa-round8-native.spec.ts` 跑 native 装配（端口 9894）；影子队列用例的
 > 「回合进行中」窗口按时间构造（`test/long` 的 SSE 滴流 ≈1.9s + 内核首启

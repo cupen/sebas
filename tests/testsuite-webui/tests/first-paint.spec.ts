@@ -7,9 +7,9 @@
  * renders its structural surface (project rail, composer, project header)
  * and that reachability shows the sandbox's REAL execution state: the sole
  * workbench process is connected (no "core not connected" banner), acp is
- * available, and the built-in slot (native/PI) availability follows the
+ * available, and the built-in slot (`sebas`) availability follows the
  * provider registry — when unreachable its cause points at the configuration
- * surface (Settings → Models), never at installation or env var names.
+ * surface (设置 → 模型), never at installation or env var names.
  */
 import { expect, test } from '@playwright/test'
 import {
@@ -68,7 +68,7 @@ test.describe('工作台首屏', () => {
       expect(collector.clean()).toEqual([])
     })
 
-    test('the creation dialog is the only agent choice and marks native honestly', async ({
+    test('the creation dialog is the only agent choice and marks the built-in sebas slot honestly', async ({
       page,
     }) => {
       const rail = new ProjectRail(page)
@@ -80,36 +80,37 @@ test.describe('工作台首屏', () => {
 
       await rail.openNewSessionDialog(projectName)
 
-      // （embed-pi-agent-runtime 4.5/5.2）内置槽位执行体是进程内 pi（display
-      // `PI`）。诚实性合同是「下拉行的可用态 = catalog 的真实可达态」：可达性
-      // 按 provider 注册表判定，不探测二进制。不把某台机器的 provider 配置
-      // 固化进断言——先取 /api/agents 真值，再核对 UI 与之一致。
+      // （own-sebas-agent 5.2）内置槽位执行体是进程内 `sebas` 内核（display
+      // `sebas`，恒在目录首行）。诚实性合同是「下拉行的可用态 = catalog 的
+      // 真实可达态」：可达性按 provider 注册表判定，不探测二进制。不把某台
+      // 机器的 provider 配置固化进断言——先取 /api/agents 真值，再核对 UI
+      // 与之一致。
       const agentSelect = rail.newSessionDialog().getByRole('combobox', { name: 'Agent' })
       await agentSelect.click()
       const catalog = (await (await page.request.get('/api/agents')).json()) as {
         agents: Array<{ id: string; display: string; reachable: boolean }>
       }
-      const nativeKind = catalog.agents.find((entry) => entry.id === 'native')
-      expect(nativeKind?.display).toBe('PI')
-      const nativeOption = page
+      const builtinKind = catalog.agents.find((entry) => entry.id === 'sebas')
+      expect(builtinKind).toBeTruthy()
+      expect(builtinKind?.display).toBe('sebas')
+      const builtinOption = page
         .locator('.ant-select-dropdown:not(.ant-select-dropdown-hidden)')
         .locator('.ant-select-item-option')
-        .filter({ hasText: 'PI' })
-      // 展示名走 catalog 的 display（native = "PI"）。
-      await expect(nativeOption).toContainText('PI')
-      if (nativeKind?.reachable === false) {
-        await expect(nativeOption).toHaveClass(/ant-select-item-option-disabled/)
-        // spec pi-embedded-runtime：不可达 cause 只指向配置面（Settings →
-        // Models），不提安装 / 二进制 / 环境变量名。
-        await expect(nativeOption).toContainText('Settings → Models')
-        await expect(nativeOption).not.toContainText('安装')
-        await expect(nativeOption).not.toContainText('设置 → Agent')
-        await expect(nativeOption).not.toContainText('SEBAS_AGENT_PROVIDER_API_KEY')
+        .filter({ hasText: /^sebas/ })
+      await expect(builtinOption).toContainText('sebas')
+      if (builtinKind?.reachable === false) {
+        await expect(builtinOption).toHaveClass(/ant-select-item-option-disabled/)
+        // spec pi-embedded-runtime：不可达 cause 只指向配置面（设置 → 模型），
+        // 不提安装 / 二进制 / 环境变量名。
+        await expect(builtinOption).toContainText('设置 → 模型')
+        await expect(builtinOption).not.toContainText('安装')
+        await expect(builtinOption).not.toContainText('设置 → Agent')
+        await expect(builtinOption).not.toContainText('SEBAS_AGENT_PROVIDER_API_KEY')
       } else {
         // 可达即不置灰（置灰就是说谎），也不携带不可达 cause 文案。
-        await expect(nativeOption).not.toHaveClass(/ant-select-item-option-disabled/)
-        await expect(nativeOption).not.toContainText('不可达')
-        await expect(nativeOption).not.toContainText('Settings → Models')
+        await expect(builtinOption).not.toHaveClass(/ant-select-item-option-disabled/)
+        await expect(builtinOption).not.toContainText('不可达')
+        await expect(builtinOption).not.toContainText('设置 → 模型')
       }
 
       // 目录不可得（沙箱无 provider 目录）→ 显式说明，不渲染空下拉。

@@ -4,16 +4,22 @@
  * 前端单测，「经 webui 表单添加 → 免重启进创建对话框 → 会话回合真完成」的
  * 完整链路没有浏览器级旅程）。
  *
+ * own-sebas-agent 5.4 改写：`driver = "claude"` 驱动退役，agent 启动定义只剩
+ * 通用 ACP（`driver = "acp"` + `command` argv）；表单形态随之收敛为
+ * 「启动定义」选择器（OpenCode 预设 / 自定义 ACP 命令）+ 「ACP 命令」。
+ * 桩从 fake-claude 换成工作区构建的 `fake-acp-agent`。
+ *
  * 主案链路：
- *   Settings → Agents「＋ New agent」（claude 形态，二进制路径指 harness
- *   预构建的 fake-claude）→ POST /api/agents → 行即时呈现 + action callout
- *   → GET /api/agents catalog 同框 → 刷新后仍在（settings.db agents 表是
+ *   Settings → Agents「新建 agent」（启动定义 = 自定义 ACP 命令，命令指
+ *   harness 预构建的 fake-acp-agent）→ POST /api/agents → 行即时呈现 +
+ *   action callout → GET /api/agents catalog 同框（driver_raw = "acp"、
+ *   path_raw = 命令、args = 启动参数）→ 刷新后仍在（settings.db agents 表是
  *   目录唯一运行时权威，非前端内存态）→ 创建对话框 agent 下拉立即可选
  *   （免重启生效的可观察面）→ 经对话框创建会话（0-turn 占位，首条消息才
- *   spawn）→ composer 首条消息 → store 定义的 agent 解析出 fake-claude、
- *   回合真完成（done + 两侧气泡上屏 + detail.agent_kind 绑定）。
+ *   spawn）→ store 定义的 agent 解析出 fake-acp-agent、回合真完成
+ *   （done + 两侧气泡上屏 + detail.agent_kind 绑定）。
  *
- * 守卫案：保留 id "native" 的前端内联拒绝 + 同 id 重建的 409 就地呈现。
+ * 守卫案：内置保留 id "sebas" 的前端内联拒绝 + 同 id 重建的 409 就地呈现。
  * 删除案：行内 🗑 → 确认框 → 行即时消失、创建对话框不再提供——目录回归
  * 种子态，套件也借此自清理（agents 不在 resetState 的清场范围）。
  */
@@ -23,6 +29,7 @@ import path from 'node:path'
 import {
   ErrorCollector,
   FocusedSession,
+  pickSelectOption,
   ProjectRail,
   SettingsModal,
   ensureSceneProject,
@@ -34,12 +41,14 @@ import {
 
 const AGENT_ID = 'ui-fake'
 const DISPLAY = 'UI Fake'
+/** 启动参数：桩的固定回复文案（`--default-reply`，创建后回合断言用）。 */
+const REPLY = 'ui-fake-reply'
 
-/** fake-claude 绝对路径：从 cwd 向上找仓库根的构建产物（harness 的
- * `cargo build --bin fake-claude` 已先于套件运行）；找不到就诚实报错，
- * 不静默退化成真 `claude`（那会让回合死于无凭据，链路假红）。 */
-function fakeClaudeBin(): string {
-  const bin = `fake-claude${process.platform === 'win32' ? '.exe' : ''}`
+/** fake-acp-agent 绝对路径：从 cwd 向上找仓库根的构建产物（harness 的
+ * `cargo build --bin fake-acp-agent` 已先于套件运行）；找不到就诚实报错，
+ * 不静默退化成 PATH 上的真 ACP agent（那会让回合死在握手期，链路假红）。 */
+function fakeAcpBin(): string {
+  const bin = `fake-acp-agent${process.platform === 'win32' ? '.exe' : ''}`
   let dir = process.cwd()
   for (let depth = 0; depth < 6; depth++) {
     const candidate = path.join(dir, 'target', 'debug', bin)
@@ -49,7 +58,7 @@ function fakeClaudeBin(): string {
     dir = parent
   }
   throw new Error(
-    `fake-claude not found under ${process.cwd()} — run via invoke testsuite-webui (it builds the fakes first)`,
+    `fake-acp-agent not found under ${process.cwd()} — run via invoke testsuite-webui (it builds the fakes first)`,
   )
 }
 
@@ -83,7 +92,7 @@ test.describe.serial('Settings → Agents 目录 webui 全链路', () => {
     expect(collector.consoleErrors).toEqual([])
   })
 
-  test('webui 表单添加 claude agent，免重启进创建对话框并完成真实回合', async ({
+  test('webui 表单添加 ACP agent，免重启进创建对话框并完成真实回合', async ({
     page,
     request,
   }) => {
@@ -97,11 +106,12 @@ test.describe.serial('Settings → Agents 目录 webui 全链路', () => {
     // resetState 清场范围，重跑前先清掉同名残留，保证「创建」一步可重入。
     expect((await request.delete(`/api/agents/${AGENT_ID}`)).status()).toBeLessThan(500)
 
-    // 1) Settings → Agents：新建表单（Shape 缺省即 claude，无需再选）
+    // 1) Settings → Agents：新建表单（启动定义缺省 OpenCode 预设，切自定义）
     const settings = new SettingsModal(page)
     await settings.openViaSidebar()
     await settings.openSection('Agent')
-    await expect(settings.panel.getByText('native', { exact: true })).toBeVisible()
+    // 内置 sebas agent 恒在目录（只读行）。
+    await expect(settings.panel.getByText('sebas', { exact: true }).first()).toBeVisible()
 
     await settings.panel.getByRole('button', { name: '新建 agent' }).click()
     const dialog = page.getByRole('dialog', { name: '新建 agent' })
@@ -117,11 +127,18 @@ test.describe.serial('Settings → Agents 目录 webui 全链路', () => {
     const displayInput = dialog.getByLabel('agent 显示名')
     await displayInput.click()
     await displayInput.pressSequentially(DISPLAY)
-    // Binary path 有预填 'claude'——全选后覆盖输入，换成 fake-claude 绝对路径。
-    const pathInput = dialog.getByLabel('claude 路径')
-    await pathInput.click()
-    await pathInput.press('ControlOrMeta+a')
-    await pathInput.pressSequentially(fakeClaudeBin())
+
+    // 启动定义：自定义 ACP 命令 → 命令框出现（argv[0] 即被测二进制）。
+    await pickSelectOption(page, dialog.getByRole('combobox', { name: '启动定义' }), '自定义 ACP 命令')
+    const commandInput = dialog.getByLabel('ACP 命令')
+    await expect(commandInput).toBeVisible()
+    await commandInput.click()
+    await commandInput.press('ControlOrMeta+a')
+    await commandInput.pressSequentially(fakeAcpBin())
+    // 启动参数（空格分隔）→ 桩的固定回复，供第 6 步的回合文本断言。
+    const argsInput = dialog.getByLabel('启动参数')
+    await argsInput.click()
+    await argsInput.pressSequentially(`--default-reply ${REPLY}`)
 
     await dialog.getByRole('button', { name: /创\s*建/ }).click()
     await expect(settings.panel.getByRole('alert')).toContainText(`已创建 ${AGENT_ID}`)
@@ -129,15 +146,28 @@ test.describe.serial('Settings → Agents 目录 webui 全链路', () => {
     await expect(row).toBeVisible()
     await expect(row).toContainText(DISPLAY)
     await expect(row).toContainText('可达')
+    // 启动定义回填面只认 ACP：行内 meta 标 ACP，不再是 driver=claude。
+    await expect(row).toContainText('ACP')
 
-    // 2) API 同框：catalog 已含条目（同一 state snapshot 的读面）。
+    // 2) API 同框：catalog 已含条目，且 launch 定义是新形态（driver=acp +
+    //    path/args 回填面），不是退役的 claude 驱动形状。
     const catalog = (await (await request.get('/api/agents')).json()) as {
-      agents: Array<{ id: string; display: string; reachable: boolean }>
+      agents: Array<{
+        id: string
+        display: string
+        reachable: boolean
+        driver_raw?: string
+        path_raw?: string
+        args?: string[]
+      }>
     }
     const entry = catalog.agents.find((a) => a.id === AGENT_ID)
     expect(entry).toBeTruthy()
     expect(entry?.reachable).toBe(true)
     expect(entry?.display).toBe(DISPLAY)
+    expect(entry?.driver_raw).toBe('acp')
+    expect(entry?.path_raw).toBe(fakeAcpBin())
+    expect(entry?.args).toEqual(['--default-reply', REPLY])
 
     // 3) 刷新后仍在——目录落库，不是前端内存态。
     await page.reload()
@@ -146,6 +176,10 @@ test.describe.serial('Settings → Agents 目录 webui 全链路', () => {
     await expect(
       settings.panel.getByText(AGENT_ID, { exact: true }).locator('xpath=../..'),
     ).toBeVisible()
+    // 内置 sebas 行刷新后仍只读：无编辑/删除按钮。
+    const builtin = settings.panel.getByText('sebas', { exact: true }).first().locator('xpath=../..')
+    await expect(builtin.getByRole('button', { name: /编\s*辑/ })).toHaveCount(0)
+    await expect(builtin.getByRole('button', { name: /删\s*除/ })).toHaveCount(0)
     await settings.close()
 
     // 4) 创建对话框即时可选（免重启生效的可观察面；reachable → 可选不禁用）。
@@ -174,13 +208,14 @@ test.describe.serial('Settings → Agents 目录 webui 全链路', () => {
     const bound = await getSession(request, key)
     expect(bound.detail?.agent_kind).toBe(AGENT_ID)
 
-    // 6) 完整链路的最后一环：store 定义的 agent 解析出 fake-claude，回合真完成。
+    // 6) 完整链路的最后一环：store 定义的 agent 解析出 fake-acp-agent，回合
+    //    真完成，且回复文本来自创建时写入的 `--default-reply` 启动参数。
     await page.goto(`/sessions/${key}`)
     await expect(detail.sessionHead).toBeVisible()
     await detail.sendFollowUp('hello')
     await waitStatus(request, key, ['done'])
     await expect(detail.userTurn('hello')).toBeVisible()
-    await expect(detail.agentTurn('world').first()).toBeVisible({ timeout: 15_000 })
+    await expect(detail.agentTurn(REPLY).first()).toBeVisible({ timeout: 15_000 })
   })
 
   test('保留 id 与重复 id 在表单内联拒绝', async ({ page }) => {
@@ -194,14 +229,14 @@ test.describe.serial('Settings → Agents 目录 webui 全链路', () => {
     const save = dialog.getByRole('button', { name: /创\s*建/ })
     await expect(save).toBeVisible()
 
-    // 保留 id：前端内联拒绝（不发请求——spec「内置 native kernel 不落表、
+    // 保留 id：前端内联拒绝（不发请求——spec「内置 sebas 内核不落表、
     // 不可写」，提交前就拦住）。
     const idInput = dialog.getByLabel('agent id')
     await idInput.click()
-    await idInput.pressSequentially('native')
+    await idInput.pressSequentially('sebas')
     await save.click()
     await expect(dialog.getByRole('alert')).toHaveText(
-      '"native" 是内置 agent 保留 id，不可占用',
+      '"sebas" 是内置 agent 保留 id，不可占用',
     )
 
     // 重复 id：服务端 409 → ApiError 文案就地呈现在同一表单内。
@@ -223,8 +258,13 @@ test.describe.serial('Settings → Agents 目录 webui 全链路', () => {
     await settings.openViaSidebar()
     await settings.openSection('Agent')
     const row = settings.panel.getByText(AGENT_ID, { exact: true }).locator('xpath=../..')
-    // React 行内直接删除（无二次确认对话框）；服务端清理后行随 reload 消失。
+    // React 行内删除经确认框（Modal.confirm）；确认后服务端清理、行随
+    // reload 消失。
     await row.getByRole('button', { name: /删\s*除/ }).click()
+    await page
+      .getByRole('dialog', { name: `删除 agent ${AGENT_ID}？` })
+      .getByRole('button', { name: /删\s*除/ })
+      .click()
     await expect(settings.panel.getByRole('alert')).toContainText('Agent 已删除')
     await expect(row).toHaveCount(0)
     await settings.close()
@@ -236,8 +276,9 @@ test.describe.serial('Settings → Agents 目录 webui 全链路', () => {
     const options = page.locator(
       '.ant-select-dropdown:not(.ant-select-dropdown-hidden) .ant-select-item-option',
     )
-    // 目录非空（内置 claude 在列）——「被删项缺席」的断言不是空清单上的假绿。
-    await expect(options.filter({ hasText: /^claude$/ })).toBeVisible()
+    // 目录非空（内置 sebas 恒在列；不可达时选项文案带 cause 后缀，按前缀命
+    // 中）——「被删项缺席」的断言不是空清单上的假绿。
+    await expect(options.filter({ hasText: /^sebas/ })).toBeVisible()
     // 选项标签是显示名；已删 agent 的显示名不再出现。
     await expect(options.filter({ hasText: new RegExp(`^${DISPLAY}$`) })).toHaveCount(0)
     await page.keyboard.press('Escape')

@@ -4,8 +4,8 @@
  *
  * 功能：审批卡片旅程 / 子功能：拒绝路径、单次允许路径、会话级允许
  *
- * The "perm" trigger makes fake-claude call Bash("rm -rf /") through the
- * hook_callback gate. The gated request reaches the browser as a WS
+ * The "perm" trigger makes fake-acp-agent emit a `session/request_permission`
+ * for Bash("rm -rf /"). The gated request reaches the browser as a WS
  * permission.requested frame and renders as a review card — so the card
  * can only appear if the session-detail page's WebSocket subscription is
  * ALREADY live when the gate fires. Each scenario therefore navigates to
@@ -73,25 +73,44 @@ test.describe('审批卡片旅程', () => {
   })
 
   test.describe('会话级允许', () => {
-    test('allow-session path — session switches to auto mode, follow-up is no longer gated', async ({ page }) => {
-      // 语义更新（6bbbc25，permission-mode-auto-gate）：「本会话不再询问」
+    test('allow-session path — current request allowed; ACP drivers do not enforce the session mode, so the follow-up is gated again', async ({
+      page,
+    }) => {
+      // 语义（6bbbc25，permission-mode-auto-gate）：「本会话不再询问」
       // = 放行当前请求 + 会话 mode 切 auto（与飞书卡面同一组合）；旧
-      // allowlist/grant_all 退役。driver 层是 mode 的唯一定门控：auto 档的
-      // hook_callback 被静默应答、零请求跨面——后续同会话的相同调用不再
-      // 产生审批卡（本用例曾钉住的「WebUI 路径不持久化」产品缺口随
-      // grant_all 一并退役）。
+      // allowlist/grant_all 退役。mode 的唯一定门控在执行体：claude 驱动的
+      // hook_callback 在 auto 档被静默应答。
+      //
+      // own-sebas-agent 5d-1 方言改写：沙箱的 claude 已是通用 ACP 驱动
+      // （fake-acp-agent）。通用 ACP 协议没有 permission-mode 词汇，驱动的
+      // SetMode 路径如实拒绝（非终态 Error「…模式未变」，会话存活）——
+      // 于是本旅程的诚实契约是：当前请求被放行（`perm done`），但同会话的
+      // 下一次相同调用仍会泊车出卡。
+      //
+      // 已知产品缺陷（记录不修，不在此钉死）：webui 路径的 allow-session
+      // 只经 session_backend::set_session_mode 发 SetMode，SetMode 的失败
+      // 事件没有被转成可见回执，快照 desired_mode 却说 auto（截图面 composer
+      // 显示「Auto · 自动执行」）——意图与执行体实际档位静默分叉。飞书卡面
+      // 路径（issue_auto_mode_switch + auto_mode_switches 登记）有失败上报，
+      // webui 路径没有。修复后本旅程的「再次出卡」断言会随之失效，届时按
+      // 新契约改写（或断言失败回执 + mode 未切）。
       const { detail, cards } = await openAndTriggerPerm(page)
 
-      // First call: allow for session.
+      // First call: allow for session（放行当前请求）。
       await expect(cards.all().first()).toBeVisible({ timeout: 15_000 })
       await cards.allowSession().click()
       await detail.expectFoldedText('perm done')
       await detail.expectStatus('done')
 
-      // Second identical call in the SAME session: auto mode answers the gate
-      // driver-side, so the turn completes with NO review card at all.
+      // Second identical call in the SAME session: ACP 执行体不支持权限模式，
+      // SetMode 被拒 → 再次泊车出卡（与第一回合同款卡片语义）。
       await detail.sendFollowUp('perm')
-      // 第二回合的折叠也是收起态——两处结果文本都可见才算两回合都落了。
+      await expect(cards.all().first()).toBeVisible({ timeout: 15_000 })
+      await expect(cards.card().locator('strong')).toHaveText('Bash')
+      // 决策后回合照常收尾：两处 `perm done` 结果文本都落盘。
+      await cards.allowOnce().click()
+      await expect(cards.all()).toHaveCount(0, { timeout: 15_000 })
+      // 折叠默认收起——两处结果文本都展开可见才算两回合都落了。
       await expect
         .poll(
           async () => {
@@ -102,7 +121,6 @@ test.describe('审批卡片旅程', () => {
         )
         .toBe(2)
       await detail.expectStatus('done', 20000)
-      await expect(cards.all()).toHaveCount(0)
 
       expect(collector.clean()).toEqual([])
     })

@@ -9,11 +9,11 @@
  * rail-declutter-unread 收敛了行操作并移除了 Inbox 分组) and the History
  * group shows the archived entry; the sessions list no longer lists it. Deep links: a /sessions/:key URL loaded cold (SPA fallback)
  * renders the session. Retired path: /settings canonically redirects to /.
- * Model honest default: workbench-composer-input-polish 之后 claude 会话
- * 自报别名模型面——浏览器沙箱已无「无模型会话」载体（claude/fakeacp 都有
- * 模型面；无 configOptions 的通用 ACP 与前端单测承载诚实缺省），本旅程改
- * 钉新现实：claude 芯片在场且只读呈现观察值，绝不渲染「无可用模型」占位、
- * 不报错。切换链路旅程归 models.spec（分工去重）。
+ * Model honest default: own-sebas-agent 5.4 之后沙箱的 claude 档是通用 ACP 桩
+ * （不带 `--model-options`），**不通告模型面**——这恰好是「诚实缺省」的真
+ * 浏览器载体：composer 不渲染模型选择器、不渲染误导占位、不报错，只如实标
+ * 「模型未上报」；API 侧 current_model / available_models 均为空。有模型面的
+ * 正向切换与 typed 拒绝归 models.spec（fakeacp 档，分工去重）。
  */
 import { expect, test } from '@playwright/test'
 import {
@@ -159,8 +159,8 @@ test.describe('会话管理', () => {
 
       // Cold navigation straight to the deep path: the WORKBENCH renders with
       // the session focused (workbench-conversation-view 3.4 — no separate
-      // detail page) and its conversation (fake-claude answers "hello " +
-      // "world" as ONE agent turn bubble).
+      // detail page) and its conversation (fake-acp-agent answers "hello " +
+      // "world" as ONE agent turn bubble — `--default-reply "hello world"`).
       await page.goto(`/sessions/${key}`)
       await expect(detail.host).toBeVisible()
       await expect(detail.sessionHead).toBeVisible({ timeout: 15_000 })
@@ -180,13 +180,11 @@ test.describe('会话管理', () => {
   })
 
   test.describe('模型面诚实缺省', () => {
-    // workbench-composer-input-polish 2.2/2.4 改写：claude 驱动自报别名模
-    // 型面（内置 default/opus/sonnet/haiku），「无模型会话」的浏览器载体不
-    // 复存在（沙箱只有 claude/fakeacp，都有模型面；fakeacp 的切换/拒绝旅
-    // 程归 models.spec）。本旅程钉住新的诚实缺省：芯片在场、呈现观察到的
-    // 当前模型，绝不渲染「无可用模型」误导占位、不报错；模型面缺席的诚实
-    // 分支（无选项且无观察值）由前端单测 workbench-composer.test.ts 承载。
-    test('model surface honest default — the claude chip renders the observed current, never the placeholder', async ({
+    // own-sebas-agent 5.4 改写：claude 档是通用 ACP 桩且**不通告**模型面
+    // （没有 configOptions.model）。诚实合同：composer 不渲染模型选择器，
+    // 只如实标「模型未上报」——不渲染空下拉、不渲染任何 alert、不报错；
+    // API 侧 current_model / available_models 同样为 null（不伪造）。
+    test('model surface honest default — no model surface renders the 模型未上报 note, never a fake select', async ({
       page,
     }) => {
       const detail = new FocusedSession(page)
@@ -198,23 +196,17 @@ test.describe('会话管理', () => {
 
       await page.goto(`/sessions/${key}`)
       await expect(detail.host).toBeVisible()
-      // claude 自报别名模型面：composer 的模型选择器在场并呈现服务端观察值
-      // （fake-claude init 帧上报 fake）。不再有「无可用模型」占位。
-      const modelSelect = page
-        .getByTestId('composer')
-        .getByRole('combobox', { name: '会话模型' })
-      await expect(modelSelect).toBeVisible({ timeout: 15_000 })
-      // AntD 6 把选中标签渲染在 combobox 的父级 .ant-select-content 的
-      // 文本里（input value 恒为空），断可见选择文本而非 input。
-      await expect(modelSelect.locator('xpath=..')).toContainText('fake')
       const composer = page.getByTestId('composer')
-      await expect(composer.getByText('模型未上报')).toHaveCount(0)
+      // 无模型面 → 没有「会话模型」选择器。
+      await expect(composer.getByRole('combobox', { name: '会话模型' })).toHaveCount(0)
+      // 如实呈现「模型未上报」二次文案（不是空白、不是误导占位）。
+      await expect(composer.getByText('模型未上报')).toBeVisible()
       await expect(composer.getByRole('alert')).toHaveCount(0)
-      // API 真源：观察值与别名表都已落地（具体值/切换链路归 models.spec）。
+      // API 真源：没有模型面时 current/available 都为 null（不伪造别名表）。
       const after = await getSession(page.request, key)
       expect(after.detail).not.toBeNull()
-      expect(after.detail!.current_model).not.toBeNull()
-      expect(after.detail!.available_models?.length ?? 0).toBeGreaterThan(0)
+      expect(after.detail!.current_model).toBeNull()
+      expect(after.detail!.available_models).toBeNull()
 
       expect(collector.clean()).toEqual([])
     })

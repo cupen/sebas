@@ -173,7 +173,8 @@ export async function createSession(
       prompt: opts.prompt ?? null,
       project_id: projectId ?? null,
       // agent 必填（workbench-agent-wire-fix D2）：沙箱默认 agent 是
-      // `claude`（fake-claude）；fail-fast journeys 传未知 id 强制内显失败。
+      // `claude`（工作区构建的 fake-acp-agent 桩，driver = "acp"）；
+      // fail-fast journeys 传未知 id 强制内显失败。
       agent: opts.agent ?? 'claude',
       // 缺省 = undefined → JSON 序列化整个键省略（服务端 serde default 语义）。
       mode: opts.mode,
