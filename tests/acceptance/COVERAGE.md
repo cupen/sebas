@@ -16,12 +16,16 @@
 > 浏览器级旅程：`invoke testsuite-webui`（`tests/testsuite-webui/`，Playwright + chromium，
 > 旅程账本见 `tests/testsuite-webui/README.md` 与 `openspec/changes/add-webui-playwright-tests`）
 
-> **定向（lean-workbench-phase1，2026-12-02）：工作台行为验收 = fake-provider 场景模型。**
+> **定向（lean-workbench-phase1，2026-12-02；own-sebas-agent 5c 复核）：工作台行为
+> 验收 = fake-provider 场景模型 + ACP 桩。**
 > 单进程工作台不再有 debug router / watchdog / 独立 webui：涉及 agent 回合与场景形状的
 > 验收以 `sebas fake-provider` 为独立上游（`test/<scenario>` 场景模型，零凭据、零外呼）
 > 驱动；provider 直连拨号路径以注册的自定义 provider（哑 key）指向 fake 上游，断言经
-> fake-claude journal 离线完成。**分母与 100% 口径不变**——本次只换载体并删除二期旅程，
-> 核心 requirement 计数按工作树 specs 重算（见下）。
+> `sebas fake-provider` 的 NDJSON 请求 journal（`{method, path, headers, body}`）离线完成。
+> ACP 通路（`agent: "claude"` 等配置键名）由 `fake-acp-agent` 桩承载（`--default-reply`
+> 提供稳定回复文本，`--journal` 记录帧）；内置 `sebas` 槽位走进程内内核。**分母与 100%
+> 口径随工作树 specs 重算**（own-sebas-agent 再 REMOVED 4 条 provider-mode/env
+> requirement，见下）。
 
 ## 矩阵图例
 
@@ -38,19 +42,22 @@ router/node/login/feishu 能力已随二期移入 `openspec/drafts/specs/`，不
 | 核心簇 | requirement 数（计分分母） | 命中 | 命中率 | 豁免 | 套件内旅程 |
 |---|---|---|---|---|---|
 | ① 会话管理 | 23 | 23 | 100% | 0 | `session_lifecycle_journey`、`zero_output_turn_notice_journey` |
-| ② 模型管理 | 16 | 16 | 100% | 0 | `provider_governance_journey`、`builtin_pi_slot_completes_a_turn_journey` |
+| ② 模型管理 | 11 | 11 | 100% | 1 | `provider_governance_journey`、`builtin_sebas_slot_completes_a_turn_journey` |
 | ③ agent workbench 相关 | 103 | 103 | 100% | 0 | `workbench_aggregate_journey`、`projects_session_journey`、`creation_dialog_journey` |
 | ④ 项目管理 | 21 | 21 | 100% | 0 | `projects_session_journey`；browser `projects.spec.ts` |
-| **核心合计** | **163** | **163** | **100%** | **0** | 每簇 ≥1 条 ✓（2026-12-02 全套件 8 旅程复跑绿） |
+| **核心合计** | **158** | **158** | **100%** | **1** | 每簇 ≥1 条 ✓（own-sebas-agent 5c：全套件 8 旅程复跑绿） |
 
-本期重数来源（相对上期五簇 149 → 四簇 163；口径 = 工作树 specs − 本 change REMOVED）：
+本期重数来源（own-sebas-agent 5c 复核：四簇 163 → 158 计分 + 1 豁免；口径 = 工作树 specs − REMOVED，豁免不计分母）：
 
 - **① 会话管理 18 → 23**：session-lifecycle 当前 19 条，减本 change REMOVED
   「Remote session lifespan is bound to its node」1 条 = 18；+ session-persistence 3
   + acp-session-mapping 2。
-- **② 模型管理 22 → 16**：router-model-aliases（5 条）随 router 退场出账；
-  acp-model-selection 3 + provider-management（16 − REMOVED「/provider 主卡布局」
-  「Router mode env translation」「Provider card reflects store availability」3 条 = 13）。
+- **② 模型管理 22 → 11 计分 + 1 豁免**：router-model-aliases（5 条）随 router 退场出账；
+  own-sebas-agent 再 REMOVED 4 条 provider-mode/env requirement（「Off 模式解析」
+  「直连模式 env 翻译」「模型旗标优先级」「Provider 错误中止」——`spawn_env` 退役、
+  provider env 注入不再进 agent 子进程）；provider-management 9 条中「Provider and alias
+  mutations are role-gated」随二期登录/角色面豁免（单进程无角色主体），余 8 条计分；
+  acp-model-selection 3 + 8 = 11。
 - **③ agent workbench 相关 55 → 103**：agent-workbench 当前 90 条，减本 change
   REMOVED「Execution node availability is stated, not discovered」1 条 = 89；
   permission-flow 15 − REMOVED「Remote approval requests survive control-plane
@@ -66,8 +73,8 @@ router/node/login/feishu 能力已随二期移入 `openspec/drafts/specs/`，不
 门槛」；冒烟入口（`invoke smoke-real`）为 operator 手跑演练、无持久化自动化用例。
 
 全量 39 个能力目录（`ls openspec/specs`）＋ 19 个二期草稿（`openspec/drafts/specs`）。
-核心豁免 0 条（飞书端卡片渲染随飞书退场出账）；非核心豁免面（opencode CLI、真实模型
-跑分等）不变。
+核心豁免 1 条（provider 写面角色执法随二期登录/角色面，见②）；非核心豁免面
+（opencode CLI 等）不变。
 
 ## 能力矩阵
 
@@ -75,13 +82,13 @@ router/node/login/feishu 能力已随二期移入 `openspec/drafts/specs/`，不
 
 | 能力 | requirement 簇 | 状态 | 证据 |
 |---|---|---|---|
-| session-lifecycle | 身份按会话/线程 | ✅ | `full_e2e_test`（ChannelKey 语义）|
-| | 首条消息懒 spawn | ✅ | `full_e2e_test`；J: `session_lifecycle_journey`；`state_test::dormant_first_text_claims_resume_then_queues`（映射激活排空队列）|
+| session-lifecycle | 身份按会话/线程 | ✅ | `crates/sebas-channels/src/key.rs` 单测（`ChannelKey` = channel × reference 的转义编码）；J: `session_lifecycle_journey`（web key 创建/消费/删除全链）；`acp_session_mapping_test`（路由 key ↔ ACP id）|
+| | 首条消息懒 spawn | ✅ | J: `session_lifecycle_journey`（首条消息 spawn 并回复）；`state_test::dormant_first_text_claims_resume_then_queues`（映射激活排空队列）|
 | | 双 spawn 竞争保护 | ✅ | `spawn_race_test`（`second_text_during_spawn_is_queued_not_spawned`、`rapid_double_new_emits_single_spawn`、`pending_queue_capped_at_16`）；`state_test::overflow_rejects`（溢出丢最新）|
-| | 会话并行 spawn 活性（session-parallel-liveness-and-unread-polish 新增）| ✅ | sebas（core 层）`dispatch::tests::web_spawn_instruction_is_not_blocked_by_a_stalled_handshake`（出站泵不再同步 await 握手：WebSpawn/SpawnResume 投递独立任务，第一会话僵住时第二 spawn 指令照发不阻塞）；spawn 失败 wire 透传 `server::workspace_root_tests::spawn_failed_session_row_and_detail_carry_the_reason`（失败行/详情带 status_slug=failed + spawn_failure_reason 原文）；E `two_sessions_spawn_and_turn_concurrently`（testsuite_e2e_test，--ignored，fake-claude 双会话握手重叠）|
+| | 会话并行 spawn 活性（session-parallel-liveness-and-unread-polish 新增）| ✅ | sebas（core 层）`dispatch::tests::web_spawn_instruction_is_not_blocked_by_a_stalled_handshake`（出站泵不再同步 await 握手：WebSpawn/SpawnResume 投递独立任务，第一会话僵住时第二 spawn 指令照发不阻塞）；spawn 失败 wire 透传 `server::workspace_root_tests::spawn_failed_session_row_and_detail_carry_the_reason`（失败行/详情带 status_slug=failed + spawn_failure_reason 原文）；E `two_sessions_spawn_and_turn_concurrently`（testsuite_e2e_test，--ignored，ACP 桩 `fake-acp-agent --delay-init-ms 2500` 双会话握手重叠）|
 | | Dormant 懒恢复 | ✅ | `restart_recovery_test`；J: lifecycle（unix 段）|
 | | 终态错误拆除 | ✅ | `error_test`、`terminal_error_test`；`turn_card_test::terminal_error_clears/abandons_queued_turns`（终态清队列）|
-| | 正常回合完成保活 | ✅ | `full_e2e_test`；J: lifecycle |
+| | 正常回合完成保活 | ✅ | J: `session_lifecycle_journey`（回合完成后会话存活、可继续下一回合）；`tests/pump_unit_test.rs`（回合泵结算）|
 | | 流式背压排队 | ✅ | `state_test`（fifo/priority 队列）、`turn_card_test::btw_command_queues_with_priority_ahead_of_existing_fifo`（/btw 插队）；E `turn_queue_timing_and_dropped_accounting`（忙中提交不切开在跑回合 + 排队回合自动开轮 + 丢弃记账）|
 | | 并发会话容量上限 | ✅ | sebas-dispatch `state_test`（`SessionMap::with_capacity` 溢出拒绝）、`spawn_race_test::capacity_rejection_propagates_instead_of_a_phantom_key` |
 | | 重启恢复与损坏容忍 | ✅ | `restart_recovery_test`、`state_persistence_test`；J: lifecycle |
@@ -98,23 +105,24 @@ router/node/login/feishu 能力已随二期移入 `openspec/drafts/specs/`，不
 
 | 能力 | requirement 簇 | 状态 | 证据 |
 |---|---|---|---|
-| acp-model-selection | 会话模型清单暴露 | ✅ | sebas-acp `acp_resume_test::spawn_outcome_carries_model_info_from_config_options`（ConfigOptions 进快照）；claude 驱动别名模型面（workbench-composer-input-polish 2.1–2.3）：`claude_model_selection.rs`（内置表 spawn 拼装/配置覆盖替换/帧观察 ModelChanged/set_model 控制链 + 帧纠偏）、`tests/config_test.rs`（models 键缺省/覆盖/空表回退）；E `claude_model_surface_reaches_snapshot_and_switch_round_trips`（别名表随快照可达 + 切换链路 200 + 帧确认）；前端 `workbench-composer.test.ts`（dropdown 喂清单/无 option 无 dropdown/只读 current 芯片/会话清单与创建目录独立 D8）；browser `models.spec.ts`（set_session_model happy-path + claude 别名表切换旅程）|
-| | set_config_option 换模型 | ✅ | add-acp-model-selection 测试（sebas-acp）；claude 控制协议等价通道（workbench-composer-input-polish 2.3）：`claude_model_selection.rs::set_model_switches_via_control_protocol_and_frames_correct`（journal 记 set_model、乐观 ModelChanged、帧纠偏）+ E 同上；native 侧切换生效：E `test_model_switch_takes_effect_on_the_next_turn`（切前 text 无工具环、切后 tool_use + 权限请求，两回合形状都保留） |
-| | 模型切换被拒终态化、不遗留挂起回合（fix-webui-qa-round7 修订：双驱动拒绝回执带 sebas-acp::MODEL_UNCHANGED_MARKER，core pump 归即时事件臂——拒绝即 DONE 收尾，不等 600s watchdog；cancelled_turns 改按回合锚（最后一条 prompt position）关联消费，杜绝虚假「操作者中断」）| ✅ | 引擎注入式单测 `model_rejection_and_cancel_anchor_test` 5 例（拒绝即收尾/SEED 不被推进/陈旧标记不注入后续回合/真实中断仍标注/无标记配对语义不变）+ `pump_unit_test` 2 例；进程级 E `fakeacp_model_rejection_settles_the_session_and_leaves_no_false_interrupt`（ok-model→bad-model：拒绝条目点名模型、≪600s 终态、无 turn stalled 日志、后续回合正常、全程无操作者中断条目）；claude set_model 成功路径 `claude_model_selection` 4 例不回归 |
-| | 会话级 token 用量可见（add-webui-round7-gaps 新增：SessionInfo/summary/相位帧带 usage（serde default + None 不上 wire，协议演进规则 1）；引擎 usage_reported 门控 + usage_total 会话累计（不随 Finished 清零，feishu footer 回合缓冲语义不动）；webui 转录区会话头用量芯片，未上报显「未上报 token」不以 0 冒充；session.updated 帧就地补丁）| ✅ | 引擎 `session_usage_projection_test`（未上报投影 None/全 None 帧不算上报/跨回合累计 250·35 且 Finished 不清）；webui routes/events/models 投影形状钉 + 前端 `session-usage.test.ts`/`dashboard.test.ts`（芯片渲染 + 帧补丁）；browser `session-usage.spec.ts`（fake-claude 一回合非零、第二回合增长；fakeacp 如实「未上报」）|
+| acp-model-selection | 会话模型清单暴露 | ✅ | sebas-acp `acp_resume_test::spawn_outcome_carries_model_info_from_config_options`（ConfigOptions 进快照）；模型面 = agent 自报的 `configOptions`（own-sebas-agent 5.2 起通用 ACP 方言，桩 `fake-acp-agent --model-options <ids>` 反射，无 claude 别名表 / 无 `--model` argv / 无 slot 映射）；E `test_model_switch_takes_effect_on_the_next_turn`（stub 自报 `bad-model,ok-model`，快照跟随 configOptions 初值）；前端 `workbench-composer.test.ts`（dropdown 喂清单/无 option 无 dropdown/只读 current 芯片/会话清单与创建目录独立 D8）；browser `models.spec.ts`（`fakeacp` 档 `/api/sessions/{key}/model` happy-path；claude 档不通报模型面 → 诚实缺省由 `session-mgmt.spec.ts` 承载）|
+| | set_config_option 换模型 | ✅ | add-acp-model-selection 测试（sebas-acp）；通用 ACP 方言（own-sebas-agent 5.2）：`session/set_config_option` 送达 wire（E `test_model_switch_takes_effect_on_the_next_turn` 的 journal）+ 快照跟随、下一回合不回跳；内置内核侧切换生效：`src/agent_backend.rs::native_model_override_lands_model_change_entry`（模型 override 落 `model_change` 条目）、`dual_set_session_model_routes_legacy_native_key_and_rejects_unknown`（按 key 分发 + 未知模型拒绝） |
+| | 模型切换被拒终态化、不遗留挂起回合（fix-webui-qa-round7 修订：双驱动拒绝回执带 sebas-acp::MODEL_UNCHANGED_MARKER，core pump 归即时事件臂——拒绝即 DONE 收尾，不等 600s watchdog；cancelled_turns 改按回合锚（最后一条 prompt position）关联消费，杜绝虚假「操作者中断」）| ✅ | 引擎注入式单测 `model_rejection_and_cancel_anchor_test` 5 例（拒绝即收尾/SEED 不被推进/陈旧标记不注入后续回合/真实中断仍标注/无标记配对语义不变）+ `pump_unit_test` 2 例；进程级 E `fakeacp_model_rejection_settles_the_session_and_leaves_no_false_interrupt`（stub `--model-options bad-model,ok-model --reject-model bad-model`：ok-model→bad-model 时拒绝条目点名模型、≪600s 终态、无 turn stalled 日志、后续回合正常、全程无操作者中断条目）；browser `models.spec.ts`（`fakeacp` 档同锚）|
+| | 会话级 token 用量可见（add-webui-round7-gaps 新增：SessionInfo/summary/相位帧带 usage（serde default + None 不上 wire，协议演进规则 1）；引擎 usage_reported 门控 + usage_total 会话累计（不随 Finished 清零，feishu footer 回合缓冲语义不动）；webui 转录区会话头用量芯片，未上报显「未上报 token」不以 0 冒充；session.updated 帧就地补丁）| ✅ | 引擎 `session_usage_projection_test`（未上报投影 None/全 None 帧不算上报/跨回合累计 250·35 且 Finished 不清）；webui routes/events/models 投影形状钉 + 前端 `session-usage.test.ts`/`dashboard.test.ts`（芯片渲染 + 帧补丁）；browser `session-usage.spec.ts`（own-sebas-agent 5d-1：ACP 两侧——缺省 `claude` 桩与 `fakeacp` 桩——均**无 token 上报**，两载体都如实呈现「token 未上报」、绝不伪造 0）；真实用量只在内核回合落 `local_usage_records`（见「local-usage-capture」行）|
 | | 模型选择存活于会话生命周期 | ✅ | 同上 |
-| provider-management | 模式切换 | ✅ | sebas-webui `session_endpoints_test::create_session_with_mode_threads_spawn_and_mid_session_mode_switch_works`；`spawn_env::slot_mapping_is_orthogonal_to_provider_mode` |
+| provider-management | Provider mode does not shape the ACP child spawn | ✅ | `src/session_boot.rs::acp_spawn_and_activate`（ACP 子进程 `extra_env = Vec::new()`、配置 argv 原样下发；resume 同形）；`crates/sebas-acp/tests/acp_resume_test.rs` 建/恢复会话全程空 `extra_env`；会话权限 mode（与 provider mode 无关）由 `session_endpoints_test::create_session_with_mode_threads_spawn_and_mid_session_mode_switch_works` 承载；J: `provider_governance_journey`（provider 注册后仅内置内核在进程内解析，fake 上游 journal 可见，无子进程 env 面）|
 | | Provider CRUD 表单（API 面）| ✅ | sebas-webui `gateway_bff_test::provider_mutation_semantics_preserved_over_core_store`（create/update/delete 走 core store seam）；state_channel_contract provider mutation 三态（未知字段/类型错/合法通过）；J: provider_governance |
 | | 密钥脱敏 | ✅ | `sebas-dispatch/src/engine/provider_card.rs::probe_cards_never_carry_key_material`；`gateway_bff_test::provider_probe_fetches_models_without_persisting`（响应无 key、上游带 Bearer）；settings-modal 编辑态 |
 | | 模型探测 | ✅ | `provider_card.rs` 内联（probe 按钮单 URL 选择/写回目录与默认/401 错误卡/仅 anthropic URL 隐藏入口）；`gateway_bff_test::provider_probe_unknown_provider_answers_404 / provider_probe_unreachable_core_answers_503 / provider_probe_without_base_url_answers_400`；state_store `preset_derived_provider_resolves_fetch_target_from_code_table` |
-| | Off 模式解析 | ✅ | src `spawn_env` 内联测试（`off_mode_resolves_to_off_with_no_env_no_args`、`off_with_default_selection_implicit_direct_emits_provider_env`）|
-| | 直连模式 env 翻译 | ✅ | src `spawn_env` 内联测试；J: `provider_governance_journey`（fake-provider + fake-claude `--journal` 的 `meta_env` 断言 `ANTHROPIC_BASE_URL` / `ANTHROPIC_AUTH_TOKEN` 原样到达子进程）；`tests/claude_model_env_e2e.rs::direct_provider_injects_endpoint_and_slot_mapping_env_into_claude_child` |
-| | 模型旗标优先级 | ✅ | src 内联测试 |
-| | Provider 错误中止 | ✅ | src 内联测试 |
-| | Preset 数据跟随代码表 | ✅ | `gateway_bff_test::provider_create_is_immediately_visible_without_restart`（preset 槽位由代码表物化）、`presets_served_from_code_table_via_backend`（preset 表随代码）；`state_store::preset_derived_provider_resolves_fetch_target_from_code_table`；`tests/claude_model_env_e2e.rs::direct_provider_injects_endpoint_and_slot_mapping_env_into_claude_child`（preset 派生 URL 进 spawn env）；settings-modal「untouched preset entries stay unsubmitted」|
+| | Off 模式解析 ➖ 出账（REMOVED：own-sebas-agent 退役 provider mode 的 spawn 消费面）| — | 面退役：`spawn_env` 删除，provider mode 仅存档；由「Provider mode does not shape the ACP child spawn」承接 |
+| | 直连模式 env 翻译 ➖ 出账（REMOVED：不再向 agent 子进程注入 provider env）| — | 面退役：ACP 子进程 `extra_env` 恒空；内置 `sebas` 内核在进程内解析凭据（见上行）|
+| | 模型旗标优先级 ➖ 出账（REMOVED：无 `--model` argv / model cover 变量面）| — | 面退役：模型选择只经 `configOptions` 的 `session/set_config_option` |
+| | Provider 错误中止 ➖ 出账（REMOVED：spawn 期 provider 解析面退役）| — | 面退役：内置内核不可用性由 `/api/summary` execution body 的 cause 呈现（J: `provider_governance_journey`）|
+| | Preset 数据跟随代码表 | ✅ | `gateway_bff_test::provider_create_is_immediately_visible_without_restart`（preset 槽位由代码表物化）、`presets_served_from_code_table_via_backend`（preset 表随代码）；`state_store::preset_derived_provider_resolves_fetch_target_from_code_table`；settings-modal「untouched preset entries stay unsubmitted」|
 | | 页面设置默认 provider/model | ✅ | `gateway_bff_test::router_api_defaults_reads_core_store_and_degrades_honestly`（读 core store + 诚实降级）；browser `settings.spec.ts` S4（defaults 读对账 + set-default 语义）；state_store `default_selection_wire_shape`、`delete_provider_atomically_clears_default`；composer 创建模式目录预选单测（4.3）；J: provider_governance（defaults.json 隐式 Direct + 删除默认 provider 清空选择）|
-| | Core owns provider and model data（core-owned 新增）| ✅ | `gateway_bff_test`（3.2 create 立即可见无重启、3.3 不可达 503 不回陈数据）；`spawn_env_store_authority_test`（store 压过 legacy 文件/墓碑语义）；J: `provider_governance_journey`（CRUD 经 `/api/providers` 直达 store、编辑即读即改、删除清默认）|
+| | Core owns provider and model data（core-owned 新增）| ✅ | `gateway_bff_test`（3.2 create 立即可见无重启、3.3 不可达 503 不回陈数据）；`tests/spawn_env_store_authority_test.rs`（`resolves_endpoint_and_credential_from_store`、`store_tombstone_is_excluded`、`empty_registry_reports_operator_language_cause`——provider 注册表为唯一真源，无 legacy 文件权威面）；J: `provider_governance_journey`（CRUD 经 `/api/providers` 直达 store、编辑即读即改、删除清默认）|
 | | Model entries carry capability tags（redesign 新增）| ✅ | state_store `provider_models_legacy_strings_read_and_normalize_to_entries`（legacy 裸串归一）、`provider_models_entry_writes_canonical_unknown_tags_rejected`；`sebas-provider/src/models.rs::unknown_capability_tag_is_rejected`；settings-modal 标记编辑单测；browser `models.spec.ts` 3.2（条目 + tags 持久化）；J: provider_governance（`test/vision` 条目 tags 入列表）|
+| | Provider and alias mutations are role-gated 🚫 豁免（登录/角色面随二期 `webui-user-management` 移出）| 🚫 | 单进程产品无会话主体与角色：主 `webui` spec「Mutation posture」明示「no control plane, login, or role check exists in this phase」；provider 写面由 loopback-origin 守卫（`gateway_bff_test::mutation_routes_guarded`：POST-only + 非 loopback origin 403）与 core typed 校验覆盖。角色执法（admin/member/viewer）随二期登录面恢复，不计分母 |
 
 ### ③ agent workbench 相关（核心）
 
@@ -129,15 +137,15 @@ router/node/login/feishu 能力已随二期移入 `openspec/drafts/specs/`，不
 | | composer 只承诺进程能力 | ✅ | sebas-webui `agent_kinds_test`；J: workbench（agent-kinds）|
 | | 会话来源可见 | ✅ | sebas-webui 内联测试 |
 | | 项目视图真实工作副本上下文 | ✅ | browser `projects.spec.ts` 1.2（rail-declutter-unread D8 改写：分支探测链路 + 30s TTL 过期后 API 刷新仍断言；rail 不再显示分支名，可达性标记仍由探测驱动）|
-| | 原生内核会话执行 | ✅ | J: `builtin_pi_slot_completes_a_turn_journey`（E 级；make-pi-the-builtin-agent 5.3 后内置槽位改跑 pi driver——`agent: "native"` 的会话经 fake pi 桩完成回合，web 形态 key）|
-| | 原生内核 gated call 审批 | ✅ | `sebas-agent` kernel `loop_::tests::allow_once_runs_once_then_asks_again`、`static_deny_escalates_once_with_approval`、`ask_without_approver_fails_closed`（审批往返与 fail-closed）；WebUI 卡面通道：`permission_flow_test`、E `permission_loop_allow_once/deny/allow_session_switches_auto` |
+| | 内置 sebas 会话执行 | ✅ | J: `builtin_sebas_slot_completes_a_turn_journey`（E 级；`agent: "sebas"` 的会话走进程内内核，key 形如 `feishu%00agent-<8hex>`；终文本由 `sebas fake-provider` 的 `test/full` 场景模型确定性给出，模型面/当前模型随快照回读）|
+| | 内置内核 gated call 审批 | ✅ | `sebas-agent` kernel `crates/sebas-agent/src/agent/mod.rs` 单测 `allow_once_runs_once_then_asks_again`、`static_deny_escalates_once_with_approval`、`ask_without_approver_fails_closed`（审批往返与 fail-closed）；WebUI 卡面通道（ACP 桩 `session/request_permission`）：`crates/sebas-webui/tests/acp_permission_roundtrip_test.rs`、E `permission_loop_allow_once` / `permission_loop_deny` / `permission_loop_allow_session_absorbs_the_signature` |
 | | 目录浏览器加项目 | ✅ | sebas-webui `api_endpoints_test`（browse-dirs）|
 | | 无 prompt 新会话（interaction-polish 修订：创建收拢进项目行「+」对话框）| ✅ | J: `workbench_aggregate_journey`（占位会话）、`creation_dialog_journey`（对话框确认 wire 面：agent+mode 落表、确认即激活、首条消息 spawn、未知 agent 4xx）；前端 `project-rail.test.ts`（+ 打开对话框/确认创建/失败留盒/取消不创建）、`new-session-dialog.test.ts`（agent 必选禁用/预选/目录两级/诚实降级）；browser `first-paint.spec.ts`、`session-roundtrip.spec.ts`（对话框旅程）|
 | | 会话归档 | ✅ | sebas-webui `api_endpoints_test`（archive 路由）|
 | | 历史组即归档 | ✅ | 同上 |
 | | 归档过期 | ✅ | src `archive.rs` 内联测试 |
-| | 执行体可用性如实呈现 | ✅ | 前端 `workbench-composer.test.ts`（native 不可用禁用+cause、可用可选、下次 poll 恢复无需重载）；browser `first-paint.spec.ts`（native option 在创建对话框内 disabled + unavailable，composer 不再承载 provider label）|
-| | 原生内核模型选择 | ✅ | src `agent_backend.rs`（`dual_set_session_model_routes_native_key_and_rejects_unknown`、spawn 期模型落快照 override）；前端 `workbench-composer.test.ts` 模型下拉/切换 |
+| | 执行体可用性如实呈现 | ✅ | 前端 `workbench-composer.test.ts`（模型下拉/切换）；browser `first-paint.spec.ts`（创建对话框 `sebas` 行随 catalog 可用态：无 provider 时 disabled + 原因「未配置模型 provider」（`SEBAS_NO_PROVIDER_CAUSE`），配 provider 后免刷新恢复可选；composer 不再承载 provider label）|
+| | 内置内核模型选择 | ✅ | src `agent_backend.rs`（`dual_set_session_model_routes_legacy_native_key_and_rejects_unknown`、`native_model_override_lands_model_change_entry`、spawn 期模型落快照 override）；前端 `workbench-composer.test.ts` 模型下拉/切换 |
 | | 会话前模型目录（backend catalog；interaction-polish 修订：目录选择移入创建对话框，loadModelCatalog 共用）| ✅ | 前端 `new-session-dialog.test.ts`（两级选择/预选/目录不可得诚实标注/不伪造 default）；`model-catalog.test.ts`（providers × models 展平、空目录不造假、loadModelCatalog 读取失败不抛）；browser `conversation.spec.ts`「the creation dialog offers provider → model from the Settings catalog」+ `models.spec.ts`「a fetched-and-saved catalog reaches the creation dialog without a restart」（编辑器抓取→保存→同页免刷新可读的设置↔工作台接缝旅程，2026-09-11 补）|
 | | Rail project removal entry（审计补行；rail-declutter-unread D5 修订）| ✅ | `session_endpoints_test::projects_remove_project / projects_remove_unknown_returns_404 / projects_remove_blocked_while_live_sessions_exist`（有存活会话 409 typed rejection 带会话数、无会话放行）；browser `projects.spec.ts`「removed project disappears」+「… menu removal: blocked while live sessions exist」（… 菜单 → 移除弹窗就地预检 + 后端拒绝一致）；前端 `project-rail.test.ts`（预检文案/旧「迁移 Inbox」文案废除/拒绝内联）|
 | | Rail session close entry（turn-queue 修订；rail-declutter-unread 3.2 修订）| ✅ | 前端 `project-rail.test.ts`（close 移入会话行 `…` 菜单：inactive 直删/active 先确认/关闭 danger、点名丢弃 pending 条数/无 pending 省略、无行内直删按钮）；`dashboard.test.ts`（close 确认点名丢弃数）；`session_endpoints_test::close_response_names_discarded_pending_count`；browser `session-mgmt.spec.ts`、`pending-stack.spec.ts`（archive names the loss，经 `…` 菜单归档确认——workbench-live-conversation-flow 4.2 归档即关闭，点名语义由归档确认框承接）|
@@ -148,18 +156,18 @@ router/node/login/feishu 能力已随二期移入 `openspec/drafts/specs/`，不
 | | Pending submissions stack above the composer（turn-queue 新增）| ✅ | 前端 `pending-stack.test.ts`（顺序/disposition 措辞/priority 钉住/移除与重排和解）；browser `pending-stack.spec.ts`（忙中提交上栈、刷新存活、归档点名损失）|
 | | Workbench renders the focused session as a conversation（conversation-view 新增）| ✅ | 前端 `transcript-view.test.ts`（两侧交替、N chunk 一气泡、tool 组可展开不混排、submission 回合开始即现）；`dashboard.test.ts`（聚焦会话内联 conversation）；browser `conversation.spec.ts`（两侧按序交替 + gated tool 组展开）|
 | | Workbench is the single conversation surface（conversation-view 新增）| ✅ | 前端 `project-rail.test.ts`（点击就地切换留在 workbench 3.1、current 标记跟随焦点指针 3.2）；`dashboard.test.ts`（深链 `/sessions/:key` 经 deepLinkKey 渲染、聚焦会话 head 带 close+archive）；browser `conversation.spec.ts`「rail click focuses the session in place on the workbench」|
-| permission-flow | Hook 驱动权限请求 | ✅ | `permission_flow_test`；fake-claude "perm" 场景 |
-| | 三种决定结果 | ✅ | `permission_flow_test`、sebas-webui `acp_permission_roundtrip_test`；`session_backend::tests::answer_permission_allow_once_and_deny_do_not_switch_mode`、`answer_permission_allow_session_also_switches_mode_to_auto`；E `permission_loop_allow_once/deny/allow_session_switches_auto`（fake-claude "perm" 真实泊车全环：allow 执行 / deny 拒绝 / allow_session 切 auto 后第二回合免审批，2026-09-18 补） |
+| permission-flow | 工具调用触发审批请求 | ✅ | ACP 桩 `fake-acp-agent` 的 `perm` 触发词发 `session/request_permission`（`crates/sebas-acp/tests/acp_scenarios_test.rs`）；E `permission_loop_allow_once` / `permission_loop_deny`（`agent: "claude"` + `prompt: "perm"` 全链泊车）；`crates/sebas-webui/tests/acp_permission_roundtrip_test.rs` |
+| | 三种决定结果 | ✅ | sebas-webui `acp_permission_roundtrip_test.rs`（allow_once/deny/escalate 降级）；`session_backend::tests::answer_permission_allow_once_and_deny_do_not_switch_mode`、`answer_permission_allow_session_also_switches_mode_to_auto`；E `permission_loop_allow_once` / `permission_loop_deny` / `permission_loop_allow_session_absorbs_the_signature`（ACP 桩 `perm` 真实泊车全环；own-sebas-agent 5.2 后 allow_session 由内核同签名吸收表达） |
 | | allowlist 命中自动批准 ➖ 出账（REMOVED：`6bbbc25` mode 唯一门控，allowlist/grant_all 退役，不计分母）| — | 面退役：模式门控由「Session mode gates whether a decision is requested」承接 |
 | | allowlist 作用域与生命周期 ➖ 出账（REMOVED：同上）| — | 同上 |
 | | 迟到点击处理 | ✅ | `sebas-dispatch` `engine::stall::tests::resolve_is_targeted_and_tolerates_unknown_ids`、`release_session_clears_every_parked_request_idempotently`；`approval_restore_identity_test::released_request_id_is_no_longer_answerable`（已释放/已决 id 不可再批，fail-closed）；`session_backend` answer_permission 只认当前泊车 request_id；browser `stop-settle.spec.ts`（迟到批复 404、卡面 expired）|
-| | 无应答者 fail-closed | ✅ | `sebas-agent` kernel `loop_::tests::ask_without_approver_fails_closed`；`sebas-dispatch` `engine::stall::tests::release_session_clears_every_parked_request_idempotently`（cancel/终结一次性释放泊车）；browser `stop-settle.spec.ts`（停止释放泊车：读模型清空、迟到批复 404）|
+| | 无应答者 fail-closed | ✅ | `sebas-agent` kernel `crates/sebas-agent/src/agent/mod.rs::tests::ask_without_approver_fails_closed`；`sebas-dispatch` `engine::stall::tests::release_session_clears_every_parked_request_idempotently`（cancel/终结一次性释放泊车）；browser `stop-settle.spec.ts`（停止释放泊车：读模型清空、迟到批复 404）|
 | | 待批请求可按会话枚举（读模型）（归档波新增）| ✅ | sebas-webui `api.rs::approvals_route_lists_parked_requests / approvals_route_returns_empty_list_when_nothing_is_parked / approvals_route_rejects_unknown_session_with_404`（读模型即时反映增减、不依赖事件推送）；browser `approval-restore.spec.ts`（刷新后读模型重建）|
 | | Cancel 释放泊车审批（fail-closed）（归档波新增）| ✅ | sebas-dispatch `approval_restore_identity_test`（2.1 cancel 释放泊车：pending 清空 + `turn_engaged` 复位；2.3 `released_request_id_is_no_longer_answerable`）；browser `stop-settle.spec.ts`（停止释放泊车：读模型清空、迟到批复 404、卡面 expired）+ `stop-reachability.spec.ts`（泊车态停止控件可达）|
 | | Approval answer surfacing and observability（fix-webui-qa-round9 新增：卡片 answering 态 10s 上限——超时回 pending + 「应答超时，请重试」可重试；core 应答留痕 info!(request_id, decision, session_id) 两执行体同一入账点）| ✅ | 前端 `review-card.test.ts`（悬挂 POST 10s 内回 pending 带文案、按钮恢复可点 fail-closed 不变；10s 前不触发）；core 留痕：`session_backend.rs` native/acp 两条成功投递点 info!（沙箱 deny 目视见 change tasks.md 2.3 记录）；browser 复核（双卡先拒后允）归主 agent GUI 清单 |
-| | Session mode gates whether a decision is requested（add-agent-mode-selection 修订）| ✅ | E `mode_threads_to_agent_argv`（argv 透传 + allow 免审批 + 未知 mode 400）；E `mode_mid_session_switch`（运行时切换生效，ask 恢复泊车）；`sebas-acp/tests/permission_mode_gate.rs`（ask 档两轮 gated 调用都咨询 hook、auto 档直放）；sebas-acp driver 单测（词汇映射/argv 解析）；browser `mode.spec.ts` |
-| | webui：会话创建携带 mode | ✅ | `session_endpoints_test::create_session_with_mode_threads_spawn_and_mid_session_mode_switch_works`（wire 透传 + 未知 mode 400）；E `mode_threads_to_agent_argv`；browser `mode.spec.ts` |
-| | webui：会话中途切换 mode | ✅ | 同上（SetMode 经 SendAcp）；E `mode_mid_session_switch`（journal 记录运行时切换 + effective 落定）|
+| | Session mode gates whether a decision is requested（add-agent-mode-selection 修订）| ✅ | E `mode_mid_session_switch`（own-sebas-agent 5.2 重指内核：desired/effective 同步、ask 泊车 vs allow 直放行为对照）；未知 mode 400：`session_endpoints_test::create_session_with_mode_threads_spawn_and_mid_session_mode_switch_works`；内核策略门 `crates/sebas-agent/src/policy/engine.rs` 单测；browser `mode.spec.ts` |
+| | webui：会话创建携带 mode | ✅ | `session_endpoints_test::create_session_with_mode_threads_spawn_and_mid_session_mode_switch_works`（wire 透传 + 未知 mode 400）；E `mode_mid_session_switch`；browser `mode.spec.ts` |
+| | webui：会话中途切换 mode | ✅ | 同上（SetMode 经 SendAcp）；E `mode_mid_session_switch`（运行时切换后快照 desired/effective 落定 + 策略门即时生效）|
 | | webui：会话 mode 在 dashboard 可见可切 | ✅ | 前端 `dashboard.test.ts`（mode-tag 本机/远端同通道）；browser `mode.spec.ts`（head tag 展示 + composer 底沿 mode-switch 切换）|
 | | webui：SessionBackend seam 承载 mode | ✅ | `spawn_race_test`（WebSpawn 携带 mode=None 透传）；`session_endpoints_test::create_session_with_mode_threads_spawn_and_mid_session_mode_switch_works`（seam 透传 + 中途切换）；`sebas-webui/src/session_backend.rs` in-process backend 单测 |
 | | Submit control reflects submission and turn state（interaction-polish 新增）| ✅ | 前端 `workbench-composer.test.ts`（disabled/send/sending/stop/queued 逐态、停止走 cancelSession、排队复用 sendMessage、turn 结束复位）；browser `submit-control.spec.ts`（working 停止方块 → cancel 链路 → 会话存活可继续；有字排队形态 → pending-stack；取消不丢排队提交）|
@@ -181,7 +189,7 @@ router/node/login/feishu 能力已随二期移入 `openspec/drafts/specs/`，不
 | | Session status lives in one place（round4 对齐新增）| ✅ | 前端 `project-rail.test.ts`（`.session-dot` 按 slug 着色，每行唯一状态表达）；`dashboard.test.ts`（head 卡 `data-status` 为空——head 不渲染状态徽标/描边）；queued 只在 pending-stack 呈现（`pending-stack.test.ts`）|
 | | Compact island spacing（归档波新增）| ✅ | browser `layout.spec.ts`（浮岛缝实测、divider hover 可拖不消失）；前端 `app-shell.test.ts`（分割缝 token 结构）|
 | | Sessions belong to a project（require-session-project 新增）| ✅ | `api_endpoints_test::create_session_without_a_project_is_rejected_400`（缺/空/未知 project_id 一律 400 点名）；`session_endpoints_test::detail_projection_carries_the_owning_project_id`、`create_session_with_project_dir_binds_to_path`（归属落各层）；spawn 失败不脱离归属：`spawn_race_test`；前端 `new-session-dialog.test.ts`（项目必选）；browser `projects.spec.ts`、`errors.spec.ts`（无 Inbox 回归钉）|
-| | 每一轮工具环的审批请求都到达审批面 / 第二轮审批不丢（fix-webui-qa-round6 修订：request_id 以会话内单调序号消歧，tool_use_id 复用不再撞已决墓碑）| ✅ | driver 层 sebas-acp `permission_roundtrip::second_perm_turn_parks_again_and_completes`（两轮各自泊车、request_id 互异、乱序安全不变）；中间层 `full_e2e_test::second_perm_turn_parks_in_the_engine_read_model`（生产 pump + 引擎读模型逐轮登记）；进程级 E `second_turn_permission_request_still_parks_and_is_decidable`（先红后绿的回归钉）；browser `agents.spec.ts`（表单全键盘链路）|
+| | 每一轮工具环的审批请求都到达审批面 / 第二轮审批不丢（fix-webui-qa-round6 修订：request_id 以会话内单调序号消歧，tool_use_id 复用不再撞已决墓碑）| ✅ | driver 层 sebas-acp `acp_scenarios_test::second_perm_turn_parks_under_a_fresh_request_id`（两轮各自泊车、request_id 互异、乱序安全不变）；中间层 `crates/sebas-webui/tests/acp_permission_roundtrip_test.rs`（生产 pump + 引擎读模型登记）；进程级 E `second_turn_permission_request_still_parks_and_is_decidable`（先红后绿的回归钉）；browser `agents.spec.ts`（表单全键盘链路）|
 | | thinking 折叠组展开显示实际内容（fix-webui-qa-round6 修订：thinking 条目按 element_type 分支，展开的外层折叠内内容默认在场，二级折叠退役）| ✅ | 前端 `transcript-view.test.ts`（an expanded process fold shows the thinking content inline by default——一次点击内容即在 DOM，thinking 无二级按钮）；browser `thinking-process-fold.spec.ts`（3.5 只点外层折叠内容即在场的真链路断言）+ `qa-round3.spec.ts`（data-kind/glyph 可区分合同在无按钮结构下保持）|
 | | Dialog entrance never swallows the opening click / 分区按钮点击即生效（fix-webui-qa-round6 新增：agent 表单/删除对话框改条件渲染，根除 wa-dialog handleOpenChange 强制重开竞态与 hide 期顶层遮罩吞点击；设置遮罩关闭加 pointerdown 锚点，重定向 click 不再误关）| ✅ | browser `qa-round6-settings-interaction.spec.ts`（打开设置→立即点＋新建 agent→表单打开→取消→**再点一次**→全新空表单可开可保存；模型/技能分区**首次点击**即 aria-current 翻转）；前端 `settings-modal.test.ts`（save reads the live DOM value / reopens fresh / 重定向 click 不关闭三例）+ `agents.spec.ts`（键盘输入 id → 保存成功 → 免重启可 spawn 全链路）|
 | | 等价模式有标注（fix-webui-qa-round6 修订 scenario：helper text 通道）| ✅ | 前端 `workbench-composer.test.ts`（mode menu states allow/auto equivalence——allow/auto 选项 title 互相点名等价、标签保持裸词；round2 2.3 的 MODE_OPTIONS 快照单测同文件在位）|
@@ -228,24 +236,26 @@ router/node/login/feishu 能力已随二期移入 `openspec/drafts/specs/`，不
 
 | 能力 | 状态 | 证据 / 缺口 / 豁免 |
 |---|---|---|
-| acp-driver | ✅ | `full_e2e_test`、`pump_unit_test`、`continue_session_test`、sebas-acp resume/timeout 测试（注：`kill_reaps_child_process` 在 Windows 既有失败，与本套件无关）|
-| | └ add-agent-mode-selection：启动权限模式 / 运行时切换 / 探针不覆盖 | ✅ | E `mode_threads_to_agent_argv`（argv 断言）+ `mode_mid_session_switch`（ModeChanged + 探针共存）；sebas-acp driver 单测（control_mode_flag/parse/strip）|
+| acp-driver | ✅ | `tests/pump_unit_test.rs`、sebas-acp `acp_resume_test`（spawn/resume/timeout）、`acp_scenarios_test`（perm/parallel/drip 剧本）、`spawn_test`/`parse_test`/`vocabulary_boundary_test`（注：`kill_reaps_child_process` 在 Windows 既有失败，与本套件无关）|
+| | └ add-agent-mode-selection：启动权限模式 / 运行时切换 / 探针不覆盖 | ✅ | E `mode_mid_session_switch`（own-sebas-agent 5.2 重指内核：desired/effective 同步、allow 档免泊车、探针共存）；ACP 未知 mode 由 `POST /api/sessions` 400 分支（`session_endpoints_test::create_session_with_mode_threads_spawn_and_mid_session_mode_switch_works`）承担；`--permission-mode` argv 注入面随 `claude` 驱动退役 |
 | acp-session-mapping | ✅ | 见核心簇① |
 | session-slash-commands | ✅ | 前端 `workbench-composer.test.ts`（面板触发/前缀过滤/两段式补全/拦截与诚实退化 + workbench-composer-input-polish 3.1/3.2：行收敛单行化守卫、hover∨高亮同源 markdown 气泡、Esc/移开收泡、360×240 内部滚动、sanitize 结构守卫）；sebas-acp `canned/no_duplicate_prompt`（命令表先导事件契约）；claude 命令发现 E `slash_commands_advertise_and_reach_stub` |
 | acp-model-selection | ✅ | 见核心簇② |
-| agent-bench | ✅ | sebas-agent bench 内联测试；🚫 真实模型跑分豁免 |
 | agent-core | ✅ | sebas-agent 91 项内联测试（policy/tools/turn loop/budgets/streaming）|
 | agent-driver | ✅ | sebas-webui `agent_kinds_test`、src `agent_backend` 内联测试 |
 | agent-task-center | ✅ | 任务中心（beads 薄封装）：J `task_board_lifecycle_and_claim_race_journey`（完整看板生命周期 + 人/agent 双主体认领竞速，输家 409 点名赢家、看板显示赢家）；E `task_center_lifecycle_journey`（项目注册 → 面板首访惰性 `bd init` → 建任务 → 认领 → 从任务开会话 → fake-claude 回合 → 关闭会话 → 自动进评审 → reviewer 关闭）；fixture 级 `sebas-webui/tests/task_center_api_test.rs`（假 bd：词表 400 / claim 409 / reviewer 403 / refresh）、`task_center_integration_test.rs`（真 bd + WS `task_updated` 推送）、`task_terminal_hook_integration_test.rs`（终态联动 7 例）；🚫 跨机 `bd dolt pull` 同步（v1 单机边界，Refresh tasks 重新基线兜底） |
 | channels | ✅ | sebas-channels crate 测试 |
 | cli-service | ✅ | `config_test`、`config_env_test`、`daemon_path_repro_test`、src `cli` 内联测试；E: startup_failure（fail-fast-on-startup-errors：garbage config → 退出码 75 + stderr 末行 `startup-failure:` 摘要 + `SEBAS_STARTUP_ERROR_FILE`，core 与 run 双形态，`testsuite_e2e_test`）|
 | dispatch-commands | ✅ | sebas-dispatch `commands_test.rs`（解析/路由）、`control_commands_test.rs`（控制命令 → 事件、bare confirm 用法回执、core 命令不路由）|
+| fake-provider-upstream | ✅ | `sebas fake-provider`：零凭据、零外联的独立上游，`test/<scenario>` 场景模型 + NDJSON 请求 journal（`{method,path,headers,body}`）；`tests/fake_provider_cli_test.rs`；E `fake_provider_spawn_helper_smoke`、`agent_loop_journey_sebas_over_fake_upstream`；J `provider_governance_journey`（注册 provider 指向 fake 上游，断言 `/v1/messages`、`x-api-key`、`model`）|
+| local-usage-capture | ✅ | 内置内核回合逐行落 `local_usage_records`（保留策略按时间/条数裁剪）：`src/usage_local.rs` 单测（表 DDL/写入/裁剪/查询）、`src/native_dispatch_bridge.rs` 读回；E `test_model_tool_loop_runs_with_permission_and_records_usage`（确定性用量行）|
 | opencode-agent | 🚫 | 需真实 opencode CLI（模拟桩不可用）；driver 抽象由 agent-driver 测试覆盖 |
 | permission-flow | ✅ | 见核心簇③ |
 | project-session-actions | ✅ | 见核心簇④ |
 | provider-management | ✅ | 见核心簇② |
 | session-lifecycle | ✅ | 见核心簇① |
 | session-persistence | ✅ | 见核心簇① |
+| single-process-workbench | ✅ | 单进程 `sebas -c <config> --host --port` 同载 HTTP/WS、会话引擎与 agent 子进程：`Sandbox::start`/`start_extra`（acceptance/e2e 全部旅程的装配）；browser `singleprocess-dead-core.spec.ts`（唯一进程死亡 → ws-down 横幅 + rail 不可达 + 提交 NetworkError 内显）|
 | state-store | ✅ | 见核心簇④ |
 | testsuite-acceptance | ✅ | 套件本体：`invoke testsuite-acceptance` 旅程（`tests/testsuite_acceptance_test.rs`，`#[ignore]` 不进默认 cargo test、失败保留沙箱、`--case` 单跑）；达标复核即本文件统计段 |
 | testsuite-process-e2e | ✅ | 套件约定（沙箱隔离/显式超时/失败保留现场/平台门控）由 `tests/testsuite_e2e_test.rs` + `tests/testsuite_acceptance_test.rs` 落地并被其用例遵循；E: 全部 e2e 用例 |
@@ -257,7 +267,7 @@ router/node/login/feishu 能力已随二期移入 `openspec/drafts/specs/`，不
 
 > 入口 `invoke testsuite-webui`（`tests/testsuite-webui/`，独立 pnpm 包）；后端为一次性沙箱
 > （单进程 `sebas -c <config> --host --port` 同时承载 HTTP/WS 与场景上游 +
-> `sebas fake-provider`（`test/<scenario>` 模型，零凭据、零外联）+ fake-claude 桩），
+> `sebas fake-provider`（`test/<scenario>` 模型，零凭据、零外联）+ `fake-acp-agent` 桩），
 > chromium headless。本账本只登记单进程载体的浏览器面；登录/鉴权、detached 双进程、
 > 飞书与 router/watchdog 监督面随二期 specs 移入 `openspec/drafts/specs/`，
 > 不在本账本计分。
@@ -325,11 +335,10 @@ auth/RBAC/agents-gate/provider-gate/services 等二期用例已随 5.3 删除）
 | 工作台首屏 | 长文本布局（fix-webui-qa-round7）| 宽 GFM 表格块级横滚、pre 滚动语义不回退、CJK 长句折行不撑破 | `qa-round7-transcript-layout.spec.ts` | agent-workbench「转录任意内容不破坏布局」（GFM 表格横滚 scenario + pre 不回退 + CJK 半边） |
 | 会话面 | 会话级用量（add-webui-round7-gaps）| one turn shows non-zero totals, a second turn grows them | `session-usage.spec.ts` | usage-statistics「会话级 token 用量可见」（claude 会话累计增长场景）|
 | 会话面 | 会话级用量（add-webui-round7-gaps）| fakeacp 未上报如实呈现（「未上报 token」，不以 0 冒充）| `session-usage.spec.ts` | usage-statistics「会话级 token 用量可见」（未上报如实呈现场景）|
-| 工作台首屏 | 连接徽标（add-webui-round7-gaps）| 停核翻红且横幅一致（cause 悬停）；恢复自动翻回 | `core-link-badge.spec.ts` | agent-workbench「core 连接状态常驻指示」（断连联动 + 恢复翻转场景）|
-| 工作台首屏 | 连接徽标（add-webui-round7-gaps）| 健康时低调呈现：fresh load 即 ok | `core-link-badge.spec.ts` | agent-workbench「core 连接状态常驻指示」（健康低调场景）|
+| 工作台首屏 | 单进程 core 死亡（原连接徽标三态）| core 死亡：ws-down 横幅 + rail 不可达 + 提交 NetworkError 内显且草稿保留 | `singleprocess-dead-core.spec.ts` | agent-workbench「core 连接状态常驻指示」（单进程载体：唯一进程死亡 → 横幅/不可达；健康低调与帧翻转由前端 `app-shell.test.ts` 单测承载）|
 | 项目管理 | 目录选择器建目录（add-webui-round7-gaps）| 边界内建目录成功：树内即时可见、可进入、可用于项目注册 | `folder-picker-mkdir.spec.ts` | webui/projects「目录选择器可新建子目录」（边界内成功场景）|
 | 项目管理 | 目录选择器建目录（add-webui-round7-gaps）| 非法名类型化拒绝；越界父目录 API oracle 400（树被 browse-dirs 边界圈死即 fail-closed 本意）| `folder-picker-mkdir.spec.ts` | webui/projects「目录选择器可新建子目录」（越界与非法名被拒场景）|
-| agent 对话覆盖 | 过程折叠：thinking 呈现 | thinking/正文交替回合：thinking 进默认收起的过程折叠、正文独立按序，结算后顺序与内容不丢失 | `thinking-process-fold.spec.ts` | agent-workbench「process folds interleave in arrival order」+「folds stay collapsed with a live summary while streaming」（add-acp-stream-approval-journeys delta⁹：沙箱第四驱动 agent `[acp.agents.claude-thinking]`（fake-claude `--scenario thinking --slow-ms 800`）真链路——两段 thinking 各成默认收起的过程折叠、正文 run 独立于折叠之外按序（fold→text→fold→text）、结算后展开折叠内容不丢失；与 native 侧 test/thinking 有意双载体） |
+| agent 对话覆盖 | 过程折叠：thinking 呈现 | thinking/正文交替回合：thinking 进默认收起的过程折叠、正文独立按序，结算后顺序与内容不丢失 | `thinking-process-fold.spec.ts` | agent-workbench「process folds interleave in arrival order」+「folds stay collapsed with a live summary while streaming」（add-acp-stream-approval-journeys delta⁹：沙箱第四驱动 agent `[acp.agents.claude-thinking]`（ACP 桩 `fake-acp-agent --scenario thinking --slow-ms 800`）真链路——两段 thinking 各成默认收起的过程折叠、正文 run 独立于折叠之外按序（fold→text→fold→text）、结算后展开折叠内容不丢失；与 native 侧 test/thinking 有意双载体） |
 | agent 对话覆盖 | 多轮连续 | 4.1 two consecutive rounds append in order and survive reload | `dialog.spec.ts` | agent 对话覆盖「同会话多轮连续」 |
 | agent 对话覆盖 | 输入守卫 | 4.2 empty and blank input creates no turn, session stays usable | `dialog.spec.ts` | agent 对话覆盖「composer 输入守卫」 |
 | agent 对话覆盖 | 输入守卫 | 4.2 special-char long text round-trips without loss or console errors | `dialog.spec.ts` | agent 对话覆盖「composer 输入守卫」 |
@@ -350,14 +359,14 @@ auth/RBAC/agents-gate/provider-gate/services 等二期用例已随 5.3 删除）
 | 会话管理 | 深链与退役路径 | deep link renders the session via SPA fallback; /settings redirects to / | `session-mgmt.spec.ts` | 会话管理覆盖「深链与退役路径」 |
 | 会话管理 | claude 芯片在场诚实形态（原「模型面诚实缺省」随 claude 自报模型面退役）| model surface honest default — the claude chip renders the observed current, never the placeholder | `session-mgmt.spec.ts` | 工作台、项目与会话管理面旅程「模型面诚实缺省」（workbench-composer-input-polish 改写：chip 在场 + 误导占位不得出现；无模型诚实缺省由前端单测 + 无 configOptions 通用 ACP 承载）|
 | 会话管理 | close 与 archive | History lists newly archived sessions newest-first (rail-declutter-unread D7) | `session-mgmt.spec.ts` | project-session-actions「History is sorted newest-first」（rail-declutter-unread） |
-| 未读徽标 | 真实回复点亮与聚焦清零 | a reply to an unfocused session lights the badge; focusing clears it and parks the anchor | `unread-badge.spec.ts` | session-unread-badge「new reply on an unfocused session」「focusing the session clears the badge」「first visit shows no unread」（rail-declutter-unread，跨层旅程：fake-claude 回复 → API `msg_count` 投影 → 徽标免刷新亮起 → 聚焦清零且锚落 localStorage） |
+| 未读徽标 | 真实回复点亮与聚焦清零 | a reply to an unfocused session lights the badge; focusing clears it and parks the anchor | `unread-badge.spec.ts` | session-unread-badge「new reply on an unfocused session」「focusing the session clears the badge」「first visit shows no unread」（rail-declutter-unread，跨层旅程：ACP 桩完整回复 → API `msg_count` 投影 → 徽标免刷新亮起 → 聚焦清零且锚落 localStorage） |
 | 未读徽标 | 聚焦到达与重复聚焦 | focused arrivals never badge; repeated same-session clicks keep it cleared | `unread-badge.spec.ts` | session-unread-badge「Streaming arrival into the focused session does not badge」+「Repeated focus keeps the badge cleared」（fix-webui-qa-defects-round3 delta⁷：聚焦 + 可见不点灯且锚被 transcript 贴底真推进——localStorage 佐证，非「抑制遮旧账」；重复同会话点击保持清零。⚠ detail 读取即设焦点的探针纪律见 waitListStatus⁷） |
 | 会话管理 | 多会话切换 | 2.1 dual-session switch (rail + deep-link) does not crosstalk | `sessions.spec.ts` | 会话管理覆盖「多会话切换」 |
 | 会话管理 | archive 写保护 | 2.2 archive → 400 write-protection → restore unhides honestly | `sessions.spec.ts` | 会话管理覆盖「archive 写保护与 restore 诚实语义」（restore 语义随 fix-webui-qa-defects 翻转为重建会话行，见下行） |
 | 会话管理 | 归档恢复重建 | archive → restore: rail row back, transcript intact, History cleared, writable again | `archive-restore.spec.ts` | project-session-actions「restore archived session」+「restore preserves the transcript」（fix-webui-qa-defects delta²：恢复确认弹窗含重建文案、rail 行回原项目、detail 全 N 条、History 清空、首条消息可写） |
 | 会话管理 | rail 切换即时聚焦 | 4.2 focusing A and clicking B in the rail renders B within the throttle window, with no other events | `rail-focus.spec.ts` | agent-workbench「rail selection renders the conversation immediately」（fix-webui-qa-defects delta²：switch 后无任何会话事件介入，`sebas:rail-focus` → 节流刷新 → 主区渲染 B） |
 | 审批卡片旅程 | 审批读模型恢复 | reload rebuilds the review card from the read model under the same request_id, and deciding clears it for good | `approval-restore.spec.ts` | permission-flow「刷新或重连后仍可取得」+ agent-workbench「刷新后审批面从读模型重建」（fix-webui-approval-restore-and-session-identity delta³：刷新后卡片按同 request_id 重建、唯一决策面、批复后读模型清空、rail waiting 投影） |
-| 审批卡片旅程 | 并行工具调用：卡片各自独立（ACP 桩） | parallel 触发词：两个 tool_use 各自一张卡（独立 request_id / 工具名 / 参数），逐一决策后回合推进、两工具结果呈现 | `parallel-permissions.spec.ts` | permission-flow「Parallel tool calls each get their own request id」（add-acp-stream-approval-journeys delta⁹，**ACP 桩侧载体**：`claude` 档 + `parallel` 触发词连发两个 hook_callback，零装配改动；与 native 侧 `test-model-scenarios.spec.ts` 的 `test/tools-parallel` 有意双载体、互不替代。SDK 边界持锁使驱动侧一次只泊一条，故断言「各自独立泊车与决策」而非两卡同时在 DOM；进程级同锚用例另钉桩侧连发 wire 契约） |
+| 审批卡片旅程 | 并行工具调用：卡片各自独立（ACP 桩） | parallel 触发词：两个 tool_use 各自一张卡（独立 request_id / 工具名 / 参数），逐一决策后回合推进、两工具结果呈现 | `parallel-permissions.spec.ts` | permission-flow「Parallel tool calls each get their own request id」（add-acp-stream-approval-journeys delta⁹，**ACP 桩侧载体**：`claude` 档 + `parallel` 触发词——桩在一个回合里经 `join!` 连发两条 `session/request_permission`（并发在飞），各自 request_id / 工具名 / 参数；与 native 侧 `test-model-scenarios.spec.ts` 的 `test/tools-parallel` 有意双载体、互不替代。断言「各自独立泊车与决策、逐一决策后回合推进、两工具结果呈现」，不写死卡片顺序；桩侧并发与 wire 契约由进程级 `parallel_scenario_parks_each_approval_and_settles_the_turn` 钉死） |
 | 审批卡片旅程 | 相位对账与挂载去重 | waiting-phase empty pull backs off and retries until the card lands without any phase change (round3 7.1) | `approval-reconcile.spec.ts` | fix-webui-qa-defects-round3 tasks 7.1⁷（无 delta scenario，task 级验收）：route 模拟「拉取先于落库」——waiting 下 ≥2 次扑空拉取证明退避环在转，放行后 ≤4s 免刷新免相位翻转补卡（sessionPhase 钉在 waiting、reload 探针）。实施期曾发现 detail 投影缺泊车合并把 sessionPhase 遮成 working（当时以 fulfill detail 舞台绕行上报）；实现修复（api.rs detail 补 `with_parked_approvals`，与 session_phase_frame 同款）落地后已拆舞台直跑真实投影 |
 | 审批卡片旅程 | 相位对账与挂载去重 | mount and session switch pull the approvals read model exactly once (round3 7.2) | `approval-reconcile.spec.ts` | fix-webui-qa-defects-round3 tasks 7.2⁷（无 delta scenario，task 级验收）：rail 切换与冷深链各恰好一次 approvals GET 且卡片照常从读模型重建（挂载期三路并发收敛为单次请求，pullSeq 防陈旧语义不回归） |
 | 停止收尾 | 回合被停止条目 | stopping a streaming turn appends the stop entry, resets the control, and stays settled across reloads | `stop-settle.spec.ts` | agent-workbench「停止后 transcript 有停止条目」+「刷新后不复活在飞状态」（同上 delta³：错误类停止条目、控件复位、reload 稳定、会话存活可继续） |
@@ -372,7 +381,7 @@ auth/RBAC/agents-gate/provider-gate/services 等二期用例已随 5.3 删除）
 | 会话管理 | 归档恢复身份 | archived→restored keeps agent_kind, mode and the model catalog; legacy entries fall back honestly | `archive-identity.spec.ts` | project-session-actions「恢复保留 agent 身份与模型面」+「旧归档条目如实回退」（同上 delta³：fakeacp+ask 身份四项随归档→恢复原样带回、头部如实显示；旧档 strip 身份后 default agent 回退） |
 | 项目管理覆盖 | 越界禁用原因 | out-of-root and missing paths state their reason with submit disabled; a valid path enables it | `add-scope-reason.spec.ts` | workspace-root「手填越界路径给出禁用原因」（同上 delta³：越界/不存在各给原因、提交保持禁用、合法路径恢复可用；⚠ 当前被 Add project 手填绑定缺陷阻塞，见 change 报告） |
 | 工作台首屏 | 图标本地化 | blocking the icon CDN changes nothing: zero CDN requests, local /icons assets, icons still render | `icons-local.spec.ts` | fix-webui-approval-restore-and-session-identity tasks 5.4（无 delta scenario：阻断 ka-f.fontawesome.com 零请求 + wa-icon 资源同源 /icons；⚠ 当前被 `/icons/{*path}` 路由前缀缺陷阻塞，见 change 报告） |
-| 模型管理覆盖 | claude 别名模型面与切换 | claude alias table reaches the snapshot, switch rides the control protocol, and the chip follows | `models.spec.ts` | acp-model-selection「Claude session exposes the alias table」+「Claude switch applies from the next turn」（workbench-composer-input-polish；原「无模型会话 set_model 诚实拒绝」的浏览器载体随 claude 自报模型面退役——claude 现在有别名表，无模型诚实缺省由前端单测 + 无 configOptions 的通用 ACP agent 承载）|
+| 模型管理覆盖 | 有模型面的正向切换（acp:fakeacp）| set_session_model happy path — POST ok-model → ModelChanged → current_model 同步 + 选择器呈现；bad-model typed rejection 会话存活、current_model 不变 | `models.spec.ts` | acp-model-selection「会话模型清单暴露」+「set_config_option 换模型」（own-sebas-agent 5.4：claude 别名表退役，模型面 = agent 自报 `configOptions`；fakeacp 档通告 `bad-model,ok-model` 并拒绝 `bad-model`）|
 | 模型管理覆盖 | settings provider 抓取 + 条目编辑 | 3.2 providers are editable: model entries with capability tags persist; browsing stays probe-free | `models.spec.ts` | webui「Provider management page」（redesign-provider-models-settings）|
 | 模型管理覆盖 | settings provider 抓取 + 条目编辑 | fetch lists the official ids without persisting; picking joins the catalog via an ordinary edit | `models.spec.ts` | webui「Fetch models from the provider's official base URL」 |
 | 模型管理覆盖 | settings provider 抓取 + 条目编辑 | a fetched-and-saved catalog reaches the creation dialog without a restart | `models.spec.ts` | webui「Fetch models…」+ agent-workbench「Model selector offers the backend catalog before any session」reflected-without-restart（revamp-settings-nav-and-models-editor；设置编辑器抓取→保存→创建对话框同页免刷新可读的接缝旅程） |
@@ -508,9 +517,8 @@ auth/RBAC/agents-gate/provider-gate/services 等二期用例已随 5.3 删除）
 
 | 面 | cause | 替代验证 |
 |---|---|---|
-| 浏览器级 workbench UI 渲染 | ~~簇 C 另行立项~~ 已由 testsuite-webui-browser 落地（`invoke testsuite-webui`）| `tests/testsuite-webui/` 旅程套件（Playwright + 单进程 `sebas` + `sebas fake-provider` 场景上游 + fake-claude 桩）|
+| 浏览器级 workbench UI 渲染 | ~~簇 C 另行立项~~ 已由 testsuite-webui-browser 落地（`invoke testsuite-webui`）| `tests/testsuite-webui/` 旅程套件（Playwright + 单进程 `sebas` + `sebas fake-provider` 场景上游 + `fake-acp-agent` 桩）|
 | opencode-agent 真实代理 | 需真实 opencode CLI | AcpDriver 抽象层测试 |
-| agent-bench 真实模型跑分 | 需真实凭据 | bench 断言逻辑单测 |
 | 「刷新后约 3 分钟对话框/切换失效窗口」（fix-webui-qa-round6 4.4 现象 A；计入豁免）| 无法稳定复现：修复后构建的探针旅程（Playwright，刷新后 0/20/40/60/90/120/150/180/200s 逐点采样「新建会话对话框打开 + rail 会话切换」）全程无失效点（DEAD WINDOWS: []）；QA 原观测伴随当时环境（旧构建 + 背景标签页 rAF 节流）且「受控重试未能稳定复现」 | 4.2/4.3 的条件渲染修复消除了已定位的吞点击机制（hide 期顶层遮罩）；若再现，用本轮探针方法论（采样点击活性）定位 |
 | /goal 等 agent 自广告命令的英文描述（fix-webui-qa-round7 P3 观察①）| agent 侧内容，UI 不翻译不改写（design「按设计」）| 命令面板结构/过滤/补全由 session-slash-commands 既有测试承载 |
 | 「对话框无操作自关」残留面（fix-webui-qa-round6 4.4 现象 D；部分修复 + 残余豁免）| 已定位并修一个机制：设置遮罩的 click 重定向误关（面板内子元素在 mousedown→click 之间被 Lit 重渲移除 → click 重定向到遮罩 → target===currentTarget 误判，pointerdown 锚点守卫掐断，单测钉住）。wa-dialog 关闭链自关无法稳定复现（QA 自述「受控重试未能稳定复现」，1～2 次观测）| agent 表单/删除对话框已改条件渲染（open 属性不再翻转，handleOpenChange 竞态面整体消失）；guardedHide 来源守卫全站在位 |
@@ -530,12 +538,13 @@ requirement 级残留：**0 条**（四簇复核 2026-12-02 收口）。历史�
    `projects.spec.ts` 1.2 断言 API branch 值、rail `.branch` 标签与 TTL 刷新。
 2. router 订阅 core provider 数据闭环 — 随 router 能力移入二期草稿出账；
    provider 数据的进程级闭环由 J `provider_governance_journey`（fake-provider
-   上游 + `/api/providers` CRUD + spawn env 断言）与 `gateway_bff_test` 承接。
+   上游 + `/api/providers` CRUD，断言 fake 上游 journal 的 `x-api-key` / `model`）
+   与 `gateway_bff_test` 承接。
 
 ## 实施期发现（只记录不顺手修，见 design Non-goals）
 
-1. **native 会话状态卡在 Queued**：native 回合完成（turn summary 已写、模型调用已完成），但 `src/native_router_bridge.rs` 从不设置 phase=DONE，workbench 状态恒为 "Queued"（models.rs derive：active+"" → Queued）。建议立项修复后，native 回合旅程的断言可升级为 status_slug=done。（make-pi-the-builtin-agent 后内置槽位改跑 pi driver，workbench 相位由 pi 回合帧推进；旧内核路径仅留 legacy `agent-*` resume。）
-2. **（unify-router-process-shape 后已消解）~~`run --router` 忽略 `SEBAS_ROUTER_LISTEN`~~**：内嵌形态删除，router 只以独立进程运行（`[router] listen` 是唯一地址来源，进程级可预注入 `SEBAS_AGENT_ROUTER_URL`）。native 仍走 `SEBAS_AGENT_PROVIDER_BASE_URL` 直连路径（本套件已覆盖）。
+1. **（own-sebas-agent 后已消解）~~native 会话状态卡在 Queued~~**：单进程装配下内置 `sebas` 内核自己推进 workbench 相位（回合帧进程内直达）；`src/native_router_bridge.rs` 已删除。相位断言由 E `mode_mid_session_switch`（desired/effective）与 J `builtin_sebas_slot_completes_a_turn_journey` 承接。
+2. **（unify-router-process-shape 后已消解）~~`run --router` 忽略 `SEBAS_ROUTER_LISTEN`~~**：内嵌形态删除，router 只以独立进程运行（`[router] listen` 是唯一地址来源）。内置 `sebas` 内核经 provider 注册表在进程内解析端点/凭据（无 env 直连面）；`SEBAS_AGENT_ROUTER_URL` 仅门控共享本地用量账本的落账 sink（`src/agent_backend.rs`）。
 3. **（persist-session-map 后已消解）~~会话状态落盘仅在优雅退出~~**：硬杀丢映射的根因是「持久化只发生在关停快照」；映射改为**按变更落库**（projects.db）后，非优雅退出不再丢已提交映射——E `sigkill_committed_session_map_survives_restart` 钉住（杀后库中行完整 + 重启恢复）；Windows 无便携优雅信号不再是恢复正确性的前提。
 4. **路由状态已入 SQLite**：`[router] state_file`（sessions.json）不再是重启恢复的活性来源，state store DB（sebas.db）承担持久化——矩阵断言已按此更新。
 5. **restore 不复活会话**（二期浏览器旅程发现）：`archive` 先 close（mapping + transcript 丢弃），`restore` 只删归档条目；恢复后详情页如实 404（`sessions.spec.ts` 2.2 已按此诚实语义断言）。与 project-session-actions「History 点击恢复可写」条文不一致，产品语义变更另立项。
@@ -544,13 +553,14 @@ requirement 级残留：**0 条**（四簇复核 2026-12-02 收口）。历史�
 8. **（fix-webui-qa-round6 已消解）rail 行名跟随最新 prompt，与「named by the first prompt」字面不符**（旅程加固波 2026-09-11 发现，round6 收口）：rail-declutter-unread delta 要求会话行以「首条用户消息」预览命名，但后端 `emit_turn_card`（sebas-dispatch `engine/mod.rs`）每轮开轮 `card_states.drop` + `seed_card`（新 prompt），`SessionInfo.user_prompt` → `SessionRow.prompt_preview` 投影因此携带**最新**一轮 prompt——首次跟发消息后行名即从首条漂移到最新。前端单测 mock 行数据、既有浏览器用例均为单消息会话，都探不到；`unread-badge.spec.ts` 跨层旅程首次踩中（已按「不依赖行名稳定」改写断言）。倾向视为产品语义决策（最新 prompt 作行名有其 UX 理由），若确认按 spec 字面收口需后端在首条消息后冻结 prompt_preview，另立项。
    **（round6 收口注记）**：fix-webui-qa-round6 2.1 已按 spec 字面收口——首条 prompt 在 seed_card 捕获并随映射持久化（`set_prompt_preview_if_empty`），webui 行投影删除 user_prompt 回退，crash 重生漂移由 E `row_name_stays_anchored_to_the_first_prompt_across_crash_respawn` 钉死（先红后绿）。
 9. **users-admin「最后一个启用的 root 受保护」浏览器用例超时**（fix-webui-qa-round7 review 发现）：单跑亦 30s 超时，settings-modal 用户管理流程的既有失败，与本轮改动无关，另案排查；同批 `core-freeze-pending-ack` 需 POSIX 信号（Windows 环境限制，README 已声明 linux-first）。另：ACP 命令通道串行化使「拒绝打断真实运行中回合」的进程级时序不可确定复现（拒绝总在在飞回合 Finished 后到达），该缺陷半边由引擎注入式单测确定性承载；「拒绝后前回合残余输出落进已收尾回合」的 GUI 观感风险记录在案（会话存活、下条消息可用，design 明文接受）。
-10. **`permission_mode_gate::set_mode_auto_silences_the_next_tool_call_without_respawn` 偶发失败**（add-webui-round7-gaps 3c 全量时踩中）：基线 `5064c37` worktree 复现（10 连跑内失败），与本轮改动无关——fake 主循环档位更新与测试 hook 计数窗口的既有竞态（hook_callback 计数 `==2` 断言在 fake 自身提前进 bypass tier 时读 to 1）。另案排查：fake 的档位翻转路径（ack vs main-loop handler）需要行为级区分。
+10. **（own-sebas-agent 后已消解）~~`permission_mode_gate::set_mode_auto_silences_the_next_tool_call_without_respawn` 偶发失败~~**（add-webui-round7-gaps 3c 全量时踩中）：基线 `5064c37` worktree 复现（10 连跑内失败），与本轮改动无关——fake 主循环档位更新与测试 hook 计数窗口的既有竞态（hook_callback 计数 `==2` 断言在 fake 自身提前进 bypass tier 时读 to 1）。own-sebas-agent 5.2 后 `permission_mode_gate.rs` 与 fake claude 驱动的 bypass tier 面一并退役（模式经控制面/内核策略门表达），该偶发面不复存在。
 
 ## 变更账本（core-set 增删与能力面变更说明）
 
 | 日期 | change | commit | 说明 |
 |---|---|---|---|
-| 2026-12-02 | lean-workbench-phase1 5.3（工作树实施） | 本提交 `test(acceptance): 单进程旅程与覆盖面账本` | 验收套件改单进程装配：删除 `mod remote_node` 与 `remote_node_workbench_journey` / `remote_node_mode_journey` / `router_downstream_auth_journey`（delta REMOVED「远端节点 mode 旅程」+ 二期 execution-node 能力移入草稿），移除 `spawn_webui`/`core_secret`/`wait_router_addr`/`spawn_router`/`enable_node_link`/`spawn_node` 与 detached 拓扑，8 条旅程统一 `Sandbox::start/start_extra`（沙箱内单进程 `sebas -c <config> --host --port`）。debug router/test 模型载体改 `sebas fake-provider`：`provider_governance_journey` 以 fake-provider + dummy key 注册 provider、defaults.json 隐式 Direct、fake-claude `--journal` 断言 `ANTHROPIC_BASE_URL`/`ANTHROPIC_AUTH_TOKEN` 原样到达子进程，并覆盖列表脱敏、编辑、删除清默认。账本删 ⑤ 通道与监督簇及 router/watchdog/node/login/feishu 行，核心集重数 163/163（①23 ②16 ③103 ④21，豁免 0）；fake-provider 场景上游替代原 debug-router 载体。 |
+| 2026-12-08 | own-sebas-agent 5c（工作树实施） | 未提交 | 验收套件迁移到 post-change 产品并复跑全绿（`invoke testsuite-acceptance`：8 passed / 0 failed）：① 旅程 1/7 用 ACP 桩 `--default-reply` 钉真实回复文本（`hello from acp` / `hello world`），断言 content 条目 + prompt 负向锚，消灭空断言；② `provider_governance_journey` 删 `journal_fake_agent`/`meta_env` 断言，改注册 provider 指向 `sebas fake-provider`，断言上游 NDJSON journal（`/v1/messages`、`x-api-key`、`model=test/full`）与 `/api/summary` 的 sebas execution body 由 ok=false 翻 true；③ 内置槽位旅程更名 `builtin_sebas_slot_completes_a_turn_journey`：`agent: "sebas"`、key `feishu%00agent-`、注册表模型 `test/full|test/text`、`mode: "allow"`，终文本 = test_provider 的 `test provider: tool loop complete.`（不是 fake 上游 `FINAL_TEXT`）；④ 旅程 7 补 `agent` 含 `:` 与旧 `backend` 键的双 400 断言。账本 de-account `spawn_env`/provider-env 四条 requirement 与 `loop_`/`permission_flow_test`/claude 别名表/`core-link-badge`/`agent-bench` 等退役证据，新增 `fake-provider-upstream`/`local-usage-capture`/`single-process-workbench` 能力行；provider 写面角色执法随二期登录面豁免（核心 1 条豁免），核心计分重数 158（①23 ②11 ③103 ④21）。 |
+| 2026-12-02 | lean-workbench-phase1 5.3（工作树实施） | 本提交 `test(acceptance): 单进程旅程与覆盖面账本` | 验收套件改单进程装配：删除 `mod remote_node` 与 `remote_node_workbench_journey` / `remote_node_mode_journey` / `router_downstream_auth_journey`（delta REMOVED「远端节点 mode 旅程」+ 二期 execution-node 能力移入草稿），移除 `spawn_webui`/`core_secret`/`wait_router_addr`/`spawn_router`/`enable_node_link`/`spawn_node` 与 detached 拓扑，8 条旅程统一 `Sandbox::start/start_extra`（沙箱内单进程 `sebas -c <config> --host --port`）。debug router/test 模型载体改 `sebas fake-provider`：`provider_governance_journey` 以 fake-provider + dummy key 注册 provider、defaults.json 隐式 Direct、fake-claude `--journal` 断言 `ANTHROPIC_BASE_URL`/`ANTHROPIC_AUTH_TOKEN` 原样到达子进程，并覆盖列表脱敏、编辑、删除清默认。账本删 ⑤ 通道与监督簇及 router/watchdog/node/login/feishu 行，核心集重数 163/163（①23 ②16 ③103 ④21，豁免 0）；fake-provider 场景上游替代原 debug-router 载体。（2026-12-08 own-sebas-agent 5c 复核：fake-claude `--journal` / `meta_env` 面已随 claude 桥退役，provider 治理改断言 fake 上游 NDJSON journal（`x-api-key`/`model`），见上一行；核心重数随之 163 → 158 计分 + 1 豁免。） |
 | 2026-10-03 | fix-webui-qa-round10 review 补测轮（工作树实施） | 未提交 | 变更评审的 e2e 补课：新增 4 条浏览器级旅程——转录直播态与超宽内容（`qa-round10.spec.ts`：宽表在场时流式回合容器不撑破 + 直播条目非零布局盒 + 表格条目内横滚带可见滚动条，agent-workbench 两 requirement 的布局/DOM 半边）；rail 历史徽章免刷新联动（同 spec：徽章 === `/api/sessions` `total_sessions`，建/关双向）；composer 模型切换类型化拒绝（同 spec，fakeacp：菜单切 bad-model → 类型化拒绝上屏 + 芯片/current_model 回退——acp-model-selection「Composer picking a reject-listed model」的 composer UI 半边，models.spec 既有两例只走 API 直调）；provider 变更面角色执法（`provider-gate.spec.ts` 新 spec，auth 链：member/viewer 全写面 403 + 无 store 变化 + UI 零写控件 + cookie 直调 403，admin 全管闭环——provider-management 三 scenario 浏览器半边，登记进 playwright.auth/main 两 config 名单）。评审佐证：5 例 testsuite-e2e 失败（pending_management_unavailable / test_model_tool_loop / sebas_home_journey / receipt_phase_cancel / test_model_long_stream）经 `git stash` 对照为 pristine 树同样失败的既有环境缺口，与本 change 无关。回归：qa-round10 3 绿 + provider-gate 3 绿；全套件结论见本轮评审报告。 |
 | 2026-10-02 | fix-webui-qa-round8（工作树实施） | 未提交 | 第八轮 GUI 全量验收（86 测试点）10 项 P2 + P3 打磨收口，缺陷→修复证据映射：① 审批升级静默降级（ACP 面 escalate→allow_once 只进日志）→ 域层一等契约条目 `escalate_downgrade`（`TurnEntry::escalate_downgrade`，wire 含 request_id/tool/reason/detail），InProcessBackend::answer_permission 降级时落账；证据：`session_backend::escalate_downgrade_lands_a_visible_transcript_entry`（条目存在 + allow_once 出站）+ 前端 `transcript-view.test.ts` 中性渲染 + `review-card.test.ts`。② native 用户气泡缺失 → `NativeAgentBackend` 投递内核前落 `TurnEntry::prompt`（spawn 首条 + message，与 ACP seed_card 等价）；证据：`native_transcript_renders_operator_prompts` + 面板桥 parity 测试更新。③ native 待执行栈缺失 → 宿主影子队列（提交即记、终态帧对账推进、终结清空，`SessionInfo.pending` 透出 + remove/move 可用子集）；证据：`native_shadow_queue_records_advances_and_clears` 三相 + `dual_pending_management_routes_by_key` 契约更新。④ 转录滚动门控失效 → 未读缝开卷保持脱离 + 「跳到最新」浮标（回底即恢复跟随，全读开卷不再把 sticky 翻 false）；证据：transcript-view 浮标三态 + 未读缝开卷两例。⑤ 连接徽标遮挡（归档恢复按钮/聚焦链接）→ 绝对定位悬浮退役，改文档流徽标行；证据：`app-shell.test.ts` 徽标行契约（实机点击归浏览器验收）。⑥ 未读锚竞速 → 锚只反映已见内容（切会话/焦点转换不再推锚到 msg_count；开卷「全读基线/可视高度内已见/溢出不写」三态结算）；证据：rail `后台完成→切换→打开` 竞速例 + dashboard 焦点转换两例 + transcript 开卷结算例。⑦ 模型切换无痕 → 域层 `model_change` 条目双执行体落账（ACP `apply_model_changed` 带新旧模型、native override 同形）；证据：`model_change_lands_a_transcript_entry_with_old_and_new_model` + `native_model_override_lands_model_change_entry`。⑧ 零输出误报 → sebas-agent 终态先行、summary 后发（`run_turn` 返回 `TurnSummary`，会话层按 终态→summary 序发射）；证据：`failed_turn_emits_error_before_summary` + bench 尾帧适配；⑨ key 友好化 → 前端 `session-key-label.ts`（渠道 · 本地段）接审批面板/聚焦链接（wire 不变）；⑩ P3：thinking 相邻增量聚合、未闭合围栏条目级收口、操作者取消中性化（域层 `TURN_CANCELLED_NOTICE`，ACP/native 两面同一文案）、复制按钮 ✓/✗ 双向反馈 + execCommand 兜底、技能预览剥离 frontmatter、项目菜单动作后关闭（显式 hide）；证据：各自单测（`skill-frontmatter` / `settings-modal` 7.4 例 / rail 菜单关闭例 / dispatch+native 取消例）。工具链：`testsuite-webui-sandbox --native` 透传（TESTSUITE_NATIVE 等价，native 端口派生 9894）；无调用方的 `client.settings()` 删除（豁免名单测试同步）。别名管理 UI（router-model-aliases「WebUI 入口」）→ 设置弹窗「别名」分区（独立模块 `sebas-model-aliases`，providers 读面增 `model_aliases` 段 + 既有 CRUD 写面 + 删除确认）；证据：`settings-aliases.test.ts` 5 例 + `gateway_bff_test` 别名读路径 + BFF 契约。回归：`cargo test -p sebas-webui -p sebas-dispatch -p sebas-agent`（webui 216 lib + dispatch 全绿 + sebas lib 472 全绿；sebas-agent 17 项 Windows 环境既有失败前后一致）、vitest 867 全绿。浏览器级旅程（native 装配、滚动浮标、别名 CRUD 往返、test/error 空回合）归下一阶段验收。 |
 | 2026-10-01 | fix-webui-qa-round7（工作树实施） | 未提交 | 第七轮 GUI 验收缺陷收口：① 转录长文本布局破坏（.body 升 overflow-wrap:anywhere、GFM table 块级横滚+表内 normal 守卫、.author 收缩守卫、时间戳两侧统一「紧随作者名」；browser qa-round7-transcript-layout）；② ACP 模型拒绝终态化（双驱动拒绝回执带 sebas-acp::MODEL_UNCHANGED_MARKER，core pump 归即时事件臂拒绝即 DONE、SEED 不被推进；cancelled_turns 改按回合锚消费；E fakeacp_model_rejection_…）；③ 未认证 WS 静默（never-opened 立即静默 + 已建立连接 ≤3 次未打开重连容忍窗后收敛；browser qa-round7-ws-auth）；④ P3 打磨（MODE_OPTIONS 双语、浅色 --sebas-signal #c2410c→#b45309 色相几何单测、时间戳单约定；mode.spec 断言随双语更新）。review 修复 3 处（table normal 守卫/会话失效收敛有界化/mode.spec 旧合同）。豁免 +2（/goal 英文=agent 内容、watchdog 时长非缺陷）；实施期发现 +1（users-admin 既有超时另案）。回归：cargo 754 全绿、vitest 818 全绿、新 journey 全绿、auth 套件 20 过 1 既有失败 1 POSIX skip。 |
