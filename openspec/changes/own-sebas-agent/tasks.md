@@ -52,7 +52,7 @@
 
 ## 6. 套件桩迁移
 
-- [ ] 6.1 `fake-acp-agent` 补剧本：审批请求（单个与并行双请求同时待批）、`drip` 流式增量、`--slow-ms` 慢响应、拒绝 / 崩溃 / 不可达；验证每个剧本都有对应 e2e 或桩单测覆盖
+- [x] 6.1 `fake-acp-agent` 补剧本：审批请求（单个与并行双请求同时待批）、`drip` 流式增量、`--slow-ms` 慢响应、拒绝 / 崩溃 / 不可达；验证每个剧本都有对应 e2e 或桩单测覆盖
 - [ ] 6.2 删 `tests/bin/fake-claude.rs`，e2e / 验收 / GUI 装配改用 `fake-acp-agent` + `sebas fake-provider`；验证 `invoke testsuite-e2e`、`invoke testsuite-acceptance` 与 Playwright 套件通过
 - [ ] 6.3 `invoke smoke-real` 配方同步（不再依赖真实 `claude` CLI）；验证哑凭据演练（fake-provider + fake-acp-agent）跑通配方自身逻辑
 
