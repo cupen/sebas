@@ -807,6 +807,16 @@ pub(crate) fn enrich_agent_catalog_rows(
 
 // ---- Mutation endpoints ----
 
+/// 「字段出现过」的存在性探测（`#[serde(default)]` 只兜缺省，不兜显式
+/// `null`）：配给 [`CreateSessionRequest::backend`]，让显式 `null` 也落
+/// `Some(Value::Null)`，与字段缺省的 `None` 可区分。
+fn deserialize_present_value<'de, D>(deserializer: D) -> Result<Option<serde_json::Value>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    <serde_json::Value as serde::Deserialize>::deserialize(deserializer).map(Some)
+}
+
 #[derive(Deserialize)]
 pub struct CreateSessionRequest {
     /// Optional prompt for the new session. When omitted, the session is
@@ -827,7 +837,19 @@ pub struct CreateSessionRequest {
     /// `codex`）或保留值 `"sebas"`（内置内核）。旧 `backend` 字段与
     /// driver 名不再是合法 wire（会话创建后 agent 不可变，故创建时必须
     /// 显式选定）。
-    pub agent: String,
+    ///
+    /// serde 层可缺省（`None`）：缺失必须由 handler 给出 typed 400（spec
+    /// 「create session requires an explicit agent」），而不是死在 `Json`
+    /// 提取器里（那是 422 数据错误，不是 wire 语义）。
+    #[serde(default)]
+    pub agent: Option<String>,
+    /// 已退役的 wire 字段（workbench-agent-wire-fix D2）：**出现即拒绝**，
+    /// 任意取值（`"acp"`、`"acp:<slug>"`、`null`、其它）都走与缺 `agent`
+    /// 相同的 400——不静默忽略，否则旧调用方的请求会「看起来成功」。
+    /// `Option<Value>` 的 serde 语义会把显式 `null` 折叠成 `None`（与缺省
+    /// 无法区分），故用 `deserialize_with` 保留「字段出现过」这一事实。
+    #[serde(default, deserialize_with = "deserialize_present_value")]
+    backend: Option<serde_json::Value>,
     /// Optional model id for the new session (add-acp-model-selection D3):
     /// applied after the session is established, before the first prompt.
     /// Only agents that expose a `model` config option honor it; for others
@@ -876,6 +898,11 @@ pub struct SendMessageRequest {
     pub message: String,
 }
 
+/// create session 的 `agent` 必填拒绝文案（spec「create session requires an
+/// explicit agent」）：缺省 / 空 / 纯空白 / 含 `:` / 旧 `backend` 键共用同一句，
+/// 保证调用方总能从文案里看到 `agent` 是必填字段。
+const AGENT_REQUIRED_MSG: &str = "agent 字段必填，且必须是配置的 agent id 或 \"sebas\"";
+
 /// POST /api/sessions — create a session. Returns 201 with
 /// the encoded key. When `prompt` is provided, the session is spawned
 /// with that first message (ACP child starts immediately). When omitted,
@@ -887,12 +914,22 @@ pub async fn create_session(
 ) -> Response {
     // wire 词汇（workbench-agent-wire-fix D2）：agent 必填且只认 agent id
     // （配置键名 / "sebas"）；旧 `backend` 字段显式拒绝，帮助调用方迁移。
-    if req.agent.is_empty() || req.agent.contains(':') {
-        return api_error(
-            StatusCode::BAD_REQUEST,
-            "agent 字段必填，且必须是配置的 agent id 或 \"sebas\"",
-        );
+    // own-sebas-agent 6b：`agent` 在 serde 层可缺省、`backend` 只是存在性
+    // 探测——缺失 / 空 / 纯空白 / 含 `:` / 旧 `backend` 出现（任意取值，含
+    // 显式 null）统一在这里 typed 400，并点名 `agent` 字段（spec
+    // 「create session requires an explicit agent」）。先于任何存储访问，
+    // 被拒绝的请求不产生会话。
+    if req.backend.is_some() {
+        return api_error(StatusCode::BAD_REQUEST, AGENT_REQUIRED_MSG);
     }
+    let Some(agent) = req
+        .agent
+        .as_deref()
+        .map(str::trim)
+        .filter(|a| !a.is_empty() && !a.contains(':'))
+    else {
+        return api_error(StatusCode::BAD_REQUEST, AGENT_REQUIRED_MSG);
+    };
     // project_id → 内部工作目录路径 + 所属执行节点（path/node 都不是 wire
     // 标识，解析发生在服务端）。**必填**：会话必须从属于项目，没有项目就
     // 没有归属、没有 rail 行、没有状态面——省略/空值/未知 id 一律 400，
@@ -977,7 +1014,7 @@ pub async fn create_session(
             .backend
             .create_placeholder(
                 Some(project_dir.clone()),
-                &req.agent,
+                agent,
                 req.model.clone(),
                 req.mode.clone(),
                 Some(node.clone()),
@@ -994,7 +1031,7 @@ pub async fn create_session(
             .spawn_with(
                 prompt,
                 Some(project_dir.clone()),
-                &req.agent,
+                agent,
                 req.model,
                 req.mode,
                 Some(node.clone()),
@@ -1012,7 +1049,7 @@ pub async fn create_session(
     // migrate-project-registry 5.1：状态库是唯一落点。这里的写入失败**不**
     // 回退文件、也不假装成功（旧实现落 `projects.json`）；它只是预选记忆，
     // 不影响本次已创建的会话，失败由项目面的 unavailable 如实呈现。
-    let payload = json!({ "op": "set_default_agent", "id": project_id, "agent": req.agent });
+    let payload = json!({ "op": "set_default_agent", "id": project_id, "agent": agent });
     let _ = state.backend.state_mutate("projects", payload).await;
     let encoded = encode_session_key(&key);
     (StatusCode::CREATED, Json(json!({ "key": encoded }))).into_response()

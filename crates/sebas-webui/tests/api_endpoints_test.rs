@@ -369,6 +369,66 @@ async fn create_session_without_a_project_is_rejected_400() {
     assert_eq!(status, StatusCode::BAD_REQUEST);
 }
 
+/// own-sebas-agent 6b（spec「create session requires an explicit agent」）：
+/// 缺 `agent`、空/纯空白/带 `:` 的 `agent`、以及任何携带旧 `backend` 键的
+/// 请求（含显式 `null`，即使 `agent` 合法）一律 **400** 且点名 `agent` 字段，
+/// 不落地任何会话——不是提取器的 422 数据错误，也不是静默忽略旧字段的 201。
+#[tokio::test]
+async fn create_session_requires_an_explicit_agent() {
+    let (_router, _rx, app) = fixture().await;
+    let _env = isolated_projects();
+    let project_id = temp_project(&app).await;
+
+    async fn session_count(app: &axum::Router) -> usize {
+        let (_, list) = get_json(app, "/api/sessions").await;
+        list["recent_sessions"].as_array().map_or(0, Vec::len)
+    }
+    let before = session_count(&app).await;
+
+    let bodies = [
+        // 完全缺省 `agent`：必须在 handler 里 400，而不是 serde 提取失败。
+        format!(r#"{{"prompt": "hello", "project_id": "{project_id}"}}"#),
+        format!(r#"{{"agent": "", "project_id": "{project_id}"}}"#),
+        format!(r#"{{"agent": "   ", "project_id": "{project_id}"}}"#),
+        format!(r#"{{"agent": "acp:claude", "project_id": "{project_id}"}}"#),
+        // 旧 `backend` 键：任意取值都拒绝，即使 `agent` 同时合法。
+        format!(r#"{{"agent": "claude", "backend": "acp", "project_id": "{project_id}"}}"#),
+        format!(r#"{{"agent": "claude", "backend": "acp:claude", "project_id": "{project_id}"}}"#),
+        format!(r#"{{"agent": "claude", "backend": null, "project_id": "{project_id}"}}"#),
+        format!(r#"{{"agent": "sebas", "backend": "whatever", "project_id": "{project_id}"}}"#),
+        // 旧 `backend` 且缺 `agent`：同一句拒绝，不落到提取器。
+        format!(r#"{{"backend": "acp", "project_id": "{project_id}"}}"#),
+    ];
+    for body in bodies {
+        let (status, v) = request(&app, "POST", "/api/sessions", Some(body.clone())).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "body {body}: {v}");
+        let error = v["error"].as_str().unwrap_or_default();
+        assert!(
+            error.contains("agent") && error.contains("必填"),
+            "拒绝文案必须点名 agent 字段必填：body {body}: {v}"
+        );
+    }
+    assert_eq!(
+        session_count(&app).await,
+        before,
+        "被拒绝的 create 不得落地任何会话"
+    );
+
+    // 合法 wire（显式 agent id）照旧 201 并落地一条会话；无关的额外字段
+    // 仍被忽略（不引入 deny_unknown_fields）。
+    let (status, v) = request(
+        &app,
+        "POST",
+        "/api/sessions",
+        Some(format!(
+            r#"{{"prompt": "hello", "agent": "claude", "project_id": "{project_id}", "harmless": 1}}"#
+        )),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "body: {v}");
+    assert_eq!(session_count(&app).await, before + 1);
+}
+
 #[tokio::test]
 async fn send_message_and_error_envelope() {
     let (_router, _rx, app) = fixture().await;
