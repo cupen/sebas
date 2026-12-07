@@ -698,7 +698,7 @@ any state for a supervisor to consume.
 
 The archive registry SHALL persist to its own file, separate from the project registry and the core state store. Each entry SHALL record the session key, the original project path, the session label, the archive timestamp, and the retention deadline.
 
-The archive file's location SHALL resolve in the following priority order: an explicit `SEBAS_ARCHIVE_PATH` override; otherwise `archive.json` in the state database's directory (the directory of `SEBAS_STATE_DB`), so that deployments which pin the state directory — sandboxes in particular — pin the archive with it. The legacy default (`archive.json` directly under the home `.sebas` directory) SHALL be honored as a migration source only: when the resolved location holds no archive file and the legacy location does, the WebUI SHALL move the legacy file to the resolved location at startup; when the move fails, the WebUI SHALL warn and continue reading from the legacy location rather than silently starting empty. A migration SHALL be announced through the WebUI's notification channel.
+The archive file's location SHALL resolve in the following priority order: an explicit `SEBAS_ARCHIVE_PATH` override; otherwise `archive.json` in the sebas state directory (`SEBAS_HOME`, with `SEBAS_STATE_DIR` honored as a legacy alias and `~/.sebas` as the default), so that deployments which pin the state directory — sandboxes in particular — pin the archive with it. The legacy default (`archive.json` directly under the home `.sebas` directory) SHALL be honored as a migration source only: when the resolved location holds no archive file and the legacy location does, the WebUI SHALL move the legacy file to the resolved location at startup; when the move fails, the WebUI SHALL warn and continue reading from the legacy location rather than silently starting empty. A migration SHALL be announced through the WebUI's notification channel.
 
 #### Scenario: archive survives restart
 
@@ -712,13 +712,13 @@ The archive file's location SHALL resolve in the following priority order: an ex
 
 #### Scenario: pinned state directory pins the archive
 
-- **WHEN** the WebUI runs with `SEBAS_STATE_DB` pointing inside a sandbox directory and no `SEBAS_ARCHIVE_PATH` is set
+- **WHEN** the WebUI runs with `SEBAS_HOME` pinned inside a sandbox directory and no `SEBAS_ARCHIVE_PATH` is set
 - **THEN** the archive file is read and written inside that same sandbox directory, and no path under the real home directory is read or written
 
 #### Scenario: explicit override wins
 
 - **WHEN** `SEBAS_ARCHIVE_PATH` is set
-- **THEN** that exact file is used regardless of the state database location
+- **THEN** that exact file is used regardless of the state directory
 
 #### Scenario: legacy archive migrates forward
 

@@ -83,7 +83,7 @@ router / watchdog（自更新与监督）/ 远程节点 / 飞书 IM / 多用户�
 `openspec/drafts/`（索引：[README](openspec/drafts/README.md)），恢复时先从
 `drafts/specs/` 移回 `openspec/specs/` 再写增量 change，别把草稿当现行规格。
 跟进项（bd issue id 与两个待裁决设计问题）见
-`openspec/changes/lean-workbench-phase1/implementation-log.md` 的 5.7 节。
+`openspec/changes/archive/2026-12-02-lean-workbench-phase1/implementation-log.md` 的 5.7 节。
 
 ## Frontend/Backend Integration Testing (联调)
 
@@ -345,6 +345,10 @@ env posture 结论。
 
 ## QA 验收（qa/，一键）
 
+> **目录已删除（2026-12-07）**：`qa/` 整体移除（12 个追踪文件 + 5 次历史报告）。
+> 本节原样保留为**重建配方**——重建前不要按此执行。现行验收走 `invoke testsuite-*`
+> 与 `tests/acceptance/COVERAGE.md`；`qa-acceptance` skill 不依赖 `qa/` 路径。
+
 上线级 e2e 验收环境：`python qa/run.py`（`--keep` 留现场、`--skip-image` 快跑复用镜像）。
 退出码即结论，CI 可直接复用；报告落 `qa/reports/<run>/report.md`。结论三态：
 **通过 / 通过·须人工裁决（命中豁免，如 schema 迁移）/ 不通过**。
@@ -412,7 +416,8 @@ in_progress → closed` + `in-review` 标签（`in_review` 不是 status）。
 - 总开关：`[service.webui] task_center_enabled = true`（默认 true；关闭时
   任务面 503 并点名该键）。见 `config/config.toml.example`。
 - spike 结论与坑（`bd events tail <N>` 位置参数被静默忽略、journal 是
-  per-replica、`bd -C` 要求已是 workspace）：`openspec/changes/agent-task-center/spike-report.md`。
+  per-replica、`bd -C` 要求已是 workspace）：
+  `openspec/changes/archive/2026-12-02-agent-task-center/spike-report.md`。
 
 ### 沙箱菜谱补充（任务中心特有）
 
