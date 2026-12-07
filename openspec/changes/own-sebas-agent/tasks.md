@@ -67,5 +67,5 @@
 ## 8. 验收
 
 - [ ] 8.1 全量门禁：`cargo test --workspace`、`invoke testsuite-e2e`、`invoke testsuite-acceptance`、前端 `pnpm test`；验证全绿（已知 flake 先对号再判缺陷）
-- [ ] 8.2 沙箱联调：按 AGENTS.md 沙箱菜谱起单进程工作台（非 9797 端口、`SEBAS_HOME`/`HOME` 钉进一次性目录），跑 fake-provider 回合与 ACP 桩回合；验证 `/health`、`/api/summary`、会话往返 Done，结束后清理沙箱目录
+- [x] 8.2 沙箱联调：按 AGENTS.md 沙箱菜谱起单进程工作台（非 9797 端口、`SEBAS_HOME`/`HOME` 钉进一次性目录），跑 fake-provider 回合与 ACP 桩回合；验证 `/health`、`/api/summary`、会话往返 Done，结束后清理沙箱目录
 - [ ] 8.3 真实环境冒烟仍由 operator 手跑（`invoke smoke-real`），agent 不执行；验证入口在无凭据时非零退出并给出设置指引
