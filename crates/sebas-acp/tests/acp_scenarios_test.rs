@@ -262,6 +262,44 @@ async fn perm_deny_reports_denied_by_fake() {
     mgr.kill(&sid).await;
 }
 
+/// ACP defines `tool_call_id` as unique within the session: a second `perm`
+/// turn must park under a fresh request id, or the driver keys both turns'
+/// requests the same and the second approval is never decidable.
+#[tokio::test]
+async fn second_perm_turn_parks_under_a_fresh_request_id() {
+    let journal_dir = tempfile::tempdir().expect("tempdir for journal");
+    let journal = journal_dir.path().join("journal.jsonl");
+    let journal_str = journal.to_string_lossy().into_owned();
+    let mgr = acp_manager(Duration::from_secs(10));
+    let sid = spawn(&mgr, &["--journal", &journal_str]).await;
+
+    prompt(&mgr, &sid, "perm").await;
+    let (first_id, _, _) = wait_permission(&mgr, &sid).await;
+    reply(&mgr, &sid, &first_id, Decision::AllowOnce).await;
+    collect_until_done(&mgr, &sid, vec![]).await;
+
+    prompt(&mgr, &sid, "perm").await;
+    let (second_id, _, _) = wait_permission(&mgr, &sid).await;
+    assert_ne!(
+        second_id, first_id,
+        "the second turn must not reuse the first turn's request id"
+    );
+    reply(&mgr, &sid, &second_id, Decision::AllowOnce).await;
+    let events = collect_until_done(&mgr, &sid, vec![]).await;
+    assert_eq!(
+        tool_end_results(&events),
+        vec![("Bash".to_string(), "perm done".to_string())],
+        "the second turn is decided on its own request"
+    );
+
+    let lines = journal_lines(&journal);
+    let reqs = journal_methods(&lines, "session/request_permission");
+    assert_eq!(reqs.len(), 2, "both turns journaled a request:\n{lines:#?}");
+    assert_ne!(reqs[0]["request_id"], reqs[1]["request_id"]);
+
+    mgr.kill(&sid).await;
+}
+
 // ---------------------------------------------------------------------------
 // parallel: two tool calls + two permission requests pending at once
 // ---------------------------------------------------------------------------
@@ -989,7 +1027,7 @@ async fn tool_loop_scenario_runs_gated_tool() {
     // `run the loop` contains no trigger token → the tool-loop scenario.
     prompt(&mgr, &sid, "run the loop").await;
     let (request_id, tool_name, args) = wait_permission(&mgr, &sid).await;
-    assert_eq!(request_id, "acp:toolu_loop");
+    assert_eq!(request_id, "acp:toolu_loop-1");
     assert_eq!(tool_name, "Bash");
     assert_eq!(args, serde_json::json!({"command": "echo loop"}));
 
@@ -1004,7 +1042,7 @@ async fn tool_loop_scenario_runs_gated_tool() {
 
     let lines = journal_lines(&journal);
     let results = journal_methods(&lines, "tool_result");
-    assert_eq!(results[0]["tool_call_id"].as_str(), Some("toolu_loop"));
+    assert_eq!(results[0]["tool_call_id"].as_str(), Some("toolu_loop-1"));
     assert_eq!(results[0]["text"].as_str(), Some("loop done"));
 
     mgr.kill(&sid).await;

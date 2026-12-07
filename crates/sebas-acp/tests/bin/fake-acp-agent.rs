@@ -20,7 +20,7 @@
 //!   `and the answer`), then `EndTurn`.
 //! - `slow` → stay silent for `--delay-ms` ms (answering nothing — the engine's
 //!   stall watchdog is the only backstop), then emit `slow reply` and end.
-//! - `tool-loop` → one tool call (`toolu_loop` / `Bash` / `{"command":"echo
+//! - `tool-loop` → one tool call (`toolu_loop-<n>` / `Bash` / `{"command":"echo
 //!   loop"}`) gated by a permission request; allow → result `loop done`, deny →
 //!   `denied by fake`; post-loop text `tool loop finished`, then `EndTurn`.
 //! - `unreachable` → the child exits before answering `initialize`, modelling an
@@ -35,12 +35,12 @@
 //!
 //! Triggers take precedence over the `--scenario` reply shape:
 //!
-//! - `perm` → one tool call (`tc-1` / `Bash` / `{"command":"rm -rf /"}`): emit
+//! - `perm` → one tool call (`tc-<n>` / `Bash` / `{"command":"rm -rf /"}`): emit
 //!   a `tool_call` update, send ONE `session/request_permission`; on allow the
 //!   `tool_call_update` result is `perm done`, on deny `denied by fake`; then
 //!   post-loop text `perm turn finished` and a normal `EndTurn`.
-//! - `parallel` → one turn emits TWO tool calls (`tc-par-1` / `Bash` /
-//!   `{"command":"echo first"}` and `tc-par-2` / `Read` /
+//! - `parallel` → one turn emits TWO tool calls (`tc-par-<n>` / `Bash` /
+//!   `{"command":"echo first"}` and `tc-par-<n+1>` / `Read` /
 //!   `{"file_path":"/tmp/fake-parallel.txt"}`) and sends TWO permission
 //!   requests that are **both in flight at once** (the second is sent while the
 //!   first is still undecided — `futures::join!`). Each tool gets its own
@@ -71,6 +71,15 @@
 //!   session survives and the next prompt still works.
 //! - `crash` → one `boom` content frame, then the child process dies mid-turn
 //!   (`exit(1)`) so the driver must surface a terminal error.
+//!
+//! # Tool-call ids
+//!
+//! ACP defines `tool_call_id` as unique **within the session**, so every tool
+//! call this stub emits takes the next number of a monotonic per-process
+//! sequence (`<n>`): `perm` → `tc-<n>`, `tool-loop` → `toolu_loop-<n>`,
+//! `parallel` → `tc-par-<n>` + `tc-par-<n+1>`. Reusing an id across turns would
+//! collide with the previous turn's decided request in the driver, leaving the
+//! second approval undecidable.
 //!
 //! # Suite phrasings that deliberately do NOT trigger a script
 //!
@@ -889,21 +898,31 @@ async fn table_turn(cx: &ConnectionTo<Client>, session_id: &str) {
     send_text(cx, session_id, &rich_markdown_reply()).await;
 }
 
+/// Monotonic per-process tool-call sequence. ACP requires `tool_call_id` to be
+/// unique within the session (this stub serves one session per process), and a
+/// reused id makes the driver key both turns' requests the same — the second
+/// approval then has no decidable card.
+static TOOL_CALL_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn next_tool_call_seq() -> u64 {
+    TOOL_CALL_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1
+}
+
 /// `tool-loop` 剧本：一个工具调用 + 一条审批请求，结果随决定（allow →
 /// `loop done`，deny → `denied by fake`），环后正文再正常收尾。
 async fn tool_loop_turn(cx: &ConnectionTo<Client>, journal: &Journal, session_id: &str) {
-    let tool_call_id = "toolu_loop";
+    let tool_call_id = format!("toolu_loop-{}", next_tool_call_seq());
     let tool_name = "Bash";
     let args = serde_json::json!({"command": "echo loop"});
-    send_tool_call(cx, session_id, tool_call_id, tool_name, &args).await;
-    let allow = request_permission(cx, journal, session_id, tool_call_id, tool_name, &args).await;
+    send_tool_call(cx, session_id, &tool_call_id, tool_name, &args).await;
+    let allow = request_permission(cx, journal, session_id, &tool_call_id, tool_name, &args).await;
     let (status, text) = if allow {
         (ToolCallStatus::Completed, "loop done".to_string())
     } else {
         (ToolCallStatus::Failed, "denied by fake".to_string())
     };
-    journal.tool_result(tool_call_id, tool_name, status_label(status), &text);
-    send_tool_result(cx, session_id, tool_call_id, status, &text).await;
+    journal.tool_result(&tool_call_id, tool_name, status_label(status), &text);
+    send_tool_result(cx, session_id, &tool_call_id, status, &text).await;
     send_text(cx, session_id, "tool loop finished").await;
 }
 
@@ -929,18 +948,18 @@ fn rich_markdown_reply() -> String {
 /// `perm` 剧本：一个工具调用 + 一条审批请求，结果随决定（allow → `perm done`，
 /// deny → `denied by fake`），环后正文再正常收尾。
 async fn perm_turn(cx: &ConnectionTo<Client>, journal: &Journal, session_id: &str) {
-    let tool_call_id = "tc-1";
+    let tool_call_id = format!("tc-{}", next_tool_call_seq());
     let tool_name = "Bash";
     let args = serde_json::json!({"command": "rm -rf /"});
-    send_tool_call(cx, session_id, tool_call_id, tool_name, &args).await;
-    let allow = request_permission(cx, journal, session_id, tool_call_id, tool_name, &args).await;
+    send_tool_call(cx, session_id, &tool_call_id, tool_name, &args).await;
+    let allow = request_permission(cx, journal, session_id, &tool_call_id, tool_name, &args).await;
     let (status, text) = if allow {
         (ToolCallStatus::Completed, "perm done".to_string())
     } else {
         (ToolCallStatus::Failed, "denied by fake".to_string())
     };
-    journal.tool_result(tool_call_id, tool_name, status_label(status), &text);
-    send_tool_result(cx, session_id, tool_call_id, status, &text).await;
+    journal.tool_result(&tool_call_id, tool_name, status_label(status), &text);
+    send_tool_result(cx, session_id, &tool_call_id, status, &text).await;
     // 环后正文：单工具审批回合与 parallel 同形态（tool_result 之后一段正文
     // 再收尾）。
     send_text(cx, session_id, "perm turn finished").await;
@@ -951,14 +970,14 @@ async fn perm_turn(cx: &ConnectionTo<Client>, journal: &Journal, session_id: &st
 /// 正常收尾。
 async fn parallel_turn(cx: &ConnectionTo<Client>, journal: &Journal, session_id: &str) {
     // 两个工具名/参数都不同：审批卡片据此断言「两张独立卡片，未合并」。
-    let tools: [(&str, &str, Value); 2] = [
+    let tools: [(String, &str, Value); 2] = [
         (
-            "tc-par-1",
+            format!("tc-par-{}", next_tool_call_seq()),
             "Bash",
             serde_json::json!({"command": "echo first"}),
         ),
         (
-            "tc-par-2",
+            format!("tc-par-{}", next_tool_call_seq()),
             "Read",
             serde_json::json!({"file_path": "/tmp/fake-parallel.txt"}),
         ),
@@ -969,8 +988,22 @@ async fn parallel_turn(cx: &ConnectionTo<Client>, journal: &Journal, session_id:
     // `join!` 让两条 `session/request_permission` 并发在飞：两个 future 都先
     // 发出请求再 await 应答，故第二个发出时第一个必然仍未决。
     let (first, second) = futures::join!(
-        request_permission(cx, journal, session_id, tools[0].0, tools[0].1, &tools[0].2),
-        request_permission(cx, journal, session_id, tools[1].0, tools[1].1, &tools[1].2),
+        request_permission(
+            cx,
+            journal,
+            session_id,
+            &tools[0].0,
+            tools[0].1,
+            &tools[0].2
+        ),
+        request_permission(
+            cx,
+            journal,
+            session_id,
+            &tools[1].0,
+            tools[1].1,
+            &tools[1].2
+        ),
     );
     let decisions = [first, second];
     for (i, (id, name, _)) in tools.iter().enumerate() {
