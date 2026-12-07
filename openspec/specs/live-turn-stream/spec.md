@@ -5,77 +5,6 @@
 
 ## Requirements
 
-### Requirement: Turn content streams to the browser
-
-The workbench process SHALL turn the turn events produced by the local
-session driver (text deltas, thinking deltas, tool start/progress/end) into
-WebSocket events broadcast to every connected client. There is no separate
-core process and no channel hop: the producer and the WebSocket server live
-in the same process. Text and thinking deltas SHALL be coalesced on the
-transport side within a time window (about 250 ms, with an immediate flush
-at a size cap) — coalescing SHALL NOT change the persisted turn entries; the
-log remains the only truth. Events SHALL carry the session identifier and
-intra-turn positioning (turn position, entry position, event sequence) so
-the browser appends content to the right block. The front end SHALL tolerate
-out-of-order, duplicate, and late stream events: snapshot refetch is the
-convergence baseline and stream events are only increments. Body deltas
-SHALL be visible within the coalescing window while the turn is running, not
-only after it ends.
-
-The driver SHALL emit increments during generation: an agent driver that
-supports partial streams (such as claude) SHALL enable token-level partial
-messages and map them to text deltas rather than emitting only at
-message/block boundaries. The native execution body SHALL forward text
-increments one by one to the workbench WebSocket surface, not accumulate
-them until turn end or a tool boundary. This phase has no IM surface, so the
-former webui/IM parity clause reduces to the webui stream alone.
-
-Slow consumers SHALL converge: when the WebSocket push layer detects a
-lagged subscription (`broadcast` Lagged) it SHALL send a resync signal to
-that client and keep the connection; on receiving the signal the client
-SHALL refetch the affected session snapshot and SHALL NOT silently drop
-increments until some unrelated refresh.
-
-#### Scenario: text streams during a turn
-
-- **WHEN** an agent turn is producing output in a focused session
-- **THEN** the browser appends the streamed text into the turn's block within the coalescing window, without waiting for the turn to finish
-
-#### Scenario: claude streams at token granularity
-
-- **WHEN** a claude session produces a long text answer
-- **THEN** partial message events arrive during generation (multiple frames within a second), not one block at message completion
-
-#### Scenario: native session streams on webui like on IM
-
-- **WHEN** a native-kind session produces text deltas
-- **THEN** the workbench WebSocket surface receives the per-delta stream directly, instead of one block at turn/tool boundaries; the IM bridge no longer exists in this phase
-
-#### Scenario: tool cards appear live
-
-- **WHEN** the agent starts and finishes a tool call during a turn
-- **THEN** the tool card appears in the conversation at start and updates to its finished state at end, while the turn is still running
-
-#### Scenario: coalescing does not corrupt the log
-
-- **WHEN** several text deltas are merged into one streamed frame
-- **THEN** the persisted turn entries still contain the same content as if no coalescing happened
-
-#### Scenario: late or duplicate events are tolerated
-
-- **WHEN** the browser receives a stream event that is out of order, already applied, or older than a refetched snapshot
-- **THEN** the conversation view converges to the snapshot state and does not duplicate content
-
-#### Scenario: lagged subscriber resyncs instead of silently dropping
-
-- **WHEN** a slow client's broadcast subscription falls behind and frames are dropped
-- **THEN** the client receives a resync signal and refetches the affected session snapshot, and no incremental content is permanently lost
-
-#### Scenario: unknown stream events are ignored
-
-- **WHEN** a client receives a stream event type it does not know
-- **THEN** it ignores it without breaking the connection, as with any other unknown WebSocket event
-
 ### Requirement: Streaming respects the read anchor
 
 当操作者聚焦某会话且滚动到最新回合时，流式到达的可见内容 SHALL 随渲染推进该浏览器的读锚——推进的是与 rail 徽标同一条「段计数」锚（会话的当前消息计数），角标不闪烁、已读缝不出现。当操作者未聚焦或未贴底时，流式到达的可见内容按 session-unread-badge 的既有规则计为未读。思考与工具类流事件 SHALL NOT 计入未读（与会话未读计数的既有一致）。流式推进与聚焦写锚、手动读到底部推进 SHALL 写同一个存储键的同一个字段，任何表面读到的已读水位一致。
@@ -124,3 +53,74 @@ applies to the in-process dispatch handoff.
 #### Scenario: 真空回合 notice 不回归
 - **WHEN** 一个回合确实零内容块且正常收尾
 - **THEN** 空回合 notice 按既有语义照常出现
+
+### Requirement: Turn content streams live to the browser
+
+The workbench process SHALL turn the turn events produced by the local
+session driver (text deltas, thinking deltas, tool start/progress/end) into
+WebSocket events broadcast to every connected client. There is no separate
+core process and no channel hop: the producer and the WebSocket server live
+in the same process. Text and thinking deltas SHALL be coalesced on the
+transport side within a time window (about 250 ms, with an immediate flush
+at a size cap) — coalescing SHALL NOT change the persisted turn entries; the
+log remains the only truth. Events SHALL carry the session identifier and
+intra-turn positioning (turn position, entry position, event sequence) so
+the browser appends content to the right block. The front end SHALL tolerate
+out-of-order, duplicate, and late stream events: snapshot refetch is the
+convergence baseline and stream events are only increments. Body deltas
+SHALL be visible within the coalescing window while the turn is running, not
+only after it ends.
+
+The driver SHALL emit increments during generation: a driver SHALL map each
+partial increment its agent streams to a text or thinking delta and forward
+it as it arrives, rather than emitting only at
+message/block boundaries. The built-in sebas execution body SHALL forward text
+increments one by one to the workbench WebSocket surface, not accumulate
+them until turn end or a tool boundary. This phase has no IM surface, so the
+former webui/IM parity clause reduces to the webui stream alone.
+
+Slow consumers SHALL converge: when the WebSocket push layer detects a
+lagged subscription (`broadcast` Lagged) it SHALL send a resync signal to
+that client and keep the connection; on receiving the signal the client
+SHALL refetch the affected session snapshot and SHALL NOT silently drop
+increments until some unrelated refresh.
+
+#### Scenario: text streams during a turn
+
+- **WHEN** an agent turn is producing output in a focused session
+- **THEN** the browser appends the streamed text into the turn's block within the coalescing window, without waiting for the turn to finish
+
+#### Scenario: ACP session streams at chunk granularity
+
+- **WHEN** an ACP session produces a long text answer
+- **THEN** partial message events arrive during generation (multiple frames within a second), not one block at message completion
+
+#### Scenario: sebas session streams on webui like on IM
+
+- **WHEN** a sebas-kind session produces text deltas
+- **THEN** the workbench WebSocket surface receives the per-delta stream directly, instead of one block at turn/tool boundaries; the IM bridge no longer exists in this phase
+
+#### Scenario: tool cards appear live
+
+- **WHEN** the agent starts and finishes a tool call during a turn
+- **THEN** the tool card appears in the conversation at start and updates to its finished state at end, while the turn is still running
+
+#### Scenario: coalescing does not corrupt the log
+
+- **WHEN** several text deltas are merged into one streamed frame
+- **THEN** the persisted turn entries still contain the same content as if no coalescing happened
+
+#### Scenario: late or duplicate events are tolerated
+
+- **WHEN** the browser receives a stream event that is out of order, already applied, or older than a refetched snapshot
+- **THEN** the conversation view converges to the snapshot state and does not duplicate content
+
+#### Scenario: lagged subscriber resyncs instead of silently dropping
+
+- **WHEN** a slow client's broadcast subscription falls behind and frames are dropped
+- **THEN** the client receives a resync signal and refetches the affected session snapshot, and no incremental content is permanently lost
+
+#### Scenario: unknown stream events are ignored
+
+- **WHEN** a client receives a stream event type it does not know
+- **THEN** it ignores it without breaking the connection, as with any other unknown WebSocket event

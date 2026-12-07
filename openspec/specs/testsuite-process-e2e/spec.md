@@ -8,7 +8,7 @@
 
 ### Requirement: 一键运行入口
 
-套件 SHALL 提供单条命令入口 `invoke testsuite-e2e`：先构建工作区二进制（含 `sebas` 与 `fake-claude`），再运行全部进程级 e2e 用例。套件 MUST 也能不经 invoke 直接以 `cargo test --test testsuite_e2e_test -- --ignored` 运行。命令的退出码 SHALL 如实反映套件通过与否。
+套件 SHALL 提供单条命令入口 `invoke testsuite-e2e`：先构建工作区二进制（含 `sebas` 与 `fake-acp-agent`），再运行全部进程级 e2e 用例。套件 MUST 也能不经 invoke 直接以 `cargo test --test testsuite_e2e_test -- --ignored` 运行。命令的退出码 SHALL 如实反映套件通过与否。
 
 #### Scenario: 一条命令完成构建与校验
 
@@ -55,12 +55,12 @@
 
 ### Requirement: 会话往返全链路
 
-套件 SHALL 经工作台的 HTTP 面验证完整会话往返：创建会话（ACP 执行体）→ 消息在进程内驱动 ACP 子进程（fake-claude 桩）→ 会话状态到达 Done 且应答内容可查。
+套件 SHALL 经工作台的 HTTP 面验证完整会话往返：创建会话（ACP 执行体）→ 消息在进程内驱动 ACP 子进程（fake-acp-agent 桩）→ 会话状态到达 Done 且应答内容可查。
 
 #### Scenario: 创建会话到回合完成
 
 - **WHEN** `POST /api/sessions` 以 ACP 后端提交一条文本，随后轮询会话状态
-- **THEN** 会话最终状态为 Done，会话详情含 fake-claude 的应答文本
+- **THEN** 会话最终状态为 Done，会话详情含 fake-acp-agent 的应答文本
 
 ### Requirement: 核心重启期间可达性翻转
 
@@ -99,30 +99,6 @@
 - **WHEN** 在 Linux 与 Windows 上分别执行 `cargo test --test testsuite_e2e_test --no-run`
 - **THEN** 两平台均编译成功,不存在因平台差异引发的编译错误
 
-### Requirement: mode 透传与中途切换用例
-
-进程级 e2e 套件 SHALL 覆盖 agent mode 链路，全部用例走既有桩（fake-claude 等），零真模型调用：
-
-- **argv 透传用例**：以带/不带 `mode` 各创建一个 claude 会话，经 fake-claude journal 断言子进程 argv 是否含映射后的 `--permission-mode` 值（ask/缺省 → 无该参数，edit → acceptEdits，allow/auto → bypassPermissions）。
-- **行为差异化用例**：以 mode=allow 创建会话并发送 `perm` 场景消息，断言门控放行、回合完成且未产生审批卡片（与 ask 模式下同场景产生审批形成对照）。
-- **中途切换用例**：对运行中的 fake-claude 会话 POST mode 切换，断言 journal 记录运行时模式切换、快照 mode 更新（接受路径），以及失败路径产生非致命错误且会话存活。
-- **拒绝用例**：未知 mode 的创建/切换请求返回 400。
-
-#### Scenario: argv 透传断言
-
-- **WHEN** 以 mode=allow 创建会话并完成一个回合
-- **THEN** journal 中该子进程 argv 含 `--permission-mode bypassPermissions`；不带 mode 的对照会话 argv 不含该参数
-
-#### Scenario: allow 模式下 perm 场景免审批
-
-- **WHEN** 以 mode=allow 创建的会话收到 `perm` 场景消息
-- **THEN** fake-claude 不产生 PreToolUse 审批交互，工具直接执行并完成回合
-
-#### Scenario: 中途切换记录于 journal
-
-- **WHEN** 对运行中的 fake-claude 会话切换 mode
-- **THEN** journal 记录该运行时权限模式切换，会话快照的 mode 更新为新值
-
 ### Requirement: Windows 进程树收割
 
 沙箱拆卸在 Windows 上 MUST 收割被记录子进程的整棵进程树(含工作台进程派生的孙进程,如 ACP 子进程),不留孤儿进程占用沙箱端口或锁住沙箱目录;对已退出目标的收割尝试 SHALL 被视为成功,不阻塞沙箱目录的清理。
@@ -146,28 +122,14 @@
 - **WHEN** 在 Windows 上执行 testsuite 入口及其拆卸路径
 - **THEN** 全程不因引用平台缺失的信号(如 SIGKILL)抛异常而中断
 
-### Requirement: agent-loop journey（零 token）
-
-在 claude-code 二进制可用的环境，套件 SHALL 以真实 claude-code 为 ACP 执行体、会话模型指向 fake 上游（provider 直连），验证完整 agent 工具环：消息 → tool_use → 工具执行 → tool_result → 终文本，会话到达 Done；二进制缺席时该用例 SHALL 跳过而非失败。
-
-#### Scenario: 工具环到 Done
-
-- **WHEN** 创建模型指向 fake 上游的 ACP 会话并提交一条触发工具的任务
-- **THEN** 会话状态到达 Done，回合内容含终文本与工具执行痕迹，全程无真实上游外呼
-
-#### Scenario: claude-code 缺席诚实跳过
-
-- **WHEN** 测试环境不存在 claude-code 二进制
-- **THEN** 该用例跳过并输出原因，套件整体不判失败
-
 ### Requirement: ACP 桩并行工具环剧本
 
-`fake-claude` 桩 SHALL 提供「并行工具环」驱动剧本（触发词形态，与既有 perm / tool-loop 剧本同机制）：单个 ACP 回合产生两个 tool_use，并连发两个 hook_callback 审批请求使其**同时待批**，两个请求都在待批中时才开始等待决定；每个请求收到决定后各自落 tool_result（allow → 成功文本，deny → is_error），全部落定后输出环后正文并以 result 正常收尾。既有场景与触发词的行为 SHALL NOT 改变。
+`fake-acp-agent` 桩 SHALL 提供「并行工具环」驱动剧本（触发词形态）：单个 ACP 回合产生两个 tool_use，并连发两个审批请求使其**同时待批**，两个请求都在待批中时才开始等待决定；每个请求收到决定后各自落 tool_result（allow → 成功文本，deny → is_error），全部落定后输出环后正文并以 result 正常收尾。桩的既有恢复剧本（`unavailable` / `load-fails` / `load-ok`）行为 SHALL NOT 改变。
 
 #### Scenario: 单回合并发产生两个待批请求
 
 - **WHEN** 以触发词 `parallel` 驱动桩完成一个回合
-- **THEN** 该回合先后发出两个不同 request_id 的 hook_callback 审批请求，且第二个发出时第一个仍待批
+- **THEN** 该回合先后发出两个不同 request_id 的审批请求，且第二个发出时第一个仍待批
 - **AND** 两个请求逐一收到决定后，回合以终文本与 result 正常收尾
 
 #### Scenario: 决定组合逐请求生效
@@ -197,7 +159,7 @@ test 模型 journey 的价值在于其**证明力**，套件 SHALL 按以下标�
 
 #### Scenario: 完整操作员路径在用户面走通
 
-- **WHEN** 以工作台 HTTP API 注册项目、创建 native 会话（模型 `test/tool-use`）、经 WS 提交消息并完成一次权限批准
+- **WHEN** 以工作台 HTTP API 注册项目、创建 sebas 会话（模型 `test/tool-use`）、经 WS 提交消息并完成一次权限批准
 - **THEN** 流式事件、权限请求、终文本均出现在用户面
 - **AND** 会话经用户面关闭，全程零真实上游外呼
 
@@ -225,26 +187,43 @@ test 模型 journey 的价值在于其**证明力**，套件 SHALL 按以下标�
 - **THEN** 操作员仍可创建新会话并完成一次正常回合（如 `test/text`）
 - **AND** 工作台不因单个会话的失败进入不可用状态
 
-### Requirement: test 模型场景 journey
+### Requirement: sebas mode 透传与中途切换用例
 
-套件 SHALL 以 `sebas fake-provider` 独立上游的场景模型（`test/<scenario>`）驱动进程级验收 journey，覆盖核心功能集中**LLM 形状相关**的工作台能力，全程零真实凭据、零真实上游外呼；沙箱装配为单进程工作台 + fake agent 桩 + 场景上游，模型经 provider 配置直连场景上游。场景与被覆盖能力的对应关系 SHALL 按 `extend-test-model-scenarios` 的覆盖矩阵执行：
+进程级 e2e 套件 SHALL 覆盖 agent mode 链路，全部用例走既有桩与场景上游（`fake-acp-agent` / `sebas fake-provider`），零真模型调用：
 
-- **native kernel 工具环 journey**（`test/tool-use`）：tool_use → 权限请求 → 批准 → 工具执行 → tool_result → 终文本 → Done；
+- **行为差异化用例**：以 mode=allow 创建 sebas 会话并发送 `test/tool-use` 场景消息，断言门控放行、回合完成且未产生审批卡片（与 ask 模式下同场景产生审批形成对照）。
+- **中途切换用例**：对运行中的 sebas 会话 POST mode 切换，断言运行时模式切换生效、快照 mode 更新（接受路径），以及失败路径产生非致命错误且会话存活。
+- **拒绝用例**：未知 mode 的创建/切换请求返回 400。
+
+#### Scenario: allow 模式下工具环场景免审批
+
+- **WHEN** 以 mode=allow 创建的 sebas 会话收到 `test/tool-use` 场景消息
+- **THEN** 内置 sebas agent 的审批门不产生权限请求，工具直接执行并完成回合
+
+#### Scenario: 中途切换生效于会话快照
+
+- **WHEN** 对运行中的 sebas 会话切换 mode
+- **THEN** 会话快照的 mode 更新为新值，后续回合按新模式门控
+
+### Requirement: test 模型场景 journey（内置 agent 通路）
+
+套件 SHALL 以 `sebas fake-provider` 独立上游的场景模型（`test/<scenario>`）驱动进程级验收 journey，覆盖核心功能集中**LLM 形状相关**的工作台能力，全程零真实凭据、零真实上游外呼；沙箱装配为单进程工作台 + 场景上游（内置 agent 旅程无 agent 桩；ACP 通路旅程另配 `fake-acp-agent`），模型经 provider 配置直连场景上游。场景与被覆盖能力的对应关系 SHALL 按 `extend-test-model-scenarios` 的覆盖矩阵执行：
+
+- **sebas kernel 工具环 journey**（`test/tool-use`）：tool_use → 权限请求 → 批准 → 工具执行 → tool_result → 终文本 → Done；
 - **并行权限 journey**（`test/tools-parallel`）：一回合多个 tool_use 各自产生独立权限请求，逐一批准/拒绝后回合继续；
 - **thinking 呈现 journey**（`test/thinking`）：thinking 进转录且与正文呈现形态可区分；
 - **混排 journey**（`test/full`）：thinking / 正文 / tool_use 同回合按序呈现；
 - **零输出通知 journey**（`test/empty`）：回合完成但无可见输出时追加通知；
 - **长文流式 journey**（`test/long`）：流式背压路径与增量呈现，拼接结果与非流式一致；
-- **错误呈现 journey**（`test/error`）：LLM 失败如实呈现（错误进回合/会话状态），不伪装成功；
-- 可选：真实 claude-code 场景 journey（缺席诚实跳过，与 agent-loop journey 同法）。
+- **错误呈现 journey**（`test/error`）：LLM 失败如实呈现（错误进回合/会话状态），不伪装成功。
 
 对话连续性 SHALL 由 echo 句式显式证明：`test/text` 的应答回显最后一条用户消息，journey SHALL 断言该回显内容与会话历史一致，使「完整对话历史送达 LLM」成为被断言的事实而非隐含假设。
 
 各 journey 的断言 SHALL 使用场景的确定性形状（块顺序、stop_reason、固定非零 usage）；bare `test` 场景（固定文案 + 回显用户消息）SHALL 保持其既有语义。
 
-#### Scenario: native kernel 工具环经权限流到 Done
+#### Scenario: sebas kernel 工具环经权限流到 Done
 
-- **WHEN** 以 native 后端创建模型为 `test/tool-use` 的会话并提交一条任务
+- **WHEN** 以 sebas 后端创建模型为 `test/tool-use` 的会话并提交一条任务
 - **THEN** 首回合产生 tool_use 并触发权限请求，批准后工具执行、tool_result 回传
 - **AND** 次回合返回终文本，会话到达 Done，usage 记录为场景的确定性非零值，全程无真实上游外呼
 
@@ -289,29 +268,3 @@ test 模型 journey 的价值在于其**证明力**，套件 SHALL 按以下标�
 - **WHEN** 会话或直连请求以模型 `test` 命中场景上游
 - **THEN** 应答为固定文案并回显最后一条用户消息
 - **AND** 既有 bare `test` 断言的语义不变（不因场景模型的引入而改变）
-
-### Requirement: Fake agent stub simulates full model behavior
-
-fake-claude 桩 SHALL 支持场景参数化地模拟真实模型回合的全部行为面，供全部测试层
-零真模型调用复用：
-
-- 正文增量流式输出（多段文本 delta）
-- thinking 增量，及 thinking→正文交替
-- 工具环：tool_use → 测试侧 tool_result → 后续正文
-- 空响应回合（正常结束、零输出）
-- 慢响应（延迟可配，用于停滞与反馈时限用例）
-- 错误响应（上游错误形态）
-
-场景经启动参数（键值形式）选择，未指定时保持既有缺省行为；桩 SHALL 在 journal
-记录所用场景供断言。进程级 e2e 与浏览器级旅程的新增用例 SHALL 优先用这些场景
-覆盖对应能力，MUST NOT 为扩大覆盖面新增真模型依赖。
-
-#### Scenario: 工具环场景
-
-- **WHEN** 以工具环场景启动 fake-claude 会话并发送一条消息
-- **THEN** 会话投影依次出现 tool_use、工具执行与后续正文，回合到达 Done
-
-#### Scenario: 空响应场景
-
-- **WHEN** 以空响应场景启动 fake-claude 会话并发送一条消息
-- **THEN** 回合正常结束，会话投影含零输出合成提示条目

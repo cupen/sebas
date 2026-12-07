@@ -151,7 +151,7 @@ bottom toolbar, next to a model dropdown sourced from that session's
 selectable models. When no session is focused, or when the operator explicitly
 switches the composer via its visible "new session" affordance, the composer
 SHALL be in creation mode: submitting SHALL create a new session, with the
-agent dropdown (one entry per reachable agent plus `native`, per the
+agent dropdown (one entry per reachable agent plus `sebas`, per the
 agent-driver requirement) and the model dropdown both in the bottom toolbar,
 and the target binding (project or inbox) displayed. The composer SHALL NOT
 render an agent control outside creation mode.

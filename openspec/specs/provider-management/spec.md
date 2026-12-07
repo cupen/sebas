@@ -10,37 +10,6 @@ variables or arguments.
 
 ## Requirements
 
-### Requirement: Mode switching
-
-Switching the provider mode on the provider management surface SHALL write
-the mode to the provider store and refresh the surface in place. Only the
-modes `Off` and `Direct` exist. Switching to `Direct` while no default
-provider is selected SHALL auto-fill the alphabetically-first provider as
-the default (without setting a default model). The persisted mode value
-SHALL be `off` or `direct`; a store carrying the pre-rename value `gateway`
-SHALL fail to parse — nothing was released under the old value, so no alias
-is kept.
-
-#### Scenario: direct auto-fill
-
-- **WHEN** the operator switches to `Direct` with providers `alpha` and
-  `zeta` configured and no default selection
-- **THEN** the provider store records mode `direct` with default provider
-  `alpha`, and the refreshed surface marks `alpha` as the DIRECT default
-
-#### Scenario: router mode write
-
-- **WHEN** a client attempts to select a `Router` mode
-- **THEN** the mode does not exist in this phase: the request is rejected as
-  invalid, the store keeps `off` or `direct`, and nothing is spawned through a
-  gateway
-
-#### Scenario: pre-rename state value rejected
-
-- **WHEN** the provider store contains `"kind": "gateway"`
-- **THEN** parsing fails with an error naming the store instead of silently
-  guessing the mode
-
 ### Requirement: Provider CRUD forms
 
 The create/edit forms SHALL capture: preset form — name, preset selection,
@@ -176,102 +145,6 @@ code-table data unchanged.
 - **WHEN** the probe succeeds or fails
 - **THEN** neither the result presentation nor the error text contains the
   provider's key or the `api_key_env` value
-
-### Requirement: Off mode resolution
-
-With mode `Off` and no default selection, the spawn SHALL pass no provider endpoint env vars (`ANTHROPIC_BASE_URL` / `ANTHROPIC_AUTH_TOKEN` / OpenAI equivalents) — the ACP child uses its own discovered endpoint configuration. Model cover env SHALL follow the `claude-env-cover` contract: with a default selection present the spawn SHALL behave exactly as implicit `Direct` mode for the selected provider, including the `--model` flag and the model cover env; without a default selection no cover variable is forced.
-
-#### Scenario: bare off mode
-
-- **WHEN** the state file has mode `off` and no default selection
-- **THEN** the spawned child receives no provider endpoint env vars, no `--model` arg, and no model cover variable
-
-#### Scenario: implicit direct
-
-- **WHEN** mode is `off` but `default_selection` names provider `alpha`
-- **THEN** the spawn resolves `alpha` as in Direct mode, applies the same `--model` precedence, and derives the model cover env from that provider's model list
-
-### Requirement: Direct mode env translation
-
-In `Direct` mode the spawn SHALL resolve the selected provider from the
-provider store; a name not found there falls back to Off-mode behavior (no
-env) rather than aborting. The resolved provider is translated to env vars:
-Anthropic-protocol providers get
-`ANTHROPIC_BASE_URL` + `ANTHROPIC_AUTH_TOKEN`; OpenAI-protocol providers
-get `OPENAI_BASE_URL` + `OPENAI_API_KEY`, sourced from the
-chat-completions slot (a Responses-only provider is not spawnable for
-Direct mode and yields a resolution error). Protocol resolution prefers an
-explicit `protocol` field (a missing required URL then aborts); with
-`auto`, the Anthropic slot is preferred and the chat-completions slot used
-only when the Anthropic URL is absent. Auth resolution prefers a stored
-plain-text API key (used with a warning) and otherwise requires the
-`api_key_env` variable to resolve — an unresolvable key aborts.
-
-#### Scenario: anthropic env translation
-
-- **WHEN** Direct mode resolves provider `alpha` with an Anthropic base URL
-  and API key
-- **THEN** the child env contains `ANTHROPIC_BASE_URL` and
-  `ANTHROPIC_AUTH_TOKEN` for that provider
-
-#### Scenario: openai env uses chat slot
-
-- **WHEN** Direct mode resolves an OpenAI-protocol provider that sets both
-  OpenAI slots
-- **THEN** `OPENAI_BASE_URL` carries the chat-completions slot URL
-
-#### Scenario: unknown provider falls back
-
-- **WHEN** Direct mode names provider `ghost` that does not exist in the
-  provider store
-- **THEN** the child spawns with no provider env (Off-like behavior) and no
-  error is raised
-
-#### Scenario: missing api key env aborts
-
-- **WHEN** the provider's auth uses `api_key_env = "MISSING_VAR"` and that
-  variable is unset in the spawn environment
-- **THEN** the spawn resolves to an error carrying the reason
-
-### Requirement: Model flag precedence
-
-When constructing the `--model` arg, the spawn SHALL apply precedence: `default_selection.model` (only when the default selection's provider is the resolved provider) over the provider's `default_model`, over no flag. In Router mode the `--model` flag SHALL never be added. When a `--model` id is emitted and the provider also yields cover env, the `ANTHROPIC_MODEL` cover value SHALL be the provider's strongest model id, matching the id `--model` carries when the user's default selection is unset; a user-typed `default_selection.model` stays the `--model` source while the cover tracks the provider list (the two may differ by intent — the user overriding the spawn flag does not rewrite the provider's tier list).
-
-#### Scenario: default selection wins
-
-- **WHEN** `default_selection` is provider `alpha` model `m1` and `alpha`'s `default_model` is `m2`
-- **THEN** the child receives `--model m1`
-- **AND** the cover env still maps from provider `alpha`'s model list, not from `m1`
-
-#### Scenario: overlay default model fallback
-
-- **WHEN** `default_selection` names provider `alpha` with no model and `alpha`'s `default_model` is `m2`
-- **THEN** the child receives `--model m2`
-
-#### Scenario: router never pins model
-
-- **WHEN** mode is `router` and both default selection model and provider default model exist
-- **THEN** no `--model` arg is passed
-- **AND** no model cover variable is injected
-
-#### Scenario: no resolvable model
-
-- **WHEN** no model can be resolved by the precedence chain and the provider yields no model list
-- **THEN** no `--model` arg is passed and no cover variable is forced
-
-### Requirement: Provider error abort
-
-When provider resolution fails (error rather than fallback), the spawn SHALL
-set only the `SEBAS_PROVIDER_ERROR` env var carrying the reason; the child
-spawn wrapper SHALL print the reason and exit with code 1 before launching
-the ACP binary.
-
-#### Scenario: error aborts spawn
-
-- **WHEN** provider resolution yields error reason `missing api key env`
-- **THEN** the child process env contains `SEBAS_PROVIDER_ERROR` with that
-  reason, the wrapper prints it to stderr, and the process exits 1 without
-  running the agent
 
 ### Requirement: Preset data follows the code table
 
@@ -458,3 +331,34 @@ Mutations on the provider surface — creating, editing, or deleting providers (
 
 - **WHEN** a signed-in viewer opens the provider settings
 - **THEN** the list is visible read-only, with no mutation controls offered
+
+### Requirement: Provider mode does not shape the ACP child spawn
+
+Spawning or resuming an ACP-backed session SHALL hand the child the agent's configured launch argv unchanged, and SHALL NOT inject any provider-derived environment variable into it: no provider endpoint or credential variable, no model cover variable, and no `--model` argument (the child inherits the OS environment as-is; the workbench adds nothing on top). The persisted provider mode (`off` / `direct`) and the default selection SHALL remain state-store data with no spawn-time consumer, so switching the mode or the default selection SHALL NOT change what a new or resumed ACP child receives. Provider and model selection SHALL take effect only through the built-in `sebas` agent, which resolves the selected provider in-process from the provider registry and SHALL keep the credential in memory — never in a child process's argv or environment.
+
+#### Scenario: ACP spawn carries no provider env
+
+- **WHEN** a session is created for an ACP agent while the provider store holds
+  mode `direct` and a default selection
+- **THEN** the child is launched with the configured command argv and an empty
+  `extra_env` — no provider endpoint, credential, or model cover variable
+
+#### Scenario: no model flag is appended
+
+- **WHEN** the default selection names a provider and a model
+- **THEN** no `--model` argument is added to the ACP child's argv, and no model
+  cover variable is set
+
+#### Scenario: resume applies the same empty injection
+
+- **WHEN** an ACP session is resumed
+- **THEN** the resumed child receives the same unchanged argv and the same empty
+  env injection as a fresh spawn
+
+#### Scenario: default selection stays in-process for the built-in agent
+
+- **WHEN** a session runs on the built-in `sebas` agent with a default selection
+  naming provider `alpha`
+- **THEN** the kernel resolves `alpha`'s endpoint and credential from the
+  provider registry in-process, and no child process receives them in argv or
+  env
