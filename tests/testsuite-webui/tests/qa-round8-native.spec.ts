@@ -2,9 +2,10 @@
  * native 转录补全与影子队列的浏览器级复测（fix-webui-qa-round8 2.3/5.2）。
  *
  * 装配：`playwright.native.config.ts`（端口 9894，TESTSUITE_NATIVE=1）——
- * harness 把 native 内核指向沙箱内的 fake-provider 上游，默认模型
- * `test/text`、可用模型 = 九场景 + bare `test`。默认沙箱没有这组 env，
- * 本文件只在 native 装配下运行（native config 的 testMatch 同名单）。
+ * harness 把内置 `sebas` 内核指向沙箱内的 fake-provider 上游：provider
+ * `sebasup` 经 BFF 登记进状态库，模型面 = 九场景 + bare `test`，默认模型
+ * `test/text`。默认沙箱没有这组 provider，本文件只在 native 装配下运行
+ * （native config 的 testMatch 同名单）。
  *
  * 覆盖：
  * - agent-workbench「转录为操作者提交渲染用户气泡（不分执行体）」native
@@ -31,17 +32,14 @@ import {
   sendMessage,
 } from './helpers/index'
 
-// 内置 native 槽位已改指嵌入式 pi（make-pi-the-builtin-agent）：本文件依赖的
-// 场景模型（test/text、test/long）与流式基座来自已退休的 router test provider；
-// pi 的模型目录只含真实模型，test/* 无法被选中。main 上同样为红，恢复方案见
-// sebas-fwet。保留文件与装配作为可见占位，不静默删除覆盖。
-test.skip(
-  true,
-  'legacy native kernel retired（native→pi）: scenario models need a pi-side test provider (sebas-fwet)',
-)
-
-/** 把 0 轮占位会话的模型切到场景名（native 的可用模型来自 SEBAS_AGENT_MODELS）。 */
+/** 把 0 轮占位会话的模型切到场景名。目标必须在注册表模型面里（内置内核
+ * 只认 provider 行的 `models`），再经会话模型切换 API 落 override。 */
 async function setModel(request: Parameters<typeof sendMessage>[0], key: string, model: string) {
+  const { detail } = await getSession(request, key)
+  expect(
+    detail?.available_models ?? [],
+    `switch target ${model} comes from the provider registry catalog`,
+  ).toContain(model)
   const resp = await request.post(`/api/sessions/${key}/model`, { data: { model_id: model } })
   expect(resp.ok(), `switch model to ${model}: HTTP ${resp.status()}`).toBe(true)
 }
@@ -64,7 +62,7 @@ test.describe('native 转录补全与影子队列（fix-webui-qa-round8）', () 
     test('native 会话发消息见用户气泡（先于回复），中程切模型落留痕条目', async ({ page }) => {
       await resetState(page.request)
       await ensureSceneProject(page.request)
-      const key = await createSession(page.request, { prompt: null, agent: 'native' })
+      const key = await createSession(page.request, { prompt: null, agent: 'sebas' })
       await page.goto(`/sessions/${key}`)
 
       const tag = `bubble-${Date.now()}`
@@ -72,10 +70,8 @@ test.describe('native 转录补全与影子队列（fix-webui-qa-round8）', () 
 
       // 用户气泡先于该回合的回复（spec scenario「在该回合回复之前出现这条
       // 消息的用户气泡，内容与提交原文一致」）。断言锚定提交原文自己的
-      // 气泡—回复对，而非「转录首个回合块」：native 占位会话的创建会以空
-      // prompt 拉起一个种子回合（既有形态：spawn 的首 prompt 驱动首轮，
-      // prompt=null 即空轮回——curl 可复现：entry0 空 prompt + 空回显），
-      // 它先于操作者提交在场，不属本需求判据。
+      // 气泡—回复对，而非「转录首个回合块」：0-turn 占位创建不落种子条目、
+      // 不开轮（空 prompt 不驱动首轮），首条真实提交才是转录的第一个回合。
       const transcript = page.locator('[data-testid="react-transcript"]')
       await expect
         .poll(async () => {
@@ -91,7 +87,7 @@ test.describe('native 转录补全与影子队列（fix-webui-qa-round8）', () 
         .toBe(true)
 
       // 模型切换留痕（native override 路径）：条目含新旧模型名——切换前的
-      // 当前模型 = 装配注入的默认模型 test/text。
+      // 当前模型 = provider 注册行声明的默认模型 test/text。
       await setModel(page.request, key, 'test/long')
       const entry = transcript
         .locator('[data-unit-key]', { hasText: 'test/long' })
@@ -112,7 +108,7 @@ test.describe('native 转录补全与影子队列（fix-webui-qa-round8）', () 
       test.setTimeout(180_000)
       await resetState(page.request)
       await ensureSceneProject(page.request)
-      const key = await createSession(page.request, { prompt: null, agent: 'native' })
+      const key = await createSession(page.request, { prompt: null, agent: 'sebas' })
       await setModel(page.request, key, 'test/long')
       await page.goto(`/sessions/${key}`)
 

@@ -1,6 +1,6 @@
 /**
  * fix-webui-qa-round8 的两条契约留痕旅程（默认沙箱装配，端口 9899，
- * ACP 载体 = fake-claude）：
+ * ACP 载体 = fake-acp-agent）：
  *
  * 1. permission-flow「升级决策的可见降级」（tasks 1.x 浏览器半边）：ACP
  *    审批卡提交「上抛」→ 转录落 `escalate_downgrade` 中性系统条目（降级
@@ -13,7 +13,7 @@
  *    native 半边在 qa-round8-native.spec.ts（native 装配）。
  *
  * escalate 的确定性基座与 permission.spec.ts 同款：`perm` 触发词经
- * hook_callback 闸门泊车出卡，页面先落座（WS 在场）再触发。
+ * `session/request_permission` 闸门泊车出卡，页面先落座（WS 在场）再触发。
  */
 import { expect, test } from '@playwright/test'
 import {
@@ -86,20 +86,23 @@ test.describe('fix-webui-qa-round8 契约留痕与管理面', () => {
     // 接线（单测直调 apply_model_changed 盖不住它）。
     test('中程切模型成功后转录落 model_change 条目，含新旧模型名', async ({ page }) => {
       await resetState(page.request)
-      const key = await createSession(page.request, { prompt: 'model entry' })
+      // own-sebas-agent 5.4：claude 档不再通告模型面（通用 ACP 桩无
+      // configOptions），有模型面的载体改用 fakeacp（bad-model/ok-model，
+      // 初值 = 首位 bad-model）。
+      const key = await createSession(page.request, { prompt: 'model entry', agent: 'fakeacp' })
       await waitStatus(page.request, key, ['done'])
 
-      // 先等 wire 帧观察覆盖 spawn 初值（fake-claude 自报 'fake'）——
+      // 先等 wire 帧观察覆盖 spawn 初值（fakeacp 广告初值 bad-model）——
       // 切换条目的 from 才有确定值。
       await expect
         .poll(async () => (await getSession(page.request, key)).detail?.current_model, {
           timeout: 15_000,
           intervals: [250],
         })
-        .toBe('fake')
+        .toBe('bad-model')
 
       const resp = await page.request.post(`/api/sessions/${key}/model`, {
-        data: { model_id: 'opus' },
+        data: { model_id: 'ok-model' },
       })
       expect(resp.ok()).toBe(true)
       await expect
@@ -107,18 +110,18 @@ test.describe('fix-webui-qa-round8 契约留痕与管理面', () => {
           timeout: 15_000,
           intervals: [250],
         })
-        .toBe('opus')
+        .toBe('ok-model')
 
-      // 转录留痕：模型已切换 fake → opus（fake-claude 的 init 观察若也落
-      // 一条 from=null 的条目，它不含 opus——按 hasText 精确锁定本次切换）。
+      // 转录留痕：模型已切换 bad-model → ok-model（桩的 session/new 观察若也
+      // 落一条 from=null 的条目，它不含 ok-model——按 hasText 精确锁定本次切换）。
       await page.goto(`/sessions/${key}`)
       const entry = page
         .getByTestId('react-transcript')
-        .locator('[data-unit-key]', { hasText: 'opus' })
+        .locator('[data-unit-key]', { hasText: 'ok-model' })
         .filter({ has: page.getByText('模型', { exact: true }) })
       await expect(entry).toBeVisible({ timeout: 15_000 })
-      await expect(entry).toContainText('fake')
-      await expect(entry).toContainText('opus')
+      await expect(entry).toContainText('bad-model')
+      await expect(entry).toContainText('ok-model')
 
       expect(collector.clean()).toEqual([])
     })

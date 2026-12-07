@@ -1,0 +1,1967 @@
+//! axum server setup for the WebUI: JSON API + WebSocket + embedded SPA.
+
+use crate::agent_kinds::{AgentKindProvider, ConfigAgentKindProvider};
+use crate::api;
+use crate::assets;
+use crate::models::RouterInfo;
+use crate::routes;
+use crate::session_backend::SessionBackend;
+use crate::skills::{SkillsService, UnwiredSkills};
+use axum::Router;
+use axum::body::Body;
+use axum::extract::Request;
+use axum::http::{StatusCode, header};
+use axum::middleware::Next;
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::serve;
+use sebas_dispatch::CardConfig;
+use std::sync::Arc;
+use std::time::Instant;
+
+/// 构建信息（add-about-build-info D1）：`/api/about` BUILD 段的数据源。
+///
+/// 根 `build.rs` 注入的 `GIT_BRANCH` / `GIT_HASH` / `BUILD_TIME` 只对根
+/// crate 可见（`option_env!` 按编译 crate 求值），sebas-webui 读不到真值
+/// ——由装配方（root 的 webui_cmd / run 两处装配点）在启动时构造传入；
+/// 测试与最小装配用 [`BuildInfo::unknown`] 诚实退化。
+#[derive(Clone, Debug)]
+pub struct BuildInfo {
+    /// 版本号：与 `sebas --version` 同源（根 `CARGO_PKG_VERSION`）。
+    pub version: String,
+    /// UTC 构建时刻，`YYYY-MM-DD HH:mm` 分钟精度。
+    pub build_time: String,
+    /// Git 分支名（`--abbrev-ref`）。
+    pub git_branch: String,
+    /// Git 短 hash（`--short`）。
+    pub git_hash: String,
+}
+
+impl BuildInfo {
+    /// 拿不到根注入值时的兜底（design D3）：全部字段如实 `"unknown"`，
+    /// About 不隐藏对应行。
+    pub fn unknown() -> Self {
+        Self {
+            version: "unknown".to_string(),
+            build_time: "unknown".to_string(),
+            git_branch: "unknown".to_string(),
+            git_hash: "unknown".to_string(),
+        }
+    }
+}
+
+/// Shared state for the WebUI server. All session data flows through the
+/// backend seam — the webui crate never touches `DispatchHandle` (the
+/// in-process case wraps it inside `InProcessBackend`; the standalone case
+/// speaks the core session channel over a Unix socket).
+#[derive(Clone)]
+pub struct WebUiState {
+    pub backend: Arc<dyn SessionBackend>,
+    pub router: RouterInfo,
+    pub started_at: Instant,
+    /// Static snapshot of the card config for the settings page. The session
+    /// channel does not transport settings; the caller reads it from the core
+    /// state store (`settings` table `card_config`) at startup
+    /// (retire-legacy-state-json 4.2: the legacy `settings.json` is retired).
+    pub card_config: CardConfig,
+    /// Supplies the reachable agent kinds for the create-session dropdown.
+    /// Empty for deployments that never pass a config-driven provider.
+    pub agent_kinds: Arc<dyn AgentKindProvider>,
+    /// Archive retention period in days. Defaults to 30. Archived sessions
+    /// older than this are automatically removed on startup and on list
+    /// requests.
+    pub archive_retention_days: u64,
+    /// 工作区根目录（add-workspace-root）：恒有值的单一机器级边界。项目
+    /// 注册、项目列表、browse-dirs 的起点与显式 root 都收敛到它之内；由
+    /// 装配方经 `resolve_workspace_root`（env > config > cwd 回退 + 告警）
+    /// 计算后注入。
+    pub workspace_root: std::path::PathBuf,
+    /// skills 管理面（add-agent-skills 5.1）：仓操作接缝，实现在主 crate
+    /// （复用 core 的扫仓/删除/投影），未接线的最小装配按空仓诚实退化。
+    pub skills: Arc<dyn SkillsService>,
+    /// 构建信息（add-about-build-info D1）：装配点传入，`/api/about` 只读
+    /// 透出；最小装配按 [`BuildInfo::unknown`] 退化。
+    pub build: BuildInfo,
+    /// 任务中心（agent-task-center）：每项目 beads 事件泵 + `bd` 客户端。
+    /// 进程级共享——同一项目多个 WS 订阅者复用一条泵（fan-out）。
+    pub tasks: Arc<crate::task_events::TaskEventHub>,
+    /// 任务中心开关（agent-task-center 11.1）：`[service.webui]
+    /// task_center_enabled`，默认 true。关闭时任务面（HTTP + WS 订阅）
+    /// 503 并点名配置键，其余 WebUI 面不受影响。
+    pub task_center_enabled: bool,
+}
+
+/// 便捷装配形态（测试 / 最小入口）的 workspace root 缺省：进程 cwd 回退、
+/// 不告警——正式装配点（webui_cmd / run）经 `resolve_workspace_root` 负责
+/// env > config 解析与回退告警（add-workspace-root D5）。
+fn fallback_workspace_root() -> std::path::PathBuf {
+    std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."))
+}
+
+/// Options for the full router/server assembly. The defaults describe the
+/// minimal deployment: no config-driven agents, workspace root at the process
+/// cwd, no skills wiring, unknown build info and the task center enabled.
+pub struct WebUiOptions {
+    /// Supplies the reachable agent kinds for the create-session dropdown.
+    pub agent_kinds: Arc<dyn AgentKindProvider>,
+    /// Archive retention period in days (default 30).
+    pub archive_retention_days: u64,
+    /// 恒有值的单一机器级边界（add-workspace-root）：项目注册、项目列表、
+    /// browse-dirs 的起点与显式 root 都收敛到它之内。
+    pub workspace_root: std::path::PathBuf,
+    /// skills 管理面的仓操作接缝；未接线的最小装配按空仓诚实退化。
+    pub skills: Arc<dyn SkillsService>,
+    /// 构建信息：装配点传入，`/api/about` 只读透出。
+    pub build: BuildInfo,
+    /// 任务中心开关（`[service.webui] task_center_enabled`，默认 true）。
+    pub task_center_enabled: bool,
+}
+
+impl Default for WebUiOptions {
+    fn default() -> Self {
+        Self {
+            agent_kinds: Arc::new(ConfigAgentKindProvider::new(Vec::new())),
+            archive_retention_days: 30,
+            workspace_root: fallback_workspace_root(),
+            skills: Arc::new(UnwiredSkills),
+            build: BuildInfo::unknown(),
+            task_center_enabled: true,
+        }
+    }
+}
+
+/// Build the axum Router with all WebUI routes and the default options.
+pub fn build_router(
+    backend: Arc<dyn SessionBackend>,
+    router: RouterInfo,
+    card_config: CardConfig,
+) -> Router {
+    build_router_with(backend, router, card_config, WebUiOptions::default())
+}
+
+/// Build the axum Router with an explicit options set (agent kinds, workspace
+/// root, skills service, build info, retention and task-center switch).
+pub fn build_router_with(
+    backend: Arc<dyn SessionBackend>,
+    router: RouterInfo,
+    card_config: CardConfig,
+    options: WebUiOptions,
+) -> Router {
+    let WebUiOptions {
+        agent_kinds,
+        archive_retention_days,
+        workspace_root,
+        skills,
+        build,
+        task_center_enabled,
+    } = options;
+    let state = WebUiState {
+        backend,
+        router,
+        started_at: Instant::now(),
+        card_config,
+        agent_kinds,
+        archive_retention_days,
+        workspace_root,
+        skills,
+        build,
+        tasks: Arc::new(crate::task_events::TaskEventHub::new()),
+        task_center_enabled,
+    };
+
+    // Core SPA + API + WS routes, bound to WebUiState.
+    let core = Router::new()
+        .route("/", get(assets::index))
+        .route("/assets/{*path}", get(assets::asset))
+        .route("/health", get(routes::health))
+        .route(
+            "/api/sessions",
+            get(api::sessions_list).post(api::create_session),
+        )
+        .route("/api/sessions/{key}", get(api::session_detail))
+        .route("/api/sessions/{key}/message", post(api::send_message))
+        // workbench-interaction-polish 1.2：中断在飞 turn（cancel 链路 BFF 面）。
+        .route("/api/sessions/{key}/cancel", post(api::cancel_session))
+        // 聚焦即拉起（workbench-live-conversation-flow 3.1）。
+        .route("/api/sessions/{key}/activate", post(api::activate_session))
+        .route("/api/sessions/{key}/model", post(api::set_session_model))
+        // （add-agent-mode-selection）中程切换会话权限模式。
+        .route("/api/sessions/{key}/mode", post(api::set_session_mode))
+        .route("/api/sessions/{key}/close", post(api::close_session))
+        .route("/api/sessions/{key}/switch", post(api::switch_session))
+        // fix-webui-approval-restore-and-session-identity 1.2：待批审批读模型
+        // （刷新/重连后审批面重建的数据源）。
+        .route("/api/sessions/{key}/approvals", get(api::session_approvals))
+        // fix-webui-approval-restore-and-session-identity 5.1：会话命名。
+        .route("/api/sessions/{key}/label", post(api::set_session_label))
+        // workbench-turn-queue 6.2：待生效提交的管理面（remove / move）。
+        .route(
+            "/api/sessions/{key}/pending/{pending_id}/remove",
+            post(api::pending_remove),
+        )
+        .route(
+            "/api/sessions/{key}/pending/{pending_id}/move",
+            post(api::pending_move),
+        )
+        .route("/api/summary", get(api::summary))
+        .route(
+            "/api/permissions/{request_id}/answer",
+            post(api::answer_permission),
+        )
+        .route("/api/provider-presets", get(routes::provider_presets))
+        .route("/api/provider-defaults", get(routes::provider_defaults))
+        .route("/api/providers", get(routes::providers_list))
+        .route("/api/about", get(api::about))
+        // add-usage-statistics 3.1：usage 时序聚合反代。
+        .route("/api/usage/timeseries", get(api::usage_timeseries))
+        // split-env-vars-settings-section 1.1：环境变量只读清单。
+        .route("/api/env", get(api::env_vars))
+        .route("/api/agents", get(api::agent_kinds))
+        .route(
+            "/api/projects",
+            get(api::projects_list).post(api::projects_add),
+        )
+        .route("/api/fs/browse-dirs", get(api::browse_dirs))
+        // add-webui-round7-gaps 3.1：目录选择器新建子目录（写面）。
+        .route("/api/fs/mkdir", post(api::mkdir))
+        .route("/api/archive", get(api::archive_list))
+        .route("/api/archive/{key}", get(api::archive_detail))
+        .route("/api/sessions/{key}/archive", post(api::archive_session))
+        .route("/api/sessions/{key}/restore", post(api::restore_session))
+        .route("/api/projects/reorder", post(api::projects_reorder))
+        .route("/api/projects/{id}/remove", post(api::projects_remove))
+        // fix-webui-qa-round9 3.1：项目重命名（rail 行菜单入口）。
+        .route("/api/projects/{id}/rename", post(api::projects_rename))
+        .route("/api/projects/{id}/branch", get(api::projects_branch))
+        // agent-task-center 3.1~3.10：项目任务中心（beads 薄封装）。
+        // 静态段 `refresh` 与 `{task_id}` 并存——axum 0.8 静态段优先。
+        .route(
+            "/api/projects/{id}/tasks",
+            get(crate::task_routes::tasks_list).post(crate::task_routes::tasks_create),
+        )
+        .route(
+            "/api/projects/{id}/tasks/refresh",
+            post(crate::task_routes::tasks_refresh),
+        )
+        .route(
+            "/api/projects/{id}/tasks/{task_id}",
+            get(crate::task_routes::tasks_show),
+        )
+        .route(
+            "/api/projects/{id}/tasks/{task_id}/claim",
+            post(crate::task_routes::tasks_claim),
+        )
+        .route(
+            "/api/projects/{id}/tasks/{task_id}/release",
+            post(crate::task_routes::tasks_release),
+        )
+        .route(
+            "/api/projects/{id}/tasks/{task_id}/assign",
+            post(crate::task_routes::tasks_assign),
+        )
+        .route(
+            "/api/projects/{id}/tasks/{task_id}/review",
+            post(crate::task_routes::tasks_review),
+        )
+        .route(
+            "/api/projects/{id}/tasks/{task_id}/close",
+            post(crate::task_routes::tasks_close),
+        )
+        .route(
+            "/api/projects/{id}/tasks/{task_id}/comment",
+            post(crate::task_routes::tasks_comment),
+        )
+        // add-agent-skills 5.1：skills 管理面（列表 / 详情 / 只删仓 / 投影）。
+        // static `sync` 与 `{name}` 不同方法不冲突，静态段优先匹配。
+        .route("/api/skills", get(crate::skills::skills_list))
+        .route("/api/skills/sync", post(crate::skills::skills_sync))
+        .route(
+            "/api/skills/{name}",
+            get(crate::skills::skills_detail).delete(crate::skills::skills_delete),
+        )
+        .route("/ws", get(api::ws_handler))
+        .with_state(state.clone());
+
+    // provider 管理面 mutation 子 router：独立子 router，守卫只套这一组
+    // （POST-only + loopback origin check）。
+    let router_mutations = Router::new()
+        .route("/api/providers", post(routes::provider_create))
+        .route(
+            "/api/providers/{name}",
+            axum::routing::put(routes::provider_update).delete(routes::provider_delete),
+        )
+        .route("/api/providers/{name}/probe", post(routes::provider_probe))
+        // add-agent-settings-and-session-titles 4.1：agent 管理面（增删改）；
+        // 读面 GET /api/agents 在 core 路由里（driver-free catalog）。
+        .route("/api/agents", post(routes::agent_create))
+        // add-agent-auto-install 2.1：一键安装已知配方。静态段
+        // `/api/agents/install` 注册在 `/api/agents/{id}` 之前（axum 0.8 静态段
+        // 优先，双保险）。
+        .route("/api/agents/install", post(routes::agent_install))
+        .route(
+            "/api/agents/{id}",
+            axum::routing::put(routes::agent_update).delete(routes::agent_delete),
+        )
+        .layer(axum::middleware::from_fn(routes::provider_mutation_guard))
+        .with_state(state.clone());
+
+    core.merge(router_mutations)
+        .fallback(assets::spa_fallback)
+        // 请求来源护栏套在 merge 之后的全量路由上（含 SPA fallback 与
+        // WebSocket 升级）：Host 必须是 IP 字面量或 localhost，/ws 另加
+        // 同源规则，变更方法保留既有同源校验。
+        .layer(axum::middleware::from_fn(request_source_guard))
+}
+
+// ─── 请求来源护栏 ────────────────────────────────────────────────────────────
+
+/// 请求来源护栏（lean-workbench-phase1 D3）：本阶段无登录，这是唯一的前置
+/// 访问控制。
+///
+/// 1. 所有请求（含 WebSocket 升级）的 `Host` 头 host 必须是 IP 字面量
+///    （v4/v6，允许任意端口）或 `localhost`，否则 403——挡住 DNS rebinding；
+/// 2. `/ws` 升级额外要求 `Origin` 的 authority 等于 `Host` 的 authority，
+///    或 `Origin` 的 host 是 loopback（浏览器与 Vite 代理的正常形态）；
+///    无 `Origin` 的非浏览器客户端放行；
+/// 3. 其余非安全方法保留既有同源校验（`cross_origin_rejection`），跨站
+///    变更 POST 仍 403。
+async fn request_source_guard(req: Request<Body>, next: Next) -> Response {
+    if !host_allowed(&req) {
+        return forbidden("request host is not an IP literal or localhost");
+    }
+    if req.uri().path() == "/ws" {
+        if !ws_origin_allowed(&req) {
+            return forbidden("cross-origin websocket upgrade rejected");
+        }
+    } else if !is_safe_method(req.method().as_str())
+        && let Some(resp) = cross_origin_rejection(&req)
+    {
+        return resp;
+    }
+    next.run(req).await
+}
+
+/// `Host` 头（HTTP/1.1）或 URI authority（HTTP/2 `:authority`）的 host 部分
+/// 必须是 IP 字面量或 `localhost`。缺头按拒绝处理（fail-closed）。
+fn host_allowed(req: &Request<Body>) -> bool {
+    let authority = req
+        .headers()
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .or_else(|| req.uri().authority().map(|a| a.as_str()));
+    authority.and_then(authority_host).is_some_and(|host| {
+        host.eq_ignore_ascii_case("localhost") || host.parse::<std::net::IpAddr>().is_ok()
+    })
+}
+
+/// 从 authority（`host[:port]`，IPv6 为 `[addr][:port]`）取 host 部分。
+/// 未加方括号的多冒号形态不是合法 HTTP authority，按无法解析处理。
+fn authority_host(authority: &str) -> Option<&str> {
+    if let Some(rest) = authority.strip_prefix('[') {
+        let (host, _) = rest.split_once(']')?;
+        return (!host.is_empty()).then_some(host);
+    }
+    let mut parts = authority.rsplitn(2, ':');
+    let last = parts.next()?;
+    let host = parts.next().unwrap_or(last);
+    if host.is_empty() || host.contains(':') {
+        None
+    } else {
+        Some(host)
+    }
+}
+
+/// `/ws` 的同源规则：`Origin` 存在时必须与 `Host` 同 authority，或其 host
+/// 是 loopback 地址；无 `Origin`（CLI / tokio-tungstenite 等非浏览器客户端）
+/// 放行——与变更请求的同源姿态一致（[`cross_origin_rejection`]）。浏览器
+/// 发起的 WS 握手总会带 `Origin`，放宽的只是非浏览器客户端。
+fn ws_origin_allowed(req: &Request<Body>) -> bool {
+    let Some(origin) = origin_header(req) else {
+        return true;
+    };
+    same_origin_or_loopback(req, origin)
+}
+
+/// 从 Origin 头取 authority（host[:port]）。仅用于同源比对。
+fn origin_authority(origin: &str) -> Option<&str> {
+    let rest = origin.split_once("://")?.1;
+    let authority = rest.split('/').next()?;
+    if authority.is_empty() {
+        None
+    } else {
+        Some(authority)
+    }
+}
+
+/// 非 safe 方法的同源校验：`Origin` 头存在且既非同源、host 也非 loopback
+/// → 403 响应；无 Origin（CLI/curl）放行。loopback Origin 放行与既有
+/// `routes::provider_mutation_guard` 的姿态一致（spec「empty origin or
+/// loopback origin passes」）：脚本/本机页面即使端口不同也不吃 403。
+fn cross_origin_rejection(req: &Request<Body>) -> Option<Response> {
+    let origin = origin_header(req)?;
+    if same_origin_or_loopback(req, origin) {
+        return None;
+    }
+    Some(forbidden("cross-origin request rejected"))
+}
+
+fn origin_header(req: &Request<Body>) -> Option<&str> {
+    req.headers()
+        .get(header::ORIGIN)
+        .and_then(|v| v.to_str().ok())
+}
+
+/// `Origin` 的 authority 与 `Host` 逐字相同（大小写不敏感），或其 host 是
+/// loopback 地址（`127.0.0.0/8`、`::1`、`localhost`）。
+fn same_origin_or_loopback(req: &Request<Body>, origin: &str) -> bool {
+    let same_origin = origin_authority(origin)
+        .zip(
+            req.headers()
+                .get(header::HOST)
+                .and_then(|h| h.to_str().ok()),
+        )
+        .is_some_and(|(origin_authority, host)| origin_authority.eq_ignore_ascii_case(host));
+    same_origin || origin_is_loopback(origin)
+}
+
+fn origin_is_loopback(origin: &str) -> bool {
+    let Some(host) = origin_authority(origin).and_then(authority_host) else {
+        return false;
+    };
+    match host.parse::<std::net::IpAddr>() {
+        Ok(ip) => ip.is_loopback(),
+        Err(_) => host.eq_ignore_ascii_case("localhost"),
+    }
+}
+
+fn forbidden(message: &str) -> Response {
+    (
+        StatusCode::FORBIDDEN,
+        axum::Json(serde_json::json!({ "error": message })),
+    )
+        .into_response()
+}
+
+/// GET/HEAD/OPTIONS 不改状态，不参与同源校验。
+fn is_safe_method(method: &str) -> bool {
+    method == "GET" || method == "HEAD" || method == "OPTIONS"
+}
+
+/// bind 地址 → 用户可点开的访问 URL：`0.0.0.0` / `::` 等通配地址在浏览器
+/// 里不可点，呈现为 `127.0.0.1`；其余（loopback 或具体网卡地址）原样。
+fn access_url(addr: std::net::SocketAddr) -> String {
+    if addr.ip().is_unspecified() {
+        format!("http://127.0.0.1:{}", addr.port())
+    } else {
+        format!("http://{addr}")
+    }
+}
+
+/// Run the WebUI server on the given listener.
+pub async fn run(
+    backend: Arc<dyn SessionBackend>,
+    router: RouterInfo,
+    card_config: CardConfig,
+    options: WebUiOptions,
+    listener: tokio::net::TcpListener,
+) {
+    let addr = listener.local_addr().expect("bound listener");
+    // 引导用户：就绪日志直接给出可点开的访问地址。本阶段无登录，非 loopback
+    // 绑定必须打一条「无访问控制」警告（design D3）。
+    let url = access_url(addr);
+    if !addr.ip().is_loopback() {
+        tracing::warn!(
+            %addr,
+            "webui binds a non-loopback address: no access control in this phase (no login, no roles)"
+        );
+    }
+    let app = build_router_with(backend, router, card_config, options);
+    tracing::info!(%url, "webui dashboard started");
+    if let Err(e) = serve(
+        listener,
+        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .await
+    {
+        tracing::error!(error = %e, "webui server error");
+    }
+}
+
+#[cfg(test)]
+mod health_dup_tests {
+    // 回归测试（sebas-hsb）：admin router 曾与 core router 重复注册
+    // GET /health，merge 时 axum panic「Overlapping method route」。
+    // build_router_full 无论是否有 admin adapter 都会 merge admin router，
+    // 故此处构建完整 router 即可覆盖该冲突。
+    use super::*;
+    use crate::models::RouterInfo;
+    use crate::session_backend::FakeBackend;
+    use sebas_dispatch::CardConfig;
+
+    #[test]
+    fn full_router_builds_without_route_conflict() {
+        let _app = build_router(
+            std::sync::Arc::new(FakeBackend::new()),
+            RouterInfo::default(),
+            CardConfig::default(),
+        );
+    }
+}
+
+#[cfg(test)]
+mod agent_defaults_removed_tests {
+    //! workbench-agent-wire-fix 3.3：/api/agent-defaults 端点退役——
+    //! GET/PUT 一律 404（默认 provider/model 走 router admin providers 面，
+    //! 默认 agent 按项目记忆）。用 404 路由层断言钉住退役。
+    use super::*;
+    use crate::models::RouterInfo;
+    use crate::session_backend::FakeBackend;
+    use axum::body::Body;
+    use axum::extract::ConnectInfo;
+    use sebas_dispatch::CardConfig;
+    use std::net::{IpAddr, SocketAddr};
+    use tower::ServiceExt;
+
+    fn test_addr() -> SocketAddr {
+        SocketAddr::new(IpAddr::from([127, 0, 0, 1]), 12345)
+    }
+
+    fn app() -> Router {
+        build_router(
+            Arc::new(FakeBackend::new()),
+            RouterInfo {
+                listen: None,
+                ..RouterInfo::default()
+            },
+            CardConfig::default(),
+        )
+    }
+
+    async fn req(app: Router, method: &str, uri: &str, body: Option<String>) -> StatusCode {
+        let mut builder = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("host", "127.0.0.1:12345")
+            .extension(ConnectInfo(test_addr()));
+        if body.is_some() {
+            builder = builder.header("content-type", "application/json");
+        }
+        let req = builder.body(Body::from(body.unwrap_or_default())).unwrap();
+        resp_status(app.oneshot(req).await.unwrap()).await
+    }
+
+    async fn resp_status(resp: axum::response::Response) -> StatusCode {
+        resp.status()
+    }
+
+    #[tokio::test]
+    async fn agent_defaults_endpoint_is_gone() {
+        let app = app();
+        assert_eq!(
+            req(app.clone(), "GET", "/api/agent-defaults", None).await,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            req(
+                app,
+                "PUT",
+                "/api/agent-defaults",
+                Some(r#"{"provider":"glm"}"#.into())
+            )
+            .await,
+            StatusCode::NOT_FOUND
+        );
+    }
+}
+
+#[cfg(test)]
+mod summary_bodies_tests {
+    //! wire-webui-sebas-agent-e2e 3.1 路由层验收：`/api/summary` 把后端的
+    //! 逐执行体可用性（execution_bodies）原样透传给 composer；后端不区分
+    //! 执行体时该段为 null（前端降级为只看整体 reachability）。
+    use super::*;
+    use crate::session_backend::{ExecutionBodyStatus, FakeBackend};
+    use axum::extract::ConnectInfo;
+    use http_body_util::BodyExt;
+    use sebas_dispatch::CardConfig;
+    use tower::ServiceExt;
+
+    fn test_addr() -> std::net::SocketAddr {
+        std::net::SocketAddr::new(std::net::IpAddr::from([127, 0, 0, 1]), 12345)
+    }
+
+    async fn get_summary(app: Router) -> (StatusCode, serde_json::Value) {
+        let req = Request::builder()
+            .method("GET")
+            .uri("/api/summary")
+            .header("host", "127.0.0.1:12345")
+            .extension(ConnectInfo(test_addr()))
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+        let status = resp.status();
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let body = serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
+        (status, body)
+    }
+
+    #[tokio::test]
+    async fn summary_passes_through_per_body_availability() {
+        let backend = FakeBackend::new();
+        backend.set_execution_bodies(Some(vec![
+            ExecutionBodyStatus {
+                name: "acp".into(),
+                ok: true,
+                cause: None,
+            },
+            ExecutionBodyStatus {
+                name: "sebas".into(),
+                ok: false,
+                cause: Some("未配置模型 provider".into()),
+            },
+        ]));
+        let app = build_router(
+            Arc::new(backend),
+            RouterInfo::default(),
+            CardConfig::default(),
+        );
+
+        let (status, body) = get_summary(app).await;
+        assert_eq!(status, StatusCode::OK);
+        let bodies = body["execution_bodies"]
+            .as_array()
+            .expect("execution_bodies must be an array");
+        assert_eq!(bodies.len(), 2);
+        assert_eq!(bodies[0]["name"], "acp");
+        assert_eq!(bodies[0]["ok"], true);
+        assert!(bodies[0]["cause"].is_null());
+        assert_eq!(bodies[1]["name"], "sebas");
+        assert_eq!(bodies[1]["ok"], false);
+        assert_eq!(bodies[1]["cause"], "未配置模型 provider");
+    }
+
+    #[tokio::test]
+    async fn summary_reports_null_bodies_when_backend_does_not_distinguish() {
+        let app = build_router(
+            Arc::new(FakeBackend::new()),
+            RouterInfo::default(),
+            CardConfig::default(),
+        );
+
+        let (status, body) = get_summary(app).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            body["execution_bodies"].is_null(),
+            "no per-body report must degrade to null: {}",
+            body["execution_bodies"]
+        );
+    }
+}
+
+#[cfg(test)]
+mod request_source_guard_tests {
+    //! lean-workbench-phase1 3.1/3.2 路由级验收：退役路由一律 404（不是被
+    //! 守卫拒绝），以及 Host 头 / WebSocket 同源护栏的五条场景。
+
+    use super::*;
+    use crate::models::RouterInfo;
+    use crate::session_backend::FakeBackend;
+    use axum::body::Body;
+    use sebas_dispatch::CardConfig;
+    use tower::ServiceExt;
+
+    fn app() -> Router {
+        build_router(
+            Arc::new(FakeBackend::new()),
+            RouterInfo::default(),
+            CardConfig::default(),
+        )
+    }
+
+    async fn request(
+        app: Router,
+        method: &str,
+        uri: &str,
+        host: Option<&str>,
+        origin: Option<&str>,
+        extra_upgrade_headers: bool,
+    ) -> StatusCode {
+        let mut builder = Request::builder().method(method).uri(uri);
+        if let Some(host) = host {
+            builder = builder.header("host", host);
+        }
+        if let Some(origin) = origin {
+            builder = builder.header("origin", origin);
+        }
+        if extra_upgrade_headers {
+            builder = builder
+                .header("connection", "upgrade")
+                .header("upgrade", "websocket")
+                .header("sec-websocket-version", "13")
+                .header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==");
+        }
+        let resp = app
+            .oneshot(builder.body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        resp.status()
+    }
+
+    /// 每个退役家族至少一条路径：没有注册路由，落到 API 兜底 404。
+    #[tokio::test]
+    async fn retired_routes_are_not_found() {
+        for (method, uri) in [
+            ("GET", "/api/auth/me"),
+            ("POST", "/api/auth/login"),
+            ("GET", "/api/users"),
+            ("GET", "/api/admin/status"),
+            ("GET", "/api/settings"),
+            ("GET", "/api/model-aliases"),
+            ("POST", "/api/model-aliases"),
+            ("GET", "/api/nodes"),
+            ("GET", "/router/api/stats"),
+            ("POST", "/router/api/reload"),
+        ] {
+            let status = request(app(), method, uri, Some("127.0.0.1:9797"), None, false).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{method} {uri}");
+        }
+    }
+
+    /// 场景「rebound host name is rejected」：非 IP 字面量 / localhost 的 Host
+    /// 在进入路由前 403（页面与 API 一致）。
+    #[tokio::test]
+    async fn foreign_host_is_rejected_before_routing() {
+        for uri in ["/", "/api/summary", "/health"] {
+            let status = request(app(), "GET", uri, Some("attacker.example"), None, false).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "GET {uri}");
+        }
+    }
+
+    /// 缺 Host 头也按拒绝处理（fail-closed；真实 HTTP/1.1 不会出现）。
+    #[tokio::test]
+    async fn missing_host_is_rejected() {
+        let status = request(app(), "GET", "/api/summary", None, None, false).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+
+    /// 场景「loopback browser session is served」与「Vite dev proxy origin is
+    /// served」：IP 字面量 / localhost 的 Host 放行，代理形态的同源 Origin
+    /// 也放行。
+    #[tokio::test]
+    async fn loopback_and_vite_proxy_hosts_are_served() {
+        for host in ["127.0.0.1:9797", "localhost:9797", "[::1]:9797"] {
+            let status = request(app(), "GET", "/api/summary", Some(host), None, false).await;
+            assert_eq!(status, StatusCode::OK, "Host {host}");
+        }
+
+        // Vite 代理：Host 与 Origin 同为 127.0.0.1:5273（changeOrigin=false）。
+        let status = request(
+            app(),
+            "GET",
+            "/api/summary",
+            Some("127.0.0.1:5273"),
+            Some("http://127.0.0.1:5273"),
+            false,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        // 代理形态的变更 POST 也不被同源检查拦下（到达 handler 后是业务错误）。
+        let status = request(
+            app(),
+            "POST",
+            "/api/projects",
+            Some("127.0.0.1:5273"),
+            Some("http://127.0.0.1:5273"),
+            false,
+        )
+        .await;
+        assert_ne!(status, StatusCode::FORBIDDEN);
+    }
+
+    /// 场景「LAN address is served」：任何 IP 字面量都放行（非 loopback 绑定
+    /// 的启动警告是另一层，不影响请求裁决）。
+    #[tokio::test]
+    async fn lan_ip_literal_is_served() {
+        let status = request(
+            app(),
+            "GET",
+            "/api/summary",
+            Some("192.168.1.5:9797"),
+            None,
+            false,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    /// 场景「foreign-origin WebSocket upgrade is rejected」。
+    #[tokio::test]
+    async fn foreign_origin_websocket_upgrade_is_rejected() {
+        let status = request(
+            app(),
+            "GET",
+            "/ws",
+            Some("127.0.0.1:9797"),
+            Some("http://evil.example"),
+            true,
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+
+    /// 现有变更姿态保留：跨站 Origin 的 POST 仍然 403。
+    #[tokio::test]
+    async fn foreign_origin_mutation_is_rejected() {
+        let status = request(
+            app(),
+            "POST",
+            "/api/sessions",
+            Some("127.0.0.1:9797"),
+            Some("https://evil.example"),
+            false,
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+
+    /// 无 Origin（CLI/curl、非浏览器 WS 客户端）不受同源检查影响；Host 护栏
+    /// 仍是唯一前置。
+    #[tokio::test]
+    async fn absent_origin_is_allowed() {
+        let status = request(
+            app(),
+            "POST",
+            "/api/projects",
+            Some("127.0.0.1:9797"),
+            None,
+            false,
+        )
+        .await;
+        assert_ne!(status, StatusCode::FORBIDDEN);
+    }
+}
+
+#[cfg(test)]
+mod workspace_root_tests {
+    //! add-workspace-root 路由级验收：workspace root 恒存在——browse-dirs 的
+    //! 显式 root 与项目注册路径都必须落在它之内，无参浏览起点即根本身。
+    use super::*;
+    use crate::models::RouterInfo;
+    use crate::session_backend::FakeBackend;
+    use axum::body::Body;
+    use axum::extract::ConnectInfo;
+    use http_body_util::BodyExt;
+    use sebas_dispatch::CardConfig;
+    use serde_json::Value;
+    use std::net::{IpAddr, SocketAddr};
+    use tower::ServiceExt;
+    // 项目 id 的 URL 段转义（非会话键编解码）：urlencoding 原样可用。
+    use urlencoding::encode;
+
+    fn test_addr() -> SocketAddr {
+        SocketAddr::new(IpAddr::from([127, 0, 0, 1]), 12345)
+    }
+
+    fn app_with_workspace_root(root: std::path::PathBuf) -> Router {
+        app_on_backend(Arc::new(FakeBackend::new()), root)
+    }
+
+    async fn req(
+        app: Router,
+        method: &str,
+        uri: &str,
+        body: Option<String>,
+    ) -> (StatusCode, Value) {
+        let mut builder = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("host", "127.0.0.1:12345")
+            .extension(ConnectInfo(test_addr()));
+        if body.is_some() {
+            builder = builder.header("content-type", "application/json");
+        }
+        let req = builder.body(Body::from(body.unwrap_or_default())).unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+        let status = resp.status();
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let v = if bytes.is_empty() {
+            Value::Null
+        } else {
+            serde_json::from_slice(&bytes).unwrap_or(Value::Null)
+        };
+        (status, v)
+    }
+
+    /// 在给定后端上装配 app（migrate-project-registry 6.2）：注册表已无文件
+    /// 后端，测试要能自己持住 `FakeBackend` 来播种 projects 域。
+    fn app_on_backend(backend: Arc<FakeBackend>, root: std::path::PathBuf) -> Router {
+        build_router_with(
+            backend,
+            RouterInfo::default(),
+            CardConfig::default(),
+            WebUiOptions {
+                workspace_root: root,
+                ..WebUiOptions::default()
+            },
+        )
+    }
+
+    #[tokio::test]
+    async fn project_add_rejects_path_outside_workspace_root() {
+        let t = two_trees();
+        let app = app_with_workspace_root(t.allowed.path().to_path_buf());
+        // fail-closed：即使路径真实存在，越界也 400（先范围后存在性）。
+        let body = serde_json::json!({ "path": t.outside.path().to_str().unwrap() });
+        let (status, resp) = req(app, "POST", "/api/projects", Some(body.to_string())).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let msg = resp["error"].as_str().unwrap_or_default();
+        assert!(msg.contains("超出允许范围"), "got: {msg}");
+    }
+
+    #[tokio::test]
+    async fn project_add_accepts_path_inside_workspace_root() {
+        let t = two_trees();
+        let (app, backend) = app_and_backend_with_workspace_root(t.allowed.path().to_path_buf());
+        backend.enable_projects_store();
+        let dir = t.allowed.path().join("proj");
+        std::fs::create_dir_all(&dir).unwrap();
+        // 回显的是 canonicalize_plain 的普通形（Windows 无 \\?\ 前缀）。
+        let canonical = crate::fs::canonicalize_plain(&dir).expect("canonicalize proj dir");
+        let body = serde_json::json!({ "path": dir.to_str().unwrap() });
+        let (status, resp) = req(app, "POST", "/api/projects", Some(body.to_string())).await;
+        assert_eq!(status, StatusCode::CREATED, "resp: {resp}");
+        assert_eq!(resp["path"].as_str(), Some(canonical.as_str()));
+    }
+
+    // ── 3.1 项目重命名（fix-webui-qa-round9，project-session-actions）──
+
+    /// 成功路径：改名落注册表（列表读回新名），路径/排序等其余字段不动。
+    #[tokio::test]
+    async fn project_rename_updates_registry_name_in_place() {
+        let t = two_trees();
+        let (app, backend) = app_and_backend_with_workspace_root(t.allowed.path().to_path_buf());
+        backend.enable_projects_store();
+        let id = backend.seed_project(
+            crate::projects::LOCAL_NODE_ID,
+            t.allowed.path().to_str().unwrap(),
+        );
+
+        let (status, resp) = req(
+            app.clone(),
+            "POST",
+            &format!("/api/projects/{id}/rename"),
+            Some(serde_json::json!({ "name": "  新名字  " }).to_string()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{resp}");
+        assert_eq!(resp["name"], "新名字", "服务端 trim 后落库");
+
+        // 列表读回：新名在场，path 原样（spec「rename 只碰 name」）。
+        let (_, list) = req(app, "GET", "/api/projects", None).await;
+        let entry = list["projects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["id"] == id.as_str())
+            .expect("renamed project still listed");
+        assert_eq!(entry["name"], "新名字");
+        assert_eq!(
+            entry["path"],
+            t.allowed.path().to_str().unwrap(),
+            "path must not move"
+        );
+    }
+
+    /// 空名 / 纯空白 → 400（弹窗内联报错的契约面），注册表不受影响。
+    #[tokio::test]
+    async fn project_rename_rejects_empty_and_whitespace_names() {
+        let t = two_trees();
+        let (app, backend) = app_and_backend_with_workspace_root(t.allowed.path().to_path_buf());
+        backend.enable_projects_store();
+        let id = backend.seed_project(
+            crate::projects::LOCAL_NODE_ID,
+            t.allowed.path().to_str().unwrap(),
+        );
+
+        for name in ["", "   "] {
+            let (status, resp) = req(
+                app.clone(),
+                "POST",
+                &format!("/api/projects/{id}/rename"),
+                Some(serde_json::json!({ "name": name }).to_string()),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "name={name:?}: {resp}");
+            assert_eq!(resp["code"], "empty_name", "{resp}");
+        }
+
+        // 反例守门：两次 400 没有碰注册表（名字仍是注册时的 basename）。
+        let (_, list) = req(app, "GET", "/api/projects", None).await;
+        let entry = list["projects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["id"] == id.as_str())
+            .expect("project still listed");
+        assert_eq!(
+            entry["name"],
+            serde_json::json!(t.allowed.path().file_name().unwrap().to_string_lossy())
+        );
+    }
+
+    /// 未知 id → 404（typed rejection；不假装成功）。
+    #[tokio::test]
+    async fn project_rename_unknown_id_is_not_found() {
+        let t = two_trees();
+        let (app, backend) = app_and_backend_with_workspace_root(t.allowed.path().to_path_buf());
+        backend.enable_projects_store();
+        let (status, resp) = req(
+            app,
+            "POST",
+            "/api/projects/proj-doesnotexist/rename",
+            Some(serde_json::json!({ "name": "x" }).to_string()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{resp}");
+    }
+
+    // ── 2.1 注册执法：越界与「不存在且越界」同文案（不借 400 探测存在性）──
+
+    #[tokio::test]
+    async fn project_add_out_of_scope_error_is_identical_for_existing_and_missing_dirs() {
+        let t = two_trees();
+        let app = app_with_workspace_root(t.allowed.path().to_path_buf());
+        let existing = t.outside.path().join("exists-dir");
+        std::fs::create_dir_all(&existing).unwrap();
+        let missing = t.outside.path().join("missing-dir");
+
+        let mut msgs = Vec::new();
+        for path in [existing, missing] {
+            let body = serde_json::json!({ "path": path.to_str().unwrap() });
+            let (status, resp) =
+                req(app.clone(), "POST", "/api/projects", Some(body.to_string())).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{resp}");
+            msgs.push(resp["error"].as_str().expect("error body").to_string());
+        }
+        assert_eq!(
+            msgs[0], msgs[1],
+            "越界与「不存在且越界」必须同文案，否则可探测目录存在性"
+        );
+        assert!(msgs[0].contains("超出允许范围"), "got: {}", msgs[0]);
+    }
+
+    // ── 2.2 列表执法 ──────────────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn projects_list_hides_out_of_scope_local_project_keeps_in_scope_and_remote() {
+        let t = two_trees();
+        let (app, backend) = app_and_backend_with_workspace_root(t.allowed.path().to_path_buf());
+        backend.enable_projects_store();
+        // 界内项目经 API 注册（注册走状态库，不再有文件注册表降级路径）。
+        let dir = t.allowed.path().join("in-scope");
+        std::fs::create_dir_all(&dir).unwrap();
+        let body = serde_json::json!({ "path": dir.to_str().unwrap() });
+        let (status, _) = req(app.clone(), "POST", "/api/projects", Some(body.to_string())).await;
+        assert_eq!(status, StatusCode::CREATED);
+        // 越界历史项目（升级前遗留、新二进制注册不进来的形态）直接落注册表；
+        // 远端项目同入注册表（不受主控 root 辖区约束）。
+        let legacy = backend.seed_project(
+            crate::projects::LOCAL_NODE_ID,
+            t.outside.path().to_str().unwrap(),
+        );
+        let remote = backend.seed_project("dev-box", "/srv/repo");
+
+        let (_, list) = req(app, "GET", "/api/projects", None).await;
+        let ids: Vec<&str> = list["projects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|p| p["id"].as_str())
+            .collect();
+        assert!(
+            !ids.contains(&legacy.as_str()),
+            "越界本机项目必须隐藏: {ids:?}"
+        );
+        assert!(
+            ids.contains(&remote.as_str()),
+            "远端项目不受主控 root 影响: {ids:?}"
+        );
+        assert_eq!(ids.len(), 2, "界内本机项目 + 远端项目在列: {ids:?}");
+    }
+
+    #[tokio::test]
+    async fn projects_list_hides_all_local_projects_when_root_unresolvable() {
+        let t = two_trees();
+        // 先用可解析的根注册一个界内项目。
+        let (app, backend) = app_and_backend_with_workspace_root(t.allowed.path().to_path_buf());
+        backend.enable_projects_store();
+        let dir = t.allowed.path().join("in-scope");
+        std::fs::create_dir_all(&dir).unwrap();
+        let body = serde_json::json!({ "path": dir.to_str().unwrap() });
+        let (status, _) = req(app, "POST", "/api/projects", Some(body.to_string())).await;
+        assert_eq!(status, StatusCode::CREATED);
+        let remote = backend.seed_project("dev-box", "/srv/repo");
+
+        // root 被删/移走（不可解析）→ 本机项目全部隐藏（fail-closed），
+        // 远端项目仍在列。同一个后端、只换 root：注册表是后端状态，不是文件。
+        let ghost = t.allowed.path().join("__ghost_root__");
+        let app = app_on_backend(backend, ghost);
+        let (_, list) = req(app, "GET", "/api/projects", None).await;
+        let projects = list["projects"].as_array().unwrap();
+        assert!(
+            projects.iter().all(|p| {
+                p["node_id"]
+                    .as_str()
+                    .unwrap_or(crate::projects::LOCAL_NODE_ID)
+                    != crate::projects::LOCAL_NODE_ID
+            }),
+            "root 不可解析时本机项目必须全部隐藏: {list}"
+        );
+        let ids: Vec<&str> = projects.iter().filter_map(|p| p["id"].as_str()).collect();
+        assert_eq!(ids, [remote.as_str()], "只剩远端项目: {ids:?}");
+    }
+
+    // ── 2.3 会话面执法 ────────────────────────────────────────────────────
+
+    fn app_and_backend_with_workspace_root(root: std::path::PathBuf) -> (Router, Arc<FakeBackend>) {
+        let backend = Arc::new(FakeBackend::new());
+        (app_on_backend(backend.clone(), root), backend)
+    }
+
+    /// 本机会话行（`remote: None`）：`project_dir` 即会话绑定的项目目录。
+    fn local_session(reference: &str, project_dir: Option<String>) -> sebas_dispatch::SessionInfo {
+        sebas_dispatch::SessionInfo {
+            channel: "web".into(),
+            key: reference.into(),
+            session_id: None,
+            status: "active".into(),
+            phase: None,
+            user_prompt: None,
+            last_active_unix: 0,
+            project_dir,
+            current_model: None,
+            available_models: None,
+            agent_kind: None,
+            usage: None,
+            backend: None,
+            pending: Vec::new(),
+            remote: None,
+            desired_mode: sebas_dispatch::engine::ask_mode(),
+            effective_mode: None,
+            msg_count: 0,
+            available_commands: Vec::new(),
+            turn_engaged: false,
+            spawn_failure_reason: None,
+            parked_approvals: 0,
+            label: None,
+            first_prompt_preview: None,
+            task_id: None,
+        }
+    }
+
+    fn enc_key(reference: &str) -> String {
+        // 会话键编码走唯一实现（add-domain-layer 2.3）。
+        sebas_channels::key::encode_channel_key("web", reference)
+    }
+
+    /// （session-parallel-liveness-and-unread-polish 1.3）spawn 失败 wire 透传：
+    /// 失败会话行（/api/sessions）与详情（/api/sessions/{key}）都携带失败态
+    /// （status_slug = failed）与原因原文（spawn_failure_reason）——操作者在
+    /// 列表/详情就地看到「为什么失败」，不再滞留成永远排队的幽灵（
+    /// session-lifecycle delta「failed spawn names the cause」的投影半边）。
+    #[tokio::test]
+    async fn spawn_failed_session_row_and_detail_carry_the_reason() {
+        let t = two_trees();
+        let (app, backend) = app_and_backend_with_workspace_root(t.allowed.path().to_path_buf());
+        let mut failed = local_session("web-failed-1", None);
+        failed.status = "spawn-failed".into();
+        failed.spawn_failure_reason = Some("agent binary not found: claude-fake".into());
+        backend.set_sessions(vec![failed]).await;
+        let key = enc_key("web-failed-1");
+
+        // 列表行：slug 投影为 failed，原因随行可见。
+        let (_, list) = req(app.clone(), "GET", "/api/sessions", None).await;
+        let row = &list["recent_sessions"][0];
+        assert_eq!(row["status_slug"], "failed", "row: {row}");
+        assert_eq!(
+            row["spawn_failure_reason"], "agent binary not found: claude-fake",
+            "row must name the cause: {row}"
+        );
+
+        // 详情：同一份原因原文透传（composer 就地呈现的数据源）。
+        let (_, detail) = req(app, "GET", &format!("/api/sessions/{key}"), None).await;
+        assert_eq!(detail["status_slug"], "failed", "detail: {detail}");
+        assert_eq!(
+            detail["spawn_failure_reason"], "agent binary not found: claude-fake",
+            "detail must name the cause: {detail}"
+        );
+
+        // 非失败会话不得携带该键（skip_serializing_if：wire 干净）。
+        let (app, backend) = app_and_backend_with_workspace_root(t.allowed.path().to_path_buf());
+        backend
+            .set_sessions(vec![local_session("web-ok", None)])
+            .await;
+        let (_, list) = req(app, "GET", "/api/sessions", None).await;
+        let row = &list["recent_sessions"][0];
+        assert!(
+            row.get("spawn_failure_reason").is_none(),
+            "healthy row must not carry the key: {row}"
+        );
+    }
+
+    #[tokio::test]
+    async fn detail_message_and_switch_reject_out_of_scope_local_project() {
+        let t = two_trees();
+        let (app, backend) = app_and_backend_with_workspace_root(t.allowed.path().to_path_buf());
+        let outside = crate::fs::canonicalize_plain(t.outside.path()).expect("canonicalize");
+        backend
+            .set_sessions(vec![local_session("oos", Some(outside))])
+            .await;
+        let key = enc_key("oos");
+
+        // detail / message / switch 一律 400 typed 拒绝，文案点名越界。
+        let cases = [
+            (
+                axum::http::Method::GET,
+                format!("/api/sessions/{key}"),
+                None,
+            ),
+            (
+                axum::http::Method::POST,
+                format!("/api/sessions/{key}/message"),
+                Some(r#"{"message":"hi"}"#.to_string()),
+            ),
+            (
+                axum::http::Method::POST,
+                format!("/api/sessions/{key}/switch"),
+                None,
+            ),
+        ];
+        for (method, uri, body) in cases {
+            let (status, resp) = req(app.clone(), method.as_str(), &uri, body).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}: {resp}");
+            let msg = resp["error"].as_str().unwrap_or_default();
+            assert!(msg.contains("超出允许范围"), "{uri}: {msg}");
+        }
+
+        // switch 被拒后 focus 指针不动（拒绝不留痕迹）。
+        assert!(
+            backend.focused().await.is_none(),
+            "拒绝的 switch 不得改 focus"
+        );
+    }
+
+    #[tokio::test]
+    async fn inbox_and_remote_sessions_stay_outside_the_fence() {
+        let t = two_trees();
+        let (app, backend) = app_and_backend_with_workspace_root(t.allowed.path().to_path_buf());
+        // inbox 会话不绑目录；远端会话的 project_dir 在那台机器上，主控 root
+        // 无从裁决（即使路径形似越界）。
+        let mut remote = local_session("rem", Some("/srv/definitely/elsewhere".into()));
+        remote.remote = Some(sebas_dispatch::RemoteSessionView {
+            node_id: "dev-box".into(),
+            node_status: "online".into(),
+            node_cause: None,
+            desired_mode: Some(sebas_dispatch::engine::ask_mode()),
+            effective_mode: None,
+            parked_approvals: 0,
+            desired_provider: None,
+            provider: None,
+            provider_cause: None,
+        });
+        backend
+            .set_sessions(vec![local_session("inbox", None), remote])
+            .await;
+
+        for reference in ["inbox", "rem"] {
+            let key = enc_key(reference);
+            let (status, resp) = req(
+                app.clone(),
+                axum::http::Method::GET.as_str(),
+                &format!("/api/sessions/{key}"),
+                None,
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{reference}: {resp}");
+            let (status, _) = req(
+                app.clone(),
+                axum::http::Method::POST.as_str(),
+                &format!("/api/sessions/{key}/message"),
+                Some(r#"{"message":"hi"}"#.to_string()),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{reference} 的 message 必须放行");
+        }
+    }
+
+    #[allow(clippy::await_holding_lock)] // 串行锁有意横跨整个测试调用
+    #[tokio::test]
+    async fn close_and_archive_stay_available_for_out_of_scope_session() {
+        // archive 写的是 SEBAS_ARCHIVE_PATH（进程全局）：与 archive.rs 测试共用
+        // 其串行锁并重定向到一次性文件，绝不落真实 ~/.sebas。锁跨 await 是刻意
+        // 的——整个异步测试体都要串行。
+        let _archive_guard = crate::archive::test_env_lock();
+        let archive_dir = tempfile::tempdir().unwrap();
+        let prev_archive = std::env::var("SEBAS_ARCHIVE_PATH").ok();
+        // SAFETY: archive::test_env_lock 保证进程内 archive 测试串行。
+        unsafe {
+            std::env::set_var(
+                "SEBAS_ARCHIVE_PATH",
+                archive_dir.path().join("archive.json"),
+            );
+        }
+
+        let t = two_trees();
+        let (app, backend) = app_and_backend_with_workspace_root(t.allowed.path().to_path_buf());
+        let outside = crate::fs::canonicalize_plain(t.outside.path()).expect("canonicalize");
+
+        // close 放行（围栏不锁垃圾）。
+        backend
+            .set_sessions(vec![local_session("oos", Some(outside.clone()))])
+            .await;
+        let key = enc_key("oos");
+        let (status, resp) = req(
+            app.clone(),
+            axum::http::Method::POST.as_str(),
+            &format!("/api/sessions/{key}/close"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{resp}");
+
+        // archive 放行（close 已移除会话，重新种子）。
+        backend
+            .set_sessions(vec![local_session("oos2", Some(outside))])
+            .await;
+        let key2 = enc_key("oos2");
+        let (status, resp) = req(
+            app,
+            axum::http::Method::POST.as_str(),
+            &format!("/api/sessions/{key2}/archive"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{resp}");
+
+        // SAFETY: 同上（锁仍持有）。
+        unsafe {
+            match prev_archive {
+                Some(p) => std::env::set_var("SEBAS_ARCHIVE_PATH", p),
+                None => std::env::remove_var("SEBAS_ARCHIVE_PATH"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn create_with_out_of_scope_project_id_is_rejected_without_spawning() {
+        let t = two_trees();
+        let (app, backend) = app_and_backend_with_workspace_root(t.allowed.path().to_path_buf());
+        backend.enable_projects_store();
+        // 越界历史项目（升级前遗留）直接落注册表。
+        let legacy = backend.seed_project(
+            crate::projects::LOCAL_NODE_ID,
+            t.outside.path().to_str().unwrap(),
+        );
+        let body = serde_json::json!({ "project_id": legacy, "agent": "claude" });
+        let (status, resp) =
+            req(app.clone(), "POST", "/api/sessions", Some(body.to_string())).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{resp}");
+        assert!(
+            resp["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("超出允许范围"),
+            "{resp}"
+        );
+        assert!(
+            backend.snapshot().await.is_empty(),
+            "携越界项目的 create 不得产生任何会话"
+        );
+
+        // 反例：界内项目照常创建 0-turn 占位。
+        let dir = t.allowed.path().join("in-scope");
+        std::fs::create_dir_all(&dir).unwrap();
+        let inside = backend.seed_project(crate::projects::LOCAL_NODE_ID, dir.to_str().unwrap());
+        let body = serde_json::json!({ "project_id": inside, "agent": "claude" });
+        let (status, resp) = req(app, "POST", "/api/sessions", Some(body.to_string())).await;
+        assert_eq!(status, StatusCode::CREATED, "{resp}");
+    }
+
+    #[tokio::test]
+    async fn branch_probe_reports_out_of_scope_project_as_inaccessible() {
+        let t = two_trees();
+        let (app, backend) = app_and_backend_with_workspace_root(t.allowed.path().to_path_buf());
+        backend.enable_projects_store();
+        // 界内 git 项目（对照：可达 + 分支可读）。
+        let inside = t.allowed.path().join("repo");
+        std::fs::create_dir_all(inside.join(".git")).unwrap();
+        std::fs::write(inside.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        let in_scope =
+            backend.seed_project(crate::projects::LOCAL_NODE_ID, inside.to_str().unwrap());
+        // 越界遗留项目：目录真实存在，但探测必须按不可达处理（不暴露存在性）。
+        let out_scope = backend.seed_project(
+            crate::projects::LOCAL_NODE_ID,
+            t.outside.path().to_str().unwrap(),
+        );
+
+        let uri = format!("/api/projects/{}/branch", encode(&out_scope));
+        let (status, body) = req(app.clone(), "GET", &uri, None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["accessible"], false, "越界项目按不可达处理: {body}");
+        assert_eq!(body["branch"], serde_json::Value::Null, "{body}");
+
+        let uri = format!("/api/projects/{}/branch", encode(&in_scope));
+        let (status, body) = req(app, "GET", &uri, None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["accessible"], true, "{body}");
+        assert_eq!(body["branch"], "main", "{body}");
+    }
+
+    /// 两个互不为邻的 tempdir 树：`allowed/`（有子目录）与 `outside/`。
+    struct Trees {
+        allowed: tempfile::TempDir,
+        outside: tempfile::TempDir,
+    }
+
+    fn two_trees() -> Trees {
+        let allowed = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(allowed.path().join("sub")).unwrap();
+        Trees { allowed, outside }
+    }
+
+    #[tokio::test]
+    async fn browse_dirs_rejects_root_outside_workspace_root() {
+        let t = two_trees();
+        let app = app_with_workspace_root(t.allowed.path().to_path_buf());
+        let uri = format!(
+            "/api/fs/browse-dirs?root={}",
+            urlencoding_encode(t.outside.path().to_str().unwrap())
+        );
+        let (status, body) = req(app, "GET", &uri, None).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let msg = body["error"].as_str().unwrap_or_default();
+        assert!(msg.contains("超出允许范围"), "got: {msg}");
+        assert!(
+            !msg.contains(t.outside.path().to_str().unwrap()),
+            "resolved path must not leak: {msg}"
+        );
+    }
+
+    #[tokio::test]
+    async fn browse_dirs_accepts_root_inside_workspace_root() {
+        let t = two_trees();
+        let app = app_with_workspace_root(t.allowed.path().to_path_buf());
+        let uri = format!(
+            "/api/fs/browse-dirs?root={}",
+            urlencoding_encode(t.allowed.path().to_str().unwrap())
+        );
+        let (status, body) = req(app, "GET", &uri, None).await;
+        assert_eq!(status, StatusCode::OK);
+        let names: Vec<&str> = body["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|e| e["name"].as_str())
+            .collect();
+        assert!(names.contains(&"sub"), "entries: {body}");
+    }
+
+    /// spec「browse-dirs defaults to the workspace root」：无 root 参数的
+    /// 浏览起点就是 workspace root，回显其 canonical 形。
+    #[tokio::test]
+    async fn browse_dirs_without_root_starts_at_workspace_root() {
+        let t = two_trees();
+        let app = app_with_workspace_root(t.allowed.path().to_path_buf());
+        let (status, body) = req(app, "GET", "/api/fs/browse-dirs", None).await;
+        assert_eq!(status, StatusCode::OK, "body: {body}");
+        assert_eq!(
+            body["path"].as_str(),
+            Some(
+                dunce::simplified(t.allowed.path())
+                    .to_string_lossy()
+                    .as_ref()
+            )
+        );
+    }
+
+    fn urlencoding_encode(s: &str) -> String {
+        // 最小 percent-encode：只编码查询串里非法的字符（测试路径均为
+        // tempdir 生成的安全 ASCII）。
+        s.replace(' ', "%20")
+    }
+
+    // ── add-webui-round7-gaps 3.1：POST /api/fs/mkdir（webui/projects spec）──
+
+    /// 边界内建目录成功：201 + 回显（browse-dirs 同形），树中立即可见。
+    #[tokio::test]
+    async fn mkdir_creates_inside_workspace_root_and_browse_sees_it() {
+        let t = two_trees();
+        let app = app_with_workspace_root(t.allowed.path().to_path_buf());
+        let body = serde_json::json!({ "path": "", "name": "新项目" });
+        let (status, resp) = req(app, "POST", "/api/fs/mkdir", Some(body.to_string())).await;
+        assert_eq!(status, StatusCode::CREATED, "resp: {resp}");
+        assert_eq!(resp["name"].as_str(), Some("新项目"));
+        assert_eq!(
+            resp["path"].as_str(),
+            Some(
+                dunce::simplified(t.allowed.path())
+                    .to_string_lossy()
+                    .as_ref()
+            )
+        );
+        assert!(t.allowed.path().join("新项目").is_dir());
+
+        // 创建后的目录立即经 browse-dirs 可见（「无需手工刷新」的服务端半边）。
+        let app = app_with_workspace_root(t.allowed.path().to_path_buf());
+        let (status, body) = req(app, "GET", "/api/fs/browse-dirs", None).await;
+        assert_eq!(status, StatusCode::OK);
+        let names: Vec<&str> = body["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|e| e["name"].as_str())
+            .collect();
+        assert!(names.contains(&"新项目"), "entries: {body}");
+    }
+
+    /// 负路径（路由面）：越界父 / 父缺失 / 非法名 / 同名 → 类型化 400 +
+    /// 中文原因，文件系统零副作用。
+    #[tokio::test]
+    async fn mkdir_route_rejections_are_typed_and_side_effect_free() {
+        let t = two_trees();
+        let outside_dir = t.outside.path().join("evil-target");
+
+        let cases: Vec<(serde_json::Value, String)> = vec![
+            (
+                serde_json::json!({ "path": t.outside.path().to_str().unwrap(), "name": "x" }),
+                "路径超出根目录范围".into(),
+            ),
+            (
+                serde_json::json!({ "path": "no_such_parent", "name": "x" }),
+                "路径不存在或无法访问".into(),
+            ),
+            (
+                serde_json::json!({ "path": "", "name": "../escape" }),
+                "路径分隔符".into(),
+            ),
+            (
+                serde_json::json!({ "path": "", "name": ".." }),
+                "目录名".into(),
+            ),
+            (
+                serde_json::json!({ "path": "", "name": "" }),
+                "目录名不能为空".into(),
+            ),
+        ];
+        for (body, expected) in cases {
+            let app = app_with_workspace_root(t.allowed.path().to_path_buf());
+            let (status, resp) = req(app, "POST", "/api/fs/mkdir", Some(body.to_string())).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "resp: {resp}");
+            let msg = resp["error"]
+                .as_str()
+                .expect("typed error body")
+                .to_string();
+            assert!(msg.contains(&expected), "got: {msg}");
+        }
+        assert!(!outside_dir.exists(), "越界请求不得在树外产生任何副作用");
+        // 根下除既有 sub 外无新增条目。
+        assert_eq!(std::fs::read_dir(t.allowed.path()).unwrap().count(), 1);
+    }
+
+    /// 就绪日志的引导 URL：通配 bind 呈现为 127.0.0.1（浏览器不可点
+    /// 0.0.0.0），loopback / 具体网卡地址原样。
+    #[test]
+    fn access_url_maps_unspecified_bind_to_loopback() {
+        use std::net::{Ipv4Addr, SocketAddr, SocketAddrV6};
+        assert_eq!(
+            access_url(SocketAddr::from((Ipv4Addr::UNSPECIFIED, 9877))),
+            "http://127.0.0.1:9877"
+        );
+        assert_eq!(
+            access_url(SocketAddr::from((Ipv4Addr::LOCALHOST, 9877))),
+            "http://127.0.0.1:9877"
+        );
+        assert_eq!(
+            access_url(SocketAddr::from((Ipv4Addr::new(192, 168, 1, 10), 9877))),
+            "http://192.168.1.10:9877"
+        );
+        assert_eq!(
+            access_url(SocketAddr::V6(SocketAddrV6::new(
+                std::net::Ipv6Addr::UNSPECIFIED,
+                9877,
+                0,
+                0
+            ))),
+            "http://127.0.0.1:9877"
+        );
+    }
+}
+
+#[cfg(all(test, unix))]
+mod system_dir_denylist_tests {
+    //! add-system-dir-denylist 2.1/2.3 路由级验收：注册执法在 containment
+    //! 之后追加名单判定；browse-dirs 树内隐藏名单子目录。unix 门控——名单
+    //! 命中分支依赖真实系统目录（`/` 与其子目录），Windows 侧的名单语义由
+    //! fs.rs 的 #[cfg(windows)] 单测覆盖。
+    use super::*;
+    use crate::models::RouterInfo;
+    use crate::session_backend::FakeBackend;
+    use axum::body::Body;
+    use axum::extract::ConnectInfo;
+    use http_body_util::BodyExt;
+    use sebas_dispatch::CardConfig;
+    use serde_json::Value;
+    use std::net::{IpAddr, SocketAddr};
+    use tower::ServiceExt;
+
+    fn test_addr() -> SocketAddr {
+        SocketAddr::new(IpAddr::from([127, 0, 0, 1]), 12345)
+    }
+
+    fn app_with_workspace_root(root: std::path::PathBuf) -> Router {
+        app_on_backend(Arc::new(FakeBackend::new()), root)
+    }
+
+    /// 在给定后端上装配 app（migrate-project-registry 6.2）：注册表已无文件
+    /// 后端，测试要能自己持住 `FakeBackend` 来播种 projects 域。
+    fn app_on_backend(backend: Arc<FakeBackend>, root: std::path::PathBuf) -> Router {
+        build_router_with(
+            backend,
+            RouterInfo::default(),
+            CardConfig::default(),
+            WebUiOptions {
+                workspace_root: root,
+                ..WebUiOptions::default()
+            },
+        )
+    }
+
+    fn app_and_backend_with_workspace_root(root: std::path::PathBuf) -> (Router, Arc<FakeBackend>) {
+        let backend = Arc::new(FakeBackend::new());
+        (app_on_backend(backend.clone(), root), backend)
+    }
+
+    async fn req(
+        app: Router,
+        method: &str,
+        uri: &str,
+        body: Option<String>,
+    ) -> (StatusCode, Value) {
+        let mut builder = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("host", "127.0.0.1:12345")
+            .extension(ConnectInfo(test_addr()));
+        if body.is_some() {
+            builder = builder.header("content-type", "application/json");
+        }
+        let req = builder.body(Body::from(body.unwrap_or_default())).unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+        let status = resp.status();
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let v = if bytes.is_empty() {
+            Value::Null
+        } else {
+            serde_json::from_slice(&bytes).unwrap_or(Value::Null)
+        };
+        (status, v)
+    }
+
+    /// 2.3 主场景：workspace root=`/` 时——名单目录精确命中 400 点名入参
+    /// （不含服务端解析形），根内普通目录照常 201。tempdir 都在 /tmp 之下，
+    /// 按「子树放行」语义天然是合法注册位。
+    #[tokio::test]
+    async fn project_add_rejects_denylisted_dir_but_accepts_subtree() {
+        let (app, backend) = app_and_backend_with_workspace_root(std::path::PathBuf::from("/"));
+        backend.enable_projects_store();
+        let body = serde_json::json!({ "path": "/usr" });
+        let (status, resp) =
+            req(app.clone(), "POST", "/api/projects", Some(body.to_string())).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "resp: {resp}");
+        let msg = resp["error"].as_str().unwrap_or_default();
+        assert!(msg.contains("系统目录不可注册"), "got: {msg}");
+        assert!(msg.contains("/usr"), "must name the caller input: {msg}");
+
+        let legit = tempfile::tempdir().unwrap();
+        let body = serde_json::json!({ "path": legit.path().to_str().unwrap() });
+        let (status, _) = req(app, "POST", "/api/projects", Some(body.to_string())).await;
+        assert_eq!(
+            status,
+            StatusCode::CREATED,
+            "subtree of /tmp registers fine"
+        );
+    }
+
+    /// 2.3 判定先行次序：root 收窄到普通 tempdir 后，root 外的系统目录
+    /// （/usr）先撞 containment——返回越界文案而非名单文案。
+    #[tokio::test]
+    async fn project_add_containment_precedes_denylist() {
+        let t = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(t.path().join("proj")).unwrap();
+        let app = app_with_workspace_root(t.path().to_path_buf());
+        let body = serde_json::json!({ "path": "/usr" });
+        let (status, resp) = req(app, "POST", "/api/projects", Some(body.to_string())).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let msg = resp["error"].as_str().unwrap_or_default();
+        assert!(
+            msg.contains("超出允许范围"),
+            "containment first, got: {msg}"
+        );
+    }
+
+    /// 2.1/1.3 联动：browse-dirs 树内隐藏——root=`/` 时顶层条目不含名单
+    /// 目录（usr、etc、bin…），普通目录照旧；不误伤 /tmp 之下的 tempdir。
+    #[tokio::test]
+    async fn browse_dirs_hides_denylisted_top_level_entries() {
+        let app = app_with_workspace_root(std::path::PathBuf::from("/"));
+        let (status, body) = req(app, "GET", "/api/fs/browse-dirs", None).await;
+        assert_eq!(status, StatusCode::OK);
+        let names: Vec<&str> = body["entries"]
+            .as_array()
+            .map(|a| a.iter().filter_map(|e| e["name"].as_str()).collect())
+            .unwrap_or_default();
+        for deny in ["usr", "etc", "bin", "var", "proc", "tmp"] {
+            assert!(
+                !names.contains(&deny),
+                "denylisted top-level dir must be hidden: {names:?}"
+            );
+        }
+    }
+
+    /// 2.1 遍历/别名形（spec「alias and traversal resolve before the
+    /// comparison」API 级）：`..` 段、双斜杠别名与 workspace root 自身都要被
+    /// 名单拦下，且文案点名**原始入参**——`/tmp/../etc` 原样出现，而非服务端
+    /// 解析形替换后的文案。
+    #[tokio::test]
+    async fn project_add_traversal_and_root_forms_rejected_naming_raw_input() {
+        let app = app_with_workspace_root(std::path::PathBuf::from("/"));
+        for raw in ["/tmp/../etc", "/tmp/..", "//usr", "/"] {
+            let body = serde_json::json!({ "path": raw });
+            let (status, resp) =
+                req(app.clone(), "POST", "/api/projects", Some(body.to_string())).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "raw={raw} resp: {resp}");
+            let msg = resp["error"].as_str().unwrap_or_default();
+            assert!(msg.contains("系统目录不可注册"), "raw={raw} got: {msg}");
+            assert!(msg.contains(raw), "must name the raw input {raw}: {msg}");
+        }
+    }
+
+    /// 2.1 副作用（spec「no project SHALL be registered」）：名单 400 之外
+    /// 列表必须保持空——拒绝路径不得在任何降级分支落注册记录。
+    #[tokio::test]
+    async fn project_add_denylist_rejection_creates_no_project() {
+        let (app, backend) = app_and_backend_with_workspace_root(std::path::PathBuf::from("/"));
+        backend.enable_projects_store();
+        let body = serde_json::json!({ "path": "/usr" });
+        let (status, _) = req(app.clone(), "POST", "/api/projects", Some(body.to_string())).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let (_, list) = req(app, "GET", "/api/projects", None).await;
+        let projects = list["projects"].as_array().expect("projects array");
+        assert!(
+            projects.is_empty(),
+            "rejected registration must leave no project: {list}"
+        );
+    }
+
+    /// 1.x round-trip 契约在「起点自身在名单上」的退化形态（root=`/`）下仍
+    /// 成立：回显的 `/` 原样回传必须 200——过滤只作用于子目录条目，不改写
+    /// 回显语义。
+    #[tokio::test]
+    async fn browse_dirs_round_trip_at_denylisted_root_still_works() {
+        let app = app_with_workspace_root(std::path::PathBuf::from("/"));
+        let (status, first) = req(app.clone(), "GET", "/api/fs/browse-dirs", None).await;
+        assert_eq!(status, StatusCode::OK);
+        let echo = first["path"].as_str().expect("echo path must be present");
+        assert_eq!(echo, "/");
+        let (status2, _) = req(app, "GET", "/api/fs/browse-dirs?path=/", None).await;
+        assert_eq!(status2, StatusCode::OK, "echoed root must round-trip");
+    }
+}
+
+#[cfg(test)]
+mod restore_route_tests {
+    //! 归档恢复的路由级验收（fix-webui-qa-defects 2.2，design D1）：
+    //! 重建成功后才消费归档条目；重建失败（core 不可达）时 archive.json
+    //! 原样保留——「消费归档 ⇄ 重建会话」同事务语义。
+    use super::*;
+    use crate::archive::test_env_lock;
+    use crate::models::RouterInfo;
+    use crate::session_backend::FakeBackend;
+    use axum::body::Body;
+    use axum::extract::ConnectInfo;
+    use http_body_util::BodyExt;
+    use sebas_dispatch::TurnEntry;
+    use sebas_dispatch::CardConfig;
+    use serde_json::Value;
+    use std::net::{IpAddr, SocketAddr};
+    use tower::ServiceExt;
+
+    fn test_addr() -> SocketAddr {
+        SocketAddr::new(IpAddr::from([127, 0, 0, 1]), 12345)
+    }
+
+    fn app(backend: Arc<FakeBackend>) -> Router {
+        build_router(backend, RouterInfo::default(), CardConfig::default())
+    }
+
+    async fn req(app: Router, method: &str, uri: &str) -> (StatusCode, Value) {
+        let builder = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("host", "127.0.0.1:12345")
+            .extension(ConnectInfo(test_addr()));
+        let req = builder.body(Body::empty()).unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+        let status = resp.status();
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let v = if bytes.is_empty() {
+            Value::Null
+        } else {
+            serde_json::from_slice(&bytes).unwrap_or(Value::Null)
+        };
+        (status, v)
+    }
+
+    /// archive env 的进程级串行临界区（与 archive.rs 测试共用一把锁）。
+    /// 返回 (归档文件路径, 归档条目 key, URL 段)。条目 key 是 axum Path
+    /// 解码后的原形（含 NUL）——与生产 archive handler 的存储形一致；URL
+    /// 段是它的百分位编码。持锁跨 await 是刻意的——整个异步测试体都要串行。
+    #[allow(clippy::await_holding_lock)]
+    fn seed_archive(
+        dir: &std::path::Path,
+        session_id: Option<String>,
+    ) -> (std::path::PathBuf, String, String) {
+        // SAFETY: test_env_lock 保证进程内归档相关测试串行。
+        unsafe {
+            std::env::set_var("SEBAS_ARCHIVE_PATH", dir.join("archive.json"));
+        }
+        let raw = "web\0web-restore-1";
+        // 会话键编码走唯一实现（add-domain-layer 2.3）。
+        let url_segment = sebas_channels::key::encode_channel_key("web", "web-restore-1");
+        crate::archive::archive_session(
+            raw,
+            "/proj",
+            "archived label",
+            session_id,
+            sebas_dispatch::SessionIdentity::default(),
+            30,
+            vec![
+                TurnEntry::prompt(0, "hello"),
+                TurnEntry::markdown(1, "world"),
+            ],
+            None,
+            None,
+        )
+        .expect("seed archive entry");
+        (dir.join("archive.json"), raw.to_string(), url_segment)
+    }
+
+    #[allow(clippy::await_holding_lock)]
+    fn clear_archive_env() {
+        // SAFETY: test_env_lock 保证进程内归档相关测试串行。
+        unsafe {
+            std::env::remove_var("SEBAS_ARCHIVE_PATH");
+        }
+    }
+
+    fn archive_snapshot(path: &std::path::Path) -> String {
+        std::fs::read_to_string(path).unwrap_or_default()
+    }
+
+    /// 主契约：重建成功（fake 可达）→ 200、归档条目被消费、重建请求确实
+    /// 带着原 session_id 与完整转写到达了 backend 缝。
+    #[allow(clippy::await_holding_lock)] // 串行锁有意横跨整个测试调用
+    #[tokio::test]
+    async fn restore_rebuilds_first_and_only_then_consumes_the_archive() {
+        let _lock = test_env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let (_path, _raw_key, url) = seed_archive(dir.path(), Some("old-sid".into()));
+
+        let backend = Arc::new(FakeBackend::new());
+        let (status, resp) = req(
+            app(backend.clone()),
+            "POST",
+            &format!("/api/sessions/{url}/restore"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "resp: {resp}");
+        assert_eq!(resp["status"], "restored");
+
+        // 归档条目已被消费（History 清空）。
+        assert!(
+            crate::archive::list().is_empty(),
+            "the archive entry must be consumed after a successful rebuild"
+        );
+
+        // 重建请求到达缝上：原 key、原 session_id、项目、完整转写。
+        let restores = backend.restores().await;
+        assert_eq!(restores.len(), 1, "exactly one rebuild call: {restores:?}");
+        let (key, session_id, project_dir, entries, _identity, _label, _preview) = &restores[0];
+        assert_eq!(key.reference, "web-restore-1");
+        assert_eq!(session_id.as_deref(), Some("old-sid"));
+        assert_eq!(project_dir.as_deref(), Some("/proj"));
+        assert_eq!(*entries, 2, "the full transcript rides the rebuild");
+        clear_archive_env();
+    }
+
+    /// 失败路径：core 不可达 → 503，且 archive.json 一个字节都没动。
+    #[allow(clippy::await_holding_lock)] // 串行锁有意横跨整个测试调用
+    #[tokio::test]
+    async fn failed_rebuild_leaves_the_archive_untouched() {
+        let _lock = test_env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let (path, raw_key, url) = seed_archive(dir.path(), None);
+        let before = archive_snapshot(&path);
+
+        let backend = Arc::new(FakeBackend::new());
+        backend.set_reachable(false, "core down");
+        let (status, resp) = req(
+            app(backend.clone()),
+            "POST",
+            &format!("/api/sessions/{url}/restore"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "resp: {resp}");
+
+        // 归档原样保留：文件未动、条目仍在（数据没有可逆丢失）。
+        assert_eq!(
+            archive_snapshot(&path),
+            before,
+            "archive.json must be byte-identical"
+        );
+        assert!(
+            crate::archive::entry(raw_key.as_str()).is_some(),
+            "the archive entry must survive a failed rebuild"
+        );
+        assert!(backend.restores().await.is_empty());
+        clear_archive_env();
+    }
+
+    /// 未知 key 照旧 404（无条目可恢复，不触碰任何状态）。
+    #[allow(clippy::await_holding_lock)] // 串行锁有意横跨整个测试调用
+    #[tokio::test]
+    async fn restore_unknown_key_is_a_not_found() {
+        let _lock = test_env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        // SAFETY: test_env_lock。
+        unsafe {
+            std::env::set_var("SEBAS_ARCHIVE_PATH", dir.path().join("archive.json"));
+        }
+        // 会话键编码走唯一实现（add-domain-layer 2.3）。
+        let encoded = sebas_channels::key::encode_channel_key("web", "web-ghost");
+        let backend = Arc::new(FakeBackend::new());
+        let (status, _) = req(
+            app(backend),
+            "POST",
+            &format!("/api/sessions/{encoded}/restore"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        // SAFETY: test_env_lock。
+        unsafe {
+            std::env::remove_var("SEBAS_ARCHIVE_PATH");
+        }
+    }
+}

@@ -87,6 +87,8 @@ While a spawn is in flight for a key, the system SHALL stage incoming messages i
 
 Sessions persisted across a daemon restart SHALL be restored as Dormant. A Dormant mapping reads as dead for liveness purposes. The first text on a Dormant mapping SHALL atomically claim a resume (replacing the mapping with a Spawning placeholder so concurrent messages queue rather than double-resume) and emit a resume instruction for the old session id. `/new` on a Dormant mapping SHALL mean a fresh spawn, not a resume.
 
+The restoration contract SHALL also cover sessions of the built-in sebas execution backend. A built-in session SHALL be restored as Dormant without constructing a kernel; the first message on it SHALL claim it through the session backend seam and build the kernel at that moment, with the persisted transcript seeded into the kernel's history as text-only turns. When the provider registry is empty or no provider resolves, the claim SHALL fail with a typed rejection that points at the provider settings (Settings → Models), the session SHALL stay Dormant, and the system SHALL NOT fabricate reachability or construct a half-built kernel.
+
 #### Scenario: First text after restart resumes
 
 - **WHEN** a text message arrives for a key whose mapping is Dormant
@@ -103,32 +105,45 @@ Sessions persisted across a daemon restart SHALL be restored as Dormant. A Dorma
 - **THEN** a fresh session is started under a new id
 - **AND** the user is informed that the old conversation is gone
 
-### Requirement: Terminal error teardown
+#### Scenario: Built-in dormant session resumes in place on the first message
 
-On a terminal agent error, the system SHALL, in order: finalize the turn with a visible failure entry in the transcript, clear the session key's permission grants, remove the mapping (dropping any pending submissions), and clear the key's runtime state. The next message on that key SHALL start a fresh session. Dropped pending submissions SHALL be reported to the session's observers as not executed — the drop SHALL never be silent.
+- **WHEN** the first message arrives on a restored dormant built-in sebas session
+- **THEN** no child process and no resume instruction are involved; the kernel is built lazily for that session and its persisted text history is seeded
+- **AND** the session flips to active and the turn runs on top of the seeded history
 
-Teardown SHALL clear only the live binding and runtime state. The session's persisted record and transcript SHALL survive teardown: operators SHALL still find the session in the session list, its detail and transcript SHALL remain retrievable, and the terminal turn SHALL remain visible as a failure in that transcript. Removing the session record itself (list disappearance or detail unavailability) SHALL NOT be part of terminal teardown.
+#### Scenario: Built-in resume without a usable provider stays dormant
+
+- **WHEN** the provider registry is empty (or no provider resolves) and the operator sends the first message to a restored dormant built-in session
+- **THEN** the message is rejected with a typed cause pointing at the provider settings (Settings → Models)
+- **AND** the session remains Dormant and no kernel is constructed, and no reachability is fabricated
+
+### Requirement: Terminal error teardown keeps the session browsable
+
+On a terminal agent error, the system SHALL, in order: finalize the turn with a visible failure entry in the transcript, clear the session key's permission grants, retire the live binding (dropping any pending submissions), and clear the key's runtime state. Dropped pending submissions SHALL be reported to the session's observers as not executed — the drop SHALL never be silent.
+
+Teardown SHALL clear only the live binding and runtime state. The session's persisted record and transcript SHALL survive teardown: operators SHALL still find the session in the session list, its detail and transcript SHALL remain retrievable, and the terminal turn SHALL remain visible as a failure in that transcript. Removing the session record itself (list disappearance or detail unavailability) SHALL NOT be part of terminal teardown. The next message on that key SHALL build a new live binding on the surviving record — a rebuilt kernel for built-in sessions, a resume or respawn for ACP sessions — and only an explicit operator close SHALL remove the record.
 
 A child process that dies mid-turn (crash, non-zero exit, vanished without a result frame) SHALL be detected and finalized into a terminal state promptly: the turn SHALL NOT linger in a running/queued presentation for the full stall-watchdog window when the child's death is already observable. A message submitted after the child's death SHALL either spawn a fresh session immediately or be rejected with a typed, visible cause — it SHALL NOT be parked in a state whose only exit is the stall watchdog's forced sweep. The forced sweep MAY remain as a safety net, but it SHALL NOT be the primary path by which a crashed session becomes usable again.
 
 #### Scenario: Terminal error cleans up all chat state
 
 - **WHEN** a session dies with a terminal error
-- **THEN** the transcript shows the failure entry, the key's permission grants are cleared, and the mapping is removed
+- **THEN** the transcript shows the failure entry, the key's permission grants are cleared, and the live binding is retired while the session record stays
 - **AND** pending submissions awaiting the dead session are dropped, never delivered to a later session
 - **AND** each dropped submission is reported as not executed to observers that were watching the session
 
-#### Scenario: Next message after death spawns fresh
+#### Scenario: Next message after death rebuilds a live binding
 
-- **WHEN** a text message arrives after the mapping was torn down by a terminal error
-- **THEN** the lazy-spawn path runs as if the key had never had a session
+- **WHEN** a text message arrives after the live binding was retired by a terminal error
+- **THEN** the session record is still present and the message builds a new live binding on it (a rebuilt kernel for built-in sessions, a resume or respawn for ACP sessions)
+- **AND** the record is removed only by an explicit operator close
 
-#### Scenario: Escalation kill keeps the session browsable
+#### Scenario: Child death mid-turn finalizes the turn and keeps the session browsable
 
-- **WHEN** the driver's hang kill ladder terminates the child during a turn and the driver emits its terminal error
+- **WHEN** the agent child process is killed mid-turn (child death, e.g. SIGKILL) and the turn is finalized as failed
 - **THEN** the affected turn is finalized with a visible error-class transcript entry naming the cause
-- **AND** the session remains present in the session list and its transcript remains retrievable via the session APIs
-- **AND** no notification-free removal of the session record occurs
+- **AND** the session remains present in the session list, and its detail and transcript remain retrievable through the session APIs
+- **AND** the session record is never removed without an operator-visible notification
 
 #### Scenario: child crash is finalized without the stall watchdog
 
@@ -141,6 +156,13 @@ A child process that dies mid-turn (crash, non-zero exit, vanished without a res
 - **WHEN** the operator sends a message to a session whose child has crashed and whose turn has been finalized as failed
 - **THEN** the message either spawns a fresh session immediately or is rejected with a typed visible cause
 - **AND** it is not left parked in a queued state whose only exit is the stall watchdog's forced sweep
+
+#### Scenario: Built-in terminal error keeps the record and rebuilds lazily
+
+- **WHEN** a built-in sebas turn fails with a terminal upstream error (e.g. an authentication failure) and the session had queued submissions
+- **THEN** the failure entry stays in the session's transcript and a checkpoint including it is persisted before the live binding is torn down
+- **AND** the session remains listed and dormant (not removed), its detail and transcript remain retrievable, and every dropped queued submission is reported to observers as not executed
+- **AND** the next message on the same key rebuilds the kernel lazily and completes a new turn once a provider is usable
 
 ### Requirement: Expected turn completion keeps the session
 
@@ -261,6 +283,8 @@ While one session is working, the workbench SHALL present other sessions' startu
 
 Each committed change to a session's mapping SHALL be durable in the state store before it is observable to clients, so that an abrupt process exit cannot roll a mapping back to an earlier state. The session map SHALL NOT be persisted only at shutdown.
 
+This SHALL apply to every execution backend, including built-in sebas sessions: their mapping (session identity, project directory, desired mode, current model, operator label, captured task id, first-prompt preview) SHALL be written per mutation — on creation, mode change, model change, label change, task-id capture, and close (close deletes the row) — and MUST NOT depend on a later event to become durable.
+
 #### Scenario: A committed mapping survives a kill
 
 - **WHEN** a session is created and its mapping is observable to a client, and the daemon is then killed immediately
@@ -271,6 +295,12 @@ Each committed change to a session's mapping SHALL be durable in the state store
 - **WHEN** a mapping change is committed and a client then reads the session map
 - **THEN** the read reflects the committed change
 - **AND** a subsequent abrupt exit does not revert it
+
+#### Scenario: Built-in session mutations are durable per mutation
+
+- **WHEN** a built-in sebas session is created, or its mode, model, label or task association changes, or it is closed
+- **THEN** the corresponding session_map row is written (deleted on close) before the change is observable to clients
+- **AND** an abrupt process exit after the change does not revert it
 
 ### Requirement: Session state vocabulary is shared and closed
 
@@ -351,6 +381,11 @@ agent 子进程回合中途死亡时，后端回合 SHALL 在 UI 错误卡片呈
 合成错误条目并转为明确的失败/idle 终态。恢复完成后 SHALL NOT 存在任何仍停留在
 spawning 相位的会话。单个会话的落定 MUST NOT 延迟或抑制其它会话的恢复。
 
+内置 sebas 会话 SHALL NOT 以 spawning 相位持久化：包括 0-turn 占位在内，内置会话
+落库时恒带确定的 session id 且处于 dormant 形态，因此恢复落定对内置会话 SHALL NOT
+重投任何 spawn 指令。恢复出来的内置 0-turn 占位 SHALL 呈现为空转录的休眠会话，
+其首条消息照常认领内核。
+
 #### Scenario: 重启后不留僵尸 spawning
 
 - **WHEN** 实例在某会话处于 spawning 相位时退出，随后实例重启并恢复状态
@@ -361,6 +396,12 @@ spawning 相位的会话。单个会话的落定 MUST NOT 延迟或抑制其它�
 
 - **WHEN** 恢复时同时存在 spawning 会话与多个 dormant 会话
 - **THEN** dormant 会话的恢复不被 spawning 会话的落定过程阻塞
+
+#### Scenario: 内置 0-turn 占位以休眠空会话恢复
+
+- **WHEN** 一个内置 sebas 的 0-turn 占位被持久化后实例重启
+- **THEN** 它以带确定 session id 的休眠空会话恢复（保留命名/预览/任务关联），不触发任何 spawn 重投
+- **AND** 操作者在其上发送首条消息时内核才被构建
 
 ### Requirement: Turn completing without visible output appends a notice
 
@@ -379,33 +420,40 @@ thinking、工具、错误皆无），系统 SHALL 向会话投影追加一条�
 - **WHEN** 回合正常产生正文或工具输出后结束
 - **THEN** 不追加零输出提示条目
 
-### Requirement: Native-backed sessions report lifecycle truth
+### Requirement: Sebas-backed sessions report lifecycle truth
 
-A session driven by the native agent kernel SHALL advance the shared session-state vocabulary exactly like ACP-backed sessions do — through the same metadata channel, with status derivation remaining the single shared function. The native path SHALL publish, at minimum: the turn-in-flight truth while a native turn is streaming or parked on a pending permission request; the terminal transition when a turn settles (done for a completed turn, failed for an errored one); and the session title derived from the operator's first message. Consequences that MUST hold for every observer (rail status dot, history cards, active/dormant counters, composer control): a native session that finished a turn SHALL NOT present as queued or active; the top-level active/active-vs-dormant counts SHALL reflect native sessions truthfully; and a native session SHALL NOT remain unnamed («未命名会话») after its first message when ACP sessions in the same view are named.
+A session driven by the sebas agent kernel SHALL advance the shared session-state vocabulary exactly like ACP-backed sessions do — through the same metadata channel, with status derivation remaining the single shared function. The sebas path SHALL publish, at minimum: the turn-in-flight truth while a sebas turn is streaming or parked on a pending permission request; the terminal transition when a turn settles (done for a completed turn, failed for an errored one); and the session title derived from the operator's first message. Consequences that MUST hold for every observer (rail status dot, history cards, active/dormant counters, composer control): a sebas session that finished a turn SHALL NOT present as queued or active; the top-level active/active-vs-dormant counts SHALL reflect sebas sessions truthfully; and a sebas session SHALL NOT remain unnamed («未命名会话») after its first message when ACP sessions in the same view are named. A sebas session restored after a process restart SHALL report Dormant until its first message claims the kernel — it MUST NOT present as active, queued or working while no kernel exists.
 
-#### Scenario: native turn reports in-flight while streaming
+#### Scenario: sebas turn reports in-flight while streaming
 
-- **WHEN** a native session is streaming a turn (e.g. a long trickle scenario)
+- **WHEN** a sebas session is streaming a turn (e.g. a long trickle scenario)
 - **THEN** the session reports turn-in-flight truth on the shared channel
 - **AND** the composer shows the stop affordance and the rail dot shows the working status
 
-#### Scenario: native turn settles to done
+#### Scenario: sebas turn settles to done
 
-- **WHEN** a native turn completes normally
+- **WHEN** a sebas turn completes normally
 - **THEN** the session's status advances to done on the rail and history cards
 - **AND** the active/dormant counters no longer count it as active
 
-#### Scenario: native turn settles to failed
+#### Scenario: sebas turn settles to failed
 
-- **WHEN** a native turn ends in an upstream error
+- **WHEN** a sebas turn ends in an upstream error
 - **THEN** the session's status advances to failed, not queued
 
-#### Scenario: native session is named after the first message
+#### Scenario: sebas session is named after the first message
 
-- **WHEN** the operator sends the first message in a new native session
+- **WHEN** the operator sends the first message in a new sebas session
 - **THEN** the rail and history present the session titled from that message, matching the ACP naming behavior
 
-#### Scenario: counts include native sessions truthfully
+#### Scenario: counts include sebas sessions truthfully
 
-- **WHEN** the history page renders with a mix of ACP and native sessions, of which some native turns have completed
+- **WHEN** the history page renders with a mix of ACP and sebas sessions, of which some sebas turns have completed
 - **THEN** the active and dormant counters agree with the per-session statuses shown on the same page
+
+#### Scenario: restored sebas session reports dormant
+
+- **WHEN** a sebas session is restored after a process restart and no message has been sent yet
+- **THEN** its status is dormant — not queued, active or working — and the rail, history card and counters present it as dormant
+- **AND** after the first message claims the kernel the status advances to active, and later turns settle as done/failed like any live sebas session
+

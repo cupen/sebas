@@ -1,14 +1,10 @@
 //! feishu → 原生 sebas-agent 内核 → webui 呈现的端到端链路
-//! （make-feishu-optional-webui-primary，design D2/D3；
-//!  make-pi-the-builtin-agent 1.3 收口）。
+//! （own-sebas-agent 5.1；make-feishu-optional-webui-primary 的 D2/D3 延续）。
 //!
-//! **本 change 后**：内置 `native` 槽位改指 pi（ACP 侧），飞书新会话不再进
-//! 进程内内核——桥只服务 **legacy** `agent-*` 会话（既有内核会话的 resume/
-//! 续聊读路径，design D5）。本文件证明该 legacy 路径仍完整可用：
-//! 飞书 `agent-*` 文本经 router dispatch 路由到 `DispatchNativeBridge` →
-//! 原生内核创建/续聊会话并登记 mapping → webui `InProcessBackend` snapshot
-//! 看到该会话 → transcript（工具轨迹 + 收尾文本）可读 → 权限请求可经 webui
-//! 审查卡回填。
+//! 内置 `native` 槽位跑进程内内核：飞书 `agent-*` 文本经 router dispatch
+//! 路由到 `DispatchNativeBridge` → 内核创建/续聊会话并登记 mapping → webui
+//! `InProcessBackend` snapshot 看到该会话 → transcript（工具轨迹 + 收尾文本）
+//! 可读 → 权限请求可经 webui 审查卡回填。
 
 use sebas_channels::{ChannelEvent, ChannelKey};
 use sebas_dispatch::DispatchHandle;
@@ -17,29 +13,26 @@ use sebas_webui::session_backend::{InProcessBackend, PermissionDecision, Session
 use std::sync::Arc;
 use std::time::Duration;
 
-/// 原生内核 manager（fake LLM：先工具调用触发权限，再收尾文本）。
-fn native_manager() -> Arc<sebas_agent::session::SessionManager> {
-    let llm = sebas_agent::llm::fake::FakeLlmClient::scripted(vec![
-        sebas_agent::llm::fake::FakeLlmClient::call_tools(vec![(
+/// 原生内核装配面（fake LLM：先工具调用触发权限，再收尾文本）。
+fn native_manager() -> Arc<sebas::agent_backend::KernelAssembly> {
+    let llm = sebas_llm::fake::FakeLlmClient::scripted(vec![
+        sebas_llm::fake::FakeLlmClient::call_tools(vec![(
             "t1",
             "bash",
             serde_json::json!({"command": "rm -rf build"}),
         )]),
-        sebas_agent::llm::fake::FakeLlmClient::say("native done"),
+        sebas_llm::fake::FakeLlmClient::say("native done"),
     ]);
-    Arc::new(
-        sebas_agent::session::SessionManager::new(
-            Arc::new(llm),
-            sebas_agent::tools::ToolRegistry::with_sandbox(
-                Duration::from_secs(10),
-                sebas_agent::policy::SandboxMode::Firewall,
-            ),
-            Default::default(),
+    sebas::agent_backend::KernelAssembly::new(
+        Arc::new(llm),
+        sebas_agent::tools::Toolset::six(
+            Duration::from_secs(10),
+            sebas_agent::SandboxMode::Firewall,
         )
-        .with_policy(Arc::new(sebas_agent::policy::PolicyEngine::new(
-            Default::default(),
-        )))
-        .with_approver(sebas_agent::policy::ApproverHub::new()),
+        .into_tools(),
+        Duration::from_secs(10),
+        sebas_agent::SandboxMode::Firewall,
+        "claude-sonnet-4-5",
     )
 }
 

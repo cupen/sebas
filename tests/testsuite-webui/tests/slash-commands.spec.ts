@@ -1,7 +1,8 @@
 /**
  * Journey — session-slash-commands 5.3 browser smoke: the composer command
- * palette against a real fake-claude session (the sandbox's claude agent
- * advertises goal/compact via `--advertise-commands`).
+ * palette against a real fake-acp-agent session (the sandbox's claude agent
+ * advertises goal:<condition>/compact via `--commands`; descriptions come
+ * from the stub's auto-generated "Mock command <name>" text).
  *
  * - 命令面板: typing the first char `/` opens the palette listing the
  *   advertised table — one compact row per command: command name +
@@ -78,22 +79,24 @@ test.describe('slash 命令面板（session-slash-commands）', () => {
       await expect(goal).toContainText('/goal')
       await expect(goal).toContainText('<condition>')
       // Row collapse (3.1): the description is no longer inline in the row.
-      await expect(goal).not.toContainText('Track a goal across turns')
+      // （own-sebas-agent 5d-1：描述文案随桩换代——fake-acp-agent 的命令描述
+      // 是自动生成的 `Mock command <name>`，不再是 fake-claude 的手写句式。）
+      await expect(goal).not.toContainText('Mock command goal')
       // Bubble (3.2): the highlighted row's description renders as sanitized
       // markdown inside the bounded bubble anchored to that row.
       await expect(bubble).toBeVisible()
-      await expect(bubble).toContainText('Track a goal across turns')
+      await expect(bubble).toContainText('Mock command goal')
       const compact = palette.getByRole('option', { name: /\/compact/ })
       await expect(compact).toContainText('/compact')
-      await expect(compact).not.toContainText('Clear conversation context')
+      await expect(compact).not.toContainText('Mock command compact')
 
       // Incremental filter (3.2): `c` narrows to compact; goal drops out and
       // the bubble follows the (reset) highlight onto compact's description.
       await workbench.composerTextarea.pressSequentially('c')
       await expect(palette.getByRole('option', { name: /\/goal/ })).toHaveCount(0)
       await expect(palette.getByRole('option', { name: /\/compact/ })).toBeVisible()
-      await expect(bubble).toContainText('Clear conversation context')
-      await expect(bubble).not.toContainText('Track a goal across turns')
+      await expect(bubble).toContainText('Mock command compact')
+      await expect(bubble).not.toContainText('Mock command goal')
 
       // Two-stage completion via KEYBOARD (3.1's primary path): Tab inserts
       // `compact ` (name + space), closes the palette, focus stays in the

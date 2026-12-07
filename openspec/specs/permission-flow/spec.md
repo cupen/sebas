@@ -1,13 +1,13 @@
 # permission-flow Specification
 
 ## Purpose
-Governs the full round-trip of a Claude tool-permission request: from the agent's PreToolUse hook, through the workbench approval card with Allow-once / Allow-session / Deny buttons, back to the hook response that unblocks the tool call. Defines how per-session mode gating and allowlists suppress repeat prompts and how stale clicks, session ends, and unanswered requests stay fail-closed.
+Governs the full round-trip of a tool-permission request: from the gated tool call raised by the built-in `sebas` agent's policy gate or by an ACP driver, through the workbench approval card with Allow-once / Allow-session / Deny buttons, back to the execution body that unblocks the tool call. Defines how per-session mode gating suppresses repeat prompts and how stale clicks, session ends, and unanswered requests stay fail-closed.
 
 ## Requirements
 
-### Requirement: Hook-driven permission request
+### Requirement: Gated tool call permission request
 
-The system SHALL surface every Claude PreToolUse hook invocation as a permission decision point keyed by the hook control `request_id` (which equals the Claude `tool_use_id`). The system SHALL park the hook callback until a decision is returned, and SHALL correlate the decision to the request strictly by `request_id`, never by position or arrival order.
+The system SHALL surface every gated tool invocation — raised by the built-in sebas agent's policy gate or by an ACP driver — as a permission decision point keyed by the driver-emitted `request_id`. The system SHALL park the permission request until a decision is returned, and SHALL correlate the decision to the request strictly by `request_id`, never by position or arrival order.
 
 This SHALL hold for every turn of a session, not only the first: a session that has already decided at least one approval in an earlier turn SHALL register subsequent tool approvals exactly like the first — the pending request SHALL appear in the per-session approvals read model and SHALL render an approval card in every connected workbench client without a page reload. A turn whose approval request fails to register SHALL NOT remain silently parked: it MUST be observable as pending (read model + rail waiting badge) or must not park at all; an unregistered-but-parked turn that only cancel can recover is a violation.
 
@@ -21,7 +21,7 @@ This SHALL hold for every turn of a session, not only the first: a session that 
 #### Scenario: Parallel tool calls each get their own request id
 
 - **WHEN** the agent invokes multiple tools concurrently
-- **THEN** each PreToolUse hook callback parks an independent oneshot under its own `request_id`
+- **THEN** each permission request parks an independent oneshot under its own `request_id`
 - **AND** replies to one request do not resolve any other request
 
 #### Scenario: 每一轮工具环的审批请求都到达审批面
@@ -31,24 +31,24 @@ This SHALL hold for every turn of a session, not only the first: a session that 
 
 #### Scenario: 第二轮审批不丢（进程级）
 
-- **WHEN** a fake-claude session driven through two `perm` turns (first decided via the API, second observed read-only)
+- **WHEN** a session driven through two tool-approval turns (first decided via the API, second observed read-only)
 - **THEN** the approvals read model lists the second pending request while the turn waits, and the session is decidable through the same surface as the first
 
 ### Requirement: Three decision outcomes
 
-The system SHALL support three user decisions on a permission card in the workbench: `Allow once`, `Allow session`, and `Deny`. This capability owns the workbench-side rendering; the cross-driver decision vocabulary (including `escalate`) and `request_id` namespacing are governed by `agent-driver`. Each decision maps to a distinct hook output and a distinct post-click card state. `Allow session` SHALL mean: allow the current request AND switch the session's mode to `auto` — it is the workbench's mode-switching surface; the former key-level grant-all allowlist is retired and mode gating is the only "stop asking" mechanism. `auto` SHALL leave an audit trail when selected from the card: the card SHALL flip in place to a "✅ 已切换自动模式" state.
+The system SHALL support three user decisions on a permission card in the workbench: `Allow once`, `Allow session`, and `Deny`. This capability owns the workbench-side rendering; the cross-driver decision vocabulary (including `escalate`) and `request_id` namespacing are governed by `agent-driver`. Each decision maps to a distinct answer delivered to the owning execution body and a distinct post-click card state. `Allow session` SHALL mean: allow the current request AND switch the session's mode to `auto` — it is the workbench's mode-switching surface; the former key-level grant-all allowlist is retired and mode gating is the only "stop asking" mechanism. `auto` SHALL leave an audit trail when selected from the card: the card SHALL flip in place to a "✅ 已切换自动模式" state.
 
 #### Scenario: Allow once approves this call only
 
 - **WHEN** the user clicks `Allow once`
-- **THEN** the hook callback returns `permissionDecision: allow` for this `request_id`
+- **THEN** the parked request is answered `allow` for this `request_id`
 - **AND** the session's mode is NOT changed
 - **AND** the card flips in place to a resolved "已允许（仅本次）" state
 
 #### Scenario: Allow session approves and remembers
 
 - **WHEN** the user clicks `Allow session`（「本会话不再询问」）
-- **THEN** the hook callback returns `permissionDecision: allow` for this `request_id`（当前请求立即放行）
+- **THEN** the parked request is answered `allow` for this `request_id`（当前请求立即放行）
 - **AND** the session's mode is switched to `auto`（生效与 `desired`/`effective` 的既有语义一致）
 - **AND** the card flips in place to the "✅ 已切换自动模式" audit-trail state
 
@@ -61,13 +61,13 @@ The system SHALL support three user decisions on a permission card in the workbe
 #### Scenario: Deny rejects the call
 
 - **WHEN** the user clicks `Deny`
-- **THEN** the hook callback returns `permissionDecision: deny`
+- **THEN** the parked request is answered `deny`
 - **AND** the session's mode is not modified
 - **AND** the card flips in place to a resolved "已拒绝" state
 
 ### Requirement: Stale click handling
 
-The system SHALL distinguish a live permission card from an already-resolved one. A click on a resolved card SHALL NOT resolve any hook and SHALL surface a "请求已过期" notice to the user.
+The system SHALL distinguish a live permission card from an already-resolved one. A click on a resolved card SHALL NOT resolve any parked request and SHALL surface a "请求已过期" notice to the user.
 
 #### Scenario: Second click on a resolved card
 
@@ -83,13 +83,13 @@ The system SHALL default to `deny` whenever a permission request cannot be answe
 
 - **WHEN** a `PermissionReply` arrives for a `request_id` that has no parked responder
 - **THEN** the reply is logged and dropped
-- **AND** the hook callback (if still pending elsewhere) resolves to `deny` via its own drop path
+- **AND** the parked request (if still pending elsewhere) resolves to `deny` via its own drop path
 
 #### Scenario: Session termination while awaiting click
 
 - **WHEN** the owning session terminates while a permission card is still awaiting user click
 - **THEN** the parked oneshot is dropped
-- **AND** the hook callback resolves to `deny`
+- **AND** the parked request resolves to `deny`
 - **AND** the tool call does not execute
 
 #### Scenario: unreachable control plane parks instead of denying
@@ -98,75 +98,13 @@ The system SHALL default to `deny` whenever a permission request cannot be answe
 - **THEN** the request stays parked and is not resolved to `deny` by the absence
 - **AND** it is resolved when a client connects and answers, or when its session terminates
 
-### Requirement: Session mode gates whether a decision is requested
-
-Each session SHALL carry a mode (`ask`, `edit`, `allow`, `auto`, and any further values the shared vocabulary defines) that decides whether a tool action needs a decision at all. Under `auto` the session SHALL run without producing permission requests. The mode SHALL be a desired value held by the workbench backend, and the execution side SHALL report the mode it actually enforces. An execution body that cannot enforce a mode SHALL report that fact rather than appearing to enforce it. `auto` SHALL NOT be the default mode and SHALL leave an audit trail when selected.
-
-The mode SHALL be selectable at session creation time from the workbench surfaces (web session create and mid-session mode switch), not only assigned by defaults. On the local (in-process) claude execution path, the workbench mode SHALL map onto the claude CLI's permission-mode vocabulary by convention — `ask` → CLI default (no flag), `edit` → acceptEdits, `allow`/`auto` → bypassPermissions — applied as a spawn-time flag and switchable at runtime; an execution body that receives a mode it cannot apply SHALL NOT fail the session (non-fatal, same posture as model selection).
-
-**Hook-side gating（本变更合规修复）**: the claude driver's PreToolUse hook SHALL consult the session's currently effective mode (the shared mode unit maintained by spawn argv and runtime `SetMode`) before producing a permission request. Under a bypass tier (`allow`/`auto`) the hook SHALL resolve `allow` directly — no `PermissionRequest`, no permission card, silently and identically across every surface (the WebUI and any other consumer of the same driver path). A runtime mode switch SHALL take effect for subsequent hook consults without respawning.
-
-The permission card's `Allow session` button（「本会话不再询问」）SHALL act as a mode-switching surface: allow the current request and switch the session mode to `auto` (see「Three decision outcomes」).
-
-Sessions created without an explicit mode SHALL default to no mode (≈`ask`): every gated action asks. The mode, once set, lives on the session mapping (`desired_mode`) and SHALL be re-issued via the spawn argv on resume; `/new` and session end naturally return to the default tier.
-
-#### Scenario: auto runs without prompting
-
-- **WHEN** a session's mode is `auto` and its agent invokes a tool that would otherwise be gated
-- **THEN** no permission request is produced and the tool proceeds
-
-#### Scenario: desired and effective mode can differ
-
-- **WHEN** the workbench sets a mode an execution body cannot enforce
-- **THEN** the reported effective mode states what is actually enforced, and the difference is visible to the operator
-
-#### Scenario: auto is an explicit choice
-
-- **WHEN** a session is created without an explicit mode
-- **THEN** it does not default to `auto`
-
-#### Scenario: local claude session honors allow at creation
-
-- **WHEN** a local claude session is created with mode `allow` and its agent invokes a gated tool
-- **THEN** the tool proceeds without a permission request (bypassPermissions applied at spawn)
-
-#### Scenario: local claude mid-session switch to edit relaxes edit gating
-
-- **WHEN** a running local claude session is switched from `ask` to `edit` and then invokes a file-edit tool
-- **THEN** the edit proceeds without a permission request while other gated categories still ask
-
-#### Scenario: unknown mode is rejected, not degraded
-
-- **WHEN** a create or switch request carries a mode outside the vocabulary
-- **THEN** the request is rejected with an explicit error and the session's mode is unchanged
-
-#### Scenario: hook side gate is silent across surfaces
-
-- **WHEN** a claude session's effective mode is a bypass tier (`allow`/`auto`) and its PreToolUse hook fires for a gated tool
-- **THEN** the hook resolves `allow` directly — no permission request and no card appears on any surface (the WebUI included)
-
-#### Scenario: runtime switch takes effect on the next hook consult
-
-- **WHEN** a running claude session is switched from `ask` to `allow` mid-turn
-- **THEN** the next gated tool invocation's hook consult sees the new mode and resolves `allow` without producing a request, no respawn required
-
-#### Scenario: feishu created session defaults to asking
-
-- **WHEN** a session is created from the workbench with no mode set and its agent invokes a gated tool
-- **THEN** the permission card flow runs as usual (default ≈ `ask`)
-
-#### Scenario: resume re-issues the session mode
-
-- **WHEN** a session with `desired_mode` = `auto` is resumed
-- **THEN** the mode is re-applied via the spawn argv and the hook gate stays silent from the first tool call
-
 ### Requirement: 待批请求可按会话枚举（读模型）
 
 The system SHALL expose the currently parked permission requests of a session through a read model: for each parked request the session key, the permission `request_id`, the tool name, and the tool arguments SHALL be retrievable while the request is undecided. The read model SHALL reflect additions and resolutions immediately, and SHALL be empty once no request is parked. This read model is independent of the push channel: event delivery (the WS push) remains the realtime surface, but the read model SHALL NOT depend on having received the original event.
 
 #### Scenario: 未决请求可从读模型取得
 
-- **WHEN** an agent turn parks a permission request (hook callback unanswered)
+- **WHEN** an agent turn parks a permission request (request still undecided)
 - **THEN** the session's read model lists that request with its `request_id`, tool name, and tool arguments
 
 #### Scenario: 刷新或重连后仍可取得
@@ -314,18 +252,6 @@ fold toggle SHALL never collapse or hide another layer (no deadlock).
 - **WHEN** 操作员查看两个门控行为完全一致的模式（如 allow 与 auto 同为全放行档）的描述
 - **THEN** 两段描述不声称任何行为差异，且明确说明二者等价
 
-### Requirement: 升级决策的可见降级
-
-当会话的执行体不支持「升级（escalate）」语义时，审批卡提交升级 SHALL 产生可见结果：转录追加系统条目，说明该决策已按「仅放行一次」降级、以及操作者填写的原因已被记录；该路径下工具的执行 SHALL NOT 无任何痕迹。
-
-#### Scenario: ACP 会话提交升级
-- **WHEN** 操作者在 ACP 驱动会话的审批卡上选择「升级」并填写原因
-- **THEN** 转录出现一条系统条目说明降级与原因去向，而非静默放行
-
-#### Scenario: native 会话提交升级不回归
-- **WHEN** 操作者在 native 内核会话的审批卡上选择「升级」
-- **THEN** 升级按既有路径原样上抛，行为不因本需求回归
-
 ### Requirement: Approval answer surfacing and observability
 
 The review card SHALL bound its `answering` state: if the answer POST neither succeeds nor fails within 10 seconds, the card SHALL return to a retryable pending state with a visible error naming the timeout, instead of remaining silently disabled. The core SHALL log every approval answer it accepts (request_id, decision, session) at info level, so a click that never took effect can be distinguished from one that was never sent by comparing the browser network log with the core log.
@@ -339,3 +265,77 @@ The review card SHALL bound its `answering` state: if the answer POST neither su
 
 - **WHEN** an answer POST reaches the core and is delivered to the parked request
 - **THEN** the core log contains one info line naming the request_id, the decision, and the session, correlating with the browser's network log
+
+### Requirement: Session mode gates whether the policy gate asks for a decision
+
+Each session SHALL carry a mode (`ask`, `edit`, `allow`, `auto`, and any further values the shared vocabulary defines) that decides whether a tool action needs a decision at all. Under `auto` the session SHALL run without producing permission requests. The mode SHALL be a desired value held by the workbench backend, and the execution side SHALL report the mode it actually enforces. An execution body that cannot enforce a mode SHALL report that fact rather than appearing to enforce it. `auto` SHALL NOT be the default mode and SHALL leave an audit trail when selected.
+
+The mode SHALL be selectable at session creation time from the workbench surfaces (web session create and mid-session mode switch), not only assigned by defaults. The built-in sebas agent SHALL enforce the mode in its policy gate (see below); an execution body that receives a mode it cannot apply SHALL NOT fail the session (non-fatal, same posture as model selection).
+
+**Policy-gate gating（内置 sebas agent）**: the built-in sebas agent's policy gate SHALL consult the session's currently effective mode (the shared mode unit maintained by session creation and by the mid-session mode switch) before producing a permission request. Under a bypass tier (`allow`/`auto`) the gate SHALL resolve `allow` directly — no `PermissionRequest`, no permission card, silently and identically across every surface (the WebUI and any other consumer of the same driver path). A runtime mode switch SHALL take effect for subsequent gate consults without respawning.
+
+The permission card's `Allow session` button（「本会话不再询问」）SHALL act as a mode-switching surface: allow the current request and switch the session mode to `auto` (see「Three decision outcomes」).
+
+Sessions created without an explicit mode SHALL default to no mode (≈`ask`): every gated action asks. The mode, once set, lives on the session mapping (`desired_mode`) and SHALL be re-applied to the execution body on resume — at spawn for a driver-backed agent, on the policy gate for the built-in agent; `/new` and session end naturally return to the default tier.
+
+#### Scenario: auto runs without prompting
+
+- **WHEN** a session's mode is `auto` and its agent invokes a tool that would otherwise be gated
+- **THEN** no permission request is produced and the tool proceeds
+
+#### Scenario: desired and effective mode can differ
+
+- **WHEN** the workbench sets a mode an execution body cannot enforce
+- **THEN** the reported effective mode states what is actually enforced, and the difference is visible to the operator
+
+#### Scenario: auto is an explicit choice
+
+- **WHEN** a session is created without an explicit mode
+- **THEN** it does not default to `auto`
+
+#### Scenario: built-in sebas session honors allow at creation
+
+- **WHEN** a built-in sebas session is created with mode `allow` and its agent invokes a gated tool
+- **THEN** the tool proceeds without a permission request (the policy gate resolves `allow` under the bypass tier)
+
+#### Scenario: built-in sebas mid-session switch to edit relaxes edit gating
+
+- **WHEN** a running built-in sebas session is switched from `ask` to `edit` and then invokes a file-edit tool
+- **THEN** the edit proceeds without a permission request while other gated categories still ask
+
+#### Scenario: unknown mode is rejected, not degraded
+
+- **WHEN** a create or switch request carries a mode outside the vocabulary
+- **THEN** the request is rejected with an explicit error and the session's mode is unchanged
+
+#### Scenario: policy gate is silent across surfaces
+
+- **WHEN** a built-in sebas session's effective mode is a bypass tier (`allow`/`auto`) and its policy gate fires for a gated tool
+- **THEN** the gate resolves `allow` directly — no permission request and no card appears on any surface (the WebUI included)
+
+#### Scenario: runtime switch takes effect on the next policy-gate consult
+
+- **WHEN** a running built-in sebas session is switched from `ask` to `allow` mid-turn
+- **THEN** the next gated tool invocation's gate consult sees the new mode and resolves `allow` without producing a request, no respawn required
+
+#### Scenario: 会话未设 mode 时默认逐次询问
+
+- **WHEN** a session is created from the workbench with no mode set and its agent invokes a gated tool
+- **THEN** the permission card flow runs as usual (default ≈ `ask`)
+
+#### Scenario: resume re-issues the session mode
+
+- **WHEN** a session with `desired_mode` = `auto` is resumed
+- **THEN** the mode is re-applied to the execution body on resume and the gate stays silent from the first tool call
+
+### Requirement: 升级决策的降级在转录可见
+
+当会话的执行体不支持「升级（escalate）」语义时，审批卡提交升级 SHALL 产生可见结果：转录追加系统条目，说明该决策已按「仅放行一次」降级、以及操作者填写的原因已被记录；该路径下工具的执行 SHALL NOT 无任何痕迹。
+
+#### Scenario: ACP 会话提交升级
+- **WHEN** 操作者在 ACP 驱动会话的审批卡上选择「升级」并填写原因
+- **THEN** 转录出现一条系统条目说明降级与原因去向，而非静默放行
+
+#### Scenario: sebas 会话提交升级不回归
+- **WHEN** 操作者在 sebas 内核会话的审批卡上选择「升级」
+- **THEN** 升级按既有路径原样上抛，行为不因本需求回归

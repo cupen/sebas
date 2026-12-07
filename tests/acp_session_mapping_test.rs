@@ -13,7 +13,7 @@
 //! （生产调用面） + 真实 `fake-acp-agent` mock（`session/new` 回
 //! `acp-new-<nanoid>`，`load-ok` 接受任意 load id，`load-fails` 拒绝）。
 
-use sebas_acp::claude::manager::SessionManager;
+use sebas_acp::manager::SessionManager;
 use sebas_channels::{ChannelEvent, ChannelKey};
 use sebas_dispatch::engine::{DispatchHandle, Out};
 use sebas_dispatch::state::{MappingState, SessionMap, session_map_row};
@@ -67,7 +67,7 @@ fn acp_manager() -> SessionManager {
     let mut agents = HashMap::new();
     agents.insert(
         "acp".to_string(),
-        sebas_acp::claude::manager::AgentEntry {
+        sebas_acp::manager::AgentEntry {
             driver: Arc::new(sebas_acp::AcpDriver),
             startup_timeout: Duration::from_secs(10),
         },
@@ -89,9 +89,7 @@ async fn spawn_fresh(
         &key(),
         "hi",
         "acp",
-        "acp", // driver tag
         vec![fake_acp().to_string_lossy().into_owned(), scenario.into()],
-        None,
         None,
         None,
     )
@@ -120,9 +118,7 @@ async fn resume(
         old_sid,
         "hi",
         "acp",
-        "acp", // driver tag
         vec![fake_acp().to_string_lossy().into_owned(), scenario.into()],
-        None,
         None,
         None,
     )
@@ -249,9 +245,7 @@ async fn acp_resume_uses_mapped_real_id_after_restart() {
         &old,
         &prompt,
         "acp",
-        "acp", // driver tag
         vec![fake_acp().to_string_lossy().into_owned(), "load-ok".into()],
-        None,
         None,
         None,
     )

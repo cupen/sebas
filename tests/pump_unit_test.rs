@@ -1,10 +1,10 @@
-//! pump 节流契约单测（见 openspec/specs/feishu-cards/spec.md）。合成 mpsc Receiver 喂事件，断言：
+//! pump 节流契约单测（见 openspec/drafts/specs/feishu-cards/spec.md）。合成 mpsc Receiver 喂事件，断言：
 //! 5 个 TextDelta 合并成 1 个 UpdateCard（≤1/150ms）；Finished 立即再发 ✅；
 //! terminal Error 立即发 ❌ + 清 mapping；通道关闭 drop_card + 退出。
-//! 不依赖 fake-claude 二进制。
+//! 不依赖 fake-acp-agent 二进制。
 
 use sebas::run::spawn_acp_pump;
-use sebas_acp::claude::session::AcpEvent;
+use sebas_acp::session::DriverEvent;
 use sebas_dispatch::engine::{DispatchHandle, Out};
 use sebas_dispatch::state::{Mapping, SessionMap};
 use std::sync::Arc;
@@ -29,12 +29,12 @@ async fn five_deltas_merge_into_one_updatecard() {
     let map = SessionMap::new();
     let (router, mut out_rx) = DispatchHandle::new(map);
     router.seed_card("s1".into(), "hi".into()).await;
-    let (tx, rx) = mpsc::channel::<AcpEvent>(64);
+    let (tx, rx) = mpsc::channel::<DriverEvent>(64);
     let rx = Arc::new(tokio::sync::Mutex::new(rx));
     spawn_acp_pump(rx, router.clone(), "s1".into());
 
     for i in 0..5 {
-        tx.send(AcpEvent::TextDelta {
+        tx.send(DriverEvent::TextDelta {
             session_id: "s1".into(),
             delta: format!("chunk{i} "),
         })
@@ -68,17 +68,17 @@ async fn finished_flushes_immediately_after_stream() {
     let map = SessionMap::new();
     let (router, mut out_rx) = DispatchHandle::new(map);
     router.seed_card("s2".into(), "p".into()).await;
-    let (tx, rx) = mpsc::channel::<AcpEvent>(64);
+    let (tx, rx) = mpsc::channel::<DriverEvent>(64);
     let rx = Arc::new(tokio::sync::Mutex::new(rx));
     spawn_acp_pump(rx, router.clone(), "s2".into());
 
-    tx.send(AcpEvent::TextDelta {
+    tx.send(DriverEvent::TextDelta {
         session_id: "s2".into(),
         delta: "x".into(),
     })
     .await
     .unwrap();
-    tx.send(AcpEvent::Finished {
+    tx.send(DriverEvent::Finished {
         session_id: "s2".into(),
     })
     .await
@@ -112,17 +112,17 @@ async fn terminal_error_flushes_removes_and_exits() {
         .unwrap();
     let (router, mut out_rx) = DispatchHandle::new(map.clone());
     router.seed_card("s3".into(), "p".into()).await;
-    let (tx, rx) = mpsc::channel::<AcpEvent>(64);
+    let (tx, rx) = mpsc::channel::<DriverEvent>(64);
     let rx = Arc::new(tokio::sync::Mutex::new(rx));
     spawn_acp_pump(rx, router.clone(), "s3".into());
 
-    tx.send(AcpEvent::TextDelta {
+    tx.send(DriverEvent::TextDelta {
         session_id: "s3".into(),
         delta: "before".into(),
     })
     .await
     .unwrap();
-    tx.send(AcpEvent::Error {
+    tx.send(DriverEvent::Error {
         session_id: "s3".into(),
         message: "crashed".into(),
         terminal: true,
@@ -167,11 +167,11 @@ async fn model_rejection_error_is_immediate_in_the_pump() {
     let (router, mut out_rx) = DispatchHandle::new(map);
     // 接收回执相位（SEED + prompt）——拒绝到达时的典型窗口。
     router.seed_card("s-model".into(), "p".into()).await;
-    let (tx, rx) = mpsc::channel::<AcpEvent>(64);
+    let (tx, rx) = mpsc::channel::<DriverEvent>(64);
     let rx = Arc::new(tokio::sync::Mutex::new(rx));
     spawn_acp_pump(rx, router.clone(), "s-model".into());
 
-    tx.send(AcpEvent::Error {
+    tx.send(DriverEvent::Error {
         session_id: "s-model".into(),
         message: format!(
             "set model \"bad-model\" 被拒绝（Invalid params），{}",
@@ -218,11 +218,11 @@ async fn unmarked_nonterminal_error_keeps_the_streaming_arm() {
     let map = SessionMap::new();
     let (router, mut out_rx) = DispatchHandle::new(map);
     router.seed_card("s-pair".into(), "p".into()).await;
-    let (tx, rx) = mpsc::channel::<AcpEvent>(64);
+    let (tx, rx) = mpsc::channel::<DriverEvent>(64);
     let rx = Arc::new(tokio::sync::Mutex::new(rx));
     spawn_acp_pump(rx, router.clone(), "s-pair".into());
 
-    tx.send(AcpEvent::Error {
+    tx.send(DriverEvent::Error {
         session_id: "s-pair".into(),
         message: "agent declined the request".into(),
         terminal: false,

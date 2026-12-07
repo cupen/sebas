@@ -13,7 +13,7 @@
  * 承担（placeholder + composer 起点的 50ms 轮询、`retries: 0`）——两处口径
  * 不重复：本文件管「一回合=一气泡」，新文件管「回合进行中即上屏」。
  *
- * The "stream" trigger makes fake-claude emit 5 text chunks, pause 800ms,
+ * The "stream" trigger makes fake-acp-agent emit 5 text chunks, pause 800ms,
  * then finish. We spawn with the trigger and open the page immediately.
  * The conversation view renders the whole streamed turn as ONE assistant
  * bubble — the chunks concatenate in arrival order inside the turn (2.1:

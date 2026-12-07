@@ -239,6 +239,18 @@ pub fn forward_slash(p: &Path) -> String {
     p.to_string_lossy().replace('\\', "/")
 }
 
+/// 工作区构建的 `fake-acp-agent` 绝对路径（ACP 桩，
+/// `crates/sebas-acp/tests/bin/fake-acp-agent.rs`）。
+///
+/// 根包的集成测试**取不到** `CARGO_BIN_EXE_fake-acp-agent`——该变量只为
+/// 「同包」的 bin 设置，而桩住在 `sebas-acp`。改从同目录的 `sebas` 二进制
+/// 派生（`target/debug/fake-acp-agent`），与 `cargo build` 的产物布局一致。
+pub fn fake_acp_agent_bin() -> PathBuf {
+    let mut path = PathBuf::from(env!("CARGO_BIN_EXE_sebas"));
+    path.set_file_name(format!("fake-acp-agent{}", std::env::consts::EXE_SUFFIX));
+    path
+}
+
 /// 单进程工作台沙箱（lean-workbench-phase1 D10）。
 ///
 /// 一个 `sebas` 进程承载一切：HTTP/WS 面、会话引擎、agent 子进程。方法面只
@@ -259,7 +271,8 @@ pub struct Sandbox {
 
 impl Sandbox {
     /// Fresh sandbox with a written config: every path inside the sandbox,
-    /// webui on a probed free port, fake-claude from the workspace build.
+    /// webui on a probed free port, the workspace-built `fake-acp-agent` as
+    /// the `claude` agent's ACP command.
     pub fn new(test_name: &str, sub: &str) -> Self {
         let dir = SandboxDir::new(test_name, sub);
         let path = dir.path.clone();
@@ -273,16 +286,17 @@ impl Sandbox {
         let webui_port = free_port();
         let config_path = path.join("config.toml");
         let core_log = path.join("core.log");
-        let fake_claude = forward_slash(Path::new(env!("CARGO_BIN_EXE_fake-claude")));
+        // own-sebas-agent 6.2：claude 桥退役后，`claude` 这个 agent **键名**
+        // 保留（几十条旅程按它建会话），但驱动形态只剩通用 ACP——桩换成
+        // `fake-acp-agent`，参数进 `command` 数组。
+        let fake_acp = forward_slash(&fake_acp_agent_bin());
 
         // TOML basic strings reject bare backslashes — normalize to `/`
         // (Windows accepts forward slashes everywhere we touch files).
         let toml = format!(
             r#"[acp.agents.claude]
-driver = "claude"
-path = "{fake_claude}"
-sessions_dir = "{}"
-work_dir = "{}"
+driver = "acp"
+command = ["{fake_acp}"]
 
 [media]
 download_dir = "{}"
@@ -302,8 +316,6 @@ enabled = true
 host = "127.0.0.1"
 port = {webui_port}
 "#,
-            forward_slash(&path.join("claude-sessions")),
-            forward_slash(&path.join("work")),
             forward_slash(&path.join("downloads")),
             forward_slash(&path),
             forward_slash(&path.join("agents-skills")),
@@ -480,28 +492,35 @@ port = {webui_port}
         format!("http://127.0.0.1:{}", self.webui_port)
     }
 
-    /// （session-parallel-liveness-and-unread-polish 1.2）给 fake-claude agent
+    /// （session-parallel-liveness-and-unread-polish 1.2）给 fake ACP agent
     /// 追加 argv（如 `--delay-init-ms 2500` 拉长握手）。在 spawn 之前调用；
-    /// 按文本把 args 写进既有的 `[acp.agents.claude]` 段。
+    /// 往 `[acp.agents.claude]` 段的 `command` 数组尾部追加。
     pub fn append_acp_args(&self, extra: &[&str]) {
         let config = std::fs::read_to_string(&self.config_path)
             .unwrap_or_else(|e| panic!("read config {}: {e}", self.config_path.display()));
-        let quoted = extra
-            .iter()
-            .map(|a| format!("\"{a}\""))
-            .collect::<Vec<_>>()
-            .join(", ");
-        let anchor = "driver = \"claude\"\n";
-        assert!(
-            config.contains(anchor) && !config.contains("args ="),
-            "sandbox claude section must exist and carry no args yet"
-        );
-        let rewritten = config.replacen(anchor, &format!("{anchor}args = [{quoted}]\n"), 1);
+        let anchor = "\ncommand = [";
+        let open = config
+            .find(anchor)
+            .map(|i| i + anchor.len() - 1)
+            .unwrap_or_else(|| panic!("sandbox claude section must carry a command array"));
+        let close = open
+            + config[open..]
+                .find(']')
+                .unwrap_or_else(|| panic!("command array must close"));
+        let mut items = config[open + 1..close].trim().to_string();
+        for arg in extra {
+            if !items.is_empty() {
+                items.push_str(", ");
+            }
+            // 桩只吃 ASCII 旗标/路径；`forward_slash` 已消除反斜杠转义面。
+            items.push_str(&format!("\"{arg}\""));
+        }
+        let rewritten = format!("{}[{}]{}", &config[..open], items, &config[close + 1..]);
         std::fs::write(&self.config_path, rewritten)
             .unwrap_or_else(|e| panic!("write config {}: {e}", self.config_path.display()));
     }
 
-    /// workbench-turn-queue：给 fake-claude 加 `--slow-ms`，让每个 turn 在
+    /// workbench-turn-queue：给 fake ACP agent 加 `--slow-ms`，让每个 turn 在
     /// 内容帧之后、result 之前停留 `ms` 毫秒——WORKING 窗口因此确定性的长，
     /// 忙中提交必然入队。必须在 spawn 之前调用。
     pub fn slow_fake_agent(&self, ms: u64) {
@@ -521,123 +540,6 @@ port = {webui_port}
         };
         assert_ne!(toml, patched, "turn_stall_timeout patch did not apply");
         std::fs::write(&self.config_path, patched).expect("write config");
-    }
-
-    /// （add-agent-mode-selection）给 fake-claude 加 `--journal`，让每个
-    /// spawn 的 argv 与 in/out 帧都落盘——argv 断言（mode 是否进了子进程
-    /// 参数）与运行时切换断言（mode_change 记录）的数据源。必须在 spawn
-    /// 之前调用。
-    pub fn journal_fake_agent(&self) -> std::path::PathBuf {
-        let journal = self.path.join("fake-claude-journal.jsonl");
-        // TOML basic strings treat `\` as an escape — the path must go in with
-        // forward slashes (same convention as the base config), or Windows
-        // workbenches die at startup on a parse error.
-        self.append_acp_args(&["--journal", &forward_slash(&journal)]);
-        journal
-    }
-
-    /// （session-slash-commands 5.2）给 fake-claude 加 `--advertise-commands`
-    /// + `--journal`。必须在 spawn 之前调用；返回 journal 路径。
-    pub fn advertising_journal_fake_agent(&self) -> std::path::PathBuf {
-        let journal = self.path.join("fake-claude-journal.jsonl");
-        self.append_acp_args(&[
-            "--advertise-commands",
-            "--journal",
-            &forward_slash(&journal),
-        ]);
-        journal
-    }
-
-    /// fake-provider-upstream 3.2：给 sandbox config 追加 `[provider.<name>]`
-    /// 段（哑 key + `base_url_anthropic` 指向 fake 上游 + models 列表），让
-    /// provider 直连路径拨到本地假上游。既有段逐字不变——必须在 spawn 之前
-    /// 调用。
-    pub fn enable_fake_provider(&self, base_url: &str) {
-        let config = std::fs::read_to_string(&self.config_path)
-            .unwrap_or_else(|e| panic!("read config {}: {e}", self.config_path.display()));
-        assert!(
-            !config.contains("[provider.fake]"),
-            "enable_fake_provider called twice"
-        );
-        let patched = format!(
-            "{config}\n# fake-provider-upstream：本地 Anthropic 线协议假上游（可拨，\n\
-             # 零外呼）。哑上游 key——journal 会明文记 header，绝不可指向生产。\n\
-             [provider.fake]\napi_key = \"sk-fake-upstream-dummy\"\n\
-             base_url_anthropic = \"{base_url}\"\nmodels = [\"test\", \"test/text\", \"test/tool-use\", \"test/thinking\", \"test/full\", \"test/empty\", \"test/long\", \"test/error\", \"test/tools-parallel\"]\n"
-        );
-        std::fs::write(&self.config_path, patched).expect("write config");
-    }
-
-    /// fake-provider-upstream 3.5：把 `[acp.agents.claude]` 的 `path` 换成
-    /// **真 claude-code 二进制**（并丢掉 fake-claude 专属 `args`），让
-    /// agent-loop 旅程跑真实 ACP 执行体。必须在 spawn core 之前调用。
-    pub fn set_agent_claude_path(&self, path: &str) {
-        let toml = std::fs::read_to_string(&self.config_path)
-            .unwrap_or_else(|e| panic!("read config {}: {e}", self.config_path.display()));
-        let mut lines: Vec<String> = toml.lines().map(str::to_string).collect();
-        let start = lines
-            .iter()
-            .position(|l| l.trim() == "[acp.agents.claude]")
-            .unwrap_or_else(|| panic!("[acp.agents.claude] section not found"));
-        let end = lines[start + 1..]
-            .iter()
-            .position(|l| l.trim_start().starts_with('['))
-            .map(|i| i + start + 1)
-            .unwrap_or(lines.len());
-        let mut section: Vec<String> = vec![lines[start].clone()];
-        for line in &lines[start + 1..end] {
-            let key = line.split('=').next().unwrap_or("").trim();
-            if key == "path" || key == "args" {
-                continue;
-            }
-            section.push(line.clone());
-        }
-        section.push(format!("path = \"{}\"", forward_slash(Path::new(path))));
-        let mut rebuilt: Vec<String> = lines[..start].to_vec();
-        rebuilt.extend(section);
-        rebuilt.extend(lines[end..].to_vec());
-        lines = rebuilt;
-        std::fs::write(&self.config_path, lines.join("\n") + "\n").expect("write config");
-    }
-
-    /// （embed-pi-agent-runtime 6.3）把内置 `native`（PI）槽位的会话落点钉进
-    /// 沙箱：`[acp.agents.pi] driver = "pi" sessions_dir = …`。pi 已在 core 进程
-    /// 内运行，`path` / `args` 已忽略——不再写 fake pi 桩路径。必须在 spawn core
-    /// 之前调用。
-    pub fn set_agent_pi_sessions_dir(&self, sessions_dir: &str) {
-        let toml = std::fs::read_to_string(&self.config_path)
-            .unwrap_or_else(|e| panic!("read config {}: {e}", self.config_path.display()));
-        let section = format!(
-            "\n[acp.agents.pi]\ndriver = \"pi\"\nsessions_dir = \"{}\"\n",
-            forward_slash(Path::new(sessions_dir)),
-        );
-        assert!(
-            !toml.contains("[acp.agents.pi]"),
-            "sandbox config already carries [acp.agents.pi]"
-        );
-        std::fs::write(&self.config_path, toml + &section).expect("write config");
-    }
-
-    /// （add-claude-model-slots 5.1）给 `[acp.agents.claude]` 追加结构化模型
-    /// 档位映射（`[acp.agents.claude.models]` 子表）。必须在 spawn core 之前
-    /// 调用（种子只在启动时导入一次）。
-    pub fn set_agent_claude_models(&self, entries: &[(&str, &str)], default_slot: &str) {
-        let toml = std::fs::read_to_string(&self.config_path)
-            .unwrap_or_else(|e| panic!("read config {}: {e}", self.config_path.display()));
-        assert!(
-            toml.contains("[acp.agents.claude]"),
-            "sandbox config must carry [acp.agents.claude] before adding a slot mapping"
-        );
-        assert!(
-            !toml.contains("[acp.agents.claude.models]"),
-            "sandbox config already carries a claude slot mapping"
-        );
-        let mut section = String::from("\n[acp.agents.claude.models]\n");
-        for (slot, model) in entries {
-            section.push_str(&format!("{slot} = \"{model}\"\n"));
-        }
-        section.push_str(&format!("default = \"{default_slot}\"\n"));
-        std::fs::write(&self.config_path, toml + &section).expect("write config");
     }
 
     /// fake-provider-upstream 3.1：spawn 一个**真 `sebas fake-provider` 子进程**
@@ -1277,27 +1179,6 @@ mod tests {
     }
 
     #[test]
-    fn enable_fake_provider_patches_config() {
-        // fake-provider-upstream 3.2：模板追加 `[provider.fake]`（哑 key + 指向
-        // fake 的 base_url + 场景模型列表）；既有段不动。
-        let sb = Sandbox::new("self", "fake-provider-patch");
-        let before = std::fs::read_to_string(&sb.config_path).expect("base config");
-        sb.enable_fake_provider("http://127.0.0.1:12345");
-        let after = std::fs::read_to_string(&sb.config_path).expect("patched config");
-
-        assert!(after.starts_with(&before), "既有配置只能追加，不能改写");
-        assert!(after.contains("[provider.fake]"));
-        assert!(after.contains("api_key = \"sk-fake-upstream-dummy\""));
-        assert!(after.contains("base_url_anthropic = \"http://127.0.0.1:12345\""));
-        assert!(after.contains("\"test/tool-use\""));
-        assert_eq!(
-            after.matches("[provider.fake]").count(),
-            1,
-            "stanza must appear exactly once"
-        );
-    }
-
-    #[test]
     fn base_config_is_single_process_and_isolated() {
         // lean-workbench-phase1 D10：模板只钉单进程需要的边界——config 里不再
         // 有 `[service.core]` channel / `[router]` listen、也没有通道密钥。
@@ -1321,21 +1202,21 @@ mod tests {
     }
 
     #[test]
-    fn set_agent_claude_path_rewrites_only_that_section() {
-        // fake-provider-upstream 3.5：真 claude-code 取代 fake-claude 桩，
-        // 同段的 sessions_dir/work_dir 保留，树里不留 fake-claude 路径。
-        let sb = Sandbox::new("self", "claude-path");
-        sb.set_agent_claude_path("/opt/bin/claude");
+    fn append_acp_args_grows_the_command_array() {
+        // own-sebas-agent 6.2：桩的旗标进 `command` 数组（不再是 `args`）。
+        let sb = Sandbox::new("self", "append-acp-args");
+        sb.slow_fake_agent(800);
+        sb.append_acp_args(&["--journal", "/tmp/j.jsonl"]);
         let cfg = std::fs::read_to_string(&sb.config_path).expect("config");
-        assert!(cfg.contains("[acp.agents.claude]"));
-        assert!(cfg.contains("path = \"/opt/bin/claude\""));
         assert!(
-            !cfg.contains("fake-claude"),
-            "fake-claude path must be gone: {cfg}"
+            cfg.contains("command = [\"")
+                && cfg.contains("\"--slow-ms\", \"800\", \"--journal\", \"/tmp/j.jsonl\"]"),
+            "flags must append to the command array in order: {cfg}"
         );
-        assert!(cfg.contains("sessions_dir ="));
-        assert!(cfg.contains("work_dir ="));
-        assert!(cfg.contains("driver = \"claude\""));
+        assert!(
+            !cfg.contains("args ="),
+            "the retired `args` key must not appear: {cfg}"
+        );
     }
 
     #[test]

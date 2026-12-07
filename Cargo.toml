@@ -6,21 +6,9 @@ rust-version = "1.97"
 
 [workspace]
 resolver = "2"
-members = ["sebas-dispatch", "sebas-acp", "sebas-provider", "sebas-webui", "xtask", "sebas-agent", "sebas-channels", "sebas-schema-derive", "sebas-domain", "sebas-db", "sebas-models", "sebas-pi-embedded", "crates/libactor"]
-# vendor 目录里的 path 依赖默认会被自动收编为 workspace 成员，进而以它自己的
-# default features（含 ftui → nightly-only E0554）参与 `cargo check --workspace`。
-# 显式排除：只经 `sebas-pi-embedded`（default-features=false）消费。
-exclude = ["vendor/pi_agent_rust"]
+members = ["crates/sebas-dispatch", "crates/sebas-acp", "crates/sebas-provider", "crates/sebas-llm", "crates/sebas-webui", "crates/sebas-agent", "crates/sebas-channels", "crates/sebas-schema-derive", "crates/sebas-domain", "crates/sebas-db", "crates/sebas-models", "crates/libactor"]
 
 [workspace.dependencies]
-# （embed-pi-agent-runtime 1.1 / design D1）pi agent 运行时以进程内库形态编入。
-# crates.io 0.9.0 的 fsqlite 0.4.10 pins 在 x86_64 触发 E0554（nightly-only
-# core_intrinsics）；上游 main（rev c81d0b8）已升 fsqlite 0.5.x 并把 MSRV 抬到
-# 1.97，但在 rustc 1.100 上仍有一处 HRTB 推断不过（见 vendor 内补丁）。故按
-# 上游 `include` 清单 vendor 该 rev + 3 行修复，经下方 [patch] 接入；上游
-# 发版且含修复后切回 git/版本号并删 vendor。
-pi_agent_rust = { path = "vendor/pi_agent_rust", default-features = false }
-
 # 共享 actor 执行模型（formalize-actor-interface）：叶子 crate，不带 sebas-
 # 前缀——sebas-db 依赖它之后，`cargo tree -p sebas-db` 仍不含任何 sebas-*
 # （tests/persistence_runtime_test.rs 的机械断言）。
@@ -31,14 +19,11 @@ libactor = { path = "crates/libactor" }
 opt-level = "z"        # 体积优先
 # lto = true             # 跨 crate LTO
 codegen-units = 1      # 单 codegen unit，最大化内联/去重
-# （embed-pi-agent-runtime 1.2 / design D3）dev 默认 unwind：pi 进程内 panic
-# 需被会话线程的 catch_unwind 接住；panic=abort 会让任何 pi panic 直接终止
-# 整个 core（QA/e2e 用的就是 dev 构建）。release 不动。
 strip = true           # 移除符号表
 debug = false          # 不带 debug info
 
 
-# Release profile: 体积优先（瘦身审查 2026-12：pi runtime/依赖筛查留给后续依赖手术）
+# Release profile: 体积优先（瘦身审查 2026-12：依赖筛查留给后续依赖手术）
 # dev profile 不追求体积——开发迭代优先快，勿改回体积向配置。
 [profile.release]
 lto = true
@@ -52,24 +37,24 @@ debug = false
 # 与工作台 `routes::encode_session_key` 同一算法（urlencoded `channel\0reference`）：
 # 审批通知里的会话键必须与前端认的那张键逐字一致。
 urlencoding = "2"
-sebas-dispatch = { path = "sebas-dispatch" }
-sebas-acp = { path = "sebas-acp" }
-# （embed-pi-agent-runtime 4.1）driver="pi" 的进程内执行体；装配点从这里取
-# `EmbeddedPiDriver` 与内存凭据类型（pi 子进程驱动已退役）。
-sebas-pi-embedded = { path = "sebas-pi-embedded" }
+sebas-dispatch = { path = "crates/sebas-dispatch" }
+sebas-acp = { path = "crates/sebas-acp" }
 # 模型目录 / provider 定义 / fake 上游（lean-workbench-phase1 D4）。
-sebas-provider = { path = "sebas-provider" }
-sebas-webui = { path = "sebas-webui" }
-sebas-agent = { path = "sebas-agent" }
-sebas-channels = { path = "sebas-channels" }
+sebas-provider = { path = "crates/sebas-provider" }
+sebas-webui = { path = "crates/sebas-webui" }
+sebas-agent = { path = "crates/sebas-agent" }
+# 内核的 LLM 通道词表（`LlmClient` / `LlmRequest` / fake 客户端）在
+# own-sebas-agent 5.1 由根 crate 直接装配。
+sebas-llm = { path = "crates/sebas-llm" }
+sebas-channels = { path = "crates/sebas-channels" }
 # 编译期 schema 提取：Row struct 即建表事实源（sqlite-auto-schema-sync D1）。
-sebas-schema-derive = { path = "sebas-schema-derive" }
+sebas-schema-derive = { path = "crates/sebas-schema-derive" }
 # 中立共享域层：跨角色域概念的唯一定义处（add-domain-layer）。
-sebas-domain = { path = "sebas-domain" }
+sebas-domain = { path = "crates/sebas-domain" }
 # 持久层 runtime：连接配方 / schema 同步 / 单写 actor 的唯一提供者（extract-sebas-db）。
-sebas-db = { path = "sebas-db" }
+sebas-db = { path = "crates/sebas-db" }
 # core 各表的 ActiveRecord struct 与域查询（extract-sebas-db D2）。
-sebas-models = { path = "sebas-models" }
+sebas-models = { path = "crates/sebas-models" }
 tokio = { version = "1.40", features = ["full"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -113,16 +98,3 @@ tokio-tungstenite = "0.24"
 [[bin]]
 name = "sebas"
 path = "src/main.rs"
-
-[[bin]]
-name = "fake-claude"
-path = "tests/bin/fake-claude.rs"
-
-# （fix-webui-qa-round2 1.5，D-C5）vendor 补丁：cc-agent-sdk 0.1.7 的
-# hook_callback 处理在 await hook future 期间持有 hook_callbacks 注册表
-# 锁——并行 tool_use 的第二个 PreToolUse 请求被串行阻塞到第一个审批出结果
-# （GUI 验收 D-C5「并行审批一次只渲染一张卡」的根因）。0.1.7 是 crates.io
-# 最新版（无上游修复可升），故 vendor 一份并做最小修复：克隆回调后、
-# await 之前先放锁。除该处与注释外与 0.1.7 逐字节一致。
-[patch.crates-io]
-cc-agent-sdk = { path = "vendor/cc-agent-sdk" }

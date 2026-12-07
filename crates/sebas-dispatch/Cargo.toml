@@ -1,0 +1,28 @@
+[package]
+name = "sebas-dispatch"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1.40", features = ["sync", "macros", "rt-multi-thread"] }
+tracing = "0.1"
+thiserror = "2"
+anyhow = "1"
+sebas-channels = { path = "../sebas-channels" }
+# provider 卡片展示/探测需读内置 preset 表（preset 数据跟随代码）。
+sebas-provider = { path = "../sebas-provider" }
+sebas-acp = { path = "../sebas-acp" }
+# 中立共享域层（add-domain-layer）：跨角色域概念的唯一定义处。
+sebas-domain = { path = "../sebas-domain" }
+# 模型调用面（own-sebas-agent 2.1）：自动标题经其一次性客户端契约出网，
+# 供应商协议只在 sebas-llm 内实现。
+sebas-llm = { path = "../sebas-llm" }
+# session_map 表的 ActiveRecord 行（persist-session-map 1.2：行与映射持久化
+# 形状合一；映射 ↔ 行的转换在本 crate，行定义在 models）。
+sebas-models = { path = "../sebas-models" }
+async-trait = "0.1"
+
+[dev-dependencies]
+tempfile = "3"

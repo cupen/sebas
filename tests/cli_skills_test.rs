@@ -81,7 +81,7 @@ impl Sandbox {
     fn write_config(&self) {
         let store = self.store().display().to_string().replace('\\', "/");
         let toml = format!(
-            "[skills]\ndir = \"{store}\"\n\n[acp.agents.claude]\ndriver = \"claude\"\n\n\
+            "[skills]\ndir = \"{store}\"\n\n[acp.agents.claude]\ndriver = \"acp\"\ncommand = [\"sebas-not-a-binary-xyz\"]\n\n\
              [acp.agents.gemini]\ndriver = \"acp\"\ncommand = [\"sebas-not-a-binary-xyz\"]\n"
         );
         fs::write(self.config_path(), toml).unwrap();

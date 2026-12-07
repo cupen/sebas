@@ -23,7 +23,7 @@
  *     一致），建会话/关闭**不再**跟随 live 会话统计（round10 的
  *     total_sessions 口径与面板内容不一致，QA-1 UX 缺口 3），归档才涨。
  *
- * 数据源：fake-claude 触发词（`table` 富 markdown / `drip` 流式）——与
+ * 数据源：fake-acp-agent 触发词（`table` 富 markdown / `drip` 流式）——与
  * qa-round7-transcript-layout、conversation-streaming 同机制，零装配改动。
  */
 import { expect, test, type Page } from '@playwright/test'

@@ -9,110 +9,13 @@
 //! dispatch 层的编排职责（见 `crate::dispatch::seed_and_send_root_card`）：
 //! ACP 生命周期 → router 状态，飞书卡片 → Out 指令副作用，两条线在此分离。
 
-use crate::spawn_env::resolve_spawn_overrides;
-use sebas_acp::claude::ClaudeCodeDriver;
-use sebas_acp::claude::manager::SessionManager;
-use sebas_acp::claude::session::{AcpCommand, AcpEvent};
+use sebas_acp::manager::SessionManager;
+use sebas_acp::session::{DriverCommand, DriverEvent};
 use sebas_channels::ChannelKey;
 use sebas_dispatch::engine::DispatchHandle;
 use std::sync::Arc;
 use std::time::Duration;
 use tracing::{debug, warn};
-
-/// 触发 abort 的 env var 名（openspec/specs/provider-management/spec.md）。
-///
-/// 当 [`crate::spawn_env::compute_provider_resolution`] 检测到配置错误
-/// （缺失 provider / `api_key_env` 未设 / router.listen 空等），driver
-/// 会把单一 env var `SEBAS_PROVIDER_ERROR=<reason>` 注入 `extra_env`。
-/// spawn wrapper 看到这条 var 就立刻 `eprintln!` + `exit(1)`，不真的去
-/// fork `claude` 子进程。这是把「silent Off fallback」升级为「in-band
-/// error signal」的关键链路：用户能从 sebas stderr 直接看到原因，而不是
-/// 看到 claude 启动了但啥都没发生（然后猜是 sebas / claude / 网络哪个环节）。
-///
-/// 常量本体收拢在 [`crate::spawn_env`]（env posture 检测同样要认得它），
-/// 这里 re-export 维持既有引用路径不变。
-pub(crate) use crate::spawn_env::SEBAS_PROVIDER_ERROR_ENV;
-
-/// Pull the openspec/specs/provider-management/spec.md abort reason out of an `extra_env` list,
-/// if present. Pure function, easy to unit-test. Returns `None` when the
-/// signal is absent (the common case).
-pub(crate) fn extract_provider_error(extra_env: &[(String, String)]) -> Option<&str> {
-    extra_env
-        .iter()
-        .find(|(k, _)| k == SEBAS_PROVIDER_ERROR_ENV)
-        .map(|(_, v)| v.as_str())
-}
-
-/// Check `extra_env` for the openspec/specs/provider-management/spec.md abort signal. If the
-/// signal is present, print the reason to stderr and `std::process::exit(1)`.
-///
-/// `pub(crate)` so the spawn wrapper can call it directly; integration
-/// tests bypass this layer (they pass already-empty env) so they don't
-/// trigger the abort path by accident.
-///
-/// Why `std::process::exit` and not returning `Err`: the parent daemon
-/// has no way to surface the reason to the Feishu card cleanly mid-spawn
-/// (we haven't even recorded the `session_id` yet), and the user-visible
-/// failure mode of "claude started but produced nothing" is exactly what
-/// we're trying to eliminate. A noisy non-zero exit with a stderr line is
-/// strictly better than the silent fallback we're replacing.
-pub(crate) fn abort_if_provider_error(extra_env: &[(String, String)]) {
-    if let Some(reason) = extract_provider_error(extra_env) {
-        eprintln!(
-            "sebas: provider configuration error; refusing to launch claude.\n  reason: {reason}"
-        );
-        // exit code 1: 与 `sebas` 其它「配置错不启动」路径一致；reason 已
-        // 打到 stderr，daemon log 同步能看到。
-        std::process::exit(1);
-    }
-}
-
-/// Compute (extra_env, full command) from provider state + router config.
-/// Centralizes the spawn-time translation.
-///
-/// 分派按 **driver tag**（add-claude-model-slots review 修复：按 agent id
-/// 分派会让任何 id ≠ `claude` 的 claude-driver agent 拿不到模型 env——
-/// 调用方把 `agent.driver_tag()` 传进来）：
-///
-/// - `claude`：走 [`resolve_spawn_overrides`]（`ANTHROPIC_BASE_URL` /
-///   `ANTHROPIC_AUTH_TOKEN` 凭据半边 + 由 `mapping` 档位映射派生的模型 env）。
-/// - `pi`（embed-pi-agent-runtime 4.3）：进程内 embedded 驱动自己消费 provider
-///   注册表（会话创建时内存注入凭据），spawn 侧**不产任何 env / argv**——
-///   与其它 ACP agent 同一分支。
-/// - 其它 ACP agent：自管 provider，command 原样（env 空）。
-///
-/// `mapping`（add-claude-model-slots 2.2）是 spawn 所用 claude agent 的档位
-/// 映射（装配点从解析出的 agent 定义传入）；`None` = 无映射，模型 env 零键。
-///
-/// Before returning, runs [`abort_if_provider_error`] — if `extra_env`
-/// carries the in-band error signal, the process exits here and never
-/// returns. The spawn call site therefore doesn't need to re-check.
-fn spawn_overrides(
-    driver: &str,
-    command: Vec<String>,
-    mapping: Option<&sebas_models::agent::ModelSlotMapping>,
-) -> (Vec<(String, String)>, Vec<String>) {
-    if driver != "claude" {
-        return (Vec::new(), command);
-    }
-    let state = sebas_dispatch::provider_state::load();
-    let driver = ClaudeCodeDriver;
-    let (extra_env, extra_args) = resolve_spawn_overrides(&driver, &state, mapping);
-    abort_if_provider_error(&extra_env);
-    let mut full = command;
-    full.extend(extra_args);
-    (extra_env, full)
-}
-
-/// 从解析出的 launch 定义取 claude 档位映射（非 claude / 无映射 → `None`）。
-pub fn agent_model_mapping(
-    agent: &crate::config::AgentConfig,
-) -> Option<sebas_models::agent::ModelSlotMapping> {
-    match agent {
-        crate::config::AgentConfig::Claude(c) => c.models.clone(),
-        _ => None,
-    }
-}
 
 /// Create the ACP session, send the initial prompt, and flip the router's
 /// Spawning placeholder to Active (draining queued prompts). No Feishu side
@@ -120,7 +23,7 @@ pub fn agent_model_mapping(
 /// the root card can go out before the pump starts. Returns a clone of the
 /// session's event receiver taken BEFORE the initial prompt is sent, so a
 /// crash-on-first-prompt terminal event survives the wrapper's eager table
-/// removal (D6). `pub` for integration tests (tests/spawn_race_test.rs);
+/// removal (D6). `pub` for integration tests (tests/acp_session_mapping_test.rs);
 /// not part of the stable API.
 ///
 /// `model`（add-acp-model-selection D3）：创建时请求的模型 id。`Some` 时在
@@ -137,20 +40,16 @@ pub async fn acp_spawn_and_activate(
     key: &ChannelKey,
     prompt: &str,
     kind: &str,
-    driver: &str,
     command: Vec<String>,
     work_dir: Option<String>,
     model: Option<String>,
-    mapping: Option<&sebas_models::agent::ModelSlotMapping>,
 ) -> anyhow::Result<(
     String,
     Vec<String>,
-    std::sync::Arc<
-        tokio::sync::Mutex<tokio::sync::mpsc::Receiver<sebas_acp::claude::session::AcpEvent>>,
-    >,
+    std::sync::Arc<tokio::sync::Mutex<tokio::sync::mpsc::Receiver<sebas_acp::session::DriverEvent>>>,
     Option<sebas_acp::AcpModelInfo>,
 )> {
-    let (extra_env, full_command) = spawn_overrides(driver, command, mapping);
+    let (extra_env, full_command) = (Vec::new(), command);
     let session_id = mgr
         .create_session(kind, full_command, work_dir, extra_env, prompt.to_string())
         .await?;
@@ -178,12 +77,11 @@ pub async fn acp_spawn_and_activate(
     }
     // 空 prompt = 激活语义（workbench-live-conversation-flow 3.1）：只建
     // 会话与握手、不跑首轮。通用 ACP driver 的 session/new（含模型广告）
-    // 在握手期已完成；专用 claude driver 的 CreateSession 会把 prompt 当
-    // 首轮 query，空串会产生垃圾回合——必须跳过。
+    // 在握手期已完成；空串不触发任何回合。
     if !prompt.is_empty() {
         mgr.send(
             &session_id,
-            AcpCommand::CreateSession {
+            DriverCommand::CreateSession {
                 session_id: session_id.clone(),
                 prompt: prompt.to_string(),
             },
@@ -191,9 +89,9 @@ pub async fn acp_spawn_and_activate(
         .await?;
     }
     // Persist the driver-reported real ACP session id (native-ACP agents) on
-    // the mapping so a later resume loads the conversation by the id the
-    // agent actually knows (acp-session-mapping 场景 1). `None` (Claude) is
-    // a no-op — the routing id is the conversation id there.
+    // the routing id so a later resume loads the conversation by the id the
+    // agent actually knows (acp-session-mapping 场景 1). `None` is a no-op —
+    // the routing id is the conversation id there.
     let acp_session_id = mgr.get_acp_session_id(&session_id).await;
     // 模型选择面：spawn outcome 里 driver 上报的 configOptions 解析结果，
     // 一并写入映射供快照暴露（current_model + available_models）。
@@ -204,16 +102,14 @@ pub async fn acp_spawn_and_activate(
     Ok((session_id, pending, rx, model_info))
 }
 
-/// Resume variant of [`acp_spawn_and_activate`] (openspec/specs/session-lifecycle/spec.md): ask claude to
-/// `resume` the persisted conversation id (the manager transparently falls
-/// back to a fresh session when the id is rejected — sebas-dk8.4), then push
-/// the triggering prompt as a continuation and flip the router's placeholder
-/// to Active. The returned bool is `SpawnOutcome.resumed` — false means the
-/// old conversation is gone and the id is a fresh one. The event receiver is
-/// cloned IMMEDIATELY after the spawn returns, before any slow I/O (D6).
-///
-/// Provider-mode env/args apply on resume just as on fresh spawn — same
-/// The same runtime state produces the same overrides.
+/// Resume variant of [`acp_spawn_and_activate`] (openspec/specs/session-lifecycle/spec.md): ask the
+/// agent to `resume` the persisted conversation id (the manager transparently
+/// falls back to a fresh session when the id is rejected — sebas-dk8.4), then
+/// push the triggering prompt as a continuation and flip the router's
+/// placeholder to Active. The returned bool is `SpawnOutcome.resumed` — false
+/// means the old conversation is gone and the id is a fresh one. The event
+/// receiver is cloned IMMEDIATELY after the spawn returns, before any slow
+/// I/O (D6).
 ///
 /// `model`（add-acp-model-selection）：`Some` 时在 resume（或 fallback-fresh）
 /// 建立后、首 prompt 前经 `SetModel` 应用；`None` = 沿用 agent 会话设置的
@@ -226,20 +122,18 @@ pub async fn acp_resume_and_activate(
     old_session_id: &str,
     prompt: &str,
     kind: &str,
-    driver: &str,
     command: Vec<String>,
     work_dir: Option<String>,
     model: Option<String>,
-    mapping: Option<&sebas_models::agent::ModelSlotMapping>,
 ) -> anyhow::Result<(
     String,
     Vec<String>,
     std::sync::Arc<
-        tokio::sync::Mutex<tokio::sync::mpsc::Receiver<sebas_acp::claude::session::AcpEvent>>,
+        tokio::sync::Mutex<tokio::sync::mpsc::Receiver<sebas_acp::session::DriverEvent>>,
     >,
     bool,
 )> {
-    let (extra_env, full_command) = spawn_overrides(driver, command, mapping);
+    let (extra_env, full_command) = (Vec::new(), command);
     // Resume by the agent's real ACP session id when the persisted mapping
     // for `key` has one (native-ACP agents like opencode address a
     // conversation by their OWN id, not sebas's routing uuid); `None` keeps
@@ -292,7 +186,7 @@ pub async fn acp_resume_and_activate(
     if !prompt.is_empty() {
         mgr.send(
             &session_id,
-            AcpCommand::ContinueSession {
+            DriverCommand::ContinueSession {
                 session_id: session_id.clone(),
                 prompt: prompt.to_string(),
             },
@@ -322,7 +216,7 @@ pub async fn flush_pending_prompts(
     }
     mgr.send(
         session_id,
-        AcpCommand::ContinueSession {
+        DriverCommand::ContinueSession {
             session_id: session_id.to_string(),
             prompt: pending.join("\n"),
         },
@@ -331,7 +225,7 @@ pub async fn flush_pending_prompts(
 }
 
 /// Drain ACP events for one session, accumulating them into CardState and
-/// flushing a single UpdateCard at most once per 150 ms (openspec/specs/feishu-cards/spec.md 节流契约)。
+/// flushing a single UpdateCard at most once per 150 ms (openspec/drafts/specs/feishu-cards/spec.md 节流契约)。
 ///
 /// - 流式事件（TextDelta/ThinkingDelta/ToolStart/ToolProgress/ToolEnd/非
 ///   terminal Error）: `apply_event`（状态）+ 标脏；interval tick 到点若脏
@@ -345,7 +239,7 @@ pub async fn flush_pending_prompts(
 /// `rx` 在 `acp_spawn_and_activate` 里于任何慢 I/O 之前克隆，故即便 agent
 /// 首次 prompt 即崩（D6）、wrapper 急切移除表项，终端事件仍能经此克隆抵达。
 ///
-/// 机制选择（150ms debounce 节流契约见 openspec/specs/feishu-cards/spec.md，
+/// 机制选择（150ms debounce 节流契约见 openspec/drafts/specs/feishu-cards/spec.md，
 /// 选型背景见 docs/design-history.md ADR-2）：用
 /// `tokio::time::interval(150ms) + dirty bool`，而非 spec 建议的
 /// `Option<Sleep> + select + pending()` —— 后者在 select 跨臂借用 `&mut`
@@ -354,7 +248,7 @@ pub async fn flush_pending_prompts(
 /// `pub` for integration tests (tests/full_e2e_test.rs)；经 `crate::run` re-export。
 pub fn spawn_acp_pump(
     rx: std::sync::Arc<
-        tokio::sync::Mutex<tokio::sync::mpsc::Receiver<sebas_acp::claude::session::AcpEvent>>,
+        tokio::sync::Mutex<tokio::sync::mpsc::Receiver<sebas_acp::session::DriverEvent>>,
     >,
     router: DispatchHandle,
     session_id: String,
@@ -362,7 +256,7 @@ pub fn spawn_acp_pump(
     spawn_acp_pump_with_idle(rx, router, session_id, None, None);
 }
 
-/// `spawn_acp_pump` + `[acp.claude] idle_kill_secs`（sebas-9pz ②）：在会话
+/// `spawn_acp_pump` + `[acp.agents.<name>] idle_kill_secs`（sebas-9pz ②）：在会话
 /// **完全没有事件**超过 `idle_timeout` 时杀死子进程并撤卡。任意事件
 /// （TextDelta/ToolStart/…/Finished/PermissionRequest）都会重置计时器。
 ///
@@ -374,7 +268,7 @@ pub fn spawn_acp_pump(
 /// `mgr` 用于杀进程；`None` 时只撤卡不杀（供测试与旧调用点）。
 pub fn spawn_acp_pump_with_idle(
     rx: std::sync::Arc<
-        tokio::sync::Mutex<tokio::sync::mpsc::Receiver<sebas_acp::claude::session::AcpEvent>>,
+        tokio::sync::Mutex<tokio::sync::mpsc::Receiver<sebas_acp::session::DriverEvent>>,
     >,
     router: DispatchHandle,
     session_id: String,
@@ -405,7 +299,7 @@ pub fn spawn_acp_pump_with_idle(
                     };
                     // 任意事件重置 idle 计时。
                     last_activity = tokio::time::Instant::now();
-                    let is_terminal = matches!(evt, AcpEvent::Error { terminal: true, .. });
+                    let is_terminal = matches!(evt, DriverEvent::Error { terminal: true, .. });
                     // （fix-webui-qa-round7 2.2，acp-model-selection D2）模型切换
                     // 拒绝（非终态 Error + sebas_acp::MODEL_UNCHANGED_MARKER）也
                     // 走即时路径：它不是回合内容——pump 若按流式臂处理，只会把
@@ -417,7 +311,7 @@ pub fn spawn_acp_pump_with_idle(
                     // 配对不带标记，仍走原配对语义，不受影响。
                     let is_model_rejection = matches!(
                         &evt,
-                        AcpEvent::Error {
+                        DriverEvent::Error {
                             terminal: false,
                             message,
                             ..
@@ -425,9 +319,9 @@ pub fn spawn_acp_pump_with_idle(
                     );
                     let is_immediate = matches!(
                         evt,
-                        AcpEvent::Finished { .. }
-                            | AcpEvent::Error { terminal: true, .. }
-                            | AcpEvent::PermissionRequest { .. }
+                        DriverEvent::Finished { .. }
+                            | DriverEvent::Error { terminal: true, .. }
+                            | DriverEvent::PermissionRequest { .. }
                     ) || is_model_rejection;
                     if is_immediate {
                         // 即时路径：取消待发 debounce，同步出最终态。
@@ -484,104 +378,4 @@ pub fn spawn_acp_pump_with_idle(
         }
         debug!(%session_id, "acp event stream closed; pump exiting");
     });
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Pure-logic test: `extract_provider_error` must find the
-    /// `SEBAS_PROVIDER_ERROR` key and return its value verbatim. No
-    /// subprocess, no panic — just the env list parsing. The provider
-    /// review's decision (docs/design-history.md ADR-5): "just unit-test
-    /// the env-detection logic if spawning
-    /// is too integration-heavy" — we go with the lighter approach.
-    #[test]
-    fn extract_provider_error_returns_reason_when_signal_present() {
-        let env = vec![(
-            "SEBAS_PROVIDER_ERROR".to_string(),
-            "direct provider 'foo' not found".to_string(),
-        )];
-        assert_eq!(
-            extract_provider_error(&env),
-            Some("direct provider 'foo' not found"),
-        );
-    }
-
-    #[test]
-    fn extract_provider_error_returns_none_for_empty_env() {
-        let env: Vec<(String, String)> = Vec::new();
-        assert_eq!(extract_provider_error(&env), None);
-    }
-
-    #[test]
-    fn extract_provider_error_returns_none_when_key_absent() {
-        let env = vec![
-            (
-                "ANTHROPIC_BASE_URL".to_string(),
-                "https://api.example".to_string(),
-            ),
-            ("ANTHROPIC_AUTH_TOKEN".to_string(), "sk-test".to_string()),
-        ];
-        assert_eq!(extract_provider_error(&env), None);
-    }
-
-    #[test]
-    fn extract_provider_error_returns_none_for_non_matching_signal() {
-        // Defensive: if some other code path accidentally injects a
-        // similar-looking key (`SEBAS_PROVIDER_ERROR_LOG` etc), we must
-        // NOT treat it as the abort signal.
-        let env = vec![(
-            "SEBAS_PROVIDER_ERROR_LOG".to_string(),
-            "not the real one".to_string(),
-        )];
-        assert_eq!(extract_provider_error(&env), None);
-    }
-
-    /// （embed-pi-agent-runtime 4.3）kind=pi 的 spawn 侧零 env / 零 argv：凭据
-    /// 由进程内 embedded 驱动在会话创建时注入，不再走 spawn env。
-    #[test]
-    fn pi_kind_spawns_with_no_env_and_no_argv() {
-        let (env, command) = spawn_overrides("pi", vec!["pi".to_string()], None);
-        assert!(env.is_empty(), "pi spawn 侧不产 env: {env:?}");
-        assert_eq!(command, vec!["pi".to_string()], "pi 无 argv 追加");
-    }
-
-    /// （2.1）非 claude/pi 的 ACP agent：command 原样、env 空（自管 provider）。
-    /// （add-claude-model-slots review 修复后）首参是 **driver tag**——
-    /// opencode 表单预设的 driver 是 `acp`。
-    #[test]
-    fn other_acp_kind_gets_untouched_command() {
-        let (env, command) =
-            spawn_overrides("acp", vec!["opencode".into(), "acp".into()], None);
-        assert!(env.is_empty());
-        assert_eq!(command, vec!["opencode".to_string(), "acp".to_string()]);
-    }
-
-    /// add-claude-model-slots（review 修复的回归锚）：`spawn_overrides` 按
-    /// **driver tag** 分派，与 agent id 无关——id ≠ `claude` 的 claude-driver
-    /// agent（Settings 建的 store 行、config `[acp.agents.<other>]`）同样拿到
-    /// 档位映射 env。`dispatch.rs` 装配点负责传 `agent.driver_tag()`；本用例
-    /// 在函数契约层钉死「claude driver + 映射 ⇒ env 在场」，防止分派退回按
-    /// id 匹配。
-    #[test]
-    fn claude_driver_agent_with_other_id_gets_slot_mapping_env() {
-        use sebas_models::agent::{ModelSlot, ModelSlotMapping};
-        let mapping = ModelSlotMapping::new(
-            [(ModelSlot::Opus, "o".to_string())].into_iter().collect(),
-            ModelSlot::Opus,
-        )
-        .expect("valid mapping");
-        // 契约：driver = claude 的 agent（无论其 id 是不是 "claude"）都应拿到
-        // 模型 env——分派只认 driver tag。
-        let (env, _command) = spawn_overrides(
-            "claude", // driver tag；id 是 "my-claude" 也归这里（dispatch.rs 传 driver_tag）
-            vec!["claude".to_string()],
-            Some(&mapping),
-        );
-        assert!(
-            env.iter().any(|(k, _)| k == "ANTHROPIC_MODEL"),
-            "a claude-driver agent must receive the slot-mapping env regardless of its id: {env:?}"
-        );
-    }
 }

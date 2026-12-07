@@ -4,7 +4,9 @@
 
 | 能力 | 规格路径 |
 |---|---|
+| agent-bench | `openspec/drafts/specs/agent-bench/spec.md` |
 | auth-cli | `openspec/drafts/specs/auth-cli/spec.md` |
+| claude-env-cover | `openspec/drafts/specs/claude-env-cover/spec.md` |
 | deployment | `openspec/drafts/specs/deployment/spec.md` |
 | execution-node | `openspec/drafts/specs/execution-node/spec.md` |
 | feishu-bridge | `openspec/drafts/specs/feishu-bridge/spec.md` |
@@ -13,6 +15,7 @@
 | feishu-reactions | `openspec/drafts/specs/feishu-reactions/spec.md` |
 | im-service | `openspec/drafts/specs/im-service/spec.md` |
 | node-session-channel | `openspec/drafts/specs/node-session-channel/spec.md` |
+| pi-agent | `openspec/drafts/specs/pi-agent/spec.md` |
 | replay-debug | `openspec/drafts/specs/replay-debug/spec.md` |
 | router-admin-api | `openspec/drafts/specs/router-admin-api/spec.md` |
 | router-auth-rate-limit | `openspec/drafts/specs/router-auth-rate-limit/spec.md` |

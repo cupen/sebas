@@ -2,7 +2,7 @@
  * Journey — 提交反馈时限（close-acceptance-blind-spots 4.3，spec
  * live-turn-stream「Submission acknowledgment is bounded」）。
  *
- * 取舍说明：Playwright 拓扑的 fake-claude 参数固定为 `--slow-ms 800`
+ * 取舍说明：Playwright 拓扑的 fake-acp-agent 参数固定为 `--slow-ms 800`
  * （tasks.py 装配的共享沙箱），`--scenario slow --delay-ms N` 无法按用例
  * 注入——「慢后端」路径改用**浏览器级** `page.route` 对 composer 的
  * POST /api/sessions/:key/message 注入 6s 延迟等价复现（比 5s 预算更长的

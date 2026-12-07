@@ -39,7 +39,7 @@ fn workspace_root() -> PathBuf {
 }
 
 fn sebas_db_src_dir() -> PathBuf {
-    workspace_root().join("sebas-db").join("src")
+    workspace_root().join("crates").join("sebas-db").join("src")
 }
 
 fn rs_files(dir: &Path) -> Vec<PathBuf> {
@@ -136,6 +136,7 @@ fn sebas_db_public_surface_names_no_domain_tables_or_role_crates() {
 fn schema_derive_references_shared_persistence_crate_only() {
     let derive_lib = std::fs::read_to_string(
         workspace_root()
+            .join("crates")
             .join("sebas-schema-derive")
             .join("src")
             .join("lib.rs"),
@@ -168,8 +169,8 @@ fn table_diffing_exists_only_in_sebas_db() {
     let mut scanned = 0;
     for dir in [
         workspace_root().join("src"),
-        workspace_root().join("sebas-webui").join("src"),
-        workspace_root().join("sebas-models").join("src"),
+        workspace_root().join("crates").join("sebas-webui").join("src"),
+        workspace_root().join("crates").join("sebas-models").join("src"),
     ] {
         for file in rs_files(&dir) {
             let rel = file.strip_prefix(workspace_root()).unwrap();

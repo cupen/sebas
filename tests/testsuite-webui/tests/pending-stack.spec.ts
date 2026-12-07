@@ -4,7 +4,7 @@
  * 功能：工作台堆叠区 / 子功能：忙中提交可见、刷新后仍在、归档点名丢弃、
  * 终结提示（未执行）。
  *
- * 场景基座：沙箱 fake-claude 带 `--slow-ms 800`（tasks.py 装配）。首 prompt
+ * 场景基座：沙箱 fake-acp-agent 带 `--slow-ms 800`（tasks.py 装配）。首 prompt
  * 用 "stream" 内容触发场景（5 帧 × 250ms 停顿 + settle）——WORKING 窗口
  * ≈2s，忙中提交确定性入队；帧间 stdin 可读，driver 的 watchdog 探测
  * （1.5s 超时）始终可被应答。

@@ -39,19 +39,21 @@ bd dolt push            # Push beads data to remote
 
 | Crate | 定位 |
 |---|---|
-| `sebas-domain` | 中立共享域层：跨角色域概念的唯一定义处（准入：≥2 个 crate 需要 + 角色中立）。 |
+| `sebas-domain` | 中立共享域层：跨角色域概念的唯一定义处（准入：≥2 个 crate 需要 + 角色中立）；驱动词表 `driver::{DriverEvent, DriverCommand}` 也在这里。 |
 | `libactor`（`crates/libactor`） | **core 的通用执行库**（唯一提供者）：`Actor`/`ActorRef`/`ActorCell`（命名线程 + 有界 mailbox + 单命令枚举 + 类型化回复）与 `ActorPool`（N 个同构 worker，轮询 / 按 key 分片 / 扇出；并行度 = worker 数）。无 `sebas-` 前缀的叶子 crate（`cargo tree -p libactor` 不得出现 sebas-*），任何组件都可复用；`sebas-db` 的单写库写者是首个实现。**不替代 tokio**：I/O 并发仍走 tokio，这里只提供串行所有权与可预测并行。 |
 | `sebas-db` | **持久层 runtime**（唯一提供者）：连接配方（WAL + busy_timeout=5s + foreign_keys=ON）、schema 原语与启动同步、基于 `libactor` 的单写 actor（`StateWriter`/`StateHandle`）、泛型 `Record` trait。**域无关**：不知道任何域表/域类型；叶子 crate（`cargo tree -p sebas-db` 不得出现 sebas-*，机械断言在 `tests/persistence_runtime_test.rs`）。 |
 | `sebas-models` | core 各表的 **ActiveRecord struct**（一表一 struct、一行一实例）+ 返回 struct 实例的域查询。依赖 `sebas-db`/`sebas-domain`。 |
 | 根 crate `sebas_state` | 域接线：五表注册表（手写 DDL，`CREATE TABLE` 只允许在这里）、`DbStateEngine`（dispatch 端口实现）、`StateWriter` 域包装、PersistedState/CardConfig 存储胶水。 |
-| `sebas-provider` | provider 目录 / preset / 探测、Anthropic wire 与 agent loop；`test/<scenario>` 场景模型与 `sebas fake-provider`（`--listen` / `--journal` / `--scenario`）都在这里。前端模型目录与本地用量之外，provider 真值只有状态库注册表。 |
+| `sebas-llm` | **叶子 crate**（`cargo tree -p sebas-llm` 不得出现 `sebas-*`）：Anthropic / OpenAI wire、`Message`/`ContentBlock`/`Usage`/`LlmRequest`/`LlmEvent`、`trait LlmClient`、SSE 解析与脚本化 fake。 |
+| `sebas-provider` | provider 目录 / preset / 探测、模型表；`test/<scenario>` 场景模型与 `sebas fake-provider`（`--listen` / `--journal` / `--scenario`）都在这里（wire 已归 `sebas-llm`）。前端模型目录与本地用量之外，provider 真值只有状态库注册表。 |
 | `sebas-webui` | 浏览器唯一客户端：React 前端 + JSON HTTP API + WebSocket。无登录/用户库/RBAC（Host 护栏 + WS 同源）；行 struct 按写入者归属。 |
-| `sebas-acp` | ACP 会话驱动与 `claude` CLI 桥（stream-json + control protocol）。 |
+| `sebas-acp` | 通用 ACP 会话驱动（agent-client-protocol v1 over stdio，任何 ACP CLI 都能接）；`claude` 桥已停放到 `drafts/claude-bridge/`。 |
 | `sebas-dispatch` | 会话调度与状态（`DispatchHandle`、会话表、用量账本写入者）。 |
-| `sebas-pi-embedded` | `driver = "pi"` 的**进程内**执行体（`EmbeddedPiDriver`）：每个会话一条命名线程 + 自有 runtime，凭据只经内存注入。 |
-| `sebas-agent` | 原生内核（native 回合循环、工具面）。 |
+| `sebas-agent` | 内置 `sebas` 内核（pi 形状 + object style）：`Agent`（有状态）+ `trait Tool` 六件套 + `trait AgentHooks` + `Arc<dyn Policy>`、四种控制面模式、bash 沙箱；v1 内核停放在 `drafts/sebas-agent-v1/`。 |
 | `sebas-channels` | 中立通道适配器抽象（本期无 IM 实现；保留类型给 drafts 恢复用）。 |
 | `sebas-schema-derive` | 编译期 schema 提取：Row struct 即建表事实源。 |
+
+停放区 `drafts/`（与 `src/`、`crates/` 平级，不在 workspace `members` 内）：`claude-bridge/`（Claude CLI 桥）、`sebas-agent-v1/`（v1 内核）、`xtask/`。恢复时先挪回再接线，别把草稿当现行实现。
 
 准入规则（extract-sebas-db，spec `persistence-runtime`）：
 
@@ -83,14 +85,14 @@ router / watchdog（自更新与监督）/ 远程节点 / 飞书 IM / 多用户�
 `openspec/drafts/`（索引：[README](openspec/drafts/README.md)），恢复时先从
 `drafts/specs/` 移回 `openspec/specs/` 再写增量 change，别把草稿当现行规格。
 跟进项（bd issue id 与两个待裁决设计问题）见
-`openspec/changes/lean-workbench-phase1/implementation-log.md` 的 5.7 节。
+`openspec/changes/archive/2026-12-02-lean-workbench-phase1/implementation-log.md` 的 5.7 节。
 
 ## Frontend/Backend Integration Testing (联调)
 
 Backend changes count as done only after verification against the real
 frontend. Division of labor:
 
-- **Frontend**: the operator runs `pnpm run dev` in `sebas-webui/frontend`
+- **Frontend**: the operator runs `pnpm run dev` in `crates/sebas-webui/frontend`
   (Vite on `127.0.0.1:5273`, strictPort); HMR auto-applies edits — never
   start/stop/reconfigure that server yourself. For your own verification use
   `pnpm run dev:sandbox` instead.
@@ -115,11 +117,14 @@ dead-core 9895); all of it lives in tasks.py.
    and override **all** defaults that would fall back to the real `~/.sebas`:
 
    - config `-c` path (with `SEBAS_HOME` pinned the default resolves to
-     `<SEBAS_HOME>/config.toml`), with `[media] download_dir`,
-     `[acp.agents.<name>] sessions_dir` / `work_dir`, `[skills] dir`
+     `<SEBAS_HOME>/config.toml`), with `[media] download_dir`, `[skills] dir`
      (defaults to the real `~/.agents/skills` — pin it or `GET /api/skills`
      scans the operator's real store; reading is already out of bounds), and
      `[service.webui] host/port` (port ≠ 9797, e.g. 9877) all set inside it.
+     `[acp.agents.<name>]` accepts exactly `driver`, `command` (argv 数组),
+     `startup_timeout_secs`, `idle_kill_secs`, `display` — `path` / `args` /
+     `sessions_dir` / `work_dir` are gone, and `driver = "claude"` /
+     `driver = "pi"` are **rejected at parse** with a message naming the tag.
      `[dispatch] state_file` is retired: the session map lives in the state
      store's `projects.db`; a leftover key is rejected at parse time.
    - `[workspace] root` pointing at the sandbox dir (env
@@ -130,16 +135,14 @@ dead-core 9895); all of it lives in tasks.py.
      — the layered databases `settings.db` (providers / agents / settings) and
      `projects.db` (projects / session_map), plus `archive.json`, the config
      default (`<SEBAS_HOME>/config.toml`), the media cache
-     (`cache/downloads`), `usage_local.db` and the pi bridge directory
-     (`pi-agent/`, rebuilt on demand). Per-file variables
+     (`cache/downloads`) and `usage_local.db`. Per-file variables
      (`SEBAS_SETTINGS_DB`, `SEBAS_PROJECTS_DB`, `SEBAS_ARCHIVE_PATH`) are
      optional explicit overrides — not mandatory pins. `SEBAS_STATE_DIR` is a
      **legacy alias** (still honored, startup warns; `SEBAS_HOME` wins when
      both are set). Retired: `SEBAS_STATE_DB`, `SEBAS_PROJECTS_PATH`,
      `SEBAS_CORE_SECRET` (there is no core channel or secret any more) —
      exporting them changes nothing.
-     Keep `HOME` pinned too (skills sync targets and the pi global-dir guard
-     resolve through home).
+     Keep `HOME` pinned too (skills sync targets resolve through home).
 
    What a sandbox must NOT configure: `[router]`, `[watchdog.*]`, `[feishu]`,
    `[node_link]`, `[service.core]`, `[service.webui] auth` — all retired.
@@ -169,10 +172,14 @@ dead-core 9895); all of it lives in tasks.py.
    is free. Every artifact (state DBs, logs, sessions, usage ledger) lives
    inside `<SB>`, so deleting the dir is complete.
 
-`GET /api/summary` no longer carries a `reachability` block (no core
-channel); `execution_bodies` still reports per-body availability. In a
-credential-less sandbox the acp body is `ok` (fake-claude stub), the native
-body is `ok: false` until a provider is registered — report that honestly.
+`GET /api/summary` carries a `reachability` block (the core-connection
+indicator, same word list the UI banner uses); `execution_bodies` is an
+**array** of `{name, ok, cause}` objects reporting per-body availability,
+where `name` is `"acp"` or `"sebas"` and `cause` is `null` when the body is
+available. The `sebas` body is `ok: false` until a provider is registered —
+report that honestly. The `acp` body reports the ACP side's reachability and
+can read `ok: true` even with an empty agent catalogue (known 偏差，bd
+`sebas-ewgp`) — 「有没有可用 agent」以 `/api/agents` 与实际建会话为准。
 
 ### Sandbox debug recipe (proven end-to-end, agent-runnable)
 
@@ -184,20 +191,26 @@ body is `ok: false` until a provider is registered — report that honestly.
 
 两个零凭据插件让沙箱跑完整回合：
 
-- **fake-claude 桩**（`tests/bin/fake-claude.rs`，`cargo build` 产出）：把
-  `[acp.agents.claude].path` 指向它，ACP 会话即可完成完整回合，应答是合成
-  文案。触发词面（`perm`/`parallel`/`drip`/`flood`/`stream`/`table`/`crash`/
-  `refuse` 等，按原文匹配）：`perm` 在 **bypassPermissions（Auto 档）** 按桩
-  设计走直接执行分支——tool_result 后**没有**「perm turn finished」收尾正文
-  （stub 的 early return，非缺陷）。审批路径（ask/edit 档）才有环后正文；
-  allow 与 auto 同为放行档。GUI 验收时 Auto 档 perm 回合以
-  「✓ perm done tool_result + Done 终态」为完整预期。
+- **`fake-acp-agent` 桩**（`crates/sebas-acp/tests/bin/fake-acp-agent.rs`；
+  `cargo build -p sebas-acp --bin fake-acp-agent` 产出
+  `target/debug/fake-acp-agent`）：把 `[acp.agents.<name>]` 的
+  `driver = "acp"` + `command` 指向它，ACP 会话即可完成完整回合，应答是合成
+  文案。剧本由**触发词**驱动（prompt 按非字母数字边界切 token，任一 token 命中
+  即触发）：`perm`（单审批）、`parallel`（两个审批同时在飞）、`drip` / `stream`
+  （增量帧）、`flood`（1200 帧）、`table`（单帧富 markdown）、`hang` / `stall`
+  （只有 `session/cancel` 或 stall 看门狗能收）、`refuse`（非终态，会话仍可用）、
+  `crash`（一帧后子进程崩死 → 终态错误，会话转 dormant）。无触发词时按
+  `--scenario` 应答（`load-ok` 默认 / `unavailable` / `load-fails` / `empty` /
+  `thinking` / `slow` / `tool-loop` / `unreachable`），默认回复
+  `echo:<session_id>`。**注意 token 匹配会传染**：后续消息里只要含触发词就会再
+  触发（例如取消后的跟进消息写 `after hang` 会再次挂住）。完整契约（flag 与
+  journal 行形状）见该文件顶部的文档注释——改剧本前先读它。
 - **`sebas fake-provider`**（`sebas-provider` 内的独立子命令）：真听
   Anthropic `/v1/messages` 的假上游，bind 后 stdout 打 `fake-provider
   listening addr=127.0.0.1:<port>`。把 provider 经 BFF
   `POST /api/providers`（`protocol = "anthropic"`、哑 key、`base_url_anthropic`
-  指该 addr）登记进状态库，`agent = "native"` 或 `driver = "pi"` 会话就能跑
-  真实回合路径。内置规则零剧本驱动标准工具环（带 tools 无 tool_result →
+  指该 addr）登记进状态库，`agent = "sebas"`（内置内核）会话就能跑真实回合
+  路径。内置规则零剧本驱动标准工具环（带 tools 无 tool_result →
   tool_use；有 → 终文本），秒回也让限流场景确定性复现。
   `--journal <path>` 逐行 NDJSON 记 method/path/headers/body，透传断言（key
   注入、hop-by-hop 不泄漏）全部离线读它完成。**journal 明文记 header——只应
@@ -218,49 +231,36 @@ body is `ok: false` until a provider is registered — report that honestly.
 | `test/tools-parallel` | 并行审批卡片各自独立 | 一回合发出全部声明工具的 tool_use（input 各异） |
 | `test/full` | 混排块序（thinking + 正文 + tool_use） | thinking → text → tool_use；终文本轮不带 thinking |
 | `test/empty` | 零输出回合通知路径 | 零 content 块、`end_turn`，usage 全零 |
-| `test/error` | 失败呈现 + 会话可用性 | HTTP 5xx + `api_error`（OpenAI 家族为对应错误形状），native 不重试 |
+| `test/error` | 失败呈现 + 会话可用性 | HTTP 5xx + `api_error`（OpenAI 家族为对应错误形状），内置内核不重试 |
 
-**pi agent 沙箱配方（add-pi-driver；embed-pi-agent-runtime 修订）**：pi 是第三个
-一等 driver（`driver = "pi"`），**在工作台进程内运行**（embedded，无
-`pi --mode rpc` 子进程，无需 Node/npm/pi 安装）。每个会话一条命名线程
-（`pi-session-<routing_id>`）+ 自有 asupersync runtime，panic 由 `catch_unwind`
-收口在该会话，不拖垮进程。
+**内置 `sebas` 内核的沙箱要点**（own-sebas-agent 4b）：
 
-- **协议语义级（默认，零外部依赖）**：`sebas-pi-embedded/tests/embedded_driver_test.rs`
-  用 `EmbeddedPiDriver` + `sebas fake-provider` 跑建会话/回合/取消/切模型/恢复/
-  探针/无权限等旅程；`tests/pi_driver_integration_test.rs` 经 `SessionManager`
-  生产 seam 覆盖同样语义。不需要任何外部二进制。
-- **进程级旅程**：`testsuite_e2e_test.rs` / `testsuite_acceptance_test.rs` 的 pi
-  旅程不装配 fake pi 桩——起 `sebas fake-provider`，经 BFF
-  `POST /api/providers` 登记 provider，再建 `agent = "native"` 会话；回合由
-  fake 内置规则驱动。
-- **凭据边界（embed-pi-agent-runtime D4）**：sebas 在**自己的**目录
-  `<SEBAS_HOME>/pi-agent/` 写 `models.json` 桥，只含 provider 级 `baseUrl`
-  （激活 pi 内置模型目录，**不写 `apiKey`**）。密钥真值经会话创建期的内存
-  `AuthStorage` 注入驱动，**不落盘、不进进程 env、不进 argv**，`auth.json`
-  永不创建。pi 全局目录由 `WorkspaceTrustGuard::global_dir` 钉在 `PiAgentDir`，
-  **绝不触碰操作员 `~/.pi`**（沙箱仍应钉 `SEBAS_HOME` 与 `HOME`）。
-- **可达性**：只看 provider 注册表（`settings.db` providers）——至少一个
-  provider 能解析出 endpoint + key 即可达；空注册表 → 不可达，cause 指向
-  Settings → Models（不提安装、二进制或 env 变量名）。
-- **v1 无权限**：pi 无内置权限系统，工具在会话线程内直跑；`SetMode` 返回非终态
-  「不支持」（不产生审批卡），GUI 验收勿记为缺陷。
+- **可达性只看 provider 注册表**（`settings.db` providers）：至少一个 provider
+  能解析出 endpoint + key 即可达；空注册表 → `/api/summary` 的 `sebas` body
+  `ok: false`、`POST /api/sessions` 409，cause 指向 Settings → Models（不提
+  安装、二进制或 env 变量名）。**注册后无需重启**：provider 槽位是活的，
+  下一条请求即可用。
+- **凭据只走内存**：解析出的 key 经 `ResolvedProvider::llm_client` 注入内核，
+  不落盘、不进子进程 env、不进 argv（产品里已没有需要 provider env 的子进程）。
+- **权限四档**：`ask` 全问、`edit` 只放行文件改写、`allow` / `auto` 不问；非法
+  档位 400 并点名合法词汇。
 
-1. `mkdir -p` every dir the config references — `work_dir` must **exist on
-   disk before any ACP session spawns** — then write `<SB>/config.toml`. The
+1. `mkdir -p` every dir the config references (`[media] download_dir`,
+   `[skills] dir`, `[workspace] root`) then write `<SB>/config.toml`. The
    canonical, fully commented example lives at
    `config/config.toml.example`; a minimal sandbox config is:
 
    ```toml
    [acp]
-   default = "claude"
+   default = "sebas"                     # 内置内核；ACP 桩只是可选的第二个 agent
 
-   [acp.agents.claude]
-   driver = "claude"
-   path = "<repo>/target/debug/fake-claude"      # no .exe suffix on unix
-   sessions_dir = "<SB>/claude-sessions"
-   work_dir = "<SB>/work"
-   # args = ["--scenario", "thinking"]            # key/value form only
+   [acp.agents.fakeacp]
+   driver = "acp"
+   command = ["<repo>/target/debug/fake-acp-agent", "--journal", "<SB>/journal.jsonl"]
+   # 另一个剧本 agent（例：thinking 形状）：
+   # [acp.agents.fakethinking]
+   # driver = "acp"
+   # command = ["<repo>/target/debug/fake-acp-agent", "--scenario", "thinking"]
 
    [media]
    download_dir = "<SB>/downloads"
@@ -288,18 +288,23 @@ body is `ok: false` until a provider is registered — report that honestly.
    no router, no secret file, no control socket.
 
 3. Verify:
-   - `GET /health` → `ok`; `/api/summary` → `execution_bodies` lists acp
-     `ok: true` (fake-claude) and native truthfully.
-   - provider round-trip: `sebas fake-provider --listen 127.0.0.1:0` in one
-     shell, register it via `POST /api/providers`, then
-     `POST /api/sessions` with `{"prompt":"hello","backend":"acp"}` and
-     `GET /api/sessions/<encoded_key>` → fake-claude's "hello world", Done.
+   - `GET /health` → `ok`; `/api/summary` → `execution_bodies` 有 `acp` 与
+     `sebas` 两个 body（`sebas` 在无 provider 时如实 `ok: false`）。
+   - ACP 桩回合：先 `POST /api/projects`（`{"path":"<SB>/work"}`）拿
+     `project_id`，再 `POST /api/sessions`
+     `{"project_id":"<id>","agent":"fakeacp","prompt":"hello"}` →
+     `GET /api/sessions/<encoded_key>` 里出现 `echo:<session_id>`、终态 Done。
+     **`agent` 必填（agent id 或 `"sebas"`）、`project_id` 必填；旧 `backend`
+     字段被显式拒绝（400）**。未知 agent id 不是 400：会话照建，随后转
+     `spawn-failed` 并在转录里点名该 id。
+   - 内置内核回合：`sebas fake-provider --listen 127.0.0.1:0` 起假上游，经
+     `POST /api/providers` 登记后 `agent = "sebas"` 建会话（**无需重启**）。
    - 用量记录落 SQLite（`usage_local.db`，不是 jsonl）；直接查库核对：
 
      ```bash
      sqlite3 "<SB>/usage_local.db" \
        "SELECT ts, provider, model, status, input_tokens, output_tokens \
-          FROM usage_records ORDER BY id DESC LIMIT 10"
+          FROM local_usage_records ORDER BY id DESC LIMIT 10"
      ```
 
 4. Clean up per rule 4.
@@ -308,42 +313,55 @@ body is `ok: false` until a provider is registered — report that honestly.
 
 Verifiable: the single-process boot path; HTTP surface; spawn/message
 round-trips; typed rejections; provider registration and the fake-provider
-passthrough (`--journal`); embedded pi turns and cancellation against the
-fake upstream; `GET /api/summary` execution-body status. With the fake-claude
-stub as the ACP agent, a full session turn completes end-to-end — against
-synthetic answers, not a real model. **Not** verifiable without the operator's
-provider credentials: a REAL ACP child completing a turn — without the stub,
-sessions spawn then the child dies honestly; that is not a wiring failure.
-Report such limits explicitly instead of marking the task done.
+passthrough (`--journal`); built-in `sebas` kernel turns, approvals, mode/model
+switching and cancellation against the fake upstream; `GET /api/summary`
+execution-body status. With `fake-acp-agent` as an ACP agent, a full session
+turn completes end-to-end — against synthetic answers, not a real model.
+**Not** verifiable without the operator's provider credentials: a REAL ACP
+child completing a turn — without the stub, sessions spawn then the child dies
+honestly; that is not a wiring failure. Report such limits explicitly instead
+of marking the task done.
 
 ### 真实环境冒烟（operator 手跑，agent 禁触）
 
 沙箱零真实凭据，「真实部署可用」由这一入口负责：`invoke smoke-real`
 （close-acceptance-blind-spots，spec「真实环境冒烟入口」）。在真实凭据下对真实
-上游完成一次基本回合（注册项目 → 创建会话 → 发消息 → 非错误应答），随路打印
-env posture 结论。
+上游完成一次基本回合（注册 provider → 注册项目 → 创建会话 → 发消息 → 非错误
+应答）。回合跑在**内置 `sebas` 内核**上。
 
 - **定位与红线**：operator 手跑。**不进 CI，不由 agent 自动运行**；agent 没有
   真实凭据也不该找——入口凭据缺失即拒绝（非零退出 + 设置指引，不启动任何进程）。
   绝不读取或复制运行实例（`~/.sebas`）的凭据与状态文件。
-- **凭据**（二选一，只经环境进入）：A. shell 导出 `ANTHROPIC_AUTH_TOKEN`
-  （或 `ANTHROPIC_API_KEY`，可选 `ANTHROPIC_BASE_URL` 指网关）；B.
-  `SEBAS_SMOKE_PROVIDER_JSON` 指向一份**专用** provider JSON
-  （`{"base_url_anthropic": "https://…", "api_key": "sk-…"}`
-  或 `{"api_key_env": "变量名"}`）——指向真实 `~/.sebas` 之下会被拒绝。
-- **拓扑**：AGENTS.md 沙箱菜谱的最简单进程形态——单个 `sebas -c … --host
-  127.0.0.1 --port 9877` 工作台进程 + 真实 `claude` CLI（PATH 查找）。全部
-  自有落点（config、dispatch、media、acp、workspace、skills、
-  `SEBAS_HOME`）钉进一次性目录 `sebas-smoke-*`，跑完即毁（`--keep` 留现场
-  调试）。凭据走继承 env（provider 模式 Off），不落盘；产品里没有第二个
-  进程可起。
+- **凭据**（二选一）：A. shell 导出 `ANTHROPIC_AUTH_TOKEN`（或
+  `ANTHROPIC_API_KEY`，可选 `ANTHROPIC_BASE_URL` 指网关，缺省官方
+  `https://api.anthropic.com`）；B. `SEBAS_SMOKE_PROVIDER_JSON` 指向一份**专用**
+  provider JSON（`{"base_url_anthropic": "https://…", "api_key": "sk-…"}`，
+  可选 `default_model` / `models`，也接受 `{"api_key_env": "变量名"}`）——指向
+  真实 `~/.sebas` 之下会被拒绝。两份都只作为**取值来源**：冒烟经
+  `POST /api/providers` 把它们登记成状态库里的 provider 行，**不再**把
+  `ANTHROPIC_*` 继承给工作台进程。
+- **拓扑**：单进程工作台——一个 `sebas -c … --host 127.0.0.1 --port 9877`
+  进程，**没有** claude CLI，也没有任何第二个进程。`config.toml` 不写 `[acp]`
+  段：`acp.default` 缺省回退内置 `sebas` 内核（进程内、不探测第三方二进制）。
+  全部自有落点（config、settings.db、projects.db、media、workspace、skills、
+  `SEBAS_HOME` 与 `HOME`）钉进一次性目录 `sebas-smoke-*`，跑完即毁（`--keep`
+  留现场调试）。
+- **凭据落盘点（诚实说明）**：内置内核只读状态库 provider 注册表，所以密钥会
+  **写进一次性 `settings.db`**，随目录删除而消失。它不是「只经环境、不落盘」——
+  只有那个临时目录是唯一的落盘点，真实 `~/.sebas` 不受影响。
 - **用法**：预置凭据后 `invoke smoke-real`（`--timeout 120` 单回合轮询上限，
   `--keep` 保留现场）；退出码 0 = 通过，非 0 = 拒绝或回合失败。
-- **agent 注意**：允许做的是**哑凭据演练**（`sebas fake-provider` 做上游 +
-  PATH 垫 `claude` → `fake-claude`），验证配方自身逻辑；面向真实上游的那一次
-  必须由 operator 亲手跑。
+- **agent 注意**：允许做的是**哑凭据演练**——起 `sebas fake-provider
+  --listen 127.0.0.1:0`，把它的 `http://127.0.0.1:<port>` 写进一份位于
+  `~/.sebas` 之外的 provider JSON（`api_key` 用假值），再
+  `SEBAS_SMOKE_PROVIDER_JSON=<该 JSON> invoke smoke-real`。这验证的是配方自身
+  逻辑（登记、建会话、收尾）；面向真实上游的那一次必须由 operator 亲手跑。
 
 ## QA 验收（qa/，一键）
+
+> **目录已删除（2026-12-07）**：`qa/` 整体移除（12 个追踪文件 + 5 次历史报告）。
+> 本节原样保留为**重建配方**——重建前不要按此执行。现行验收走 `invoke testsuite-*`
+> 与 `tests/acceptance/COVERAGE.md`；`qa-acceptance` skill 不依赖 `qa/` 路径。
 
 上线级 e2e 验收环境：`python qa/run.py`（`--keep` 留现场、`--skip-image` 快跑复用镜像）。
 退出码即结论，CI 可直接复用；报告落 `qa/reports/<run>/report.md`。结论三态：
@@ -412,7 +430,8 @@ in_progress → closed` + `in-review` 标签（`in_review` 不是 status）。
 - 总开关：`[service.webui] task_center_enabled = true`（默认 true；关闭时
   任务面 503 并点名该键）。见 `config/config.toml.example`。
 - spike 结论与坑（`bd events tail <N>` 位置参数被静默忽略、journal 是
-  per-replica、`bd -C` 要求已是 workspace）：`openspec/changes/agent-task-center/spike-report.md`。
+  per-replica、`bd -C` 要求已是 workspace）：
+  `openspec/changes/archive/2026-12-02-agent-task-center/spike-report.md`。
 
 ### 沙箱菜谱补充（任务中心特有）
 
@@ -430,10 +449,10 @@ in_progress → closed` + `in-review` 标签（`in_review` 不是 status）。
    - 进程级 e2e：`invoke testsuite-e2e --case task_center`（或
      `cargo test --test testsuite_e2e_test task_center -- --ignored`）——
      项目注册 → 面板首访（惰性 init）→ 建任务 → 认领 → 从任务开会话 →
-     fake-claude 回合 → 关闭会话 → 自动进评审 → reviewer 关闭。
+     fake-acp-agent 回合 → 关闭会话 → 自动进评审 → reviewer 关闭。
    - 验收旅程：`invoke testsuite-acceptance --case task_board`——完整看板
      生命周期 + 人/agent 双主体认领竞速（输家 409 点名赢家）。
-   - 两条都用 fake-claude 桩，零真实凭据；`bd` 缺失时用例以明确 panic 报错。
+   - 两条都用 fake-acp-agent 桩，零真实凭据；`bd` 缺失时用例以明确 panic 报错。
 
 ### 手动沙箱冒烟（人跑一遍完整旅程）
 
@@ -443,7 +462,7 @@ invoke testsuite-webui-sandbox           # 端口 9879，免登录（单进程�
 
 注册一个沙箱内项目 → 打开 Tasks 标签（首次访问自动 `bd init`）→ 新建任务
 → 认领 → 从任务详情「Start a session for this task」→ 发一条消息
-（fake-claude 应答）→ 关闭会话 → 看板应自动把任务挪到 In review →
+（fake-acp-agent 应答）→ 关闭会话 → 看板应自动把任务挪到 In review →
 以 reviewer 身份 Mark done → 任务落 Done / Cancelled 区。全程看板更新应
 亚秒（spec：p95 ≤ 500ms，300ms 轮询）。Ctrl-C 停止并清理沙箱目录。
 

@@ -14,7 +14,7 @@ const REPO_ROOT = path.resolve(import.meta.dirname, '../..')
  * `playwright.config.ts` 完全同构，只是端口独立，便于与主套件并行：
  *
  * - 沙箱：`invoke testsuite-webui-server`（端口 9893，单进程 workbench +
- *   fake-claude/fake-acp-agent）；
+ *   fake-acp-agent / sebas fake-provider）；
  * - 前端：Vite dev server（5290）代理到该沙箱；页面即生产入口 `/`
  *   （含 `/sessions/{key}` 深链），不存在任何专用预览文档；
  * - `baseURL` 是 Vite 源，因此 SPA fallback/深链/WS 语义与真实部署一致。
@@ -57,7 +57,7 @@ export default defineConfig({
       reuseExistingServer: process.env.TESTSUITE_REUSE === '1',
     },
     {
-      command: `pnpm --dir sebas-webui/frontend exec vite --host 127.0.0.1 --port ${REACT_VITE_PORT} --strictPort`,
+      command: `pnpm --dir crates/sebas-webui/frontend exec vite --host 127.0.0.1 --port ${REACT_VITE_PORT} --strictPort`,
       env: {
         ...process.env,
         SEBAS_WEBUI_BACKEND: `http://127.0.0.1:${REACT_WEBUI_PORT}`,

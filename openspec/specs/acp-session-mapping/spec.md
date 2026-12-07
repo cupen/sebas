@@ -7,7 +7,7 @@ Owns the mapping between sebas's routing session id and the real ACP session id 
 
 ### Requirement: Routing id ↔ ACP session id mapping
 
-The system SHALL record, for each ACP-backed session, a mapping from the sebas routing session id to the agent's real ACP session id. The mapping SHALL be established when the session is created (fresh or resumed) and SHALL be persisted with the session record so it survives a daemon restart. Sessions that do not expose a distinct ACP session id (e.g. Claude's dedicated driver, where the conversation id equals the routing id) SHALL record no mapping and resume as today.
+The system SHALL record, for each ACP-backed session, a mapping from the sebas routing session id to the agent's real ACP session id. The mapping SHALL be established when the session is created (fresh or resumed) and SHALL be persisted with the session record so it survives a daemon restart. Sessions that do not expose a distinct ACP session id SHALL record no mapping and resume as today.
 
 #### Scenario: Fresh ACP spawn records the mapping
 
@@ -23,7 +23,7 @@ The system SHALL record, for each ACP-backed session, a mapping from the sebas r
 
 ### Requirement: Missing mapping falls back honestly
 
-When a session record has no ACP session id (legacy records, agents without a distinct id, or a lost mapping), the generic ACP driver SHALL attempt `session/load` with the routing id as the load target — the historical fallback for records whose conversation id *is* the routing id — and on rejection SHALL fall back to a fresh session with a new routing id and report `resumed = false`. It MUST NOT fabricate a mapping. The dedicated Claude driver never consults mappings (its conversation id is the routing id by construction).
+When a session record has no ACP session id (legacy records, agents without a distinct id, or a lost mapping), the generic ACP driver SHALL attempt `session/load` with the routing id as the load target — the historical fallback for records whose conversation id *is* the routing id — and on rejection SHALL fall back to a fresh session with a new routing id and report `resumed = false`. It MUST NOT fabricate a mapping.
 
 #### Scenario: Resume with no mapping loads by routing id, rejection starts fresh
 

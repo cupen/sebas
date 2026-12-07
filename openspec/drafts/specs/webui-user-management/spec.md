@@ -140,11 +140,14 @@ SHALL 被拒绝（401，与凭据错误同文案），其既有会话立即失�
 sessions.write 操作；switch 语义（切换活跃焦点）保持写档执法不变。
 
 provider 管理面（`/api/providers*`、`/api/provider-presets`、
-`/api/provider-defaults`、`/api/model-aliases*`）的角色执法见
-`provider-management` 能力的「Provider and alias mutations are role-gated」
-（变更面挂 settings.manage，读面维持登录门）；本能力不再重复声明其
-执法档位。router 进程自身的下游 token 鉴权（`[router] auth_token`，默认
-关闭）不在本能力范围，暂不改动。
+`/api/provider-defaults`、`/api/model-aliases*`）的角色执法由本能力声明：
+变更面（创建 / 编辑 / 删除 provider 含密钥、编辑模型别名、改默认
+provider/model 选择）SHALL 挂 `settings.manage`（root 与 admin），member 与
+viewer 只读——服务端 SHALL 以 403 拒绝其变更请求且不落库，前端 SHALL 隐藏或
+禁用其变更入口；读面维持登录门。该执法档位原属 `provider-management` 现行
+规格，随登录面一并移入本草稿（own-sebas-agent），恢复时挪回。router 进程
+自身的下游 token 鉴权（`[router] auth_token`，默认关闭）不在本能力范围，
+暂不改动。
 
 #### Scenario: viewer 只读
 
@@ -172,9 +175,8 @@ provider 管理面（`/api/providers*`、`/api/provider-presets`、
 
 - **WHEN** member 会话调用 `/api/providers` 读面（原 `/router/api/*` 面）
 - **THEN** 不因角色被 403（登录门与自身 origin 守卫照常生效）；provider/
-  别名**变更面**的角色执法归 `provider-management`「Provider and alias
-  mutations are role-gated」（round10 起 member 写面被 403，本场景仅覆盖
-  读面）
+  别名**变更面**按本能力上文的 `settings.manage` 档位执法（member 写面
+  403），本场景仅覆盖读面
 
 #### Scenario: admin 不能管用户
 

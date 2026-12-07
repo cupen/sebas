@@ -9,7 +9,7 @@ configuration file discovery, and environment-variable overrides.
 
 ### Requirement: Subcommand tree
 
-The CLI SHALL provide exactly the subcommands `fake-provider` (本地 Anthropic 线协议假上游，测试与演示用，见 `fake-provider-upstream` 能力), `agent-kinds`, `agent-bench`, and `skills` (skill 仓管理: list/add/remove/sync). Invoking `sebas` with no subcommand SHALL start the workbench — the single process defined by the `single-process-workbench` capability — instead of printing a usage error. Any other subcommand name, including the names of the supervisor and control plane, the separate processes, remote nodes, user management, and the chat-channel tooling, SHALL be refused: the process SHALL exit non-zero without starting anything and print one line naming the subcommand as unavailable in this phase and pointing at `sebas` without arguments, as specified by `single-process-workbench`. A runtime crash after the workbench has started SHALL keep the existing exit-code semantics (typically 1), distinct from the plain non-zero start-up failure.
+The CLI SHALL provide exactly the subcommands `fake-provider` (本地 Anthropic 线协议假上游，测试与演示用，见 `fake-provider-upstream` 能力), `agent-kinds`, and `skills` (skill 仓管理: list/add/remove/sync). Invoking `sebas` with no subcommand SHALL start the workbench — the single process defined by the `single-process-workbench` capability — instead of printing a usage error. The names of the moved-out capabilities — the supervisor and control plane, the separate processes, remote nodes, user management, and the chat-channel tooling — SHALL be refused as hidden stubs: the process SHALL exit non-zero without starting anything and print one line naming the subcommand as unavailable in this phase and pointing at `sebas` without arguments, as specified by `single-process-workbench`. Any other name the tree does not declare — including subcommands whose surfaces left the product with the v1 kernel (`drafts/sebas-agent-v1/`) — SHALL be reported as an unknown subcommand and exit non-zero without starting anything. A runtime crash after the workbench has started SHALL keep the existing exit-code semantics (typically 1), distinct from the plain non-zero start-up failure.
 
 #### Scenario: bare invocation starts the workbench
 
@@ -75,6 +75,12 @@ The CLI SHALL provide exactly the subcommands `fake-provider` (本地 Anthropic 
 
 - **WHEN** the workbench process has finished starting and then exits via panic
 - **THEN** the process exit code follows the existing semantics (typically 1), distinct from a start-up failure
+
+#### Scenario: retired subcommand is an unknown subcommand
+
+- **WHEN** the user runs a subcommand whose surface left the product with the v1 kernel
+- **THEN** the CLI reports an unknown subcommand and exits non-zero without
+  starting anything; no bench process starts
 
 ### Requirement: Config discovery
 
@@ -251,26 +257,3 @@ cannot silently point state at a file the system no longer uses.
   explicit override
 - **THEN** no channel or control socket is created at all, and no path under
   `XDG_RUNTIME_DIR` or a per-uid temporary directory is consulted
-
-### Requirement: Inherited provider env posture is reported at startup
-
-当 core 或 webui 进程启动时，若 OS 环境携带会引导 Claude 子进程的 `ANTHROPIC_*`
-变量（`ANTHROPIC_BASE_URL`、`ANTHROPIC_AUTH_TOKEN`、`ANTHROPIC_MODEL`、
-`ANTHROPIC_DEFAULT_OPUS_MODEL`、`ANTHROPIC_DEFAULT_SONNET_MODEL`、
-`ANTHROPIC_DEFAULT_HAIKU_MODEL`、`ANTHROPIC_SMALL_FAST_MODEL`），而当前 provider
-解析模式不会以 cover 语义强制覆盖其中任一变量，系统 SHALL 在启动日志 emit 一条
-WARN，逐变量点名「继承自 shell、将在 Claude 子进程生效」。当 cover 语义覆盖全部
-被检变量时 MUST NOT 告警。该检测 SHALL 只报告不篡改——MUST NOT 改变 env 的实际
-传递行为。
-
-#### Scenario: 未覆盖的继承 env 触发告警
-
-- **WHEN** shell 导出 `ANTHROPIC_BASE_URL` 与 `ANTHROPIC_MODEL` 后，以不覆盖
-  env 的 provider 模式启动 core
-- **THEN** 启动日志出现一条 WARN，点名这两个变量继承自 shell 并将作用于
-  Claude 子进程
-
-#### Scenario: 全覆盖时保持安静
-
-- **WHEN** provider 解析为 covering 模式，五个 cover 变量全部被强制覆盖
-- **THEN** 启动日志不出现 env posture 告警

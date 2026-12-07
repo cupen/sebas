@@ -1,7 +1,7 @@
 # local-usage-capture Specification
 
 ## Purpose
-本地用量落账：ACP 与 native 回合的 usage 持久化、请求计数、本地库归属与保留期。本地账本是工作台唯一的数据源（本阶段无 router），由工作台进程独占写入。
+本地用量落账：ACP 与内置 `sebas` 回合的 usage 持久化、请求计数、本地库归属与保留期。本地账本是工作台唯一的数据源（本阶段无 router），由工作台进程独占写入。
 
 ## Requirements
 
@@ -47,47 +47,6 @@ completed turn carrying the upstream usage, exactly once.
 - **THEN** the previously persisted rows still appear in local-source
   aggregations
 
-### Requirement: Native turn usage is extracted and persisted locally
-
-The native kernel SHALL parse the usage fields of upstream responses
-(Anthropic and OpenAI shapes) for each turn and the workbench SHALL persist
-one local usage row per completed native turn, same shape as ACP rows. Turns
-whose upstream responses carry no usage SHALL contribute request count
-only.
-
-#### Scenario: native direct turn records usage
-
-- **WHEN** a native session (direct provider connection) completes a turn
-  and the upstream response reports input 5 / output 8
-- **THEN** one local usage row exists with those counts and the response's
-  model
-
-#### Scenario: native turn without observable usage still counts requests
-
-- **WHEN** a native turn fails before any usage is reported
-- **THEN** the local row records the request with null token counts, and
-  token sums are unchanged while the request count includes it
-
-### Requirement: Turns routed through the router are not recorded locally
-
-This phase has no router: every agent turn — ACP or native — reaches its
-provider directly and SHALL be recorded in the local ledger exactly once.
-There is no upstream path that bypasses the local ledger, so the
-double-counting rule this requirement used to encode has no case to
-exclude.
-
-#### Scenario: native via router counts once, in the router source
-
-- **WHEN** a native session completes a turn
-- **THEN** exactly one local row exists for it and the local aggregation
-  counts the request once; no router-side source exists to hold a second
-  copy
-
-#### Scenario: ACP session never double counts
-
-- **WHEN** an ACP session turn completes
-- **THEN** only one local row exists for the turn
-
 ### Requirement: Local usage store ownership and retention
 
 Local usage rows SHALL live in a dedicated store owned and written
@@ -109,3 +68,44 @@ prune actions SHALL be logged with counts.
 - **WHEN** rows older than the age gate exist
 - **THEN** the prune removes them, logs the counts, and keeps rows inside
   the gates
+
+### Requirement: Sebas turn usage is extracted and persisted locally
+
+The sebas kernel SHALL parse the usage fields of upstream responses
+(Anthropic and OpenAI shapes) for each turn and the workbench SHALL persist
+one local usage row per completed sebas turn, same shape as ACP rows. Turns
+whose upstream responses carry no usage SHALL contribute request count
+only.
+
+#### Scenario: sebas direct turn records usage
+
+- **WHEN** a sebas session (direct provider connection) completes a turn
+  and the upstream response reports input 5 / output 8
+- **THEN** one local usage row exists with those counts and the response's
+  model
+
+#### Scenario: sebas turn without observable usage still counts requests
+
+- **WHEN** a sebas turn fails before any usage is reported
+- **THEN** the local row records the request with null token counts, and
+  token sums are unchanged while the request count includes it
+
+### Requirement: Router-routed turns are not recorded locally
+
+This phase has no router: every agent turn — ACP or sebas — reaches its
+provider directly and SHALL be recorded in the local ledger exactly once.
+There is no upstream path that bypasses the local ledger, so the
+double-counting rule this requirement used to encode has no case to
+exclude.
+
+#### Scenario: sebas via router counts once, in the router source
+
+- **WHEN** a sebas session completes a turn
+- **THEN** exactly one local row exists for it and the local aggregation
+  counts the request once; no router-side source exists to hold a second
+  copy
+
+#### Scenario: ACP session never double counts
+
+- **WHEN** an ACP session turn completes
+- **THEN** only one local row exists for the turn

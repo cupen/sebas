@@ -17,22 +17,22 @@
  * 人工 capability tags、按 id 去重），保存与否走普通编辑流；行内 🔍 与
  * 「只读结果列表 + 逐条挑选」UI 已删除。
  *
- * ## 两条拒绝路径的区分（B2.2 要求先写清；7f1d7c9 后 SetModel 一律非终态）
+ * ## 模型面判别器（B2.2；own-sebas-agent 5.4 改写）
  *
- * 判别器是 **agent 是否通告模型面**，两者不共享会话、不共享后端，互不为
- * flake。workbench-composer-input-polish 之后 claude 驱动自报别名模型面
- * （内置 default/opus/sonnet/haiku + `[acp.agents.<name>] models` 覆盖），
- * 原「无模型 claude 会话」的诚实缺省浏览器载体随之退役——claude 现在有
- * 模型面，无模型会话的诚实缺省由前端单测（workbench-composer.test.ts）与
- * 无 configOptions 的通用 ACP agent 承载：
- * - claude（默认 agent）：别名表随快照可达、current 来自 wire 帧观察、
- *   切换走驱动控制协议且乐观同步（本组新增旅程）。
+ * 判别器是 **agent 是否通告模型面**（ACP `configOptions` 的 `model` 选择器）。
+ * own-sebas-agent 5.4 起 claude 驱动退役，沙箱的 `claude` 档也是通用 ACP 桩
+ * （不带 `--model-options`）——它**不再通告**模型面，原「别名表可达 + 切换
+ * 乐观同步」旅程没有产品对应面，已随之删除；同一条产品契约（切换被 agent
+ * 接受 / typed 拒绝且会话存活）由 `fakeacp` 档完整覆盖：
+ *
  * - `fakeacp` agent 会话（generic-ACP 驱动 + fake-acp-agent）：通告
  *   `ok-model`/`bad-model` 两个模型 id（初值 = 列表首位 bad-model），
  *   并对 `bad-model` 的 set_config_option 回 RPC 错误：
  *   - `ok-model` POST → agent 接受 → ModelChanged → current_model 同步；
  *   - `bad-model` POST → agent typed rejection → 会话存活、current_model 不变。
- * 两条路径共同契约：拒绝不销毁会话、不伪造成功。
+ *   （删除理由：再为 claude 档补一套别名表只是把同一契约测两遍；无模型面
+ *   的诚实缺省由 session-mgmt.spec 的 claude 档旅程承载。）
+ * 共同契约：拒绝不销毁会话、不伪造成功。
  */
 import { expect, test } from '@playwright/test'
 import http from 'node:http'
@@ -56,53 +56,6 @@ test.describe('模型管理覆盖', () => {
 
   test.beforeEach(({ page }) => {
     collector = new ErrorCollector(page)
-  })
-
-  test.describe('claude 别名模型面与切换（workbench-composer-input-polish）', () => {
-    test('alias table reaches the snapshot, the switch rides the control protocol, and the chip follows', async ({
-      page,
-    }) => {
-      const detail = new FocusedSession(page)
-
-      await resetState(page.request)
-      const key = await createSession(page.request, { prompt: 'model-claude' })
-      await waitStatus(page.request, key, ['done'])
-
-      // The built-in alias table reaches the snapshot, and the wire-frame
-      // observation has overwritten the spawn-time "default" (fake-claude's
-      // init frame reports "fake").
-      await expect
-        .poll(async () => (await getSession(page.request, key)).detail?.current_model, {
-          timeout: 15_000,
-          intervals: [250],
-        })
-        .toBe('fake')
-      const models = (await getSession(page.request, key)).detail?.available_models ?? []
-      for (const alias of ['default', 'opus', 'sonnet', 'haiku']) {
-        expect(models).toContain(alias)
-      }
-
-      // Switch through the driver's control-protocol channel: POST is
-      // delivered (200) and the optimistic ModelChanged syncs the snapshot.
-      const resp = await page.request.post(`/api/sessions/${key}/model`, {
-        data: { model_id: 'opus' },
-      })
-      expect(resp.ok()).toBe(true)
-      await expect
-        .poll(async () => (await getSession(page.request, key)).detail?.current_model, {
-          timeout: 15_000,
-          intervals: [250],
-        })
-        .toBe('opus')
-
-      // The composer chip renders the switched model.
-      await page.goto(`/sessions/${key}`)
-      await expect(detail.host).toBeVisible()
-      await expect(detail.modelPick).toBeVisible()
-      await expect(detail.modelPick).toContainText('opus', { timeout: 15_000 })
-
-      expect(collector.clean()).toEqual([])
-    })
   })
 
   test.describe('有模型面的正向切换（acp:fakeacp，B2.2）', () => {

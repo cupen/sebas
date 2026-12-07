@@ -81,15 +81,6 @@
 - **WHEN** 开发者执行 `invoke testsuite-acceptance --case <用例名>`，且该用例失败
 - **THEN** 仅该用例运行，其沙箱目录与工作台日志被保留并打印路径
 
-### Requirement: native 链路验收策略
-
-native 内核旅程 SHALL 以 in-process 沙箱形态（模型经 provider 配置直连 fake-provider 场景上游）纳入套件（native 旅程用例已入账）。矩阵 SHALL 记录该用例 id 与其命中的 native 相关条目；后续新增 native 旅程按「验收矩阵账本」同步更新。
-
-#### Scenario: native 旅程入账
-
-- **WHEN** 审阅验收矩阵
-- **THEN** native 相关条目标注为"已纳入"并引用套件内旅程用例 id，不再以 spike 过程叙事作为规约
-
 ### Requirement: 套件运行预算
 
 全套验收用例 MUST 以显式超时为界，单用例与全套总时长 SHOULD 有预算上限（单用例 ≤30s、全套 ≤5 分钟量级）；用例 MUST 以 `#[ignore]` 标注不进默认 `cargo test`，平台门控遵循 `testsuite-process-e2e` 约定。
@@ -101,7 +92,7 @@ native 内核旅程 SHALL 以 in-process 沙箱形态（模型经 provider 配�
 
 ### Requirement: 工作台验收载体 = 内置 test 模型
 
-涉及 agent 回合的工作台行为验收（旅程级、进程级与浏览器级）SHALL 以 `sebas fake-provider` 独立上游的场景模型为标准 LLM 载体：正文、thinking、工具环、权限流、零输出、长文流式、错误呈现等形状一律由 `test/<scenario>` 驱动，而非真实凭据。fake 上游 journey 的职责随之固定为两类：工作台行为验收（场景模型形状）与 provider 直连拨号路径的验收（上游 key 注入、SSE 透传），后者断言经 fake journal 离线完成。`fake-claude` 桩在浏览器级继续作为其驱动器专属契约（ACP 驱动行为）的权威，其 LLM 形状类用例按账本节奏向场景模型迁移。载体切换 SHALL NOT 降低覆盖口径：核心簇账本（`tests/acceptance/COVERAGE.md`）保持 100% 硬指标——证据可以随载体更换重指，requirement 分母与命中率口径不变；账本 SHALL 记录本次载体定向作为变更说明。
+涉及 agent 回合的工作台行为验收（旅程级、进程级与浏览器级）SHALL 以 `sebas fake-provider` 独立上游的场景模型为标准 LLM 载体：正文、thinking、工具环、权限流、零输出、长文流式、错误呈现等形状一律由 `test/<scenario>` 驱动，而非真实凭据。fake 上游 journey 的职责随之固定为两类：工作台行为验收（场景模型形状）与 provider 直连拨号路径的验收（上游 key 注入、SSE 透传），后者断言经 fake journal 离线完成。`fake-acp-agent` 桩在浏览器级继续作为其驱动器专属契约（ACP 驱动行为）的权威，其 LLM 形状类用例按账本节奏向场景模型迁移。载体切换 SHALL NOT 降低覆盖口径：核心簇账本（`tests/acceptance/COVERAGE.md`）保持 100% 硬指标——证据可以随载体更换重指，requirement 分母与命中率口径不变；账本 SHALL 记录本次载体定向作为变更说明。
 
 #### Scenario: 工作台旅程由 test 模型驱动
 
@@ -166,3 +157,12 @@ MUST NOT 读取或复制 operator 运行实例的凭据与状态文件；凭据�
 - **WHEN** 用户选择「核心五簇」
 - **THEN** 技能派 subagent 跑验收旅程与覆盖账本复核，汇报每簇命中证据与结论，
   全程未触碰真实凭据
+
+### Requirement: sebas 链路验收策略
+
+sebas 内核旅程 SHALL 以 in-process 沙箱形态（模型经 provider 配置直连 fake-provider 场景上游）纳入套件（sebas 旅程用例已入账）。矩阵 SHALL 记录该用例 id 与其命中的 sebas 相关条目；后续新增 sebas 旅程按「验收矩阵账本」同步更新。
+
+#### Scenario: sebas 旅程入账
+
+- **WHEN** 审阅验收矩阵
+- **THEN** sebas 相关条目标注为"已纳入"并引用套件内旅程用例 id，不再以 spike 过程叙事作为规约

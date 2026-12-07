@@ -43,7 +43,7 @@ jobs:
     runs-on: ubuntu-latest
     defaults:
       run:
-        working-directory: sebas-webui/frontend
+        working-directory: crates/sebas-webui/frontend
     steps:
       - uses: actions/checkout@v4
       - uses: pnpm/action-setup@v4
@@ -53,6 +53,6 @@ jobs:
         with:
           node-version: 22
           cache: pnpm
-          cache-dependency-path: sebas-webui/frontend/pnpm-lock.yaml
+          cache-dependency-path: crates/sebas-webui/frontend/pnpm-lock.yaml
       - run: pnpm install --frozen-lockfile
       - run: pnpm test

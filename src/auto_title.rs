@@ -19,11 +19,7 @@ use sebas_dispatch::DispatchHandle;
 
 /// 在后台生成并写回标题。调用方（spawn 成功点）只管投递，任何后续失败都
 /// 在本任务内静默消化。
-pub fn spawn_auto_title(
-    router: DispatchHandle,
-    key: ChannelKey,
-    first_message: String,
-) {
+pub fn spawn_auto_title(router: DispatchHandle, key: ChannelKey, first_message: String) {
     tokio::spawn(async move {
         let Some(title) = generate(&first_message).await else {
             return;
@@ -45,8 +41,8 @@ async fn generate(first_message: &str) -> Option<String> {
         .filter(|s| !s.is_empty())?;
     let item = state.providers.get(&selection.provider)?;
     let target = sebas_dispatch::title::resolve_title_target(item, model)?;
-    sebas_dispatch::title::generate_title(&sebas_dispatch::title::title_client(), &target, first_message)
-        .await
+    let client = sebas_dispatch::title::title_client(&target);
+    sebas_dispatch::title::generate_title(&client, &target, first_message).await
 }
 
 #[cfg(test)]

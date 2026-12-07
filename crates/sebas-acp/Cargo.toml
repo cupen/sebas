@@ -1,0 +1,30 @@
+[package]
+name = "sebas-acp"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# 中立共享域层（type-session-vocabularies）：审批决定的**唯一定义**与
+# AvailableCommand 住在那里，本 crate 取用（依赖方向：acp → domain；此前是
+# domain → acp，那条边会造成循环，已随两个类型搬迁断开）。
+sebas-domain = { path = "../sebas-domain" }
+tokio = { version = "1.40", features = ["process", "io-util", "sync", "macros", "rt-multi-thread", "time"] }
+tracing = "0.1"
+thiserror = "2"
+anyhow = "1"
+async-trait = "0.1"
+futures = "0.3"
+uuid = { version = "1", features = ["v4"] }
+agent-client-protocol = "2.0.0"
+
+[dev-dependencies]
+tempfile = "3"
+
+# Programmable mock ACP agent (the agent/stdio side) for the ACP resume
+# integration tests. Scenario-selected via argv (unavailable | load-fails |
+# load-ok), logs received request methods to an optional --journal path.
+[[bin]]
+name = "fake-acp-agent"
+path = "tests/bin/fake-acp-agent.rs"

@@ -21,6 +21,13 @@ const STARTUP: Duration = Duration::from_secs(30);
 /// 沙箱注入 provider 的 key（fake-provider journal 里看到的认证真值）。
 const PI_ACCEPTANCE_KEY: &str = "sk-pi-acceptance-injected";
 
+/// `sebas fake-provider` 的 `test/full` 场景在工具环闭合后的确定性终文本。
+///
+/// 该文本是 `crates/sebas-provider/src/test_provider.rs` 的私有常量
+/// `TOOL_FINAL_TEXT`（test 模型走场景表应答，不是 fake 上游的内置
+/// `FINAL_TEXT`），此处按 wire 文案钉字面量。
+const TEST_PROVIDER_FINAL_TEXT: &str = "test provider: tool loop complete.";
+
 /// 建会话（`body` 里不用自带 project_id：会话必须从属于项目，这里统一注入
 /// 沙箱场景项目）。
 async fn create_session(cli: &reqwest::Client, sb: &Sandbox, body: serde_json::Value) -> String {
@@ -80,6 +87,72 @@ async fn wait_turn_done(cli: &reqwest::Client, sb: &Sandbox, key: &str) -> Strin
 // `use super::*;`). Test functions live in the `mod` groups that follow.
 // ===========================================================================
 
+/// GET a session detail and return its ordered transcript entries (raw JSON
+/// views, `{position, kind, element_type, content, …}`). Call after the turn
+/// reached a stable state (`wait_turn_done` / a `wait_for` on the entries).
+async fn session_entries(cli: &reqwest::Client, sb: &Sandbox, key: &str) -> Vec<serde_json::Value> {
+    let detail = cli
+        .get(format!("{}/api/sessions/{key}", sb.webui_url()))
+        .send()
+        .await
+        .expect("session detail")
+        .json::<serde_json::Value>()
+        .await
+        .expect("detail json");
+    detail["entries"].as_array().cloned().unwrap_or_default()
+}
+
+/// Count agent-produced (`kind == "content"`) entries whose content carries
+/// `needle`. The operator's own `kind == "prompt"` entry never counts — that
+/// distinction is what keeps reply assertions from being satisfied by the
+/// prompt text itself.
+fn count_replies(entries: &[serde_json::Value], needle: &str) -> usize {
+    entries
+        .iter()
+        .filter(|e| e["kind"].as_str() == Some("content"))
+        .filter(|e| {
+            e["content"]
+                .as_str()
+                .is_some_and(|content| content.contains(needle))
+        })
+        .count()
+}
+
+/// Concatenated agent-produced (`kind == "content"`) text. The native kernel
+/// streams a reply as many delta entries (`test/full` chunks at 8 chars), so a
+/// native reply assertion must join the content entries; the operator's
+/// `kind == "prompt"` entry is deliberately excluded, which is what keeps the
+/// check from being satisfied by the prompt text alone.
+fn content_text(entries: &[serde_json::Value]) -> String {
+    entries
+        .iter()
+        .filter(|e| e["kind"].as_str() == Some("content"))
+        .filter_map(|e| e["content"].as_str())
+        .collect()
+}
+
+/// `/api/summary` → the `execution_bodies` entry named `name` (None while the
+/// webui is not serving, or when the backend omits the block).
+async fn execution_body(
+    cli: &reqwest::Client,
+    sb: &Sandbox,
+    name: &str,
+) -> Option<serde_json::Value> {
+    let summary = cli
+        .get(format!("{}/api/summary", sb.webui_url()))
+        .send()
+        .await
+        .ok()?
+        .json::<serde_json::Value>()
+        .await
+        .ok()?;
+    summary["execution_bodies"]
+        .as_array()?
+        .iter()
+        .find(|body| body["name"].as_str() == Some(name))
+        .cloned()
+}
+
 mod session_and_turn {
     use super::*;
 
@@ -91,6 +164,9 @@ mod session_and_turn {
     async fn session_lifecycle_journey() {
         let sb = Sandbox::new("acceptance", "lifecycle");
         let cli = http_client();
+        // 桩的固定回复文案：`echo:<id>` 不含可断言的稳定正文，回复面断言
+        // 必须钉在 agent 真实产出上（而不是操作者自己的 prompt 文本）。
+        sb.append_acp_args(&["--default-reply", "hello from acp"]);
         // 单进程工作台：一个 `sebas` 进程承载 HTTP 面与会话引擎；
         // `start` 等 `/health` 即「启动即就绪」证据。
         let mut core = sb.start().await;
@@ -102,8 +178,37 @@ mod session_and_turn {
             serde_json::json!({ "prompt": "hello", "agent": "claude" }),
         )
         .await;
-        let first = wait_turn_done(&cli, &sb, &key).await;
-        assert!(first.contains("hello"), "first turn reply: {first:?}");
+        let _ = wait_turn_done(&cli, &sb, &key).await;
+        let entries = session_entries(&cli, &sb, &key).await;
+        // 回复必须是 agent 侧产出的 `content` 条目（不再是「操作者的 prompt
+        // 里也有 hello」这种假阳性）。
+        let reply = entries
+            .iter()
+            .find(|e| {
+                e["kind"].as_str() == Some("content")
+                    && e["content"]
+                        .as_str()
+                        .is_some_and(|c| c.contains("hello from acp"))
+            })
+            .unwrap_or_else(|| panic!("the ACP reply must land as a content entry: {entries:?}"));
+        assert_eq!(
+            reply["element_type"].as_str(),
+            Some("markdown"),
+            "the reply renders as markdown: {reply}"
+        );
+        // 负向锚：prompt 条目只是操作者输入，绝不是满足上一条断言的那条。
+        let prompt = entries
+            .iter()
+            .find(|e| e["kind"].as_str() == Some("prompt"))
+            .unwrap_or_else(|| {
+                panic!("the operator prompt must be in the transcript: {entries:?}")
+            });
+        assert_eq!(prompt["content"].as_str(), Some("hello"), "{prompt}");
+        assert_eq!(
+            count_replies(&entries, "hello from acp"),
+            1,
+            "exactly one agent reply for the first turn: {entries:?}"
+        );
 
         // 2) follow-up message on the same session (continue)
         let (msg_status, msg_resp) = post_json(
@@ -114,8 +219,28 @@ mod session_and_turn {
         .await
         .expect("send follow-up");
         assert_eq!(msg_status, 200, "follow-up message: {msg_resp}");
-        let second = wait_turn_done(&cli, &sb, &key).await;
-        assert!(!second.is_empty(), "second turn must produce output");
+        // 「第二次回复到达」= 第二条 agent 产出条目，而不是「状态仍是上一轮
+        // 的 done」这种时序假象：轮询条目计数，回到 idle 后即刻可判。
+        let poll_cli = cli.clone();
+        let poll_url = format!("{}/api/sessions/{key}", sb.webui_url());
+        let hint = sb.path.clone();
+        wait_for("second ACP turn reply", TURN, &hint, move || {
+            let cli = poll_cli.clone();
+            let url = poll_url.clone();
+            Box::pin(async move {
+                let v = cli
+                    .get(&url)
+                    .send()
+                    .await
+                    .ok()?
+                    .json::<serde_json::Value>()
+                    .await
+                    .ok()?;
+                let entries = v["entries"].as_array()?;
+                (count_replies(entries, "hello from acp") >= 2).then_some(())
+            })
+        })
+        .await;
 
         // 3) Shutdown the core, then bring it back: the session mapping must
         //    survive via the state store (persist-session-map: per-mutation
@@ -313,8 +438,8 @@ mod model_and_provider {
     /// `sebas fake-provider` 作独立场景上游 + 经工作台 BFF 注册的 provider
     /// （哑 key）→ provider 数据由工作台状态库持有 → 默认 selection（首启
     /// legacy `defaults.json` 一次性导入）在下一次会话 spawn 时解析到该
-    /// provider，Direct 环境变量指向 fake 上游；断言经 fake-claude journal
-    /// 离线完成（零真实凭据、零真实外呼）。
+    /// provider，**内置 `sebas` 内核**把请求打到 fake 上游；断言经 fake 上游
+    /// journal 离线完成（零真实凭据、零真实外呼）。
     #[tokio::test]
     #[ignore = "acceptance journey; run with -- --ignored or invoke testsuite-acceptance"]
     async fn provider_governance_journey() {
@@ -330,10 +455,23 @@ mod model_and_provider {
             r#"{"provider": "fake", "model": "test/full"}"#,
         )
         .expect("write defaults.json");
-        // Direct 环境变量注入面的离线证据（fake-claude 把子进程 env 记进 journal）。
-        let journal = sb.journal_fake_agent();
 
         let _core = sb.start().await;
+
+        // 0) 注册前：provider 注册表为空，内置 `sebas` 执行体如实报不可用
+        //    （可用性判定与 spawn 同源）。
+        let before = execution_body(&cli, &sb, "sebas")
+            .await
+            .expect("summary must carry the sebas execution body");
+        assert_eq!(
+            before["ok"].as_bool(),
+            Some(false),
+            "an empty provider registry must report sebas unavailable: {before}"
+        );
+        assert!(
+            before["cause"].as_str().is_some_and(|c| !c.is_empty()),
+            "the unavailable body must carry an operator-facing cause: {before}"
+        );
 
         // 1) 注册：哑 key + 指向 fake 上游的 anthropic 槽位 + 条目化模型目录。
         let (status, body) = post_json(
@@ -353,6 +491,43 @@ mod model_and_provider {
         .await
         .expect("create provider via webui BFF");
         assert_eq!(status, 201, "provider create: {body}");
+
+        // 1b) 注册后：同一可用性判定立刻翻成可达（无需重启；spawn 也会在
+        //     下一次开会话时重读同一注册表）。轮询吸收状态写的异步回水。
+        let poll_cli = cli.clone();
+        let poll_url = format!("{}/api/summary", sb.webui_url());
+        let hint = sb.path.clone();
+        let after = wait_for(
+            "sebas execution body flips reachable",
+            STARTUP,
+            &hint,
+            move || {
+                let cli = poll_cli.clone();
+                let url = poll_url.clone();
+                Box::pin(async move {
+                    let v = cli
+                        .get(&url)
+                        .send()
+                        .await
+                        .ok()?
+                        .json::<serde_json::Value>()
+                        .await
+                        .ok()?;
+                    let body = v["execution_bodies"]
+                        .as_array()?
+                        .iter()
+                        .find(|b| b["name"].as_str() == Some("sebas"))?
+                        .clone();
+                    (body["ok"].as_bool() == Some(true)).then_some(body)
+                })
+            },
+        )
+        .await;
+        assert_eq!(
+            after["ok"].as_bool(),
+            Some(true),
+            "registering a provider must flip the sebas body reachable: {after}"
+        );
 
         // 2) 读面：条目与模型目录可见；密钥只报「已配置」，原值不出现在响应里。
         let raw = cli
@@ -404,34 +579,53 @@ mod model_and_provider {
         assert_eq!(defaults["default_provider"], "fake", "{defaults}");
         assert_eq!(defaults["default_model"], "test/full", "{defaults}");
 
-        // 4) spawn 期解析：会话跑一轮，fake-claude journal 证明 Direct env
-        //    （上游端点 + 哑凭据）确实到达 agent 子进程——provider 管理面与
-        //    会话/执行体两条能力的接缝。
+        // 4) spawn 期解析：内置 `sebas` 内核跑一轮，请求打到已注册 provider
+        //    的 fake 上游——provider 管理面与会话/执行体两条能力的接缝。
+        //    `test/full` 场景会先要求一个工具调用（`mkdir -p .sebas-probe`，
+        //    策略默认 Ask），显式 `mode: "allow"` 免审批让工具环收敛。
         let key = create_session(
             &cli,
             &sb,
-            serde_json::json!({ "prompt": "hello", "agent": "claude" }),
+            serde_json::json!({ "prompt": "hello", "agent": "sebas", "mode": "allow" }),
         )
         .await;
-        let transcript = wait_turn_done(&cli, &sb, &key).await;
-        assert!(transcript.contains("hello"), "turn reply: {transcript:?}");
+        let _ = wait_turn_done(&cli, &sb, &key).await;
 
-        let journal_text = std::fs::read_to_string(&journal).expect("fake-claude journal");
-        let env = journal_text
+        // 回复面钉在 agent 产出的 `content` 条目上（prompt 条目里的 "hello"
+        // 不能冒充回复；native 内核把正文按 delta 分条落账，需拼接）。
+        let entries = session_entries(&cli, &sb, &key).await;
+        assert!(
+            content_text(&entries).contains(TEST_PROVIDER_FINAL_TEXT),
+            "the kernel turn must land the scenario's deterministic final text: {entries:?}"
+        );
+        let prompt = entries
+            .iter()
+            .find(|e| e["kind"].as_str() == Some("prompt"))
+            .unwrap_or_else(|| {
+                panic!("the operator prompt must be in the transcript: {entries:?}")
+            });
+        assert_eq!(prompt["content"].as_str(), Some("hello"), "{prompt}");
+
+        // 上游离线证据：fake 上游 journal 是 `{method, path, headers, body}`
+        // NDJSON。内核的 Anthropic 客户端带 `x-api-key` 与注册表里的模型。
+        let journal_text = std::fs::read_to_string(&fake.journal).expect("fake upstream journal");
+        let calls: Vec<serde_json::Value> = journal_text
             .lines()
             .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
-            .find(|line| line["dir"] == "meta_env")
-            .map(|line| line["msg"]["env"].clone())
-            .unwrap_or_else(|| panic!("fake-claude journal must carry meta_env: {journal_text}"));
+            .filter(|line| line["path"].as_str() == Some("/v1/messages"))
+            .collect();
+        let first_call = calls.first().unwrap_or_else(|| {
+            panic!("the kernel must hit the fake upstream /v1/messages: {journal_text}")
+        });
         assert_eq!(
-            env["ANTHROPIC_BASE_URL"].as_str(),
-            Some(fake.base_url.as_str()),
-            "the default provider's upstream reaches the agent child: {env}"
+            first_call["headers"]["x-api-key"].as_str(),
+            Some("sk-fake-upstream-dummy"),
+            "the registry key must reach the upstream: {first_call}"
         );
         assert_eq!(
-            env["ANTHROPIC_AUTH_TOKEN"].as_str(),
-            Some("sk-fake-upstream-dummy"),
-            "the stored (dummy) key reaches the agent child: {env}"
+            first_call["body"]["model"].as_str(),
+            Some("test/full"),
+            "the default model imported from defaults.json must be requested: {first_call}"
         );
 
         // 5) core-owned：一次编辑立即被读面观察，无需重启。
@@ -500,102 +694,63 @@ mod model_and_provider {
         );
     }
 
-    /// Built-in-slot (native/PI) journey（embed-pi-agent-runtime 6.3）：
-    /// `agent: "native"` 的会话跑**进程内** pi（无子进程、无 pi 安装），provider
-    /// 经 BFF 登记、密钥只在内存注入，上游是 `sebas fake-provider`。
-    /// 断言：native 槽位会话 key 为 web 形态、工具环收敛到 fake 上游终文本、
-    /// 模型面来自 provider 注册表。
+    /// Built-in `sebas` slot journey（own-sebas-agent 6.x）：`agent: "sebas"`
+    /// 的会话跑**进程内**内核（无子进程、无安装），provider 经 BFF 登记、
+    /// 密钥只在内存注入，上游是 `sebas fake-provider`。
+    /// 断言：会话落 native 派发形 key、工具环收敛到 `test/full` 场景的确定性
+    /// 终文本、模型面来自 provider 注册表（默认取模型面首个）。
     #[cfg(unix)]
     #[tokio::test]
     #[ignore = "acceptance journey; run with -- --ignored or invoke testsuite-acceptance"]
-    async fn builtin_pi_slot_completes_a_turn_journey() {
-        use sebas_provider::fake_provider::FINAL_TEXT;
-
-        let sb = Sandbox::new("acceptance", "builtin-pi");
+    async fn builtin_sebas_slot_completes_a_turn_journey() {
+        let sb = Sandbox::new("acceptance", "builtin-sebas");
         let cli = http_client();
 
-        // embedded pi 的会话落点 + fake 上游（provider 经 BFF 登记，见下）。
-        let pi_sessions = sb.path.join("pi-sessions");
-        std::fs::create_dir_all(&pi_sessions).expect("mkdir pi-sessions");
-        sb.set_agent_pi_sessions_dir(&support::forward_slash(&pi_sessions));
-        // 首启经 legacy `defaults.json` 把默认 provider 导入状态库——embedded pi
-        // 的桥/凭据解析只枚举 `default_selection` 指向的 provider。
-        std::fs::write(sb.path.join("defaults.json"), r#"{"provider": "piup"}"#)
+        // 首启经 legacy `defaults.json` 把默认 provider 导入状态库（无 model →
+        // 内核默认模型取注册表模型面的第一个）。
+        std::fs::write(sb.path.join("defaults.json"), r#"{"provider": "sebasup"}"#)
             .expect("write defaults.json");
-        let _fake = sb.spawn_fake_provider(None).await;
+        let fake = sb.spawn_fake_provider(None).await;
 
-        let (mut core, dashboard) = sb.spawn_core_inprocess_webui(&[]);
-        let dashboard_url = format!("http://127.0.0.1:{dashboard}");
-        let hint = sb.path.clone();
-        let health_cli = cli.clone();
-        let health_url = dashboard_url.clone();
-        wait_for("in-process webui health", STARTUP, &hint, move || {
-            let cli = health_cli.clone();
-            let url = health_url.clone();
-            Box::pin(async move {
-                cli.get(format!("{url}/health"))
-                    .send()
-                    .await
-                    .ok()?
-                    .text()
-                    .await
-                    .ok()
-                    .map(|b| b.trim() == "ok")
-                    .filter(|ok| *ok)
-            })
-        })
-        .await;
+        let _core = sb.start().await;
 
         // 经 BFF 登记 anthropic provider：端点指 fake 上游、密钥进 core 状态库
-        // （pi 侧经内存凭据注入，不落盘）。
+        // （内核侧经内存凭据注入，不落盘、不进 argv、不进子进程 env）。
         let (status, body) = post_json(
             &cli,
-            &format!("{dashboard_url}/api/providers"),
+            &format!("{}/api/providers", sb.webui_url()),
             serde_json::json!({
-                "name": "piup",
+                "name": "sebasup",
                 "protocol": "anthropic",
-                "base_url_anthropic": _fake.base_url,
+                "base_url_anthropic": fake.base_url,
                 "api_key": PI_ACCEPTANCE_KEY,
+                "models": ["test/full", "test/text"],
             }),
         )
         .await
-        .expect("create pi provider via webui BFF");
+        .expect("create sebas provider via webui BFF");
         assert_eq!(status, 201, "provider create: {body}");
 
-        // 会话必须从属于项目：先注册沙箱场景项目并带上（进程内 webui 的端口与
-        // `$sb.webui_url()` 不同，注册走 dashboard_url）。
-        let (pstatus, pbody) = post_json(
+        // `test/full` 场景先要求一个工具调用（`mkdir -p .sebas-probe`，策略
+        // 默认 Ask）；显式 `mode: "allow"` 免审批让工具环收敛。
+        let key = create_session(
             &cli,
-            &format!("{dashboard_url}/api/projects"),
-            serde_json::json!({ "path": support::forward_slash(&sb.path) }),
+            &sb,
+            serde_json::json!({ "prompt": "hello", "agent": "sebas", "mode": "allow" }),
         )
-        .await
-        .expect("register scene project");
-        assert_eq!(pstatus, 201, "register scene project: {pbody}");
-        let project_id = pbody["id"].as_str().expect("project id").to_string();
-
-        let (status, resp) = post_json(
-            &cli,
-            &format!("{dashboard_url}/api/sessions"),
-            serde_json::json!({
-                "prompt": "hello",
-                "agent": "native",
-                "project_id": project_id,
-            }),
-        )
-        .await
-        .expect("create native(PI) session");
-        assert_eq!(status, 201, "native spawn must not be rejected: {resp}");
-        let key = resp["key"].as_str().expect("session key").to_string();
+        .await;
+        // own-sebas-agent 5.2：内置 `sebas` 槽位走 native 派发通道。
         assert!(
-            key.starts_with("web") && !key.contains("agent-"),
-            "the native slot runs on pi under a web-form key: {key}"
+            key.starts_with("feishu%00agent-"),
+            "the built-in sebas slot runs under the native channel key: {key}"
         );
 
-        let url = format!("{dashboard_url}/api/sessions/{key}");
-        // 回合完成：fake 上游内置规则驱动工具环收敛到确定性终文本。
-        let detail = wait_for("the pi turn to complete", TURN, &hint, move || {
-            let cli = cli.clone();
+        let url = format!("{}/api/sessions/{key}", sb.webui_url());
+        // 回合完成：场景模型驱动工具环收敛到确定性终文本。
+        let hint = sb.path.clone();
+        let poll_cli = cli.clone();
+        let detail = wait_for("the sebas turn to complete", TURN, &hint, move || {
+            let cli = poll_cli.clone();
             let url = url.clone();
             Box::pin(async move {
                 let v = cli
@@ -606,28 +761,33 @@ mod model_and_provider {
                     .json::<serde_json::Value>()
                     .await
                     .ok()?;
-                let body_text = v["entries"].as_array().map(|b| {
-                    b.iter()
-                        .filter_map(|x| x["content"].as_str())
-                        .collect::<Vec<_>>()
-                        .join("")
-                })?;
-                body_text.contains(FINAL_TEXT).then_some(v)
+                let body_text = v["entries"]
+                    .as_array()
+                    .map(|entries| content_text(entries))?;
+                body_text.contains(TEST_PROVIDER_FINAL_TEXT).then_some(v)
             })
         })
         .await;
+        assert_eq!(
+            detail["agent_kind"].as_str(),
+            Some("sebas"),
+            "the session's bound agent kind is the built-in slot: {detail}"
+        );
+        // 模型面来自 provider 注册表：没有 `anthropic/` 前缀（模型 id 即注册表
+        // 里的原值），默认模型取模型面首个。
         assert!(
             detail["available_models"]
                 .as_array()
-                .map(|m| m
-                    .iter()
-                    .filter_map(|x| x.as_str())
-                    .any(|m| m.starts_with("anthropic/")))
-                .unwrap_or(false),
+                .is_some_and(|models| models.iter().any(|m| m.as_str() == Some("test/full"))),
             "the model surface comes from the provider registry: {detail}"
         );
+        assert_eq!(
+            detail["current_model"].as_str(),
+            Some("test/full"),
+            "the registry's first model is the session default: {detail}"
+        );
 
-        let _ = &mut core;
+        let _ = &fake;
     }
 }
 
@@ -699,7 +859,7 @@ mod workbench_and_projects {
         let cli = http_client();
         let _core = sb.start().await;
 
-        // Composer agent dropdown has data (fake-claude registered in config).
+        // Composer agent dropdown has data (fake-acp-agent registered in config).
         // wire 改名（workbench-agent-wire-fix 3.2）：端点为 /api/agents。
         let kinds = cli
             .get(format!("{}/api/agents", sb.webui_url()))
@@ -712,6 +872,27 @@ mod workbench_and_projects {
         assert!(
             kinds.to_string().contains("claude"),
             "agent kinds must include the configured claude agent: {kinds}"
+        );
+        // 内置 `sebas` 槽位恒在目录里；它的可用性如实反映 provider 注册表
+        // （本沙箱未注册 provider → 不可用），与 /api/summary 的执行体上报同源。
+        let sebas_row = kinds["agents"]
+            .as_array()
+            .expect("agents array")
+            .iter()
+            .find(|row| row["id"].as_str() == Some("sebas"))
+            .unwrap_or_else(|| panic!("the catalog must carry the built-in sebas slot: {kinds}"));
+        assert_eq!(
+            sebas_row["reachable"].as_bool(),
+            Some(false),
+            "an empty provider registry must report sebas unreachable: {sebas_row}"
+        );
+        let sebas_body = execution_body(&cli, &sb, "sebas")
+            .await
+            .expect("summary must carry the sebas execution body");
+        assert_eq!(
+            sebas_body["ok"].as_bool(),
+            Some(false),
+            "catalog reachability and the execution body must agree: {sebas_body}"
         );
 
         // 0-turn placeholder create → listed.
@@ -754,6 +935,9 @@ mod workbench_and_projects {
     async fn creation_dialog_journey() {
         let sb = Sandbox::new("acceptance", "creation-dialog");
         let cli = http_client();
+        // 桩的固定回复文案：`echo:<id>` 不含 "world"，回合正文断言需要一个
+        // 稳定、可区分于 prompt 的 agent 产出。
+        sb.append_acp_args(&["--default-reply", "hello world"]);
         let _core = sb.start().await;
 
         // 1) 对话框 agent 数据源就绪（agent 必选的词汇表）。
@@ -814,14 +998,24 @@ mod workbench_and_projects {
         .await
         .expect("first message");
         assert_eq!(status, 200, "first message: {resp}");
-        let transcript = wait_turn_done(&cli, &sb, &key).await;
-        assert!(
-            transcript.contains("hello") && transcript.contains("world"),
-            "first message must spawn and answer: {transcript:?}"
+        let _ = wait_turn_done(&cli, &sb, &key).await;
+        let entries = session_entries(&cli, &sb, &key).await;
+        assert_eq!(
+            count_replies(&entries, "hello world"),
+            1,
+            "the first message must spawn the ACP child and land its reply: {entries:?}"
         );
+        // 负向锚：prompt 条目只有操作者输入，不包含 agent 的 "world" 回复。
+        let prompt = entries
+            .iter()
+            .find(|e| e["kind"].as_str() == Some("prompt"))
+            .expect("the operator prompt must be in the transcript");
+        assert_eq!(prompt["content"].as_str(), Some("hello"), "{prompt}");
 
-        // 4) agent 词汇门（对话框的 agent 词汇表 = 配置键名/native；旧 backend
-        //    词汇在 wire 上被类型化拒绝——对话框选不出也发不出这些值）。
+        // 4) agent 词汇门：`agent` 里带 `:` 的命名空间形（如 `acp:claude`）不是
+        //    合法 agent id——`POST /api/sessions` 的 `agent.contains(':')` 守卫
+        //    直接 400（不是「旧 backend 字段被类型化拒绝」，请求里没有 backend
+        //    字段）。对话框的 agent 词汇表只出配置键名 / 保留值 `sebas`。
         let project_id = scene_project_id(&cli, &sb).await;
         let (status, resp) = post_json(
             &cli,
@@ -829,10 +1023,32 @@ mod workbench_and_projects {
             serde_json::json!({ "project_id": project_id.clone(), "agent": "acp:claude" }),
         )
         .await
-        .expect("legacy agent create");
+        .expect("namespaced agent create");
         assert!(
             (400..500).contains(&status),
-            "legacy backend word must be rejected: {status} {resp}"
+            "an agent id containing ':' must be rejected: {status} {resp}"
+        );
+
+        // 5) 退役 wire 字段：请求体出现旧 `backend` 键（任意取值）同样 400，
+        //    且文案点名必填的 `agent`——不静默忽略，旧调用方不能「看起来成功」。
+        let (status, resp) = post_json(
+            &cli,
+            &format!("{}/api/sessions", sb.webui_url()),
+            serde_json::json!({
+                "project_id": project_id,
+                "agent": "claude",
+                "backend": "acp",
+            }),
+        )
+        .await
+        .expect("legacy backend create");
+        assert_eq!(
+            status, 400,
+            "a legacy `backend` key must be a typed 400: {resp}"
+        );
+        assert!(
+            resp.to_string().contains("agent"),
+            "the rejection must name the required `agent` field: {resp}"
         );
     }
 }

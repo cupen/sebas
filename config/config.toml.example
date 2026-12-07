@@ -22,33 +22,13 @@
 # never written back to this file.
 #
 # driver tags:
-#   claude → Claude Code CLI (stream-json + control protocol)
-#   pi     → pi coding agent (in-process runtime, no subprocess)
 #   acp    → any Agent Client Protocol v1 CLI (opencode, gemini, …)
 #
-# `default` names the kind used when a session does not request one. With a
-# single agent it is implicit; with none configured the default is the built-in
-# in-process pi (no external binary needed). Startup only probes a binary when
-# the chosen default is not pi-driven.
+# `default` names the kind used when a session does not request one; the
+# built-in in-process `sebas` kernel is the product default (no external
+# binary needed). External drivers only exist as ACP.
 [acp]
-default = "pi"
-
-[acp.agents.claude]
-driver = "claude"
-# path defaults to "claude" (PATH lookup).
-# args must use key/value form (`--flag value`); positional arguments are
-# rejected at parse time because they never reach the child argv.
-# args = ["--scenario", "thinking"]
-
-# Optional claude model-slot mapping: fable / opus / sonnet / haiku pick one
-# model id each from the model catalog, `default` names the default slot.
-# [acp.agents.claude.models]
-# opus = "claude-opus-4"
-# sonnet = "claude-sonnet-4"
-# default = "sonnet"
-
-# [acp.agents.pi]
-# driver = "pi"
+default = "sebas"
 
 # [acp.agents.opencode]
 # driver = "acp"

@@ -12,7 +12,7 @@
  *      （[data-testid="react-transcript"] 的 .scroll）scrollWidth 不超其视口宽度（+2px
  *      舍入余量）、用户气泡完整落在可视区内；切换主题（重渲染）与离开再
  *      回到该会话后逐项复断言，横向滚动位置不漂移（scrollLeft 恒 0）。
- *   2. 富 markdown（fake-claude 触发词 `table`）：宽 GFM 表格以块级横向滚动
+ *   2. 富 markdown（fake-acp-agent 触发词 `table`）：宽 GFM 表格以块级横向滚动
  *      呈现（表格自身 scrollWidth > clientWidth 且不撑破容器）；长行代码块
  *      保持 pre 滚动语义（内容不折行、自身可横滚，anywhere 不回退）；无空
  *      格 CJK 长句折行不撑破面板（捎带回归 1.2 的 CJK 观感）。
@@ -20,9 +20,8 @@
  * 断言为何抓得住旧缺陷：旧样式下 2100 字符 token 的固有宽度直接成为滚动容
  * 器的 scrollWidth（万级 px），sw-cw ≤ 2 与「气泡 bbox 在视口内」两条在首
  * 次断言即红；主题重渲染复断言挡住「初始渲染对、重渲染漂移」的回归面。
- * fake-claude 原本没有表格/代码块触发词（用户侧消息是纯 <p>，markdown 管线
- * 只服务 agent 回复），故桩新增 `table` 触发词——与 perm/drip/parallel 同机
- * 制的确定性旅程数据源。
+ * ACP 桩（`fake-acp-agent`）带 `table` 触发词（用户侧消息是纯 <p>，markdown
+ * 管线只服务 agent 回复）——与 perm/drip/parallel 同机制的确定性旅程数据源。
  *
  * retries: 0：布局缺陷不得被 retry 掩盖。零固定 sleep（轮询等待回合终态）。
  */

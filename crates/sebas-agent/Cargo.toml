@@ -1,0 +1,34 @@
+[package]
+name = "sebas-agent"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.90"
+description = "sebas 的进程内最小编码 agent 内核（pi 形状 + object style）"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1.40", features = ["process", "io-util", "io-std", "sync", "macros", "rt-multi-thread", "time"] }
+tokio-util = "0.7"
+tracing = "0.1"
+async-trait = "0.1"
+futures-util = "0.3"
+regex = "1"
+globset = "0.4"
+walkdir = "2"
+thiserror = "2"
+
+# 共享域层：审批决定 / 会话模式 / 门控类别 / 用量形状的唯一定义处。
+sebas-domain = { path = "../sebas-domain" }
+# 供应商协议实现与客户端契约的唯一提供者（内核出网只经它）。
+sebas-llm = { path = "../sebas-llm" }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+# bash 沙箱主后端（design N2）：进程内 Landlock。
+[target.'cfg(target_os = "linux")'.dependencies]
+landlock = "0.4"
+
+[dev-dependencies]
+tempfile = "3"

@@ -1470,23 +1470,23 @@ exit 0
     }
 
     /// configured_kinds：`[acp.agents.*]` 键按 kind 排序；一个都没配时回退
-    /// default kind（make-pi-the-builtin-agent 后出厂默认 = `pi`）。
+    /// default kind（出厂默认 = 内置 `sebas`）。
     #[test]
     fn configured_kinds_sorted_with_default_fallback() {
         let none = crate::config::Config::parse("").unwrap();
         assert_eq!(
             configured_kinds(&none),
-            vec!["pi".to_string()],
-            "无 agent 配置回退 default kind（出厂默认 pi）"
+            vec!["sebas".to_string()],
+            "无 agent 配置回退 default kind（出厂默认 sebas）"
         );
 
         let both = crate::config::Config::parse(
-            "[acp.agents.gemini]\ndriver = \"claude\"\n\n[acp.agents.claude]\ndriver = \"claude\"\n",
+            "[acp.agents.gemini]\ndriver = \"acp\"\ncommand = [\"gemini\", \"--acp\"]\n\n[acp.agents.cursor]\ndriver = \"acp\"\ncommand = [\"cursor-agent\", \"acp\"]\n",
         )
         .unwrap();
         assert_eq!(
             configured_kinds(&both),
-            vec!["claude".to_string(), "gemini".to_string()],
+            vec!["cursor".to_string(), "gemini".to_string()],
             "按 kind 排序（HashMap 无序，输出必须稳定）"
         );
 

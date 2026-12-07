@@ -9,8 +9,8 @@
  * 不刷新的页面上亮起 → 聚焦清零且读锚落 localStorage」这条旅程接起来——本
  * 用例就是那条接缝。
  *
- * 场景基座：fake-claude 默认 hello 场景（"hello " + "world" 相邻 delta 合并
- * 为一段）→ 每个完成回合 msg_count 恰好 +1，徽标数字确定。
+ * 场景基座：沙箱 agent（`fake-acp-agent`）缺省回复是单段 `hello world`
+ * → 每个完成回合 msg_count 恰好 +1，徽标数字确定。
  *
  * 钉住的 delta scenario：
  * - first visit shows no unread（两行 msg_count=1 而无任何锚点 → 无红点）
