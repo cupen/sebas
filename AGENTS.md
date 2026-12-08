@@ -455,7 +455,13 @@ in_progress → closed` + `in-review` 标签（`in_review` 不是 status）。
    不出沙箱。
 2. **actor 钉定**：`BEADS_ACTOR=<name>` 决定 bd 的默认 actor（沙箱里钉成
    固定人名，claim 的 assignee 断言才确定）；agent 侧用独立
-   `bd --actor <kind> …` 进程，竞速才真实。
+   `bd --actor <kind> …` 进程，竞速才真实。**auth 模式会改写这条**：
+   `auth = "rbac"` 时工作台把浏览器调用者的会话用户名作为
+   `bd --actor <username>` 下发，并按 issue 的 `reviewer` 元数据执法 close
+   （调用者名字落在 agent 目录里却不是该任务的 reviewer → 403，`bd close`
+   一次都不调；人类恒放行），assignee / reviewer 词表并入已注册用户名；
+   `auth` 未配置与 `"token"` 模式没有用户名，close 不做身份裁决（与无登录期
+   完全一致）。
 3. 一键入口：
    - 进程级 e2e：`invoke testsuite-e2e --case task_center`（或
      `cargo test --test testsuite_e2e_test task_center -- --ignored`）——

@@ -1,10 +1,11 @@
 # sebas webui browser-e2e（Playwright）
 
 浏览器级旅程套件：真实 chromium 驱动单进程 workbench（`sebas -c <config> --host
---port`，web UI 进程内，无登录 / 鉴权、无独立 router / watchdog），被测后端是
-`invoke testsuite-webui-server`（tasks.py）装配的一次性沙箱（fake-acp-agent /
-fake-provider 桩；四个 agent id 保留，启动定义统一 `driver = "acp"` +
-`command`）。绝不触碰真实 `~/.sebas` 与端口 9797。
+--port`，web UI 进程内，主装配不配 auth（免登录）、无独立 router / watchdog），
+被测后端是 `invoke testsuite-webui-server`（tasks.py）装配的一次性沙箱
+（fake-acp-agent / fake-provider 桩；四个 agent id 保留，启动定义统一
+`driver = "acp"` + `command`）。鉴权三套装配（auth / react-auth / token）见下表。
+绝不触碰真实 `~/.sebas` 与端口 9797。
 
 ## 一键运行
 
@@ -14,6 +15,9 @@ invoke testsuite-webui --case native    # native 场景模型装配（端口 989
 invoke testsuite-webui --case react     # React 入口装配（端口 9893 + Vite 5290）
 invoke testsuite-webui --case dead-core # 唯一进程被 SIGKILL 的降级装配（端口 9895）
 invoke testsuite-webui --case first-paint  # 仅单个旅程 spec
+invoke testsuite-webui --case auth       # rbac 装配（端口 9898 + Vite 5286）
+invoke testsuite-webui --case react-auth # React 入口 + rbac（9892 + Vite 5289）
+invoke testsuite-webui --case token      # token 模式（9891，后端直出、无 Vite）
 invoke testsuite-webui-sandbox          # 人工 GUI 沙箱（端口 9879，前台）
 ```
 
@@ -34,7 +38,13 @@ pnpm --dir tests/testsuite-webui exec playwright test
 | native | 9894 | `playwright.native.config.ts` | `TESTSUITE_NATIVE=1`，native 内核指向 fake-provider 上游，场景模型 `test/*` |
 | React | 9893 | `playwright.react.config.ts` | 生产入口 `/`（Vite 5290），`testMatch` = `react-.*.spec.ts` |
 | dead-core | 9895 | `playwright.dead-core.config.ts` | `TESTSUITE_ALLOW_CORE_DEATH=1`，用例 SIGKILL 唯一进程并断言 SPA 诚实降级 |
+| auth | 9898 | `playwright.auth.config.ts` | `[service.webui] auth = "rbac"`，harness 预置 root（`sebas auth add`）；Vite 5286 |
+| react-auth | 9892 | `playwright.react-auth.config.ts` | 生产入口 `/` + `auth = "rbac"`；Vite 5289 |
+| token | 9891 | `playwright.token.config.ts` | `auth = "token"` + `SEBAS_WEBUI_TOKEN`；后端直出、无 Vite |
 | 人工沙箱 | 9879 | `invoke testsuite-webui-sandbox` | 前台可交互的同一装配（变体见 tasks.py） |
+
+鉴权三套装配的六个 spec 由 `playwright.config.ts` / `playwright.react.config.ts`
+的 `testIgnore` 排除，默认链不收；`auth-off.spec.ts`（auth 未配 = 直达）留在默认链。
 
 页面对象在 `tests/helpers/pages/`（React 入口以 `react.ts` 为主），只用角色 /
 可访问名称 / 稳定 `data-testid`；AntD Select 的离屏 `role=option` 镜像与两字
@@ -62,6 +72,7 @@ pnpm --dir tests/testsuite-webui exec playwright test
 | React 入口 | `react-workbench.spec.ts`、`react-responsive-a11y.spec.ts`、`react-task-center.spec.ts` | 生产入口的工作台 / 浮窗设置 / 响应式与 a11y / 任务中心看板 |
 | 进程形态 | `singleprocess-dead-core.spec.ts` | 唯一进程死亡：ws-down 横幅、rail 不可达、提交 NetworkError 内显 |
 | QA 回归 | `qa-round*.spec.ts` | 历轮缺陷留痕与布局回归（native 两条归 native 装配） |
+| 鉴权（rbac / token） | `auth.spec.ts`、`users-admin.spec.ts`、`qa-round14-rbac.spec.ts`、`qa-round7-ws-auth.spec.ts`、`react-auth.spec.ts`、`token.spec.ts` | 未认证门与 `/api/auth/me`、登录 / 登出与限速、用户管理面、角色执法（浏览器半边）、WS 鉴权、React 深链登录、token 换 cookie 与 Bearer 呈递 |
 
 > 焦点敏感旅程的等待纪律：detail 读取（GET /api/sessions/{key}）即设服务端
 > 焦点（api.rs「Reading the detail focuses this session」）——点击聚焦之后再轮
