@@ -61,6 +61,8 @@ fn env_probe_child() {
 }
 
 /// 退休段照常解析，且「写了但没人读」只打**一条**警告点名全部键。
+/// `[service.webui] auth` 已随 restore-webui-auth 回到现行模式串键（布尔值
+/// 解析即拒），因此不在退休清单里。
 #[test]
 fn retired_config_tolerated_and_warned_once() {
     if std::env::var_os(CHILD).is_some() {
@@ -97,9 +99,6 @@ secret_file = "/tmp/core.secret"
 
 [service.router]
 enabled = true
-
-[service.webui]
-auth = false
 
 [log]
 level = "debug"

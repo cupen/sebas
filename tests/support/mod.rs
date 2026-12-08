@@ -312,7 +312,6 @@ root = "{}"
 dir = "{}"
 
 [service.webui]
-enabled = true
 host = "127.0.0.1"
 port = {webui_port}
 "#,

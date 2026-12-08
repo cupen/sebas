@@ -9,11 +9,12 @@
 # still boots from environment variables (env-only bootstrap) with defaults.
 #
 # Removed in phase 1: the standalone router process, the watchdog / self-update
-# supervisor, Feishu, remote execution nodes, control sockets and multi-user
-# login/RBAC. Retired sections and keys ([router], [watchdog.*], [feishu],
-# [node_link], [service.core] channel_path/secret, [service.webui] auth) are
-# still accepted: parsing succeeds and one warning names every ignored key.
-# Delete them to silence the warning.
+# supervisor, Feishu, remote execution nodes and control sockets. Retired
+# sections and keys ([router], [watchdog.*], [feishu], [node_link],
+# [service.core] channel_path/secret) are still accepted: parsing succeeds and
+# one warning names every ignored key. Delete them to silence the warning.
+#
+# Multi-user login is back as an opt-in mode — see `auth` under [service.webui].
 
 # ── Agents ────────────────────────────────────────────────────────────────
 # [acp.agents.<name>] entries are a SEED source: the process imports them into
@@ -66,15 +67,30 @@ level = "info"
 # max_rows = 200000
 # prune_interval_secs = 3600
 
-# ── Web UI (retained keys) ──────────────────────────────────────────────
+# ── Web UI ──────────────────────────────────────────────────────────────
 # host/port apply only when --host/--port are not given on the command line.
-# `enabled` is accepted for old configs but has no effect: the web UI is
-# always on. A non-loopback bind works but logs a "no access control"
-# warning — phase 1 has no login.
+# The web UI is always on: the `enabled` key is gone, and a config that still
+# sets it is rejected at parse time.
+#
+# auth selects the access-control mode:
+#   (absent or "")  no authentication — whoever reaches the port is root
+#   "rbac"          multi-user + roles (root/admin/member/viewer) + password.
+#                   Bootstrap with `sebas auth add <name>` or the
+#                   SEBAS_WEBUI_USER / SEBAS_WEBUI_PASSWORD env pair; start-up
+#                   is refused while the user store has no enabled user.
+#   "token"         one token from env SEBAS_WEBUI_TOKEN, treated as root; no
+#                   user store. API: `Authorization: Bearer <token>`; browser:
+#                   open `/?token=<token>` once to get an HttpOnly cookie.
+#                   Start-up is refused when the env variable is missing.
+# Any other value (including a boolean) is rejected at parse time.
+#
+# A non-loopback host is refused unless an auth mode is configured or
+# `allow_non_loopback_bind = true` (CLI: --allow-non-loopback-bind).
 [service.webui]
 host = "127.0.0.1"
 port = 9797
-# enabled = true
+# auth = "rbac"
+# allow_non_loopback_bind = false
 # archive_retention_days = 30
 # task_center_enabled = true
 #   Project task center (beads). Requires the local `bd` CLI (>= 1.3.4);
