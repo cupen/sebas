@@ -8,8 +8,9 @@
 > ③ agent workbench 相关 = agent-workbench + permission-flow；
 > ④ 项目管理 = project-session-actions + state-store(projects) + webui(projects 面)。
 > 界定见主 spec「核心功能集界定」；核心集增删必须留变更说明。
-> 二期退场面（router-* / watchdog / core-session-channel / execution-node / 登录与
-> 飞书）随 specs 移入 `openspec/drafts/specs/` 一并移出本账本。
+> 二期退场面（router-* / watchdog / core-session-channel / execution-node / 飞书）
+> 随 specs 移入 `openspec/drafts/specs/` 一并移出本账本；登录与角色面
+> （`webui-user-management` / `auth-cli`）已由 restore-webui-auth 抬回主规格并重新登记。
 >
 > 旅程用例：`invoke testsuite-acceptance`（`tests/testsuite_acceptance_test.rs`）
 > 冒烟用例：`invoke testsuite-e2e`（`tests/testsuite_e2e_test.rs`）
@@ -42,10 +43,10 @@ router/node/login/feishu 能力已随二期移入 `openspec/drafts/specs/`，不
 | 核心簇 | requirement 数（计分分母） | 命中 | 命中率 | 豁免 | 套件内旅程 |
 |---|---|---|---|---|---|
 | ① 会话管理 | 23 | 23 | 100% | 0 | `session_lifecycle_journey`、`zero_output_turn_notice_journey` |
-| ② 模型管理 | 11 | 11 | 100% | 0 | `provider_governance_journey`、`builtin_sebas_slot_completes_a_turn_journey` |
+| ② 模型管理 | 13 | 13 | 100% | 0 | `provider_governance_journey`、`builtin_sebas_slot_completes_a_turn_journey` |
 | ③ agent workbench 相关 | 103 | 103 | 100% | 0 | `workbench_aggregate_journey`、`projects_session_journey`、`creation_dialog_journey` |
 | ④ 项目管理 | 21 | 21 | 100% | 0 | `projects_session_journey`；browser `projects.spec.ts` |
-| **核心合计** | **158** | **158** | **100%** | **0** | 每簇 ≥1 条 ✓（own-sebas-agent 5c：全套件 8 旅程复跑绿） |
+| **核心合计** | **160** | **160** | **100%** | **0** | 每簇 ≥1 条 ✓（own-sebas-agent 5c：全套件 8 旅程复跑绿；restore-webui-auth：② +2 条角色门禁 requirement 回归计分） |
 
 本期重数来源（own-sebas-agent 5c 复核：四簇 163 → 158 计分；口径 = 工作树 specs − REMOVED，豁免不计分母）：
 
@@ -56,8 +57,14 @@ router/node/login/feishu 能力已随二期移入 `openspec/drafts/specs/`，不
   own-sebas-agent 再 REMOVED 5 条 provider-mode/env/角色 requirement（「Off 模式解析」
   「直连模式 env 翻译」「模型旗标优先级」「Provider 错误中止」——`spawn_env` 退役、
   provider env 注入不再进 agent 子进程；「Provider and alias mutations are role-gated」
-  ——单进程无登录主体与角色，执法档位移入二期草稿 `webui-user-management`）；
+  ——单进程无登录主体与角色，执法档位移入二期草稿 `webui-user-management`，
+  restore-webui-auth 已把它 ADDED 回主规格，见下一条）；
   provider-management 余 8 条计分；acp-model-selection 3 + 8 = 11。
+- **② 模型管理 11 → 13（restore-webui-auth）**：「Provider and alias mutations are
+  role-gated」按 `2026-12-02-fix-webui-qa-round10` 原文 ADDED 回主规格（按现存写面
+  收窄：create / edit / delete provider + 拨测豁免），并新增「Provider role gating
+  depends on the auth mode」（写面门禁随 auth 三态：未配置无门、rbac 按角色、token
+  视为 root）；provider-management 8 → 10，acp-model-selection 3 + 10 = 13。
 - **③ agent workbench 相关 55 → 103**：agent-workbench 当前 90 条，减本 change
   REMOVED「Execution node availability is stated, not discovered」1 条 = 89；
   permission-flow 15 − REMOVED「Remote approval requests survive control-plane
@@ -72,8 +79,9 @@ router/node/login/feishu 能力已随二期移入 `openspec/drafts/specs/`，不
 本期无新增 requirement 级缺口，「未命中且未豁免」残留 0 条。非核心簇维持「可见不设
 门槛」；冒烟入口（`invoke smoke-real`）为 operator 手跑演练、无持久化自动化用例。
 
-全量 39 个能力目录（`ls openspec/specs`）＋ 19 个二期草稿（`openspec/drafts/specs`）。
-核心豁免 0 条（provider 写面角色执法随二期登录/角色面 REMOVED 出账，见②）；
+全量 41 个能力目录（`ls openspec/specs`，含 restore-webui-auth 抬回的
+`webui-user-management` / `auth-cli`）＋ 20 个二期草稿（`openspec/drafts/specs`）。
+核心豁免 0 条（provider 写面角色执法已随登录面回归计分，见②）；
 非核心豁免面（opencode CLI 等）不变。
 
 ## 能力矩阵
@@ -122,7 +130,8 @@ router/node/login/feishu 能力已随二期移入 `openspec/drafts/specs/`，不
 | | 页面设置默认 provider/model | ✅ | `gateway_bff_test::router_api_defaults_reads_core_store_and_degrades_honestly`（读 core store + 诚实降级）；browser `settings.spec.ts` S4（defaults 读对账 + set-default 语义）；state_store `default_selection_wire_shape`、`delete_provider_atomically_clears_default`；composer 创建模式目录预选单测（4.3）；J: provider_governance（defaults.json 隐式 Direct + 删除默认 provider 清空选择）|
 | | Core owns provider and model data（core-owned 新增）| ✅ | `gateway_bff_test`（3.2 create 立即可见无重启、3.3 不可达 503 不回陈数据）；`tests/spawn_env_store_authority_test.rs`（`resolves_endpoint_and_credential_from_store`、`store_tombstone_is_excluded`、`empty_registry_reports_operator_language_cause`——provider 注册表为唯一真源，无 legacy 文件权威面）；J: `provider_governance_journey`（CRUD 经 `/api/providers` 直达 store、编辑即读即改、删除清默认）|
 | | Model entries carry capability tags（redesign 新增）| ✅ | state_store `provider_models_legacy_strings_read_and_normalize_to_entries`（legacy 裸串归一）、`provider_models_entry_writes_canonical_unknown_tags_rejected`；`sebas-provider/src/models.rs::unknown_capability_tag_is_rejected`；settings-modal 标记编辑单测；browser `models.spec.ts` 3.2（条目 + tags 持久化）；J: provider_governance（`test/vision` 条目 tags 入列表）|
-| | Provider and alias mutations are role-gated ➖ 出账（REMOVED：角色执法随二期登录面移入草稿 `webui-user-management`）| — | 单进程产品无会话主体与角色：主 `webui` spec「Mutation posture」明示「no control plane, login, or role check exists in this phase」，`settings.manage` 在 `src/` + `crates/` 零命中；provider 写面的现行约束由 loopback-origin 守卫（`gateway_bff_test::mutation_routes_guarded`：POST-only + 非 loopback origin 403）与 core typed 校验覆盖。执法档位（root/admin 写、member/viewer 只读）保存在 `openspec/drafts/specs/webui-user-management/spec.md`，恢复登录面时挪回 |
+| | Provider and alias mutations are role-gated（restore-webui-auth ADDED 回，按现存写面收窄）| ✅ | `api_endpoints_test::provider_role_gate`（7 条：create / edit / delete 需 `settings.manage`——root+admin 200、member/viewer 403、匿名 401；`POST /api/providers/{name}/probe` 对任何已认证角色开放；auth 未配置时写面完全无门）；browser `qa-round14-rbac.spec.ts`（viewer 浏览器只读 + 服务端 403、member 控制面）|
+| | Provider role gating depends on the auth mode（restore-webui-auth 新增）| ✅ | 同上 `provider_role_gate`（三态：off 无门 / rbac 按角色 / token 视为 root）；进程级 `auth_startup_gates_test`（8 条：三道启动闸 + 配置键 / CLI 旗标 / auth 已配置三条放行）|
 
 ### ③ agent workbench 相关（核心）
 
@@ -244,6 +253,7 @@ router/node/login/feishu 能力已随二期移入 `openspec/drafts/specs/`，不
 | agent-core | ✅ | sebas-agent 91 项内联测试（policy/tools/turn loop/budgets/streaming）|
 | agent-driver | ✅ | sebas-webui `agent_kinds_test`、src `agent_backend` 内联测试 |
 | agent-task-center | ✅ | 任务中心（beads 薄封装）：J `task_board_lifecycle_and_claim_race_journey`（完整看板生命周期 + 人/agent 双主体认领竞速，输家 409 点名赢家、看板显示赢家）；E `task_center_lifecycle_journey`（项目注册 → 面板首访惰性 `bd init` → 建任务 → 认领 → 从任务开会话 → fake-acp-agent 回合 → 关闭会话 → 自动进评审 → reviewer 关闭）；fixture 级 `sebas-webui/tests/task_center_api_test.rs`（假 bd：词表 400 / claim 409 / refresh；restore-webui-auth 6.2 另加 auth 三态断言——off 无身份裁决、token 评审限制被绕过且词表只剩 agent kind、rbac 的 `--actor <username>` / 评审闸 / 已注册用户名词表 6 条在默认门禁内）、`task_center_integration_test.rs`（真 bd + WS `task_updated` 推送）、`task_terminal_hook_integration_test.rs`（终态联动 7 例）；🚫 跨机 `bd dolt pull` 同步（v1 单机边界，Refresh tasks 重新基线兜底）；⚠️ 进程级 rbac 旅程仍缺（沙箱需写 `auth = "rbac"` + `sebas auth add` 引导 + 登录 helper），rbac 形态的 actor / 评审闸只由上述 fixture 级用例钉住 |
+| auth-cli | ✅ | `sebas auth add｜passwd｜list`（restore-webui-auth 抬回）：`tests/auth_cli_test.rs` 14 条进程级用例（逐子进程钉 `SEBAS_WEBUI_AUTH_DB` + `SEBAS_HOME`/`HOME`；零用户缺省 root / 非零缺省 member / `--role` 覆盖 / `passwd` 拒 `--role` / `--password-stdin` XOR `--password` / 短密码仅告警）+ `src/auth_cmd.rs` 12 条路径注入单测；`cli_refusal_test::auth_is_a_real_subcommand_not_a_refused_stub`（`sebas webui` 仍是被拒桩）|
 | channels | ✅ | sebas-channels crate 测试 |
 | cli-service | ✅ | `config_test`、`config_env_test`、`daemon_path_repro_test`、src `cli` 内联测试；E: startup_failure（fail-fast-on-startup-errors：garbage config → 退出码 75 + stderr 末行 `startup-failure:` 摘要 + `SEBAS_STARTUP_ERROR_FILE`，core 与 run 双形态，`testsuite_e2e_test`）|
 | dispatch-commands | ✅ | sebas-dispatch `commands_test.rs`（解析/路由）、`control_commands_test.rs`（控制命令 → 事件、bare confirm 用法回执、core 命令不路由）|
@@ -260,7 +270,8 @@ router/node/login/feishu 能力已随二期移入 `openspec/drafts/specs/`，不
 | testsuite-acceptance | ✅ | 套件本体：`invoke testsuite-acceptance` 旅程（`tests/testsuite_acceptance_test.rs`，`#[ignore]` 不进默认 cargo test、失败保留沙箱、`--case` 单跑）；达标复核即本文件统计段 |
 | testsuite-process-e2e | ✅ | 套件约定（沙箱隔离/显式超时/失败保留现场/平台门控）由 `tests/testsuite_e2e_test.rs` + `tests/testsuite_acceptance_test.rs` 落地并被其用例遵循；E: 全部 e2e 用例 |
 | webui | ✅ | sebas-webui 全套端点测试（turn-queue：`session_payloads_carry_pending_submissions_in_delivery_order`、`pending_remove_and_move_endpoints`（已开始 409 typed rejection）、`message_overflow_is_a_visible_rejection`；conversation-view：`summary_focused_session_matches_detail_entry_view` 等 payload 两侧条目同序/退役字段不回流断言）；E: `turn_queue_timing_and_dropped_accounting`（`testsuite_e2e_test`）；浏览器级 UI 旅程 ✅（`testsuite-webui-browser`，含 conversation/pending-stack 新 spec，见下）|
-| webui-ws-rpc | ✅ | `ws_rpc_contract_test` + 前端 `ws.test.ts`（封套/关联/拒付）；fix-webui-qa-round7 3.1/3c：never-opened 升级失败立即静默（无周期性 /ws 噪音）、已建立连接的凭据失效经 ≤3 次未打开重连容忍窗（MAX_UNOPENED_RECONNECTS，瞬时抖动自愈不回退）收敛静默——前端 ws.test.ts 静默/双路径解除/有界收敛 4 例（登录/鉴权形态随二期移入草稿）|
+| webui-user-management | ✅ | rbac 多用户 + 四角色（restore-webui-auth 抬回）：`api_endpoints_test::multiuser_rbac`（9 条：login / logout / `me` 形状、users 面 root-only、last-root 按「最后一个启用的 root」、自我保护 400、短密码 400、撞车 409、改密 / 禁用 / 删除踢会话、角色实时生效）；`auth_guard_tests` 20 条（401 与 403 语义分离、off / token 下 rbac-only 路径 404）；进程级 `auth_startup_gates_test`（8 条：零用户拒绝、缺 token 拒绝、非 loopback 闸 + 三条放行）与 `bind_gate_test`（4 条）；browser `auth.spec.ts`(8) / `users-admin.spec.ts`(11) / `qa-round14-rbac.spec.ts`(4) / `qa-round7-ws-auth.spec.ts`(2) / `react-auth.spec.ts`(6)；token 模式 `token.spec.ts`(7)；⚠️ 进程级 rbac 旅程（沙箱 auth 引导 + 登录 helper）未建，见 agent-task-center 行同类缺口 |
+| webui-ws-rpc | ✅ | `ws_rpc_contract_test` + 前端 `ws.test.ts`（封套/关联/拒付）；fix-webui-qa-round7 3.1/3c：never-opened 升级失败立即静默（无周期性 /ws 噪音）、已建立连接的凭据失效经 ≤3 次未打开重连容忍窗（MAX_UNOPENED_RECONNECTS，瞬时抖动自愈不回退）收敛静默——前端 ws.test.ts 静默/双路径解除/有界收敛 4 例；登录 / 鉴权形态已由 restore-webui-auth 回归（`qa-round7-ws-auth.spec.ts` 2 条 + `token.spec.ts` 的 `/ws` 两例）|
 | webui/projects | ✅ | 见核心簇④；add-webui-round7-gaps 3.1–3.3：`POST /api/fs/mkdir`（safe_path 单点 + validate_dir_name，单层创建父须存在；viewer 只读档 RBAC）；fs.rs 6 例负路径（越界/`..`/父缺失/父为文件/非法名×7/同名，均零副作用）+ 路由级 3 例（201 即时可见/负路径矩阵/RBAC 表）；browser `folder-picker-mkdir.spec.ts`（边界内建目录成功可注册为项目、非法名内联类型化拒绝、越界父 API oracle 400）|
 
 ### testsuite-webui-browser（非核心：浏览器级 UI 旅程，Playwright）
@@ -268,9 +279,9 @@ router/node/login/feishu 能力已随二期移入 `openspec/drafts/specs/`，不
 > 入口 `invoke testsuite-webui`（`tests/testsuite-webui/`，独立 pnpm 包）；后端为一次性沙箱
 > （单进程 `sebas -c <config> --host --port` 同时承载 HTTP/WS 与场景上游 +
 > `sebas fake-provider`（`test/<scenario>` 模型，零凭据、零外联）+ `fake-acp-agent` 桩），
-> chromium headless。本账本只登记单进程载体的浏览器面；登录/鉴权、detached 双进程、
-> 飞书与 router/watchdog 监督面随二期 specs 移入 `openspec/drafts/specs/`，
-> 不在本账本计分。
+> chromium headless。本账本只登记单进程载体的浏览器面；detached 双进程、飞书与
+> router/watchdog 监督面随二期 specs 移入 `openspec/drafts/specs/`，不在本账本
+> 计分；登录 / 鉴权三态已由 restore-webui-auth 抬回，见下方「鉴权装配」。
 
 树形账本（converge-webui-e2e-tree）：大功能 = spec 顶层 `test.describe`（对应
 requirement），子功能 = 二层 `test.describe`，一行 = 一条用例；锚点格式
@@ -285,7 +296,8 @@ requirement），子功能 = 二层 `test.describe`，一行 = 一条用例；�
 > `/sessions/{key}` 深链，无专用预览文档；
 > 选择器只用角色、可访问名称与稳定 `data-testid`（`tests/helpers/pages/react.ts`）。
 > `invoke testsuite-webui` 默认链已加入这两套装配，也可 `--case react` 单跑。
-> 登录 / 首启 root 两套装配随鉴权能力移入二期草稿，不在本账本登记。
+> 鉴权三套装配（auth / react-auth / token）已随 restore-webui-auth 回归，登记在
+> 下方「鉴权装配」；首启 setup 装配不恢复（产品没有设置页）。
 
 | 大功能 | 子功能 | 用例名 | spec 文件 | 锚点 |
 |---|---|---|---|---|
@@ -322,7 +334,27 @@ requirement），子功能 = 二层 `test.describe`，一行 = 一条用例；�
 `qa-round8`、`singleprocess-dead-core`、`skills`、`slash-commands`、
 `tool-call-fold`、`unread-seam`、`usage`。这些 spec 在单进程装配下运行；把剩余
 旅程逐条回填本表，是后续账本维护的未完成项（矩阵 §4/§7 同源记录；
-auth/RBAC/agents-gate/provider-gate/services 等二期用例已随 5.3 删除）。
+agents-gate/provider-gate/services 等二期用例已随 5.3 删除；auth/RBAC 六个
+spec 已由 restore-webui-auth 回归，见「鉴权装配」）。
+
+#### 鉴权装配（restore-webui-auth）
+
+> 三套装配由 `invoke testsuite-webui --case auth|react-auth|token` 驱动：auth
+> （沙箱 9898 + Vite 5286）、react-auth（9892 + Vite 5289）、token（9891，后端
+> 直出、无 Vite）。`playwright.config.ts` / `playwright.react.config.ts` 以
+> `testIgnore` 排除这六个 spec，默认链（main 170 / react 26）不收；`auth-off.spec.ts`
+> 留在默认链（auth 未配 = 直达）。实测：auth 25 passed、token 7 passed、
+> react-auth 6 passed，三套沙箱均自清理。逐条用例的树形行待后续回填（与上方
+> 「账本已知滞后」同源），此处按 spec 文件登记覆盖面与锚点。
+
+| 大功能 | 子功能 | 用例数 | spec 文件 | 锚点 |
+|---|---|---|---|---|
+| 鉴权门与登录闭环 | 未认证门、`/api/auth/me` 恒 200、登录 / 登出、禁用账号统一 401、cookie 属性、限速 429 与衰减 | 8 | `auth.spec.ts` | webui「登录、登出与身份端点」、webui-user-management「会话绑定用户」 |
+| 用户管理面 | 建用户 / 撞名 409 / 弱密码前端拦截 / 改角色 / 禁用启用 / 删除 / 自我保护 / 第二个 root / 改密踢会话 | 11 | `users-admin.spec.ts` | webui-user-management「用户管理（root 专用）」 |
+| 角色执法（浏览器半边） | viewer 只读 + 服务端 403、member 控制面 | 4 | `qa-round14-rbac.spec.ts` | webui-user-management「RBAC 角色与权限执法」 |
+| WS 鉴权 | 未认证 `/ws` 401 且无重连噪音；已登录 101 + 实时回复 | 2 | `qa-round7-ws-auth.spec.ts` | webui-ws-rpc「鉴权与连接姿态不变」 |
+| React 鉴权旅程 | 深链落登录门、错密原地拒绝、登录后回落深链、cookie 跨重载、viewer 入口裁剪 + 服务端 403、root 名册读面无口令材料 | 6 | `react-auth.spec.ts` | testsuite-webui-browser「鉴权旅程重新纳入套件」 |
+| token 模式 | 未认证提示页、错 token 401、`/?token=` 换 cookie 且 token 从 URL 消失、Bearer 呈递、`/ws` 的 `?token=` 与 cookie、用户面 404、设置面无用户分区 | 7 | `token.spec.ts` | webui「Token 模式」 |
 
 | 大功能 | 子功能 | 用例名 | spec 文件 | 锚点 |
 |---|---|---|---|---|
@@ -411,8 +443,9 @@ auth/RBAC/agents-gate/provider-gate/services 等二期用例已随 5.3 删除）
 | 模型管理覆盖 | composer 模型切换的类型化拒绝（fix-webui-qa-round10，acp:fakeacp） | composer 菜单切 ok-model 成功（current_model + 芯片跟服务端真值）→ 再选 bad-model：切换真实下发、类型化拒绝（含「模型未变」稳定标记）上屏、current_model 与芯片回退会话有效模型 | `qa-round10.spec.ts` | acp-model-selection「Composer picking a reject-listed model surfaces the typed rejection」两 scenario 的 **composer UI 半边**（models.spec 既有两例走 API 直调，不点菜单） |
 
 > 本账本只登记单进程载体的浏览器面。设置面 S1（Services）/S6（裸 core 降级）
-> 随 router/watchdog 监督面移入二期草稿，登录 / 免登录 / 首启 root 与 detached
-> 双进程审批同样移出，不再在本表登记；S2–S5 只读/写降级锚点仍按下表。
+> 随 router/watchdog 监督面移入二期草稿，detached 双进程审批同样移出，不再在本表
+> 登记；登录 / 免登录 / token 三态已回归（见「鉴权装配」），首启 root 不恢复
+> （产品无设置页）；S2–S5 只读/写降级锚点仍按下表。
 > conversation.spec.ts / pending-stack.spec.ts 为本期新增 spec。
 
 > ⁶ cover-core-channel-test-gaps（2026-09-08）：模型面两例在册；沙箱 harness 新增
@@ -554,13 +587,14 @@ requirement 级残留：**0 条**（四簇复核 2026-12-02 收口）。历史�
 7. **sebas-agent 内联测试环境依赖**（fail-fast-on-startup-errors 实施期发现）：`cargo test -p sebas-agent` 在 Windows Git Bash 环境下 17 项失败（tools::bash / tools::search / loop_ 等，依赖 POSIX shell 语义）；清理树同样失败（71 passed / 17 failed 前后一致），与 change 无关，属环境缺口。同批发现 `card_stream_e2e_test` 在并行负载下偶发 5s deadline 超时（隔离运行稳定通过）。
 8. **（fix-webui-qa-round6 已消解）rail 行名跟随最新 prompt，与「named by the first prompt」字面不符**（旅程加固波 2026-09-11 发现，round6 收口）：rail-declutter-unread delta 要求会话行以「首条用户消息」预览命名，但后端 `emit_turn_card`（sebas-dispatch `engine/mod.rs`）每轮开轮 `card_states.drop` + `seed_card`（新 prompt），`SessionInfo.user_prompt` → `SessionRow.prompt_preview` 投影因此携带**最新**一轮 prompt——首次跟发消息后行名即从首条漂移到最新。前端单测 mock 行数据、既有浏览器用例均为单消息会话，都探不到；`unread-badge.spec.ts` 跨层旅程首次踩中（已按「不依赖行名稳定」改写断言）。倾向视为产品语义决策（最新 prompt 作行名有其 UX 理由），若确认按 spec 字面收口需后端在首条消息后冻结 prompt_preview，另立项。
    **（round6 收口注记）**：fix-webui-qa-round6 2.1 已按 spec 字面收口——首条 prompt 在 seed_card 捕获并随映射持久化（`set_prompt_preview_if_empty`），webui 行投影删除 user_prompt 回退，crash 重生漂移由 E `row_name_stays_anchored_to_the_first_prompt_across_crash_respawn` 钉死（先红后绿）。
-9. **users-admin「最后一个启用的 root 受保护」浏览器用例超时**（fix-webui-qa-round7 review 发现）：单跑亦 30s 超时，settings-modal 用户管理流程的既有失败，与本轮改动无关，另案排查；同批 `core-freeze-pending-ack` 需 POSIX 信号（Windows 环境限制，README 已声明 linux-first）。另：ACP 命令通道串行化使「拒绝打断真实运行中回合」的进程级时序不可确定复现（拒绝总在在飞回合 Finished 后到达），该缺陷半边由引擎注入式单测确定性承载；「拒绝后前回合残余输出落进已收尾回合」的 GUI 观感风险记录在案（会话存活、下条消息可用，design 明文接受）。
+9. **users-admin「最后一个启用的 root 受保护」浏览器用例超时**（fix-webui-qa-round7 review 发现）：单跑亦 30s 超时，settings-modal 用户管理流程的既有失败，与本轮改动无关，另案排查；同批 `core-freeze-pending-ack` 需 POSIX 信号（Windows 环境限制，README 已声明 linux-first）。另：ACP 命令通道串行化使「拒绝打断真实运行中回合」的进程级时序不可确定复现（拒绝总在在飞回合 Finished 后到达），该缺陷半边由引擎注入式单测确定性承载；「拒绝后前回合残余输出落进已收尾回合」的 GUI 观感风险记录在案（会话存活、下条消息可用，design 明文接受）。**（restore-webui-auth 已收口）**：用户管理面随登录面回归为 `users-admin.spec.ts` 11 条并全绿（含最后一个启用 root 的保护、自我保护与改密踢会话）；`core-freeze-pending-ack` 的 POSIX 限制与 ACP 时序半边不受影响。
 10. **（own-sebas-agent 后已消解）~~`permission_mode_gate::set_mode_auto_silences_the_next_tool_call_without_respawn` 偶发失败~~**（add-webui-round7-gaps 3c 全量时踩中）：基线 `5064c37` worktree 复现（10 连跑内失败），与本轮改动无关——fake 主循环档位更新与测试 hook 计数窗口的既有竞态（hook_callback 计数 `==2` 断言在 fake 自身提前进 bypass tier 时读 to 1）。own-sebas-agent 5.2 后 `permission_mode_gate.rs` 与 fake claude 驱动的 bypass tier 面一并退役（模式经控制面/内核策略门表达），该偶发面不复存在。
 
 ## 变更账本（core-set 增删与能力面变更说明）
 
 | 日期 | change | commit | 说明 |
 |---|---|---|---|
+| 2026-12-08 | restore-webui-auth（工作树实施） | 未提交（`feat/restore-webui-auth`） | 登录与角色面从二期草稿抬回主规格（`webui-user-management` / `auth-cli` 移回 `openspec/specs/`，drafts 20 条）；`[service.webui] auth` 改模式串（缺省/`""` 不开、`"rbac"` 多账户四角色、`"token"` 单 token 视为 root），`enabled` 键删除且两键解析即拒；非 loopback 绑定闸由本 change 接管（auth 已配置即放行，否则需显式 opt-in）。计分：② 模型管理 11 → 13（「Provider and alias mutations are role-gated」ADDED 回 + 新增「Provider role gating depends on the auth mode」），核心 158 → 160（①23 ②13 ③103 ④21，豁免 0）。账本新增 `auth-cli` / `webui-user-management` 两行与浏览器「鉴权装配」小节（auth 25 / token 7 / react-auth 6，`invoke testsuite-webui --case auth|token|react-auth`），agent-task-center 行改记 rbac 评审闸已接线（fixture 级 6 条进默认门禁，`invoke testsuite-e2e --case task_center` 2 passed）并如实登记进程级 rbac 旅程缺口；实施期发现 9（users-admin 超时）随之收口。 |
 | 2026-12-08 | own-sebas-agent 5c（工作树实施） | 未提交 | 验收套件迁移到 post-change 产品并复跑全绿（`invoke testsuite-acceptance`：8 passed / 0 failed）：① 旅程 1/7 用 ACP 桩 `--default-reply` 钉真实回复文本（`hello from acp` / `hello world`），断言 content 条目 + prompt 负向锚，消灭空断言；② `provider_governance_journey` 删 `journal_fake_agent`/`meta_env` 断言，改注册 provider 指向 `sebas fake-provider`，断言上游 NDJSON journal（`/v1/messages`、`x-api-key`、`model=test/full`）与 `/api/summary` 的 sebas execution body 由 ok=false 翻 true；③ 内置槽位旅程更名 `builtin_sebas_slot_completes_a_turn_journey`：`agent: "sebas"`、key `feishu%00agent-`、注册表模型 `test/full|test/text`、`mode: "allow"`，终文本 = test_provider 的 `test provider: tool loop complete.`（不是 fake 上游 `FINAL_TEXT`）；④ 旅程 7 补 `agent` 含 `:` 与旧 `backend` 键的双 400 断言。账本 de-account `spawn_env`/provider-env 四条 requirement 与 `loop_`/`permission_flow_test`/claude 别名表/`core-link-badge`/`agent-bench` 等退役证据，新增 `fake-provider-upstream`/`local-usage-capture`/`single-process-workbench` 能力行；provider 写面角色执法随二期登录面豁免（核心 1 条豁免），核心计分重数 158（①23 ②11 ③103 ④21）。 |
 | 2026-12-02 | lean-workbench-phase1 5.3（工作树实施） | 本提交 `test(acceptance): 单进程旅程与覆盖面账本` | 验收套件改单进程装配：删除 `mod remote_node` 与 `remote_node_workbench_journey` / `remote_node_mode_journey` / `router_downstream_auth_journey`（delta REMOVED「远端节点 mode 旅程」+ 二期 execution-node 能力移入草稿），移除 `spawn_webui`/`core_secret`/`wait_router_addr`/`spawn_router`/`enable_node_link`/`spawn_node` 与 detached 拓扑，8 条旅程统一 `Sandbox::start/start_extra`（沙箱内单进程 `sebas -c <config> --host --port`）。debug router/test 模型载体改 `sebas fake-provider`：`provider_governance_journey` 以 fake-provider + dummy key 注册 provider、defaults.json 隐式 Direct、fake-claude `--journal` 断言 `ANTHROPIC_BASE_URL`/`ANTHROPIC_AUTH_TOKEN` 原样到达子进程，并覆盖列表脱敏、编辑、删除清默认。账本删 ⑤ 通道与监督簇及 router/watchdog/node/login/feishu 行，核心集重数 163/163（①23 ②16 ③103 ④21，豁免 0）；fake-provider 场景上游替代原 debug-router 载体。（2026-12-08 own-sebas-agent 5c 复核：fake-claude `--journal` / `meta_env` 面已随 claude 桥退役，provider 治理改断言 fake 上游 NDJSON journal（`x-api-key`/`model`），见上一行；核心重数随之 163 → 158 计分 + 1 豁免。） |
 | 2026-10-03 | fix-webui-qa-round10 review 补测轮（工作树实施） | 未提交 | 变更评审的 e2e 补课：新增 4 条浏览器级旅程——转录直播态与超宽内容（`qa-round10.spec.ts`：宽表在场时流式回合容器不撑破 + 直播条目非零布局盒 + 表格条目内横滚带可见滚动条，agent-workbench 两 requirement 的布局/DOM 半边）；rail 历史徽章免刷新联动（同 spec：徽章 === `/api/sessions` `total_sessions`，建/关双向）；composer 模型切换类型化拒绝（同 spec，fakeacp：菜单切 bad-model → 类型化拒绝上屏 + 芯片/current_model 回退——acp-model-selection「Composer picking a reject-listed model」的 composer UI 半边，models.spec 既有两例只走 API 直调）；provider 变更面角色执法（`provider-gate.spec.ts` 新 spec，auth 链：member/viewer 全写面 403 + 无 store 变化 + UI 零写控件 + cookie 直调 403，admin 全管闭环——provider-management 三 scenario 浏览器半边，登记进 playwright.auth/main 两 config 名单）。评审佐证：5 例 testsuite-e2e 失败（pending_management_unavailable / test_model_tool_loop / sebas_home_journey / receipt_phase_cancel / test_model_long_stream）经 `git stash` 对照为 pristine 树同样失败的既有环境缺口，与本 change 无关。回归：qa-round10 3 绿 + provider-gate 3 绿；全套件结论见本轮评审报告。 |
