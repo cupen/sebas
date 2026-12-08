@@ -58,20 +58,15 @@ impl BuildInfo {
 /// 在进程内的表示。装配方（根 crate `run`）按配置串选一态注入；未注入的
 /// 便捷入口（[`build_router`] / [`build_router_with`]）恒为 [`Self::Off`]，
 /// 行为与「auth 未配置」完全一致。
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub enum WebUiAuth {
     /// `auth` 缺省 / `""`：全路由免登录，无 cookie、无角色。
+    #[default]
     Off,
     /// `auth = "rbac"`：多账户多角色 + 密码（用户库 + 会话表）。
     Rbac(Arc<AuthHandle>),
     /// `auth = "token"`：单 token（env-only），认出的身份恒为 root。
     Token(Arc<TokenAuth>),
-}
-
-impl Default for WebUiAuth {
-    fn default() -> Self {
-        Self::Off
-    }
 }
 
 impl WebUiAuth {
