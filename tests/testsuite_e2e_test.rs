@@ -3889,13 +3889,18 @@ mod sandbox_and_state_dir {
             "services.json",
             "nodes.json",
             "usage.db",
-            "auth.db",
         ] {
             assert!(
                 !sb.path.join(retired).exists(),
                 "phase-two file {retired} must never be created by the single-process workbench"
             );
         }
+        // auth.db 只在 `[service.webui] auth = "rbac"` 时由 webui crate 建；本用例
+        // 不配 auth，因此它仍不得出现。
+        assert!(
+            !sb.path.join("auth.db").exists(),
+            "auth.db must not be created while no auth mode is configured"
+        );
 
         // 6) 机械断言：状态不逃出钉住的 home。
         let files = state_dir_walk(&sb.path);
