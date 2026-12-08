@@ -2660,7 +2660,6 @@ name = "sebas-llm"
 version = "0.1.0"
 dependencies = [
  "async-trait",
- "axum",
  "bytes",
  "eventsource-stream",
  "futures-util",

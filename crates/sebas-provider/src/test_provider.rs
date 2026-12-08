@@ -278,6 +278,24 @@ pub fn test_response(proto: WireProtocol, echoed: &str, stream: bool) -> Respons
     scenario_response(proto, Scenario::Echo, None, echoed, stream)
 }
 
+/// 200 非流式响应（`application/json`）。
+fn json_response(message: AnthropicMessage) -> Response {
+    Response::builder()
+        .status(StatusCode::OK)
+        .header("content-type", "application/json")
+        .body(Body::from(message.json()))
+        .expect("static response parts valid")
+}
+
+/// 200 流式响应（`text/event-stream`）。
+fn sse_response(message: AnthropicMessage) -> Response {
+    Response::builder()
+        .status(StatusCode::OK)
+        .header("content-type", "text/event-stream")
+        .body(Body::from(message.sse()))
+        .expect("static response parts valid")
+}
+
 /// 场景应答入口：按场景选 Anthropic 块序列 / OpenAI 降级形状。
 ///
 /// `body` 供工具环规则读取（`tools` / `tool_result`）；`None` = 无请求上下文
@@ -298,10 +316,10 @@ pub fn scenario_response(
     }
     let message = anthropic_message(scenario, body, echoed);
     if !stream {
-        return message.into_json_response();
+        return json_response(message);
     }
     if scenario != Scenario::Long {
-        return message.into_sse_response();
+        return sse_response(message);
     }
     // 滴流：每帧之间等 LONG_FRAME_INTERVAL（取消/增量呈现必须落在流中间）。
     let frames = message.sse_frames();

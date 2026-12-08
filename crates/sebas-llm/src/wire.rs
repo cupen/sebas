@@ -13,9 +13,6 @@
 //! 只构造**响应**方向（router 从不构造 Anthropic 请求）；请求方向的解析
 //! （echo / wants_stream / tool 扫描）仍留在各自模块。
 
-use axum::body::Body;
-use axum::http::StatusCode;
-use axum::response::Response;
 use serde_json::{Value, json};
 
 /// Anthropic usage 四元组（线协议字段名逐一对应）。`Default` = 全零
@@ -308,24 +305,6 @@ impl AnthropicMessage {
             "stop_sequence": null,
             "usage": self.usage.to_value(),
         })
-    }
-
-    /// 200 非流式响应（`application/json`）。
-    pub fn into_json_response(self) -> Response {
-        Response::builder()
-            .status(StatusCode::OK)
-            .header("content-type", "application/json")
-            .body(Body::from(self.json()))
-            .expect("static response parts valid")
-    }
-
-    /// 200 流式响应（`text/event-stream`）。
-    pub fn into_sse_response(self) -> Response {
-        Response::builder()
-            .status(StatusCode::OK)
-            .header("content-type", "text/event-stream")
-            .body(Body::from(self.sse()))
-            .expect("static response parts valid")
     }
 }
 

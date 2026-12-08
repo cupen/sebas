@@ -13,8 +13,6 @@ reqwest = { version = "0.13", default-features = false, features = ["json", "str
 eventsource-stream = "0.2"
 bytes = "1"
 futures-util = "0.3"
-# `wire` 模块把录好的应答形状直接转成 axum 响应（test/fake 上游共用）。
-axum = "0.8"
 
 [dev-dependencies]
 tokio = { version = "1.40", features = ["macros", "rt-multi-thread"] }

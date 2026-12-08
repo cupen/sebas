@@ -2,6 +2,8 @@
 
 This project uses **bd** (beads) for issue tracking. Run `bd prime` for full workflow context.
 
+本文所有 `invoke …` 入口需要 `invoke` 在 PATH 上（`pipx install invoke` / `pip install invoke` / 系统包）——与 `make` 同级，不是项目依赖。
+
 ```bash
 bd ready                # Find available work
 bd show <id>            # View issue details
