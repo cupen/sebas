@@ -43,7 +43,11 @@ earlier days are only available through day granularity.
 The workbench process SHALL expose `GET /api/usage/timeseries` and SHALL
 aggregate the local usage ledger directly in-process: no proxy hop, no
 aggregation endpoint in another process, no admin credential, and no
-secondary source. The endpoint SHALL NOT require authentication. It SHALL
+secondary source. The endpoint SHALL be read-only: when auth is configured
+(`[service.webui] auth` = `"rbac"` or `"token"`) it SHALL require a valid
+session credential and SHALL answer 401 without one, and every authenticated
+role MAY read it; when auth is not configured (key absent or `""`) it SHALL
+be served without any cookie, exactly as today. It SHALL
 accept `granularity` (`day` | `hour`), `days` (1–30, default 14, day
 granularity only), and `tz_offset` (minutes east of UTC), and SHALL
 aggregate the persisted local usage records grouped by model within time
@@ -57,15 +61,24 @@ response SHALL NOT contain key material or request content.
 
 #### Scenario: authenticated request returns aggregation
 
-- **WHEN** a client calls `GET /api/usage/timeseries?granularity=day&tz_offset=480`
+- **WHEN** auth is configured and a client with a valid session calls
+  `GET /api/usage/timeseries?granularity=day&tz_offset=480`
   while the workbench process is running
 - **THEN** the response carries the aggregation computed from the local usage
-  ledger; authentication is not a precondition (there is no login in this phase)
+  ledger
 
 #### Scenario: unauthenticated request is rejected
 
-- **WHEN** a client calls `/api/usage/timeseries` without a session cookie
-- **THEN** the request is served — no auth rejection exists in this phase; the
+- **WHEN** auth is configured and a client calls `/api/usage/timeseries`
+  without a session cookie
+- **THEN** the request is rejected with 401; the request-source guard
+  (Host / same-origin) remains in force as the second layer
+
+#### Scenario: auth off serves the endpoint without a cookie
+
+- **WHEN** auth is not configured (key absent or `""`) and a client calls
+  `/api/usage/timeseries` without any session cookie
+- **THEN** the request is served — no auth rejection exists in that mode; the
   only rejection is the request-source guard (Host / same-origin)
 
 #### Scenario: router unreachable reports a cause
@@ -77,7 +90,7 @@ response SHALL NOT contain key material or request content.
 
 #### Scenario: aggregation is served from the local ledger in-process
 
-- **WHEN** a client calls `GET /api/usage/timeseries` (without any cookie)
+- **WHEN** a client calls `GET /api/usage/timeseries`（auth 未配置时无需任何 cookie）
 - **THEN** the same process serving the workbench computes the response
   from the local usage ledger and returns it
 - **AND** no other process is contacted and no admin credential is used
@@ -127,7 +140,11 @@ line chart: one line per model, with a day/hour granularity toggle and a
 token dimension selector (total, input, output, cache). The view SHALL
 show summary numbers for the current window and SHALL distinguish the
 honest empty state (no usage data, all-zero buckets) from a load error.
-The view SHALL NOT require authentication.
+The view SHALL be read-only: when auth is configured it SHALL require a
+valid session (an unauthenticated aggregation request is answered 401 and
+the view is not rendered until the operator is authenticated), and every
+authenticated role MAY read it; when auth is not configured (key absent or
+`""`) it SHALL render without any session cookie, exactly as today.
 
 #### Scenario: day view renders per-model lines
 
@@ -156,8 +173,16 @@ The view SHALL NOT require authentication.
 
 #### Scenario: view opens without login
 
-- **WHEN** the browser opens `/usage` without any session cookie
+- **WHEN** auth is not configured and the browser opens `/usage` without any
+  session cookie
 - **THEN** the view renders as an operator view
+
+#### Scenario: view requires a session when auth is configured
+
+- **WHEN** auth is configured and the browser opens `/usage` without a valid
+  session
+- **THEN** the aggregation request is answered 401 and the view is not
+  rendered until the operator is authenticated
 
 #### Scenario: source selector switches the aggregation
 

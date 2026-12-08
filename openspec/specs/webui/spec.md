@@ -57,10 +57,11 @@ blank panel when their initial data load fails.
 ### Requirement: Local-only binding
 
 The workbench SHALL default to a loopback bind (`127.0.0.1:9797`). The bind
-address SHALL stay configurable through `service.webui.host`; binding a
-non-loopback address is permitted and SHALL log a warning that the address
-has no access control (see「非 loopback bind 与开关联动」). No route
-requires authentication.
+address SHALL stay configurable through `service.webui.host`; a non-loopback
+address SHALL be refused unless auth is configured or the operator opts in
+explicitly (see「非 loopback bind 需要 auth 或显式放行」). Routes require a
+session only when auth is configured. The no-access-control startup warning
+SHALL appear only for an opt-in bind without auth.
 
 #### Scenario: default loopback bind
 
@@ -69,33 +70,24 @@ requires authentication.
 
 #### Scenario: non-loopback refused without auth
 
-- **WHEN** the configuration sets `service.webui.host = "0.0.0.0"`
-- **THEN** nothing is refused — the bind proceeds without any login
-  precondition, every route is served without login, and the startup log
-  warns that the address has no access control
+- **WHEN** the configuration sets `service.webui.host = "0.0.0.0"`, auth is not
+  configured, and no explicit opt-in is given
+- **THEN** the process refuses to start — one stderr line names the gate and
+  the exit status is non-zero; no listener is bound and no route is served
 
-### Requirement: 非 loopback bind 与开关联动
+#### Scenario: non-loopback allowed with auth configured
 
-当 `service.webui.host` 非 loopback 时，工作台 SHALL 照常绑定并启动，SHALL 在
-启动日志中输出一条警告：该地址上没有任何访问控制（无登录、无角色）。绑定
-SHALL NOT 以登录开关或用户库状态为前置条件——此类前置已随多用户登录移除。
+- **WHEN** the configuration sets `service.webui.host = "0.0.0.0"` and auth is
+  configured
+- **THEN** the bind proceeds, and every route except the ungated static
+  surface and `GET /health` requires a session
 
-#### Scenario: 开关关闭拒绝公网 bind
+#### Scenario: non-loopback allowed by explicit opt-in
 
-- **WHEN** 配置带有遗留的登录开关值（如 `auth = false`）且 `host = "0.0.0.0"`
-- **THEN** 不再有任何拒绝——登录开关已随多用户登录移除，绑定照常完成并输出
-  「该地址无访问控制」警告；遗留键启动时告警忽略
-
-#### Scenario: 开关打开但零用户拒绝公网 bind
-
-- **WHEN** 用户库零用户（或仍留有旧用户）且 `host = "0.0.0.0"`
-- **THEN** 用户库不参与绑定判定，绑定照常完成；本阶段无登录，也不存在环境变量
-  凭据引导
-
-#### Scenario: 开关打开且凭据存在允许公网 bind
-
-- **WHEN** 配置设置 `host = "0.0.0.0"`
-- **THEN** 绑定正常完成，日志输出「该地址无访问控制」警告（而非「已启用登录鉴权」）
+- **WHEN** the configuration sets `service.webui.host = "0.0.0.0"`, auth is not
+  configured, and the explicit opt-in is given
+- **THEN** the bind proceeds, every route is served without login, and the
+  startup log warns that the address has no access control
 
 ### Requirement: Mutation posture
 
@@ -105,7 +97,9 @@ and guarded by an origin check: empty origin or loopback origin (`127.0.0.1`,
 Provider management mutation routes under `/api/providers*` follow the same
 posture: POST-only with the same origin check, applying to the provider store
 in-process. In the shipped UI, browser buttons post with a loopback origin,
-which is the operative mutation guard.
+which is the operative mutation guard. When auth is configured, a mutation
+SHALL also require a session and the permission its route declares; with auth
+off no such gate applies.
 
 #### Scenario: post-only
 
@@ -125,9 +119,16 @@ which is the operative mutation guard.
 
 #### Scenario: control plane needs only the workbench session
 
-- **WHEN** a mutation POST arrives with a loopback origin
+- **WHEN** a mutation POST arrives with a loopback origin and auth is not
+  configured
 - **THEN** it is processed with no additional gate — no control plane, login,
-  or role check exists in this phase
+  or role check applies
+
+#### Scenario: mutation requires session and permission when auth is configured
+
+- **WHEN** auth is configured and a mutation POST arrives
+- **THEN** an unauthenticated request is answered 401, and an authenticated
+  request whose role lacks the permission the route declares is answered 403
 
 ### Requirement: Router-free API surface and IPC-only server edge
 
@@ -870,7 +871,8 @@ WebUI SHALL 提供只读端点 `GET /api/env`：读取**工作台进程自身**�
 #### Scenario: 端点经既有鉴权
 
 - **WHEN** 任意客户端请求 `GET /api/env`
-- **THEN** 请求照常服务——本阶段无鉴权门，仅受请求来源护栏（Host / 同源）约束
+- **THEN** 鉴权未配置时请求照常服务，仅受请求来源护栏（Host / 同源）约束；鉴权已
+  配置时须携带有效会话，否则 401
 
 #### Scenario: 端点失败如实呈现
 
@@ -897,8 +899,9 @@ info 级通知指明该会话（完成）或 error 级通知指明该失败，�
 通知。通知层 SHALL 满足：瞬时 toast 栈上限三条、超出挤掉最旧瞬时条（显式
 驻留条不参与挤占；error 默认条按瞬时条参与挤占）；同一文案在去重窗口内 SHALL
 NOT 重复弹出；info / warn / error toast 可提前手动关闭；fatal 横幅不可手动关
-闭。既有「与服务器的连接已断开」横幅 SHALL 收编为本层的持续 warn 驻留横幅，
-旧实现 SHALL 移除。通知层与 settings 弹窗等浮层叠放时 SHALL 保持在上；窄屏
+闭。既有「与服务器的连接已断开」横幅 SHALL 收编为本层的持续 warn 驻留横幅
+（鉴权已配置时因鉴权被拒的 `/ws` 断开除外——那类断开不亮该横幅），旧实现
+SHALL 移除。通知层与 settings 弹窗等浮层叠放时 SHALL 保持在上；窄屏
 SHALL 退化为全宽贴顶。
 
 #### Scenario: 四级形态可辨识
@@ -939,9 +942,11 @@ SHALL 退化为全宽贴顶。
 
 #### Scenario: 鉴权拒绝型断开不亮断连横幅
 
-- **WHEN** `/ws` 连接断开
-- **THEN** 一律按持续 warn 驻留横幅呈现——不存在鉴权拒绝型断开的特殊档位
-  （本阶段无鉴权）
+- **WHEN** 鉴权已配置且 `/ws` 升级被鉴权拒绝（或既有连接因会话失效被关闭）
+- **THEN** 该断开按鉴权拒绝档处理：SHALL NOT 亮持续 warn 断连横幅，客户端进入静默
+  等待态直到重新登录
+- **AND** 鉴权未配置时不存在鉴权拒绝型断开——任何 `/ws` 断开一律按持续 warn 驻留
+  横幅呈现
 
 #### Scenario: 非聚焦会话回合完成通知
 
@@ -1154,12 +1159,12 @@ provider 编辑面内的探测/抓取失败反馈 SHALL 完整可读：长错误
 
 ### Requirement: WS 连接跟随认证态
 
-SPA SHALL NOT 在未认证状态下发起 `/ws` 连接：登录页、登出后的任意页面与首启
-设置页 SHALL 保持无 WS 连接（或不重试的静默单次尝试），SHALL NOT 出现秒级重
-连循环；`/ws` 因认证失效被服务端拒绝或关闭后，客户端 SHALL NOT 自动重连，直
-到登录成功（或首启完成）后再建立连接。登录成功后的连接建立、断线重连与「核心
-已连接」指示器的既有语义不变。`auth = false` 部署（无认证门）下连接姿态不变：
-应用启动即建连。
+SPA SHALL NOT 在未认证状态下发起 `/ws` 连接：登录页与登出后的任意页面 SHALL
+保持无 WS 连接（或不重试的静默单次尝试），SHALL NOT 出现秒级重连循环；`/ws`
+因认证失效被服务端拒绝或关闭后，客户端 SHALL NOT 自动重连，直到登录成功后再
+建立连接。登录成功后的连接建立、断线重连与「核心已连接」指示器的既有语义不变。
+鉴权未配置时连接姿态不变：应用启动即建连。token 模式下尚未换得会话 cookie 的
+客户端 SHALL NOT 打开 `/ws`。
 
 #### Scenario: 登录页无 WS 重连风暴
 
@@ -1180,6 +1185,16 @@ SPA SHALL NOT 在未认证状态下发起 `/ws` 连接：登录页、登出后�
 
 - **WHEN** 服务端在会话过期后拒绝 `/ws` 升级
 - **THEN** 客户端放弃重试并回到登录墙，不以错误刷屏的方式反复升级
+
+#### Scenario: 鉴权未配置时启动即建连
+
+- **WHEN** 鉴权未配置（auth 缺省或 `""`）且应用启动
+- **THEN** SPA 立即建立 `/ws` 连接，不等待任何登录步骤
+
+#### Scenario: token 模式无 cookie 不建连
+
+- **WHEN** 客户端处于 token 模式且尚未经 `/?token=` 换得会话 cookie
+- **THEN** SPA 不发起 `/ws` 升级，换得 cookie 后才建连
 
 ### Requirement: Session creation rejections are surfaced
 
@@ -1248,13 +1263,15 @@ of being silently inert.
 
 ### Requirement: Sessions overview page honors role visibility
 
-The `/sessions` overview page SHALL consume the same role→visibility mapping
-as the workbench rail: entry points whose permission the current role lacks —
-session creation, per-session focus/close and other write actions — SHALL be
-hidden (or clearly disabled with the reason) for roles without
-`sessions.write`, and any action the backend rejects SHALL surface an explicit
-permission-denied presentation. Error banners on the page SHALL distinguish
-「无权限」（a rejected action） from 「加载失败」（a failed read）.
+The `/sessions` overview page SHALL derive the current role from `GET
+/api/auth/me` and apply the same role→visibility mapping as the workbench
+rail: entry points whose permission the current role lacks — session
+creation, per-session focus/close and other write actions — SHALL be hidden
+(or clearly disabled with the reason) for roles without `sessions.write`, and
+any action the backend rejects SHALL surface an explicit permission-denied
+presentation. Error banners on the page SHALL distinguish 「无权限」（a rejected
+action） from 「加载失败」（a failed read）. With auth off there is no role and
+nothing is hidden.
 
 #### Scenario: viewer sees no write entries on /sessions
 
@@ -1276,16 +1293,23 @@ permission-denied presentation. Error banners on the page SHALL distinguish
   wording; a permission denial SHALL NOT replace the whole listing with a
   load-failure banner
 
+#### Scenario: no role hides nothing when auth is off
+
+- **WHEN** auth is not configured and the page opens
+- **THEN** `GET /api/auth/me` reports no role, and the creation form and
+  per-session write actions are offered as usual
+
 ### Requirement: Host header must be an IP literal or localhost
 
 Every HTTP request the workbench serves — including the WebSocket upgrade —
 SHALL be answered with 403 unless the request's `Host` header names an IP
-literal or `localhost` (any port allowed). This request-source guard backs
-the no-login posture against DNS rebinding. The WebSocket upgrade SHALL
-additionally apply the same-origin rule: it is served only when the `Origin`
-header's authority equals the `Host` header's authority, or the `Origin` host
-is a loopback address. Both checks apply regardless of the configured bind
-address.
+literal or `localhost` (any port allowed). This request-source guard defends
+against DNS rebinding and is not access control: when auth is configured, the
+session and permission gates apply in addition to it. The WebSocket upgrade
+SHALL additionally apply the same-origin rule: it is served only when the
+`Origin` header's authority equals the `Host` header's authority, or the
+`Origin` host is a loopback address. Both checks apply regardless of the
+configured bind address.
 
 #### Scenario: rebound host name is rejected
 
@@ -1296,21 +1320,28 @@ address.
 
 - **WHEN** a browser at `http://127.0.0.1:9797` loads the workbench and opens
   its WebSocket
-- **THEN** the page is served and the `/ws` upgrade succeeds (Host is an IP
-  literal; Origin authority equals Host authority)
+- **THEN** the guard passes (Host is an IP literal; Origin authority equals Host
+  authority) and the page is served in every auth mode
+- **AND** the `/ws` upgrade succeeds when auth is off or the request carries a
+  valid session, and is refused when auth is configured and no session is
+  presented
 
 #### Scenario: Vite dev proxy origin is served
 
 - **WHEN** the frontend is developed behind the Vite dev proxy (request Host
   `127.0.0.1:5273`, Origin `http://127.0.0.1:5273`)
-- **THEN** requests and the WebSocket upgrade are served
+- **THEN** the guard passes, and the requests and the WebSocket upgrade are
+  served subject to the auth mode in effect (no session required when auth is
+  off; a valid session required when it is on)
 
 #### Scenario: LAN address is served
 
 - **WHEN** the workbench is bound to a LAN address and a request carries
   `Host: 192.168.1.5:9797`
-- **THEN** the request is served — any IP-literal host is accepted (the
-  non-loopback bind logs its no-access-control warning at startup)
+- **THEN** the guard passes — any IP-literal host is accepted — and the request
+  is served subject to the auth mode in effect (the no-access-control startup
+  warning appears only when the bind was allowed by explicit opt-in without
+  auth)
 
 #### Scenario: foreign-origin WebSocket upgrade is rejected
 
@@ -1369,9 +1400,16 @@ fulfilled by the WebUI backend from the provider store in-process, never by
 proxying a separate gateway process; the agent management cluster SHALL
 likewise be fulfilled from the agents store in-process. The retired
 `/router/api/*` namespace (including `POST /router/api/reload`), the retired
-`GET /api/router` endpoint, and the retired login, user, node, alias, admin,
-and settings endpoints (`/api/auth/*`, `/api/users*`, `/api/model-aliases*`,
-`GET /api/nodes`, `/api/admin/*`, `GET /api/settings`) SHALL NOT be served.
+`GET /api/router` endpoint, and the retired node, alias, admin, and settings
+endpoints (`/api/model-aliases*`, `GET /api/nodes`, `/api/admin/*`,
+`GET /api/settings`) SHALL NOT be served. The authentication endpoints
+`POST /api/auth/login`, `GET /api/auth/me` and `POST /api/auth/logout` are
+served again — `GET /api/auth/me` in every auth mode, login and logout in
+`rbac` mode — and the root-only user-management surface `/api/users*` SHALL be
+served in `rbac` mode only; `token` mode SHALL NOT register it. Their contracts
+are declared by this capability's auth requirements and by
+`webui-user-management`.
+
 A provider mutation that cannot be applied surfaces its typed rejection; no
 route serves a stale snapshot of the provider data. `GET
 /health` returns the literal `ok`. All browser assets the UI needs to render
@@ -1440,8 +1478,7 @@ position, disposition (`staging` | `turn`) and priority flag.
 #### Scenario: retired router surface is gone
 
 - **WHEN** any request hits `/router/api/*`, `GET /api/router`, `/api/admin/*`,
-  `/api/auth/*`, `/api/users*`, `/api/model-aliases*`, `GET /api/nodes`, or
-  `GET /api/settings`
+  `/api/model-aliases*`, `GET /api/nodes`, or `GET /api/settings`
 - **THEN** the response is 404
 
 #### Scenario: agents catalog lists configured agents and sebas
@@ -1761,3 +1798,196 @@ review-card → POST `/api/permissions/{rid}/answer` → acp 子进程以 allow/
 
 - **WHEN** backend 推送 spawn-failure 事件
 - **THEN** 前端立即渲染该事件为 transcript 内显错误，不等待 Removed 事件；会话状态 SHALL 在 backend 推送 Removed 之前已经标记为 spawn-failed
+
+### Requirement: 非 loopback bind 需要 auth 或显式放行
+
+当 `service.webui.host` 非 loopback 时，工作台 SHALL 先判定是否放行：鉴权已配置
+（`auth = "rbac"` 且用户库至少一个启用用户，或 `auth = "token"` 且 token 存在）
+时 SHALL 照常绑定；否则必须给出显式放行——`[service.webui]
+allow_non_loopback_bind = true` 或 CLI flag `--allow-non-loopback-bind`——才
+SHALL 绑定，并在启动日志输出一条「该地址无访问控制」警告。两者皆无时进程 SHALL
+拒绝启动：stderr 只输出一行原因、以非零退出，不打印就绪信息、不写闩锁文件、不
+保留专用退出码。该判定 SHALL 在绑定前执行一次，并在 `TcpListener::bind` 之后对
+`listener.local_addr()` 再断言一次。
+
+#### Scenario: 鉴权已配置允许公网 bind
+
+- **WHEN** 配置设置 `host = "0.0.0.0"` 且 `auth = "rbac"`（用户库至少一个启用
+  用户）或 `auth = "token"`（token 存在）
+- **THEN** 绑定正常完成，除静态资源与 `GET /health` 外的路由要求会话；不输出
+  「该地址无访问控制」警告
+
+#### Scenario: 显式放行允许公网 bind
+
+- **WHEN** 配置设置 `host = "0.0.0.0"`、鉴权未配置，且给出
+  `allow_non_loopback_bind = true` 或 `--allow-non-loopback-bind`
+- **THEN** 绑定正常完成，全部路由免登录服务，日志输出「该地址无访问控制」警告
+
+#### Scenario: 无鉴权且无放行拒绝启动
+
+- **WHEN** 配置设置 `host = "0.0.0.0"`、鉴权未配置，且未给出任何显式放行
+- **THEN** 进程拒绝启动：stderr 只有一行说明原因，退出码非零；不绑定监听、不
+  打印就绪信息、不写闩锁文件，也没有专用退出码
+
+#### Scenario: 绑定后复核实际监听地址
+
+- **WHEN** 配置声明 loopback，但 `TcpListener::bind` 之后
+  `listener.local_addr()` 落在非 loopback 地址
+- **THEN** 复核判定不通过，进程拒绝启动（非零退出），不开始服务
+
+#### Scenario: 零用户 rbac 不构成放行
+
+- **WHEN** 配置设置 `host = "0.0.0.0"` 且 `auth = "rbac"`，但用户库零启用用户
+- **THEN** 该状态不构成放行；`rbac` 零用户本身即拒绝启动（见「鉴权模式由配置
+  选择」），显式放行也不改变这一点
+
+### Requirement: 鉴权模式由配置选择
+
+`[service.webui] auth` SHALL 是模式字符串，仅接受 `""`（或缺省，即鉴权关闭：
+全部路由免登录、无 cookie、无角色）、`"rbac"` 与 `"token"`。`[service.webui]
+enabled` 键 SHALL NOT 存在；非字符串的 `auth`（含布尔 `true` / `false`）与未知
+模式词 SHALL 在解析期被拒（非零退出，点名该键与合法词汇）。`"rbac"` 另需用户库
+至少一个启用用户，否则 SHALL 拒绝启动。
+
+#### Scenario: auth 缺省即关闭鉴权
+
+- **WHEN** 配置未写 `[service.webui] auth` 或写 `auth = ""`
+- **THEN** 每个路由（`/api/*`、`/ws`、静态资源）免登录服务，不下发会话 cookie，
+  也不存在角色
+
+#### Scenario: 遗留 enabled 键被拒
+
+- **WHEN** 配置仍带 `[service.webui] enabled`（任意值）
+- **THEN** 解析期拒绝：进程以非零退出，错误点名该键，不绑定监听
+
+#### Scenario: 布尔 auth 被拒
+
+- **WHEN** 配置写 `auth = true` 或 `auth = false`
+- **THEN** 解析期拒绝：进程以非零退出，错误点名 `auth` 键与合法词汇（`""` /
+  `"rbac"` / `"token"`）
+
+#### Scenario: 未知模式词被拒
+
+- **WHEN** 配置写 `auth = "basic"`（或任何非 `""` / `"rbac"` / `"token"` 的词）
+- **THEN** 解析期拒绝：进程以非零退出，错误点名 `auth` 键与合法词汇
+
+#### Scenario: rbac 零用户拒绝启动
+
+- **WHEN** `auth = "rbac"` 且用户库零启用用户
+- **THEN** 进程拒绝启动（非零退出），stderr 点名 `sebas auth add <name>` 与
+  `SEBAS_WEBUI_USER` / `SEBAS_WEBUI_PASSWORD`
+
+### Requirement: Token 模式
+
+`auth = "token"` 时工作台 SHALL 只从环境变量 `SEBAS_WEBUI_TOKEN` 取单个 token，
+SHALL NOT 接受配置文件或命令行给出的 token。API 请求 SHALL 接受
+`Authorization: Bearer <token>`，`/ws` 升级 SHALL 接受 `?token=<token>`，浏览器
+SHALL 能以 `GET /?token=<token>` 一次性换得 HttpOnly 会话 cookie。有效 token
+SHALL 视为 `root` 角色（拥有全部权限）。token 模式 SHALL NOT 使用用户库，SHALL
+NOT 注册 `/api/users*`；token 缺失或为空 SHALL 拒绝启动；比较 SHALL 为常量时间。
+
+#### Scenario: Bearer token 按 root 身份服务
+
+- **WHEN** 请求带 `Authorization: Bearer <SEBAS_WEBUI_TOKEN>` 访问 `/api/*`
+- **THEN** 请求被服务，身份视为 `root`（全部权限），不读用户库
+
+#### Scenario: 缺 token 拒绝启动
+
+- **WHEN** `auth = "token"` 且 `SEBAS_WEBUI_TOKEN` 未设置或为空
+- **THEN** 进程拒绝启动（非零退出），stderr 点名该环境变量
+
+#### Scenario: 错误 token 被拒且比较为常量时间
+
+- **WHEN** Bearer 头或 `?token=` 的值与 `SEBAS_WEBUI_TOKEN` 不符（含前缀相同
+  的值）
+- **THEN** 请求被拒（401），比较按常量时间进行，不因前缀匹配或时序差异放行
+
+#### Scenario: ws 接受 query token
+
+- **WHEN** `/ws` 升级带 `?token=<SEBAS_WEBUI_TOKEN>` 且值正确
+- **THEN** 升级成功并按 `root` 身份服务事件流
+
+#### Scenario: 浏览器一次性换得 cookie
+
+- **WHEN** 浏览器请求一次 `GET /?token=<SEBAS_WEBUI_TOKEN>`
+- **THEN** 响应下发 HttpOnly 会话 cookie，此后请求凭该 cookie 通行，SHALL NOT
+  要求后续请求再带 `?token=`
+
+#### Scenario: token 模式无用户库与用户管理面
+
+- **WHEN** `auth = "token"`
+- **THEN** 不创建也不读用户库，`/api/users*` 未注册（404），`GET /api/auth/me`
+  报告模式为 token 且身份为 `root`
+
+### Requirement: 登录、登出与身份端点
+
+工作台 SHALL 在 `rbac` 模式下提供 `POST /api/auth/login` 与
+`POST /api/auth/logout`，并在每种鉴权模式下提供 `GET /api/auth/me`。login
+SHALL 只接受 `{"username","password"}`：缺字段 SHALL 400；未知用户、密码错误与
+被禁用账户 SHALL 得到同一条 401 文案；同一来源 IP 30 秒内超过 5 次尝试 SHALL
+429，成功 SHALL 下发 `sebas_webui_session` cookie（HttpOnly、SameSite=Lax、24
+小时不活动过期）。`GET /api/auth/me` SHALL 恒 200 并报告 `mode`（`off` / `rbac` /
+`token`）、`authenticated`、`username`（可空）与 `role`（可空）。logout SHALL 使
+会话失效并清除该 cookie。
+
+#### Scenario: login 成功下发会话 cookie
+
+- **WHEN** `rbac` 模式下以有效用户名与密码调用 `POST /api/auth/login`
+- **THEN** 响应 200 并下发 `sebas_webui_session` cookie（HttpOnly、
+  SameSite=Lax），后续请求凭该 cookie 认证
+
+#### Scenario: login 缺字段 400
+
+- **WHEN** login 请求体缺 `username` 或 `password`
+- **THEN** 响应 400，不建立会话
+
+#### Scenario: 凭据错误统一 401
+
+- **WHEN** 用户名不存在、密码错误，或账户已被禁用
+- **THEN** 三种情形都返回 401 且文案完全相同，不泄露用户是否存在
+
+#### Scenario: 登录限速 429
+
+- **WHEN** 同一来源 IP 在 30 秒内发起第 6 次登录尝试
+- **THEN** 响应 429，该次尝试不校验凭据也不建立会话
+
+#### Scenario: me 恒 200 报告身份
+
+- **WHEN** 任意客户端（已认证或未认证）请求 `GET /api/auth/me`
+- **THEN** 响应 200，含模式、`authenticated`、`username` 与 `role`；未认证时
+  `authenticated` 为 false，SHALL NOT 返回 401
+
+#### Scenario: logout 失效会话并清 cookie
+
+- **WHEN** 已登录会话调用 `POST /api/auth/logout`
+- **THEN** 该会话立即失效（后续带原 cookie 的请求 401），响应清除
+  `sebas_webui_session` cookie
+
+#### Scenario: 无用户库的模式不提供密码登录
+
+- **WHEN** 鉴权未配置，或处于 token 模式（无用户库）
+- **THEN** `POST /api/auth/login` 与 `POST /api/auth/logout` 未注册（404）；
+  `GET /api/auth/me` 仍恒 200 并报告模式与 `authenticated`
+
+### Requirement: 静态资源与健康检查不受鉴权门约束
+
+SPA fallback（含 `GET /` 与任意浏览器 GET 路径）、`/assets/*` 静态资源与
+`GET /health` SHALL 在每种鉴权模式下都免会话服务，未认证的登录页因此能加载；
+SHALL NOT 因缺会话或权限对这些路径返回 401 / 403。该豁免 SHALL NOT 延伸到
+`/api/*` 数据面与 `/ws` 升级——鉴权已配置时它们照常要求会话。
+
+#### Scenario: 未认证可加载登录页
+
+- **WHEN** 鉴权已配置且浏览器未认证时请求 `GET /`、`/assets/*` 与任意 SPA
+  客户端路由
+- **THEN** 全部照常服务（200），不返回 401 / 403
+
+#### Scenario: health 恒可达
+
+- **WHEN** 任意客户端请求 `GET /health`
+- **THEN** 返回字面量 `ok`，与鉴权模式及会话状态无关
+
+#### Scenario: 豁免不延伸到数据面
+
+- **WHEN** 鉴权已配置且未认证的客户端请求 `/api/sessions` 或发起 `/ws` 升级
+- **THEN** 响应 401——静态豁免不覆盖数据面与事件流

@@ -82,7 +82,7 @@ SHALL NOT 提供 create-or-update 一体形态。
 密码 SHALL 来自 `--password-stdin`（读一行，去尾部 CR/LF）或
 `--password`，两者互斥；两者皆无或密码为空 SHALL 报错。少于 8 字符的
 密码 SHALL 仅产生告警不拦截（CLI 面向测试环境与操作者自主权衡，与
-首启设置页的 ≥8 硬门槛不同）。明文密码 SHALL 绝不落盘。
+WebUI 用户管理面创建用户时的 ≥8 硬门槛不同）。明文密码 SHALL 绝不落盘。
 
 #### Scenario: stdin 读密
 
@@ -119,8 +119,9 @@ SHALL NOT 提供 create-or-update 一体形态。
 用户库路径 SHALL 由 `SEBAS_WEBUI_AUTH_DB` 环境变量解析，缺省
 `~/.sebas/auth.db`，与 webui 运行时同源；SHALL NOT 引入 config 键或
 CLI 专属覆盖 flag。用户库即活数据：`add` 与 `passwd` 的变更 SHALL
-即时生效，运行中的 webui 进程按请求实时读库。`[service.webui] auth`
-开关关闭时 `auth` 命令 SHALL 仍可管理用户。
+即时生效，运行中的 webui 进程按请求实时读库。无论 `[service.webui] auth`
+未配置、为空串、为 `"rbac"` 还是 `"token"`，`auth` 命令 SHALL 仍可管理
+用户库（未配置或 `"token"` 时建的用户在切到 `"rbac"` 前不产生登录效果）。
 
 #### Scenario: env 覆盖路径
 
@@ -134,5 +135,5 @@ CLI 专属覆盖 flag。用户库即活数据：`add` 与 `passwd` 的变更 SHA
 
 #### Scenario: 开关关闭仍可管理
 
-- **WHEN** 配置 `service.webui.auth = false` 时执行 `sebas auth add admin`
-- **THEN** 建户照常成功（为重新启用鉴权做准备），不产生任何强制登录效果
+- **WHEN** `auth` 未配置、为空串或为 `"token"` 时执行 `sebas auth add admin`
+- **THEN** 建户照常成功（为切到 `"rbac"` 做准备），不产生任何强制登录效果
