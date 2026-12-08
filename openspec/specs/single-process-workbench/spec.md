@@ -1,7 +1,7 @@
 # single-process-workbench Specification
 
 ## Purpose
-Defines the phase-one runtime shape of the agent workbench: one process started by a single command, the only clients of which are the operator's browser and the coding agents it drives. It fixes what happens to the subcommands, configuration keys, and on-disk files of the capabilities moved to a later phase, and states the access and start-up posture that replaces the removed supervisor and login.
+Defines the phase-one runtime shape of the agent workbench: one process started by a single command, the only clients of which are the operator's browser and the coding agents it drives. It fixes what happens to the subcommands, configuration keys, and on-disk files of the capabilities moved to a later phase, and states the access and start-up posture that replaces the removed supervisor — including the optional authentication modes and the start-up refusals they impose.
 
 ## Requirements
 

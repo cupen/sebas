@@ -45,10 +45,10 @@ bd dolt push            # Push beads data to remote
 | `libactor`（`crates/libactor`） | **core 的通用执行库**（唯一提供者）：`Actor`/`ActorRef`/`ActorCell`（命名线程 + 有界 mailbox + 单命令枚举 + 类型化回复）与 `ActorPool`（N 个同构 worker，轮询 / 按 key 分片 / 扇出；并行度 = worker 数）。无 `sebas-` 前缀的叶子 crate（`cargo tree -p libactor` 不得出现 sebas-*），任何组件都可复用；`sebas-db` 的单写库写者是首个实现。**不替代 tokio**：I/O 并发仍走 tokio，这里只提供串行所有权与可预测并行。 |
 | `sebas-db` | **持久层 runtime**（唯一提供者）：连接配方（WAL + busy_timeout=5s + foreign_keys=ON）、schema 原语与启动同步、基于 `libactor` 的单写 actor（`StateWriter`/`StateHandle`）、泛型 `Record` trait。**域无关**：不知道任何域表/域类型；叶子 crate（`cargo tree -p sebas-db` 不得出现 sebas-*，机械断言在 `tests/persistence_runtime_test.rs`）。 |
 | `sebas-models` | core 各表的 **ActiveRecord struct**（一表一 struct、一行一实例）+ 返回 struct 实例的域查询。依赖 `sebas-db`/`sebas-domain`。 |
-| 根 crate `sebas_state` | 域接线：五表注册表（手写 DDL，`CREATE TABLE` 只允许在这里）、`DbStateEngine`（dispatch 端口实现）、`StateWriter` 域包装、PersistedState/CardConfig 存储胶水。 |
+| 根 crate `sebas_state` | 域接线：五表注册表（core 五表的手写 DDL 只在这里；webui 自有库 `auth.db` 的 DDL 归其写入者 crate `sebas-webui/src/auth_repo.rs`）、`DbStateEngine`（dispatch 端口实现）、`StateWriter` 域包装、PersistedState/CardConfig 存储胶水。 |
 | `sebas-llm` | **叶子 crate**（`cargo tree -p sebas-llm` 不得出现 `sebas-*`）：Anthropic / OpenAI wire、`Message`/`ContentBlock`/`Usage`/`LlmRequest`/`LlmEvent`、`trait LlmClient`、SSE 解析与脚本化 fake。 |
 | `sebas-provider` | provider 目录 / preset / 探测、模型表；`test/<scenario>` 场景模型与 `sebas fake-provider`（`--listen` / `--journal` / `--scenario`）都在这里（wire 已归 `sebas-llm`）。前端模型目录与本地用量之外，provider 真值只有状态库注册表。 |
-| `sebas-webui` | 浏览器唯一客户端：React 前端 + JSON HTTP API + WebSocket。无登录/用户库/RBAC（Host 护栏 + WS 同源）；行 struct 按写入者归属。 |
+| `sebas-webui` | 浏览器唯一客户端：React 前端 + JSON HTTP API + WebSocket。鉴权按 `[service.webui] auth` 模式串可选：缺省/`""` 不开（Host 护栏 + WS 同源）、`"rbac"` 多账户四角色 + 密码（`auth.db` 归本 crate：`auth_repo.rs` + `user_store.rs`）、`"token"` 单 token 视为 root；行 struct 按写入者归属。 |
 | `sebas-acp` | 通用 ACP 会话驱动（agent-client-protocol v1 over stdio，任何 ACP CLI 都能接）；`claude` 桥已停放到 `drafts/claude-bridge/`。 |
 | `sebas-dispatch` | 会话调度与状态（`DispatchHandle`、会话表、用量账本写入者）。 |
 | `sebas-agent` | 内置 `sebas` 内核（pi 形状 + object style）：`Agent`（有状态）+ `trait Tool` 六件套 + `trait AgentHooks` + `Arc<dyn Policy>`、四种控制面模式、bash 沙箱；v1 内核停放在 `drafts/sebas-agent-v1/`。 |
@@ -72,8 +72,9 @@ bd dolt push            # Push beads data to remote
    不集中塞 `sebas-models`；多表原子性经 `StateHandle::exec` 闭包
    （unit-of-work）表达。
 4. **事务行为调用方自选**：settings.db / projects.db（single-state-dir 分层
-   库）走单写线程 + 默认 deferred。登录面退役后没有第二个库的例外
-   （auth.db 随 `webui-user-management` 进 drafts）。
+   库）走单写线程 + 默认 deferred。`auth.db`（仅 `[service.webui] auth =
+   "rbac"` 时存在）由 webui crate 自有连接持有（单 `Connection` + `Mutex`），
+   不经 `StateWriter` 单写 actor。
 5. **actor 执行模型的唯一定义处是 `libactor`**：需要「单线程所有者 + 有界
    mailbox + 类型化回复」或同构并行池（`ActorPool`）的组件依赖 `libactor`，
    不得再手写线程/mpsc/oneshot 循环；`sebas-db` 只是把数据库写者实现成
@@ -81,9 +82,10 @@ bd dolt push            # Push beads data to remote
 
 ### 二期移出与草稿索引
 
-router / watchdog（自更新与监督）/ 远程节点 / 飞书 IM / 多用户登录与 RBAC /
+router / watchdog（自更新与监督）/ 远程节点 / 飞书 IM /
 跨进程通道与 IPC 协议面均属二期，已整体移出产品：对应子命令是隐藏拒绝桩，
-进程拓扑只有一个 `sebas`。规格原样保存在
+进程拓扑只有一个 `sebas`。多用户登录与 RBAC 已按 `restore-webui-auth` 抬回为
+可选模式（`sebas auth` 子命令与 `[service.webui] auth` 模式串）。规格原样保存在
 `openspec/drafts/`（索引：[README](openspec/drafts/README.md)），恢复时先从
 `drafts/specs/` 移回 `openspec/specs/` 再写增量 change，别把草稿当现行规格。
 跟进项（bd issue id 与两个待裁决设计问题）见
@@ -109,7 +111,7 @@ files.
 
 **WebUI sandbox shortcut**: `invoke testsuite-webui-sandbox` starts a
 throwaway single-process workbench on port **9879** (sandbox-local
-`SEBAS_HOME`/`HOME`, no login — the product has no auth surface any more).
+`SEBAS_HOME`/`HOME`, no auth mode configured — the harness leaves `auth` unset).
 `--native` selects the native assembly; Ctrl-C stops it and deletes the
 sandbox dir. The same harness serves Playwright (`invoke
 testsuite-webui-server`, main suite 9899 / native 9894 / react 9893 /
@@ -147,9 +149,16 @@ dead-core 9895); all of it lives in tasks.py.
      Keep `HOME` pinned too (skills sync targets resolve through home).
 
    What a sandbox must NOT configure: `[router]`, `[watchdog.*]`, `[feishu]`,
-   `[node_link]`, `[service.core]`, `[service.webui] auth` — all retired.
-   Parsing still succeeds but every ignored key is named in one startup
-   warning; delete them for silence.
+   `[node_link]`, `[service.core]` — all retired. Parsing still succeeds but
+   every ignored key is named in one startup warning; delete them for silence.
+   Two `[service.webui]` keys are **not** tolerated but rejected at parse
+   (non-zero exit, message names the legal values): `enabled` (deleted — the
+   web UI is always on) and an `auth` value that is not a mode string
+   (`""` / `"rbac"` / `"token"`). A sandbox that wants a login gate sets
+   `auth = "rbac"` plus `SEBAS_WEBUI_AUTH_DB` (and `sebas auth add <name>` or
+   `SEBAS_WEBUI_USER` / `SEBAS_WEBUI_PASSWORD`), or `auth = "token"` plus
+   `SEBAS_WEBUI_TOKEN`; with no auth mode a non-loopback `--host` needs
+   `--allow-non-loopback-bind` (or `[service.webui] allow_non_loopback_bind`).
 
 2. Run the workbench the way packaging does — one process, no subcommands:
 
@@ -371,7 +380,7 @@ of marking the task done.
 
 七层（对应 skill 的构建/集成/e2e 三层）：产物镜像（生产 Dockerfile 同管线）→ 后端
 `cargo test --workspace` → 前端 `pnpm test` → 进程级旅程 → 验收旅程 → GUI（Playwright
-react 装配）→ 产物冒烟（起镜像打 `/health`/注册项目/任务面，无登录面）。
+react 装配）→ 产物冒烟（起镜像打 `/health`/注册项目/任务面，镜像默认不配 auth 模式）。
 
 - **隔离**：命名空间 `qa-sebas`（容器/卷/网络），端口 9890（GUI 装配自带 9893 + 5290 由
   其 webServer 管），凭据只来自 `qa/env/.env.qa`（占位值）；`down -v` 全清。容器内
@@ -459,7 +468,7 @@ in_progress → closed` + `in-review` 标签（`in_review` 不是 status）。
 ### 手动沙箱冒烟（人跑一遍完整旅程）
 
 ```bash
-invoke testsuite-webui-sandbox           # 端口 9879，免登录（单进程工作台）
+invoke testsuite-webui-sandbox           # 端口 9879，auth 未配置（单进程工作台）
 ```
 
 注册一个沙箱内项目 → 打开 Tasks 标签（首次访问自动 `bd init`）→ 新建任务

@@ -29,7 +29,7 @@ sebas 是一个单进程 Agent 工作台：Web UI 与会话核心跑在同一个
 - **项目与任务**：项目注册 / 目录浏览 / 会话归属；任务中心用 beads（`bd`）做存储，看板与认领竞速由 sebas 薄封装。
 - **Skills 仓**：agentskills 布局的本地 skill 仓，`sebas skills list|add|remove|sync` 与 Settings → Skills 同源。
 
-> 二期能力（router 独立进程、watchdog 自更新、远程执行节点、飞书 IM、多用户登录/RBAC、跨进程通道）已移出产品，规格保存在 [`openspec/drafts/`](openspec/drafts/README.md)，恢复时走增量 change。
+> 二期能力（router 独立进程、watchdog 自更新、远程执行节点、飞书 IM、跨进程通道）已移出产品，规格保存在 [`openspec/drafts/`](openspec/drafts/README.md)，恢复时走增量 change。多用户登录/RBAC 已抬回为可选模式：`[service.webui] auth` 模式串（缺省不开 / `"rbac"` 多账户四角色 / `"token"` 单 token 视为 root）。
 
 ---
 
@@ -50,7 +50,7 @@ cargo build --release
 
 浏览器打开 <http://127.0.0.1:9797>，新建项目、创建会话、发送指令，Agent 输出会实时出现在时间线上。
 
-已移出的子命令（`core` / `webui` / `router` / `ctl` / `service` / `update` / `auth` / `im` / `node-link` / `feishu` 等）保留为隐藏拒绝桩：执行时打印一行指引并以非零退出，不启动任何服务。
+已移出的子命令（`core` / `webui` / `router` / `ctl` / `service` / `update` / `im` / `node-link` / `feishu` 等）保留为隐藏拒绝桩：执行时打印一行指引并以非零退出，不启动任何服务。`sebas auth add|passwd|list` 已恢复（管理 `auth.db` 用户库，不读 `config.toml`、不依赖运行中实例）。
 
 ---
 
@@ -65,9 +65,12 @@ sebas 的全部自有落点从**一个 sebas home 目录**派生（环境变量 
 `SEBAS_STATE_DB` / `SEBAS_PROJECTS_PATH` / `SEBAS_CORE_SECRET` 已退休，导出不改变任何行为。
 
 **从旧版本升级**：config 缺省改为 `<SEBAS_HOME>/config.toml`（不再看 cwd 的 `./config.toml`），
-依赖 cwd 缺省的脚本请显式传 `-c`。旧的 `auth.db`、`services.json`、`nodes.json`、`run/*.sock`
-不再被创建或读取；开着 `[router]` / `[watchdog.*]` / `[feishu]` / `[node_link]` /
-`[service.core]` / `[service.webui] auth` 的配置仍能解析，启动时逐键告警并忽略。
+依赖 cwd 缺省的脚本请显式传 `-c`。旧的 `services.json`、`nodes.json`、`run/*.sock`
+不再被创建或读取；`auth.db` 只在 `[service.webui] auth = "rbac"` 时由 webui 重新使用
+（`SEBAS_WEBUI_AUTH_DB` 可覆盖落点）。开着 `[router]` / `[watchdog.*]` / `[feishu]` /
+`[node_link]` / `[service.core]` 的配置仍能解析，启动时逐键告警并忽略；
+`[service.webui] enabled` 与非模式串的 `auth`（合法取值 `""` / `"rbac"` / `"token"`）
+则解析即拒。
 
 **想把数据搬到新目录**（无自动迁移）：停机（Ctrl-C 或停 systemd 单元）→
 `mv ~/.sebas /new/home` → 起机（`SEBAS_HOME=/new/home` 或保持缺省）。
@@ -109,8 +112,11 @@ WantedBy=multi-user.target
 ```
 
 运行账户需要能写 `SEBAS_HOME`；用 ACP 执行体时还需能读对应的 Agent CLI。非 loopback 绑定
-（`--host 0.0.0.0`）会在就绪日志打一条「无访问控制」警告——产品没有登录面，公网访问请置于
-带认证的反向代理 / VPN 之后。
+（`--host 0.0.0.0`）默认**拒绝启动**：要么配好 auth 模式（`auth = "rbac"` 且用户库有启用用户，
+或 `auth = "token"` 且 `SEBAS_WEBUI_TOKEN` 非空），要么显式放行
+（`[service.webui] allow_non_loopback_bind = true` / `--allow-non-loopback-bind`）。
+`auth = "rbac"` 且用户库零用户、或 `auth = "token"` 缺 token 时同样拒绝启动，stderr 点名
+`sebas auth add <name>` 与 `SEBAS_WEBUI_USER` / `SEBAS_WEBUI_PASSWORD`。
 
 ### Docker
 
@@ -190,7 +196,7 @@ sebas/
 │   ├── sebas-agent/      # 内置 Agent 内核（进程内，`agent = "sebas"`）
 │   ├── sebas-llm/        # Anthropic / OpenAI wire + `LlmClient`（叶子 crate）
 │   ├── sebas-acp/        # 通用 ACP 驱动（任何 ACP CLI 都能接）
-│   ├── sebas-webui/      # WebUI：React 前端 + HTTP API + WS（无登录面）
+│   ├── sebas-webui/      # WebUI：React 前端 + HTTP API + WS（auth 模式串可选）
 │   ├── sebas-dispatch/   # 会话调度与状态（映射、命令、权限状态机）
 │   ├── sebas-provider/   # provider 目录 / 场景模型 / `sebas fake-provider`
 │   ├── sebas-channels/   # 通道中立抽象（本期无 IM 实现）

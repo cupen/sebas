@@ -3,7 +3,9 @@
 ## Purpose
 Defines the local web workbench: its HTTP route surface, the local-only
 security baseline (loopback binding, request-source guards, mutation
-guards), the session dashboard and its focus/close semantics, and the
+guards), the optional authentication modes selected by `[service.webui] auth`
+(none, multi-user roles, single token) together with the non-loopback bind
+gate, the session dashboard and its focus/close semantics, and the
 in-process backend seam to the session core.
 
 ## Requirements
