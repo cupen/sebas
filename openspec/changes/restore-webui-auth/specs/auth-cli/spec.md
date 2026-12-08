@@ -1,0 +1,62 @@
+## MODIFIED Requirements
+
+### Requirement: 密码来源与校验
+
+密码 SHALL 来自 `--password-stdin`（读一行，去尾部 CR/LF）或
+`--password`，两者互斥；两者皆无或密码为空 SHALL 报错。少于 8 字符的
+密码 SHALL 仅产生告警不拦截（CLI 面向测试环境与操作者自主权衡，与
+WebUI 用户管理面创建用户时的 ≥8 硬门槛不同）。明文密码 SHALL 绝不落盘。
+
+#### Scenario: stdin 读密
+
+- **WHEN** 执行 `printf '%s' 'pw' | sebas auth add alice --password-stdin`
+- **THEN** stdin 首行（去尾部 CR/LF）作为密码参与哈希，行尾换行不进入密码
+
+#### Scenario: 来源互斥报错
+
+- **WHEN** 同时给出 `--password` 与 `--password-stdin`
+- **THEN** 命令以参数错误非零退出
+
+#### Scenario: 缺密码报错
+
+- **WHEN** `sebas auth add alice` 未给出任何密码来源
+- **THEN** 命令非零退出并提示两种密码来源
+
+#### Scenario: 空密码拒绝
+
+- **WHEN** stdin 为空行时执行 `sebas auth passwd alice --password-stdin`
+- **THEN** 命令非零退出并报密码不能为空，该用户密码不变
+
+#### Scenario: 短密码告警不拦截
+
+- **WHEN** 执行 `sebas auth add admin --password admin`（5 字符）
+- **THEN** 创建成功并输出弱密码告警（stderr/日志），不因长度拒绝
+
+#### Scenario: 明文不落盘
+
+- **WHEN** 任一子命令以任意密码来源建户或改密
+- **THEN** 用户库文件内容中检索不到该明文，只存在盐与哈希
+
+### Requirement: 用户库路径与生效时机
+
+用户库路径 SHALL 由 `SEBAS_WEBUI_AUTH_DB` 环境变量解析，缺省
+`~/.sebas/auth.db`，与 webui 运行时同源；SHALL NOT 引入 config 键或
+CLI 专属覆盖 flag。用户库即活数据：`add` 与 `passwd` 的变更 SHALL
+即时生效，运行中的 webui 进程按请求实时读库。无论 `[service.webui] auth`
+未配置、为空串、为 `"rbac"` 还是 `"token"`，`auth` 命令 SHALL 仍可管理
+用户库（未配置或 `"token"` 时建的用户在切到 `"rbac"` 前不产生登录效果）。
+
+#### Scenario: env 覆盖路径
+
+- **WHEN** 设置 `SEBAS_WEBUI_AUTH_DB=<沙箱路径>` 后执行 `sebas auth add admin`
+- **THEN** 用户库创建在沙箱路径，真实 `~/.sebas/auth.db` 不被触碰
+
+#### Scenario: 改密对运行中 webui 即时生效
+
+- **WHEN** webui 运行中执行 `sebas auth passwd alice` 改密
+- **THEN** alice 的既有会话在下次请求时按新密码校验生效，无需重启 webui
+
+#### Scenario: 开关关闭仍可管理
+
+- **WHEN** `auth` 未配置、为空串或为 `"token"` 时执行 `sebas auth add admin`
+- **THEN** 建户照常成功（为切到 `"rbac"` 做准备），不产生任何强制登录效果

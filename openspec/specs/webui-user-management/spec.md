@@ -1,5 +1,3 @@
-> 二期草稿（moved out of the phase-one product by lean-workbench-phase1）. Not part of the current CLI validation surface.
-
 # webui-user-management Specification
 
 ## Purpose
