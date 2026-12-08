@@ -57,19 +57,19 @@
 
 ## 6. 棒 5：测试与套件
 
-- [ ] 6.1 `crates/sebas-webui/tests/api_endpoints_test.rs`：抬回 `multiuser_rbac` 与 `provider_role_gate`；验证 `cargo test -p sebas-webui` 绿
-- [ ] 6.2 task center：actor 与评审闸断言按角色恢复；验证 `invoke testsuite-e2e --case task_center` 绿
+- [x] 6.1 `crates/sebas-webui/tests/api_endpoints_test.rs`：抬回 `multiuser_rbac` 与 `provider_role_gate`；验证 `cargo test -p sebas-webui` 绿；实测 `cargo test -p sebas-webui` exit 0（api_endpoints 36 绿 = `multiuser_rbac` 9 + `provider_role_gate` 7 + 既有 20）；历史两条 setup 用例按 D5 改写为「三态 `POST|GET /api/auth/setup` 都 404」，`member_cannot_mutate_model_aliases` 按 D13 改写为「别名面已退休（已认证 404 / 匿名 401）」
+- [x] 6.2 task center：actor 与评审闸断言按角色恢复；验证 `invoke testsuite-e2e --case task_center` 绿；生产侧按基线 `268ec3b8` 抬回 `Caller` / 评审闸 / 用户名词表（`task_routes.rs`），6 条 rbac 契约解除 `#[ignore]` 进默认门禁（`task_center_api_test` 27 passed / 0 ignored）；`invoke testsuite-e2e --case task_center` 2 passed（exit 0）；进程级 rbac 旅程仍缺（需沙箱写 `auth = "rbac"` + `sebas auth add` 引导 + 登录 helper），已记进 `COVERAGE.md` 与 e2e 模块头
 - [ ] 6.3 `tests/testsuite_e2e_test.rs` 去掉「auth.db 绝不被创建」断言（改为「未配 auth 时不创建」）；`tests/persistence_single_writer_contract_test.rs` 注释与断言按 D9 更新；验证 e2e 绿
-- [ ] 6.4 Playwright：恢复 `auth.spec.ts` / `react-auth.spec.ts` / `users-admin.spec.ts` / `qa-round14-rbac.spec.ts` / `qa-round7-ws-auth.spec.ts` 与 `helpers/pages/login.ts`（**不恢复** setup 旅程）；`auth-off.spec.ts` 改为「auth 未配 = 直达」；新增 token 模式旅程；验证鉴权套件绿
+- [x] 6.4 Playwright：恢复 `auth.spec.ts` / `react-auth.spec.ts` / `users-admin.spec.ts` / `qa-round14-rbac.spec.ts` / `qa-round7-ws-auth.spec.ts` 与 `helpers/pages/login.ts`（**不恢复** setup 旅程）；`auth-off.spec.ts` 改为「auth 未配 = 直达」；新增 token 模式旅程；验证鉴权套件绿；实测 `invoke testsuite-webui --case auth` 25 passed、`--case token` 7 passed、`--case react-auth` 6 passed（三套沙箱均自清理、真实退出码 0）；默认 main（170 tests / 58 files）与 react（26 / 3）配置不收这六个 spec，`auth-off.spec.ts` 留在默认链
 - [ ] 6.5 harness：`tasks.py` 与 playwright configs 支持配 auth（不再写 `enabled` / `auth = false`）；验证 `invoke testsuite-e2e` 与 `invoke testsuite-acceptance` 绿
 - [ ] 6.6 进程级用例覆盖三个启动闸与两态放行；验证 `cargo test --test testsuite_e2e_test -- --ignored` 绿
 
 ## 7. 棒 6：文档、同步与验收
 
-- [ ] 7.1 AGENTS.md：crate 表补 auth 相关模块、沙箱菜谱去掉 `enabled` / `auth = false`、退休键清单更新、auth 三态说明、`CREATE TABLE` 归属那句按 D9 修订
-- [ ] 7.2 `config/config.toml.example`：删 `enabled` 与「phase 1 has no login」注释，补 `[service.webui] auth` 模式串与 `allow_non_loopback_bind`；验证示例配置能解析
+- [x] 7.1 AGENTS.md：crate 表补 auth 相关模块、沙箱菜谱去掉 `enabled` / `auth = false`、退休键清单更新、auth 三态说明、`CREATE TABLE` 归属那句按 D9 修订；已随 95948c3 同步（crate 表 `sebas-webui` 行、core 五表 DDL 归属、准入规则 4、退休键与两个解析即拒键、沙箱 shortcut、QA 层、手动冒烟）
+- [x] 7.2 `config/config.toml.example`：删 `enabled` 与「phase 1 has no login」注释，补 `[service.webui] auth` 模式串与 `allow_non_loopback_bind`；验证示例配置能解析；`config_env_test` 4 绿（含示例配置解析）
 - [ ] 7.3 README、`tests/acceptance/COVERAGE.md`、`docs/architecture/process-ipc-subcommands.md` 同步（`auth` 子命令回到可用清单）
 - [x] 7.4 直接改主规格 Purpose（`webui`、`single-process-workbench`）中「无登录 / 取代登录」措辞；验证 `openspec validate --specs` 全绿；已改 `webui` 与 `single-process-workbench` 的 Purpose，`openspec validate --specs` 42 passed / 0 failed；另逐条核对主规格里所有「无登录 / 本阶段无鉴权」措辞均已被本 change 的 delta 覆盖（`agent-task-center` 的 hook 要求与 `webui` 的目录列举要求无需 delta）
 - [ ] 7.5 delta 同步进主规格（`webui-user-management`、`auth-cli`、`webui`、`single-process-workbench`、`provider-management`、`webui-ws-rpc`、`usage-statistics`、`agent-skills`、`react-webui`、`agent-task-center`、`testsuite-webui-browser`）；验证 `openspec validate --specs` 全绿
 - [ ] 7.6 全量门禁：`cargo test --workspace`、`invoke testsuite-e2e`、`invoke testsuite-acceptance`、前端 `pnpm test`、Playwright（main / native / react / dead-core + 鉴权套件）
-- [ ] 7.7 沙箱联调（端口 9877，`SEBAS_HOME` / `HOME` 钉进一次性目录，跑完删）：① 不配 auth → 直达；② `auth = "rbac"` + `sebas auth add` → 登录、viewer 写 403、last-root 保护；③ `auth = "rbac"` 零用户 → 拒绝启动；④ `auth = "token"` + env token → Bearer 200 / 错 token 401 / `?token=` 换 cookie / WS `?token=`；⑤ 非 loopback 无 auth 无 opt-in → 拒绝启动，加 opt-in 后放行；红线：不触碰 9797 与真实 `~/.sebas`
+- [x] 7.7 沙箱联调（端口 9877，`SEBAS_HOME` / `HOME` 钉进一次性目录，跑完删）：① 不配 auth → 直达；② `auth = "rbac"` + `sebas auth add` → 登录、viewer 写 403、last-root 保护；③ `auth = "rbac"` 零用户 → 拒绝启动；④ `auth = "token"` + env token → Bearer 200 / 错 token 401 / `?token=` 换 cookie / WS `?token=`；⑤ 非 loopback 无 auth 无 opt-in → 拒绝启动，加 opt-in 后放行；红线：不触碰 9797 与真实 `~/.sebas`；沙箱（9877，SEBAS_HOME/HOME 钉进一次性目录，跑完删、端口确认释放）实测：① off → `/api/auth/me` 报 mode=off、匿名 `/api/summary` 200、`/api/users` 与 login 均 404；② rbac → 建 root、登录 200、viewer 读 200 写 403、列用户 403、短密码 400、重名 409、自我降权/禁用/删除均 400、删 viewer 后其会话 401、登出后 401；③ rbac 零用户 → 退出码 1、stderr 一行点名两条引导、端口未绑；④ token → 匿名 401、Bearer 200、错 Bearer 401、`/?token=` 换得 HttpOnly cookie + `Referrer-Policy: no-referrer`、错 token 401、`/api/users` 与 login 404、`/ws` 匿名 401 / `?token=` 101 / cookie 101；⑤ 非 loopback 无 auth 无 opt-in → 退出码 1、stderr 一行点名两种放行、端口未绑（放行路径由 `tests/auth_startup_gates_test.rs` 的三条用例覆盖，我本人没有绑公网地址）

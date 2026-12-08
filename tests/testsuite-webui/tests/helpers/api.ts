@@ -9,7 +9,8 @@
  * `encoded_key`), so helpers pass it through verbatim and NEVER re-encode
  * (double-encoding only works by accident of the server's lenient decode).
  */
-import type { APIRequestContext } from '@playwright/test'
+import http from 'node:http'
+import type { APIRequestContext, APIResponse } from '@playwright/test'
 import { sceneDir } from './scene.js'
 
 // `waiting`（泊车审批在等操作者）是 detail/rail 的七词相位之一（webui
@@ -317,6 +318,151 @@ export async function listRouterProviders(request: APIRequestContext): Promise<s
     providers?: { name: string }[]
   }
   return (d.providers ?? []).map((p) => p.name)
+}
+
+// ─── Auth surface (restore-webui-auth) ──────────────────────────────────────
+// `GET /api/auth/me` is always 200 and exempt from the gate. Login, logout and
+// the whole users surface exist ONLY in `rbac` mode — `off` and `token` leave
+// those paths unregistered (404), so journeys assert the status instead of a
+// body.
+
+export type AuthMode = 'off' | 'rbac' | 'token'
+export type AuthRole = 'root' | 'admin' | 'member' | 'viewer'
+
+export interface AuthInfo {
+  mode: AuthMode
+  authenticated: boolean
+  username: string | null
+  role: AuthRole | null
+}
+
+/** `/api/users` row — no password material travels the wire. */
+export interface UserRow {
+  id: number
+  username: string
+  role: AuthRole
+  enabled: boolean
+  created_at_unix: number
+  updated_at_unix: number
+}
+
+const SESSION_COOKIE = 'sebas_webui_session'
+
+export async function authMe(request: APIRequestContext): Promise<AuthInfo> {
+  return (await request.get('/api/auth/me')).json() as Promise<AuthInfo>
+}
+
+/** POST /api/auth/login — returns the status so rejections stay assertable. */
+export async function authLogin(
+  request: APIRequestContext,
+  username: string,
+  password: string,
+): Promise<number> {
+  return (await request.post('/api/auth/login', { data: { username, password } })).status()
+}
+
+/**
+ * Raw login: status + body text + the `Set-Cookie` header (null when the
+ * server issued none). The body text is what the "unknown user / wrong
+ * password / disabled account all answer the same" contract compares.
+ */
+export async function authLoginRaw(
+  request: APIRequestContext,
+  body: Record<string, unknown>,
+): Promise<{ status: number; text: string; setCookie: string | null; cookie: string | null }> {
+  const resp = await request.post('/api/auth/login', { data: body })
+  const setCookie = setCookieHeader(resp)
+  return {
+    status: resp.status(),
+    text: await resp.text(),
+    setCookie,
+    cookie: sessionCookieValue(setCookie),
+  }
+}
+
+export async function authLogout(request: APIRequestContext): Promise<number> {
+  return (await request.post('/api/auth/logout')).status()
+}
+
+/** The raw `Set-Cookie` header carrying the webui session cookie, if any. */
+export function setCookieHeader(resp: APIResponse): string | null {
+  const hit = resp
+    .headersArray()
+    .find((h) => h.name.toLowerCase() === 'set-cookie' && h.value.startsWith(`${SESSION_COOKIE}=`))
+  return hit?.value ?? null
+}
+
+/** Cookie value out of a `Set-Cookie` header (attributes stripped). */
+export function sessionCookieValue(setCookie: string | null): string | null {
+  if (setCookie === null) return null
+  const value = setCookie.slice(`${SESSION_COOKIE}=`.length).split(';')[0]
+  return value.length > 0 ? value : null
+}
+
+export async function listUsers(
+  request: APIRequestContext,
+): Promise<{ status: number; users: UserRow[] }> {
+  const resp = await request.get('/api/users')
+  if (!resp.ok()) return { status: resp.status(), users: [] }
+  const body = (await resp.json()) as { users?: UserRow[] }
+  return { status: resp.status(), users: body.users ?? [] }
+}
+
+/** Raw create: status + body text so 400/409 stay assertable. */
+export async function createUserRaw(
+  request: APIRequestContext,
+  data: { username: string; password: string; role: string },
+): Promise<{ status: number; text: string }> {
+  const resp = await request.post('/api/users', { data })
+  return { status: resp.status(), text: await resp.text() }
+}
+
+/** Drop a user by name (reuse-safe fixtures); no-op when absent. */
+export async function removeUserByName(
+  request: APIRequestContext,
+  username: string,
+): Promise<void> {
+  const { users } = await listUsers(request)
+  for (const user of users.filter((row) => row.username.toLowerCase() === username.toLowerCase())) {
+    await request.delete(`/api/users/${user.id}`)
+  }
+}
+
+/**
+ * Raw WebSocket upgrade probe — no socket library, just the HTTP handshake.
+ * Resolves the status the server answered with: 101 = the upgrade was
+ * accepted, anything else = refused BEFORE a socket exists (`/ws` answers 401
+ * while unauthenticated; token mode additionally accepts `?token=`).
+ */
+export function wsUpgradeProbe(
+  origin: string,
+  opts: { path?: string; headers?: Record<string, string> } = {},
+): Promise<number> {
+  const url = new URL(opts.path ?? '/ws', origin)
+  return new Promise((resolve, reject) => {
+    const req = http.request({
+      host: url.hostname,
+      port: url.port,
+      path: `${url.pathname}${url.search}`,
+      headers: {
+        Connection: 'Upgrade',
+        Upgrade: 'websocket',
+        'Sec-WebSocket-Version': '13',
+        'Sec-WebSocket-Key': 'dGhlIHNhbXBsZSBub25jZQ==',
+        ...opts.headers,
+      },
+    })
+    req.on('upgrade', (res) => {
+      res.socket.destroy()
+      resolve(res.statusCode ?? 101)
+    })
+    req.on('response', (res) => {
+      res.resume()
+      resolve(res.statusCode ?? 0)
+    })
+    req.on('error', reject)
+    req.end()
+  })
 }
 
 

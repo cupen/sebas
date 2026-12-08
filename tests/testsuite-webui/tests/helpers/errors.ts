@@ -66,6 +66,13 @@ export class ErrorCollector {
       // and missing candidates answer 400 BY DESIGN (the journey asserts the
       // honest inline reason and the disabled submit, not network silence).
       if (text.includes('400') && /\/api\/fs\/browse-dirs/.test(url)) return
+      // Intentional users-admin rejections (restore-webui-auth): the
+      // duplicate-username create answers 409 (NOCASE uniqueness) and a
+      // self-mutation / last-root guard answers 400 BY DESIGN — the journeys
+      // assert the honest inline copy and the server status, not network
+      // silence.
+      if (text.includes('409') && /\/api\/users$/.test(url)) return
+      if (text.includes('400') && /\/api\/users\//.test(url)) return
       // Intentional agents-guard rejection (agents journey): recreating an
       // existing agent id answers 409 BY DESIGN — the journey asserts the
       // honest inline copy (agent-form-error), not network silence.

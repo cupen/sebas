@@ -79,6 +79,16 @@ export class ReactShell {
     return this.page.getByRole('dialog', { name: '设置' })
   }
 
+  /**
+   * The identity chip (rbac only): a dropdown trigger carrying the username
+   * and the role label, whose single item ends the session. `off` and `token`
+   * render the static `[aria-label="本机工作台"]` chip instead — there is no
+   * session to end and no logout endpoint.
+   */
+  get userMenu(): Locator {
+    return this.page.getByRole('button', { name: '用户菜单' })
+  }
+
   get narrowMenuToggle(): Locator {
     return this.page.getByRole('button', { name: /菜\s*单/ })
   }
@@ -100,6 +110,12 @@ export class ReactShell {
 
   get settings(): Locator {
     return this.page.getByRole('region', { name: '设置' })
+  }
+
+  /** End the session (rbac only): identity dropdown → 退出登录. */
+  async logout(): Promise<void> {
+    await this.userMenu.click()
+    await this.page.getByRole('menuitem', { name: '退出登录' }).click()
   }
 
   /** Root theme mode resolved by the provider (html[data-theme]). */

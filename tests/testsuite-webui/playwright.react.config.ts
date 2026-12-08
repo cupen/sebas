@@ -32,6 +32,9 @@ export const REACT_VITE_PORT = 5290
 export default defineConfig({
   testDir: './tests',
   testMatch: /react-.*\.spec\.ts/,
+  // The auth-gated React journeys need the rbac sandbox (login wall, seeded
+  // root) — they run under playwright.react-auth.config.ts.
+  testIgnore: /react-auth\.spec\.ts/,
   timeout: 45_000,
   // 不设重试：新增旅程的缺陷不得被 retry 掩盖（spec「不得通过依赖重试制造
   // 新版全绿」）。
