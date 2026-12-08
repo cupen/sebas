@@ -128,5 +128,5 @@ AGENTS.md 那句「`CREATE TABLE` 只允许在根 crate」在本棒修订为：c
 - **token 泄漏面**：`?token=` 进历史/日志/referrer → D4 的三条缓解。
 - **内存会话**：重启即掉线（沿用历史）。
 - **解析即拒**打断现网配置 → D12 同棒更新配方，错误文案点名合法取值。
-- **旧 `auth.db`**：只读兼容 `user_version = 1`，不迁移不删；last-root 与自我保护在存储层。
+- **旧 `auth.db`**：只读兼容 `user_version = 1`，不迁移不删；last-root 在存储层，自我保护在 handler 层（历史形态：handler 用请求 extensions 里的 `Identity` 拒绝 root 对自己降权 / 禁用 / 删除）。
 - **规格协调**：`own-sebas-agent` 归档顺序、`harden-security-posture` 去闸，漏一步就会两条 change 打架。

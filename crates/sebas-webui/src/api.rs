@@ -18,7 +18,7 @@ use crate::session_backend::{Reachability, SessionRejection};
 use crate::ws_rpc::{Frame, JsonCodec, ResponseFrame, WsCodec};
 use axum::Json;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{Path, Query, State};
+use axum::extract::{ConnectInfo, Extension, Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use futures_util::future::BoxFuture;
@@ -803,6 +803,365 @@ pub(crate) fn enrich_agent_catalog_rows(
             v
         })
         .collect()
+}
+
+// ---- Auth endpoints（restore-webui-auth 3.1/3.2）----
+//
+// `GET /api/auth/me` 在每种模式下都注册且恒 200；登录 / 登出与用户管理面
+// 只在 rbac 模式注册（路由表在 `server.rs`）。401（未认证）与 403（已认证
+// 但角色不足）的语义分离在 `auth_guard` 里完成。
+
+/// 登录成功下发的会话 cookie（HttpOnly、SameSite=Lax、24h 不活动过期）。
+fn session_cookie(session_id: &str) -> String {
+    format!(
+        "{}={session_id}; Path=/; HttpOnly; SameSite=Lax; Max-Age={}",
+        crate::auth::SESSION_COOKIE_NAME,
+        crate::token_auth::COOKIE_MAX_AGE_SECS
+    )
+}
+
+/// GET /api/auth/me — 探明鉴权模式与当前身份。**恒 200**（未认证也不 401）：
+/// - `mode`：`off` / `rbac` / `token`；
+/// - `authenticated`：请求是否解析出有效身份（rbac：会话绑定的用户仍在且
+///   启用；token：Bearer 或换发的 cookie）；
+/// - `username` / `role`：仅已认证时给出（token 模式恒 `username: null` +
+///   `role: root`）。
+///
+/// 不恢复 `needs_setup` / `enabled`（restore-webui-auth D5/D13）。
+pub async fn auth_me(
+    State(state): State<WebUiState>,
+    parts: axum::http::request::Parts,
+) -> Response {
+    let identity = state.auth.identity_from_parts(&parts).await;
+    Json(json!({
+        "mode": state.auth.mode(),
+        "authenticated": identity.is_some(),
+        "username": identity.as_ref().and_then(|i| i.username.clone()),
+        "role": identity.as_ref().map(|i| i.role),
+    }))
+    .into_response()
+}
+
+/// POST /api/auth/login 的请求体：只接受 `{username, password}`，缺字段 400。
+#[derive(Deserialize)]
+pub struct AuthLoginForm {
+    #[serde(default)]
+    pub username: Option<String>,
+    #[serde(default)]
+    pub password: Option<String>,
+}
+
+/// POST /api/auth/login — 仅 rbac 模式注册。限速按来源 IP
+/// （SessionStore：5 次 / 30s）；未知用户、密码错误、被禁用账户得到**同一条**
+/// 401 文案（未知用户名同样跑一次哑 PBKDF2，见 `AuthHandle::login`）。
+pub async fn auth_login(
+    State(state): State<WebUiState>,
+    ConnectInfo(addr): ConnectInfo<std::net::SocketAddr>,
+    Json(form): Json<AuthLoginForm>,
+) -> Response {
+    let Some(handle) = state.auth.rbac() else {
+        // 路由只在 rbac 注册；此分支是装配漂移的诚实兜底。
+        return api_error(StatusCode::NOT_FOUND, "not found");
+    };
+    let (Some(username), Some(password)) = (form.username, form.password) else {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "login requires {\"username\", \"password\"}.",
+        );
+    };
+    let client_ip = addr.ip().to_string();
+    match handle.login(&client_ip, &username, &password).await {
+        Ok(session_id) => (
+            StatusCode::OK,
+            [(axum::http::header::SET_COOKIE, session_cookie(&session_id))],
+            Json(json!({ "status": "ok", "username": username })),
+        )
+            .into_response(),
+        Err(crate::auth::LoginError::RateLimited) => api_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "Too many login attempts. Try again later.",
+        ),
+        // Invalid / AccountDisabled / Disabled 同文案（不向攻击者区分）。
+        Err(_) => api_error(StatusCode::UNAUTHORIZED, "Invalid username or password."),
+    }
+}
+
+/// POST /api/auth/logout — 结束当前会话并清 cookie（`Max-Age=0`）。
+pub async fn auth_logout(
+    State(state): State<WebUiState>,
+    parts: axum::http::request::Parts,
+) -> Response {
+    if let Some(session_id) = crate::auth::extract_webui_session_cookie(&parts.headers) {
+        match &state.auth {
+            crate::server::WebUiAuth::Rbac(handle) => handle.logout(&session_id).await,
+            crate::server::WebUiAuth::Token(token) => token.logout(&session_id).await,
+            crate::server::WebUiAuth::Off => {}
+        }
+    }
+    (
+        StatusCode::OK,
+        [(
+            axum::http::header::SET_COOKIE,
+            crate::token_auth::TokenAuth::expired_cookie_header(),
+        )],
+        Json(json!({ "status": "ok" })),
+    )
+        .into_response()
+}
+
+// ---- 用户管理端点（restore-webui-auth 3.2；仅 rbac 模式注册）----
+//
+// 整个面仅限 root：`users.manage` 的角色执法在 `server.rs` 的
+// `required_permission` 中央表完成（非 root 的已认证请求在中间件层 403，
+// 到不了 handler）。「不能对自己降权 / 禁用 / 删除」需要请求者身份，从
+// extensions 里的 `Identity` 读取（`auth_guard` 塞入）；最后一个启用的 root
+// 的删 / 禁 / 降级保护在 `UserStore` 内判定（`StoreError::LastRoot`）。
+
+/// 用户库句柄缺失（auth.db 打开失败的降级态）的统一文案。
+const USERS_STORE_UNAVAILABLE: &str = "用户库不可用（auth.db 打开失败）";
+
+/// 用户库语义错误 → HTTP：目标不存在 404；最后 root / 用户名非法 400；
+/// 用户名撞车 409；其余（库损坏等）500。
+fn store_error_response(e: crate::user_store::StoreError) -> Response {
+    use crate::user_store::StoreError;
+    let status = match &e {
+        StoreError::NotFound => StatusCode::NOT_FOUND,
+        StoreError::LastRoot | StoreError::InvalidUsername => StatusCode::BAD_REQUEST,
+        StoreError::UsernameTaken => StatusCode::CONFLICT,
+        _ => StatusCode::INTERNAL_SERVER_ERROR,
+    };
+    api_error(status, e.to_string())
+}
+
+/// 初始/重置密码的最小长度（spec「创建密码过短被拒」）：不足即 400，不做
+/// 静默降级。CLI 与 env 引导是另一条路径（只告警），不适用本闸。
+fn password_too_short(password: &str) -> bool {
+    password.chars().count() < crate::auth::MIN_PASSWORD_LEN
+}
+
+/// GET /api/users — 用户列表（无哈希字段，`UserInfo` 形状）。
+pub async fn users_list(State(state): State<WebUiState>) -> Response {
+    let Some(handle) = state.auth.rbac() else {
+        return api_error(StatusCode::SERVICE_UNAVAILABLE, USERS_STORE_UNAVAILABLE);
+    };
+    let Some(store) = handle.user_store() else {
+        return api_error(StatusCode::SERVICE_UNAVAILABLE, USERS_STORE_UNAVAILABLE);
+    };
+    match store.list() {
+        Ok(users) => Json(json!({ "users": users })).into_response(),
+        Err(e) => api_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+/// POST /api/users 的请求体。角色词表 root/admin/member/viewer 必填。
+#[derive(Deserialize)]
+pub struct CreateUserForm {
+    #[serde(default)]
+    pub username: Option<String>,
+    #[serde(default)]
+    pub password: Option<String>,
+    #[serde(default)]
+    pub role: Option<String>,
+}
+
+/// POST /api/users — 创建用户（201 + `{"user": …}`，无哈希字段）。
+/// 用户名撞车 409（大小写不敏感）、角色词表外 400、密码 < 8 位 400。
+pub async fn users_create(
+    State(state): State<WebUiState>,
+    Json(form): Json<CreateUserForm>,
+) -> Response {
+    let Some(handle) = state.auth.rbac() else {
+        return api_error(StatusCode::SERVICE_UNAVAILABLE, USERS_STORE_UNAVAILABLE);
+    };
+    let Some(store) = handle.user_store() else {
+        return api_error(StatusCode::SERVICE_UNAVAILABLE, USERS_STORE_UNAVAILABLE);
+    };
+    let (Some(username), Some(password)) = (form.username, form.password) else {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "创建用户需要 {\"username\", \"password\", \"role\"} 字段",
+        );
+    };
+    if password_too_short(&password) {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            format!("密码过短：至少 {} 位", crate::auth::MIN_PASSWORD_LEN),
+        );
+    }
+    let Some(role_word) = form
+        .role
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "role 必填（root/admin/member/viewer）",
+        );
+    };
+    let role = match role_word.parse::<crate::rbac::Role>() {
+        Ok(r) => r,
+        Err(e) => return api_error(StatusCode::BAD_REQUEST, e.to_string()),
+    };
+    match store.create(username.trim(), &password, role) {
+        Ok(info) => (StatusCode::CREATED, Json(json!({ "user": info }))).into_response(),
+        Err(e) => store_error_response(e),
+    }
+}
+
+/// POST /api/users/{id}/password 的请求体。
+#[derive(Deserialize)]
+pub struct SetUserPasswordForm {
+    #[serde(default)]
+    pub password: Option<String>,
+}
+
+/// POST /api/users/{id}/password — 重置密码，并立即踢掉该用户全部会话
+/// （spec「重置密码踢会话」：旧 cookie 立即失效，后续 API 401）。root 对
+/// **自己**行改密保持可用（自锁防护不挡合法的自助改密）。
+pub async fn users_set_password(
+    State(state): State<WebUiState>,
+    Path(id): Path<i64>,
+    Json(form): Json<SetUserPasswordForm>,
+) -> Response {
+    let Some(handle) = state.auth.rbac() else {
+        return api_error(StatusCode::SERVICE_UNAVAILABLE, USERS_STORE_UNAVAILABLE);
+    };
+    let Some(store) = handle.user_store() else {
+        return api_error(StatusCode::SERVICE_UNAVAILABLE, USERS_STORE_UNAVAILABLE);
+    };
+    let Some(password) = form.password else {
+        return api_error(StatusCode::BAD_REQUEST, "password 字段必填");
+    };
+    if password_too_short(&password) {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            format!("密码过短：至少 {} 位", crate::auth::MIN_PASSWORD_LEN),
+        );
+    }
+    if let Err(e) = store.set_password(id, &password) {
+        return store_error_response(e);
+    }
+    handle.session_store.remove_all_for_user(id).await;
+    (StatusCode::OK, Json(json!({ "status": "ok" }))).into_response()
+}
+
+/// POST /api/users/{id}/role 的请求体。
+#[derive(Deserialize)]
+pub struct SetUserRoleForm {
+    #[serde(default)]
+    pub role: Option<String>,
+}
+
+/// POST /api/users/{id}/role — 修改角色。角色每请求实时解析，在线用户的
+/// 下一个请求即按新角色执法，无需重新登录。降级最后一个启用的 root 在存储
+/// 层被拒（400）；root 对**自己**的降权显式 400（自锁防护）。
+pub async fn users_set_role(
+    State(state): State<WebUiState>,
+    identity: Option<Extension<crate::auth::Identity>>,
+    Path(id): Path<i64>,
+    Json(form): Json<SetUserRoleForm>,
+) -> Response {
+    let Some(handle) = state.auth.rbac() else {
+        return api_error(StatusCode::SERVICE_UNAVAILABLE, USERS_STORE_UNAVAILABLE);
+    };
+    let Some(store) = handle.user_store() else {
+        return api_error(StatusCode::SERVICE_UNAVAILABLE, USERS_STORE_UNAVAILABLE);
+    };
+    if let Some(Extension(identity)) = identity
+        && identity.user_id == id
+    {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "不能修改自己的角色——root 对自己行的降权被拒绝（自锁防护）",
+        );
+    }
+    let Some(role_word) = form
+        .role
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "role 字段必填（root/admin/member/viewer）",
+        );
+    };
+    let role = match role_word.parse::<crate::rbac::Role>() {
+        Ok(r) => r,
+        Err(e) => return api_error(StatusCode::BAD_REQUEST, e.to_string()),
+    };
+    if let Err(e) = store.set_role(id, role) {
+        return store_error_response(e);
+    }
+    (StatusCode::OK, Json(json!({ "status": "ok" }))).into_response()
+}
+
+/// POST /api/users/{id}/enabled 的请求体。
+#[derive(Deserialize)]
+pub struct SetUserEnabledForm {
+    #[serde(default)]
+    pub enabled: Option<bool>,
+}
+
+/// POST /api/users/{id}/enabled — 启用/禁用。禁用立即踢掉该用户全部会话
+/// （spec「禁用用户即刻失效」）；启用不影响会话。禁用最后一个启用的 root
+/// 在存储层被拒（400）；root 禁用**自己**显式 400。
+pub async fn users_set_enabled(
+    State(state): State<WebUiState>,
+    identity: Option<Extension<crate::auth::Identity>>,
+    Path(id): Path<i64>,
+    Json(form): Json<SetUserEnabledForm>,
+) -> Response {
+    let Some(handle) = state.auth.rbac() else {
+        return api_error(StatusCode::SERVICE_UNAVAILABLE, USERS_STORE_UNAVAILABLE);
+    };
+    let Some(store) = handle.user_store() else {
+        return api_error(StatusCode::SERVICE_UNAVAILABLE, USERS_STORE_UNAVAILABLE);
+    };
+    if let Some(Extension(identity)) = identity
+        && identity.user_id == id
+    {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "不能禁用当前登录的用户自己（自锁防护）",
+        );
+    }
+    let Some(enabled) = form.enabled else {
+        return api_error(StatusCode::BAD_REQUEST, "enabled 字段必填（布尔）");
+    };
+    if let Err(e) = store.set_enabled(id, enabled) {
+        return store_error_response(e);
+    }
+    if !enabled {
+        handle.session_store.remove_all_for_user(id).await;
+    }
+    (StatusCode::OK, Json(json!({ "status": "ok" }))).into_response()
+}
+
+/// DELETE /api/users/{id} — 删除用户并清除其全部会话。不能删除当前登录的
+/// 自己（400）；删除最后一个启用的 root 在存储层被拒（400）。
+pub async fn users_delete(
+    State(state): State<WebUiState>,
+    identity: Option<Extension<crate::auth::Identity>>,
+    Path(id): Path<i64>,
+) -> Response {
+    let Some(handle) = state.auth.rbac() else {
+        return api_error(StatusCode::SERVICE_UNAVAILABLE, USERS_STORE_UNAVAILABLE);
+    };
+    let Some(store) = handle.user_store() else {
+        return api_error(StatusCode::SERVICE_UNAVAILABLE, USERS_STORE_UNAVAILABLE);
+    };
+    if let Some(Extension(identity)) = identity
+        && identity.user_id == id
+    {
+        return api_error(StatusCode::BAD_REQUEST, "不能删除当前登录的用户自己");
+    }
+    if let Err(e) = store.delete(id) {
+        return store_error_response(e);
+    }
+    handle.session_store.remove_all_for_user(id).await;
+    (StatusCode::OK, Json(json!({ "status": "removed" }))).into_response()
 }
 
 // ---- Mutation endpoints ----
@@ -3593,6 +3952,7 @@ mod about_build_info_tests {
             card_config: CardConfig::default(),
             agent_kinds: Arc::new(crate::agent_kinds::ConfigAgentKindProvider::new(Vec::new())),
             archive_retention_days: 30,
+            auth: crate::server::WebUiAuth::Off,
             workspace_root: std::env::current_dir().unwrap_or_else(|_| ".".into()),
             skills: Arc::new(UnwiredSkills),
             build,

@@ -5,9 +5,13 @@
 //! 进程级（真二进制）：clap 解析 + 处理函数 + 退出码一起断言——这是唯一
 //! 能同时验证「尾随参数被吞掉、不落到 unknown-argument」与「打印指引后
 //! 非零退出」的地方。
+//!
+//! restore-webui-auth 4.2：`auth` 已从拒绝桩清单移除并回到真实子命令
+//! （`sebas webui` 仍是桩）；新增根旗标 `--allow-non-loopback-bind` 只做
+//! 解析面断言（绑定闸本身的进程级判定归 3.6）。
 
-/// 16 个已移出二期的子命令名（逐字对应规格清单）。
-const REMOVED: [&str; 16] = [
+/// 15 个已移出二期的子命令名（逐字对应规格清单；`auth` 已恢复为真实子命令）。
+const REMOVED: [&str; 15] = [
     "run",
     "ctl",
     "control",
@@ -20,7 +24,6 @@ const REMOVED: [&str; 16] = [
     "router",
     "im",
     "node-link",
-    "auth",
     "feishu",
     "record",
     "replay",
@@ -71,6 +74,104 @@ fn removed_subcommand_with_trailing_args_still_points() {
     assert_eq!(out.status.code(), Some(1), "stderr={stderr}");
     assert!(stderr.contains("sebas run"), "stderr={stderr}");
     assert!(stderr.contains("unavailable"), "stderr={stderr}");
+}
+
+#[test]
+fn webui_stays_a_refused_stub() {
+    // restore-webui-auth 4.2：独立 `webui` 进程仍是二期移出物（单进程工作台
+    // 恒开 webui），`auth` 恢复不影响它。
+    let out = sebas()
+        .args(["webui", "--port", "1234"])
+        .output()
+        .expect("spawn sebas webui");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "stderr={stderr}");
+    assert!(stderr.contains("sebas webui"), "stderr={stderr}");
+    assert!(stderr.contains("unavailable"), "stderr={stderr}");
+}
+
+/// `auth` 不再是拒绝桩：真实子命令面可出（restore-webui-auth 4.2）。
+/// 沙箱：`SEBAS_WEBUI_AUTH_DB` / `SEBAS_HOME` / `HOME` 全部钉进一次性目录，
+/// 绝不触达操作员真实 `~/.sebas/auth.db`。
+#[test]
+fn auth_is_a_real_subcommand_not_a_refused_stub() {
+    let home = tempfile::tempdir().expect("tempdir");
+    let db = home.path().join("auth.db");
+
+    let out = sebas()
+        .env("SEBAS_WEBUI_AUTH_DB", &db)
+        .env("SEBAS_HOME", home.path())
+        .env("HOME", home.path())
+        .args(["auth", "list"])
+        .output()
+        .expect("spawn sebas auth list");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "`sebas auth list` must succeed (no longer a refused stub): stderr={stderr}"
+    );
+    assert!(
+        !stderr.contains("unavailable"),
+        "`sebas auth` must not print the refusal pointer: {stderr}"
+    );
+
+    // `sebas auth --help` 出真实子命令面（拒绝桩 `disable_help_flag` 不会出）。
+    let out = sebas()
+        .args(["auth", "--help"])
+        .output()
+        .expect("spawn sebas auth --help");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "`sebas auth --help` must succeed");
+    for verb in ["add", "passwd", "list"] {
+        assert!(stdout.contains(verb), "help must list `{verb}`: {stdout}");
+    }
+
+    // 拒绝桩不解析参数；真实子命令解析未知动词 = clap 参数错误（非零）。
+    let out = sebas()
+        .env("SEBAS_WEBUI_AUTH_DB", &db)
+        .env("SEBAS_HOME", home.path())
+        .env("HOME", home.path())
+        .args(["auth", "bogus"])
+        .output()
+        .expect("spawn sebas auth bogus");
+    assert!(!out.status.success(), "`sebas auth bogus` must fail");
+}
+
+/// `--allow-non-loopback-bind` 在根上可解析（restore-webui-auth 4.2/D6）：
+/// 只验解析面——不带子命令的裸跑会起工作台，故用 `--help` 与 `auth list`
+/// 两种安全形态。
+#[test]
+fn allow_non_loopback_bind_flag_parses() {
+    let out = sebas()
+        .args(["--allow-non-loopback-bind", "--help"])
+        .output()
+        .expect("spawn sebas --allow-non-loopback-bind --help");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success(),
+        "`sebas --allow-non-loopback-bind --help` must succeed: stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        stdout.contains("--allow-non-loopback-bind"),
+        "help must name the flag: {stdout}"
+    );
+
+    // 旗标与子命令共存，且不把进程带进工作台装配。
+    let home = tempfile::tempdir().expect("tempdir");
+    let db = home.path().join("auth.db");
+    let out = sebas()
+        .env("SEBAS_WEBUI_AUTH_DB", &db)
+        .env("SEBAS_HOME", home.path())
+        .env("HOME", home.path())
+        .args(["--allow-non-loopback-bind", "auth", "list"])
+        .output()
+        .expect("spawn sebas --allow-non-loopback-bind auth list");
+    assert!(
+        out.status.success(),
+        "`sebas --allow-non-loopback-bind auth list` must succeed: stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
 }
 
 #[test]

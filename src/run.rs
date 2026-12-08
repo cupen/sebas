@@ -23,10 +23,170 @@ use crate::error::Result;
 use sebas_acp::AgentDriver;
 use sebas_acp::manager::{AgentEntry, SessionManager};
 use sebas_dispatch::engine::DispatchHandle;
+use sebas_webui::server::WebUiAuth;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 use tracing::{error, info, warn};
+
+/// env 引导的用户名 / 密码（restore-webui-auth D5）：零用户库下启动时建 root；
+/// 库非零时让位（幂等）。短密码只告警。
+const ENV_BOOTSTRAP_USER: &str = "SEBAS_WEBUI_USER";
+const ENV_BOOTSTRAP_PASSWORD: &str = "SEBAS_WEBUI_PASSWORD";
+
+/// `[service.webui] auth` 的三态（restore-webui-auth D2）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuthMode {
+    /// 缺省 / `""`：不开鉴权。
+    Off,
+    /// `"rbac"`：多账户多角色 + 密码。
+    Rbac,
+    /// `"token"`：单 token（env-only），视为 root。
+    Token,
+}
+
+impl AuthMode {
+    /// 模式串 → 三态。合法词表由 `Config::parse` 的 `rejected_config_keys`
+    /// 在解析期执法；这里的 `None` 分支是「绕过解析直接构造配置」的诚实兜底
+    /// （未知词一律拒绝启动，不静默降级为 off）。
+    pub fn parse(raw: Option<&str>) -> Result<Self> {
+        match raw.map(str::trim) {
+            None | Some("") => Ok(AuthMode::Off),
+            Some("rbac") => Ok(AuthMode::Rbac),
+            Some("token") => Ok(AuthMode::Token),
+            Some(other) => Err(crate::error::SebasError::Config(format!(
+                "[service.webui] auth = \"{other}\" 不是合法模式：合法取值是 \"\" / \"rbac\" / \"token\""
+            ))),
+        }
+    }
+
+    /// 是否配置了鉴权（绑定闸的「auth 已配置」判定用）。
+    pub fn is_configured(self) -> bool {
+        !matches!(self, AuthMode::Off)
+    }
+}
+
+/// 主机串是否 loopback（restore-webui-auth D6）：IP 字面量且 loopback
+/// （`127.0.0.0/8`、`::1`），或 `localhost`（大小写不敏感）→ 放行；其余
+/// （含 `0.0.0.0` / `::` / 域名）按非 loopback 走绑定闸。
+pub fn host_is_loopback(host: &str) -> bool {
+    let host = host.trim();
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    // `[::1]` 形态（方括号）也认。
+    let bare = host
+        .strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+        .unwrap_or(host);
+    bare.parse::<std::net::IpAddr>()
+        .map(|ip| ip.is_loopback())
+        .unwrap_or(false)
+}
+
+/// 模式标签（启动日志 / RouterInfo 共用）。
+fn auth_mode_label(mode: AuthMode) -> &'static str {
+    match mode {
+        AuthMode::Off => "off",
+        AuthMode::Rbac => "rbac",
+        AuthMode::Token => "token",
+    }
+}
+
+/// 非 loopback 绑定是否放行（D6）：loopback 主机恒放行；否则需要鉴权已配置
+/// 或显式 opt-in（`[service.webui] allow_non_loopback_bind` /
+/// `--allow-non-loopback-bind`）。`listener` 复核用同一个判定。
+pub fn bind_allowed(
+    host_is_loopback: bool,
+    auth_configured: bool,
+    allow_non_loopback_bind: bool,
+) -> bool {
+    host_is_loopback || auth_configured || allow_non_loopback_bind
+}
+
+/// 拒绝启动的统一出口：返回 `SebasError::Config`，由入口（`src/main.rs` 的
+/// `run_workbench`）打印**唯一一行** stderr 原因并以普通非零退出结束——这里
+/// 不再自行 `eprintln!`，否则会与入口的打印叠成两行（规格要求 stderr 只有
+/// 一行）。不绑定监听、不打印就绪信息、不写闩锁文件、没有专用退出码。
+fn refuse_startup(reason: &str) -> crate::error::SebasError {
+    crate::error::SebasError::Config(reason.to_string())
+}
+
+/// rbac 装配（restore-webui-auth D5）：打开用户库 → env 引导（零用户时建
+/// root，库非零时让位）→ 零启用用户即拒绝启动（点名两条引导路径）。
+fn assemble_rbac_auth() -> Result<Arc<sebas_webui::auth::AuthHandle>> {
+    use sebas_webui::auth::{AuthHandle, MIN_PASSWORD_LEN};
+    use sebas_webui::user_store::StoreError;
+
+    let path = sebas_webui::user_store::default_auth_db();
+    let handle = AuthHandle::open(path.clone());
+    let Some(store) = handle.user_store() else {
+        // auth.db 打不开：不静默降级为免鉴权——直接拒绝启动。
+        return Err(refuse_startup(&format!(
+            "auth = \"rbac\" 需要可用的用户库，但 auth.db 打不开（{}）；修好该文件或改用 auth = \"token\"",
+            path.display()
+        )));
+    };
+
+    // env 引导：零用户时建 root；库已非零时让位（不覆盖、不报错）。
+    let env_user = std::env::var(ENV_BOOTSTRAP_USER)
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty());
+    let env_password = std::env::var(ENV_BOOTSTRAP_PASSWORD).ok();
+    match (env_user, env_password) {
+        (Some(user), Some(password)) => {
+            let zero_users = store.count().unwrap_or(0) == 0;
+            if zero_users && password.chars().count() < MIN_PASSWORD_LEN {
+                warn!(
+                    "{ENV_BOOTSTRAP_PASSWORD} 短于 {MIN_PASSWORD_LEN} 位：仅告警，不拒绝启动（与 `sebas auth add` 一致）"
+                );
+            }
+            match store.setup_root(&user, &password) {
+                Ok(_) => info!(username = %user, "env 引导：已在零用户库中建立 root"),
+                // 库已非零（或并发引导撞车）：让位，不报错。
+                Err(StoreError::AlreadyInitialized) => {}
+                Err(e) => {
+                    return Err(refuse_startup(&format!(
+                        "auth = \"rbac\" 的 env 引导失败（{ENV_BOOTSTRAP_USER}）：{e}"
+                    )));
+                }
+            }
+        }
+        (None, Some(_)) | (Some(_), None) => warn!(
+            "env 引导需要 {ENV_BOOTSTRAP_USER} 与 {ENV_BOOTSTRAP_PASSWORD} 同时设置；只给了一个，本次不引导"
+        ),
+        (None, None) => {}
+    }
+
+    // 启动闸：零**启用**用户 = 开放面，不给「先到先得 root」的窗口。
+    let enabled_users = match store.list() {
+        Ok(users) => users.iter().filter(|u| u.enabled).count(),
+        Err(e) => {
+            return Err(refuse_startup(&format!(
+                "auth = \"rbac\" 的用户库读取失败（{}）：{e}",
+                path.display()
+            )));
+        }
+    };
+    if enabled_users == 0 {
+        return Err(refuse_startup(&format!(
+            "auth = \"rbac\" 但用户库没有任何启用的用户——先建账户：`sebas auth add <name>`，或设置环境变量 {ENV_BOOTSTRAP_USER} 与 {ENV_BOOTSTRAP_PASSWORD} 后重启（零用户库不会自动生成默认凭据）"
+        )));
+    }
+    Ok(Arc::new(handle))
+}
+
+/// token 装配（D4）：只从 env `SEBAS_WEBUI_TOKEN` 取；缺失/为空即拒绝启动。
+fn assemble_token_auth() -> Result<Arc<sebas_webui::token_auth::TokenAuth>> {
+    use sebas_webui::token_auth::TokenAuth;
+    match TokenAuth::from_env() {
+        Ok(token) => Ok(Arc::new(token)),
+        Err(e) => Err(refuse_startup(&format!(
+            "auth = \"token\" 无法启动：{e}（token 只从环境变量读取，不进配置文件、不进 argv）"
+        ))),
+    }
+}
 
 /// Assemble the kind → driver registry the `SessionManager` routes sessions
 /// through. Driver selection is closed (Claude → dedicated, Acp → generic,
@@ -103,6 +263,32 @@ pub async fn run(
     // openspec/specs/cli-service/spec.md startup checks: directories writable + ACP binary reachable.
     // Friendly Config error, no panic; runs before any network/spawn work.
     cfg.validate_runtime()?;
+
+    // ── 鉴权装配与启动闸（restore-webui-auth 3.4/3.5/3.6）──
+    // 三个闸都在**绑定任何端口之前**裁决：rbac 零用户、token 缺 env、非
+    // loopback 且无鉴权无显式放行——拒绝时 stderr 一行 + 非零退出，不打印
+    // 就绪信息。绑定之后再按 `listener.local_addr()` 复核一次，防主机串
+    // 解析漂移。
+    let auth_mode = AuthMode::parse(cfg.service.webui.auth.as_deref())?;
+    let webui_auth = match auth_mode {
+        AuthMode::Off => WebUiAuth::Off,
+        AuthMode::Rbac => WebUiAuth::Rbac(assemble_rbac_auth()?),
+        AuthMode::Token => WebUiAuth::Token(assemble_token_auth()?),
+    };
+    let host_loopback = host_is_loopback(&webui_host);
+    let allow_non_loopback = cfg.service.webui.allow_non_loopback_bind;
+    if !bind_allowed(host_loopback, auth_mode.is_configured(), allow_non_loopback) {
+        return Err(refuse_startup(&format!(
+            "webui 绑定地址 {webui_host} 不是 loopback，且未配置鉴权也未显式放行——\
+             请配置 [service.webui] auth（\"rbac\" 或 \"token\"），或给出显式放行：\
+             [service.webui] allow_non_loopback_bind = true / --allow-non-loopback-bind"
+        )));
+    }
+    info!(
+        auth = %auth_mode_label(auth_mode),
+        host = %webui_host,
+        "webui auth mode resolved"
+    );
 
     // 5.5: 初始化状态库 (add-state-store)；single-state-dir D2/D5：core 的
     // 库按增长特征拆成 settings.db（providers/model_aliases/settings，有界）
@@ -472,7 +658,7 @@ pub async fn run(
             std::collections::HashMap::new()
         }
     };
-    let router_info = build_router_info(&provider_seeds);
+    let router_info = build_router_info(&provider_seeds, auth_mode.is_configured());
     // 创建会话下拉的可达 agent 列表：从 `cfg.acp.agents` 提取 (slug, argv)。
     // 排序确定性（workbench-agent-wire-fix）：HashMap 迭代序随机，「首个
     // 可达 agent」预选不能在进程间漂移——default kind 最先，其余字典序。
@@ -509,6 +695,20 @@ pub async fn run(
     let listener = tokio::net::TcpListener::bind(format!("{webui_host}:{webui_port}"))
         .await
         .map_err(|e| crate::error::SebasError::Router(format!("绑定 webui 端口失败: {e}")))?;
+    // 绑定后复核实际监听地址（D6）：配置声明 loopback 但实际落在非 loopback
+    // 上时同样拒绝启动，不开始服务。
+    let bound = listener
+        .local_addr()
+        .map_err(|e| crate::error::SebasError::Router(format!("读取监听地址失败: {e}")))?;
+    if !bind_allowed(
+        bound.ip().is_loopback(),
+        auth_mode.is_configured(),
+        allow_non_loopback,
+    ) {
+        return Err(refuse_startup(&format!(
+            "webui 实际监听地址 {bound} 不是 loopback，且未配置鉴权也未显式放行——拒绝开始服务"
+        )));
+    }
     // add-agent-skills 5.1：skills 管理面的仓操作接缝——仓目录与
     // placement/no_placement 表从 config 装配（core 逻辑在 sebas::skills，
     // CLI 与 webui 同源）。在 spawn **之前**装配：async move 块里借用整个
@@ -542,7 +742,15 @@ pub async fn run(
         task_center_enabled: cfg.service.webui.task_center_enabled,
     };
     tokio::spawn(async move {
-        sebas_webui::run(backend, router_info, merged_card_cfg, options, listener).await;
+        sebas_webui::server::run_with_auth(
+            backend,
+            router_info,
+            merged_card_cfg,
+            options,
+            webui_auth,
+            listener,
+        )
+        .await;
     });
     info!("webui dashboard starting on http://{webui_host}:{webui_port}");
 
@@ -603,6 +811,7 @@ fn init_tracing(cfg: &Config) {
 /// provider 目录；webui 的静态事实不再声称一个可拨的 router 地址。
 pub(crate) fn build_router_info(
     seeds: &std::collections::HashMap<String, sebas_provider::config::ProviderConfig>,
+    has_auth: bool,
 ) -> sebas_webui::models::RouterInfo {
     let providers: Vec<_> = seeds
         .iter()
@@ -618,7 +827,7 @@ pub(crate) fn build_router_info(
         listen: None,
         provider_count: providers.len(),
         debug: false,
-        has_auth: false,
+        has_auth,
         providers,
     }
 }
@@ -657,7 +866,7 @@ mod router_info_tests {
 
     #[test]
     fn provider_seeds_populate_info_without_a_router_endpoint() {
-        let info = build_router_info(&provider_seeds());
+        let info = build_router_info(&provider_seeds(), false);
         assert_eq!(info.listen, None, "本阶段没有可拨的 router 地址");
         assert_eq!(info.provider_count, 1);
         assert_eq!(info.providers[0].name, "anthropic");
@@ -665,10 +874,20 @@ mod router_info_tests {
         assert!(!info.debug);
     }
 
+    // has_auth 如实反映 `[service.webui] auth` 的模式（restore-webui-auth 3.4）：
+    // 前端的三态以 `GET /api/auth/me` 为准，这里只报告「是否配了鉴权」。
+    #[test]
+    fn has_auth_reports_the_resolved_auth_mode() {
+        let off = build_router_info(&provider_seeds(), false);
+        assert!(!off.has_auth);
+        let configured = build_router_info(&provider_seeds(), true);
+        assert!(configured.has_auth);
+    }
+
     // 无 provider 种子（纯会话核心）→ 空目录：这是"真的没配 provider"。
     #[test]
     fn empty_seeds_fall_back_to_empty_catalog() {
-        let info = build_router_info(&HashMap::new());
+        let info = build_router_info(&HashMap::new(), false);
         assert_eq!(info.listen, None);
         assert_eq!(info.provider_count, 0);
         assert!(info.providers.is_empty());

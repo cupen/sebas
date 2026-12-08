@@ -34,18 +34,18 @@
 
 ## 3. 棒 2：HTTP 接线与启动闸
 
-- [ ] 3.1 `crates/sebas-webui/src/server.rs`：`WebUiState.auth`、`build_router_with_auth`、`auth_guard`、`required_permission(path, method)` 中央表、`is_auth_exempt_path` / `is_protected_path`；路由注册 `/api/auth/{me,login,logout}` 与 `/api/users*`；验证历史 15 条 `auth_guard_tests` 抬回后绿
-- [ ] 3.2 `crates/sebas-webui/src/api.rs`：login / logout / me 与 users 面 handler（last-root 与自我保护在存储层；401 与 403 语义分离；未知用户名跑 dummy PBKDF2）；验证 webui crate 集成测试绿
-- [ ] 3.3 token 呈递：API 认 `Authorization: Bearer`，`/ws` 认 `?token=`，`/?token=` 换 cookie 后 `history.replaceState` 清 query + `Referrer-Policy: no-referrer`，服务端日志不记 query；验证 token 模式集成用例（Bearer 200 / 错 token 401 / cookie 往返 / WS query）
-- [ ] 3.4 `src/run.rs` 装配：按模式建 auth（rbac 建库 + env 引导；token 读 env）、`RouterInfo.has_auth` 反映真实模式；验证 `/api/summary` 在三态下如实报告
-- [ ] 3.5 启动闸：`auth = "rbac"` 零用户 → stderr 点名两条引导 + 非零退出；`auth = "token"` 缺 token → stderr 点名 env + 非零退出；验证进程级用例（非零退出、不绑端口）
-- [ ] 3.6 非 loopback 绑定闸（接管 harden）：绑定前按主机串判定 + bind 后 `listener.local_addr()` 二次断言；auth 已配置即放行，否则需 `[service.webui] allow_non_loopback_bind` / `--allow-non-loopback-bind`；拒绝时 `eprintln!` 一行 + `exit(1)`；验证 `tests/cli_refusal_test.rs` 七档地址判定 + 两条 opt-in 路径 + auth 已配置放行
+- [x] 3.1 `crates/sebas-webui/src/server.rs`：`WebUiState.auth`、`build_router_with_auth`、`auth_guard`、`required_permission(path, method)` 中央表、`is_auth_exempt_path` / `is_protected_path`；路由注册 `/api/auth/{me,login,logout}` 与 `/api/users*`；验证历史 15 条 `auth_guard_tests` 抬回后绿；`WebUiAuth` 三态 + `build_router_with_auth` + `auth_guard` + `required_permission` 中央表；`auth_guard_tests` 抬回并扩到 20 条；off/token 下 rbac-only 路径直接 404（不被登录门拦成 401）
+- [x] 3.2 `crates/sebas-webui/src/api.rs`：login / logout / me 与 users 面 handler（last-root 与自我保护在存储层；401 与 403 语义分离；未知用户名跑 dummy PBKDF2）；验证 webui crate 集成测试绿；自我保护在 handler 层（用 extensions 里的 `Identity`），last-root 在存储层；改密 / 禁用 / 删除都调 `remove_all_for_user`
+- [x] 3.3 token 呈递：API 认 `Authorization: Bearer`，`/ws` 认 `?token=`，`/?token=` 换 cookie 后 `history.replaceState` 清 query + `Referrer-Policy: no-referrer`，服务端日志不记 query；验证 token 模式集成用例（Bearer 200 / 错 token 401 / cookie 往返 / WS query）；API 只认 Bearer 与换得的 cookie，`?token=` 只在 `/ws` 与 `GET /` 上认（避免 token 进访问日志）；`GET /?token=` 带 `Referrer-Policy: no-referrer`，服务端不记 query
+- [x] 3.4 `src/run.rs` 装配：按模式建 auth（rbac 建库 + env 引导；token 读 env）、`RouterInfo.has_auth` 反映真实模式；验证 `/api/summary` 在三态下如实报告；`has_auth` 为 bool（mode != off），三态以 `/api/auth/me` 为准；`build_router_info` 多一个 `has_auth` 参数
+- [x] 3.5 启动闸：`auth = "rbac"` 零用户 → stderr 点名两条引导 + 非零退出；`auth = "token"` 缺 token → stderr 点名 env + 非零退出；验证进程级用例（非零退出、不绑端口）；stderr 只留一行（`refuse_startup` 返回 Err，由 `main.rs` 打印），零用户文案点名 `sebas auth add <name>` 与 `SEBAS_WEBUI_USER` / `SEBAS_WEBUI_PASSWORD`
+- [x] 3.6 非 loopback 绑定闸（接管 harden）：绑定前按主机串判定 + bind 后 `listener.local_addr()` 二次断言；auth 已配置即放行，否则需 `[service.webui] allow_non_loopback_bind` / `--allow-non-loopback-bind`；拒绝时 `eprintln!` 一行 + `exit(1)`；验证 `tests/cli_refusal_test.rs` 七档地址判定 + 两条 opt-in 路径 + auth 已配置放行；闸门用例落在新文件 `tests/auth_startup_gates_test.rs`（8 条：三个闸 + 配置键 / CLI 旗标 / auth 已配置三条放行）与 `tests/bind_gate_test.rs`（4 条：七档地址分类 + `bind_allowed` 真值表 + `AuthMode::parse`），`cli_refusal_test.rs` 归 4.2；实测 8 + 4 绿（exit 0）
 
 ## 4. 棒 3：CLI
 
-- [ ] 4.1 抬回 `src/auth_cmd.rs`（`add` / `passwd` / `list`），接线 `src/cli.rs` 与 `src/main.rs`；不读 `config.toml`、不依赖运行中实例；验证 `tests/auth_cli_test.rs` 抬回后绿
-- [ ] 4.2 从隐藏拒绝桩移除 `auth`（`sebas webui` 桩保留），更新 `tests/cli_refusal_test.rs` 的 REMOVED 列表；验证 `sebas auth list` 可用、`sebas webui` 仍被拒
-- [ ] 4.3 零用户缺省 root / 非零缺省 member / `--role` 覆盖 / `passwd` 拒 `--role` / `--password-stdin` XOR `--password` / 短密码仅告警 / `SEBAS_WEBUI_AUTH_DB` 覆盖；验证 CLI 单测与集成测试绿
+- [x] 4.1 抬回 `src/auth_cmd.rs`（`add` / `passwd` / `list`），接线 `src/cli.rs` 与 `src/main.rs`；不读 `config.toml`、不依赖运行中实例；验证 `tests/auth_cli_test.rs` 抬回后绿；`src/auth_cmd.rs` 抬回（12 条 `*_at` 路径注入单测），不读 `config.toml`、不依赖运行中实例；`tests/auth_cli_test.rs` 14 条进程级用例逐子进程钉 `SEBAS_WEBUI_AUTH_DB` + `SEBAS_HOME`/`HOME`
+- [x] 4.2 从隐藏拒绝桩移除 `auth`（`sebas webui` 桩保留），更新 `tests/cli_refusal_test.rs` 的 REMOVED 列表；验证 `sebas auth list` 可用、`sebas webui` 仍被拒；`cli_refusal_test.rs` REMOVED 16→15，新增 `webui_stays_a_refused_stub` / `auth_is_a_real_subcommand_not_a_refused_stub` / `allow_non_loopback_bind_flag_parses`
+- [x] 4.3 零用户缺省 root / 非零缺省 member / `--role` 覆盖 / `passwd` 拒 `--role` / `--password-stdin` XOR `--password` / 短密码仅告警 / `SEBAS_WEBUI_AUTH_DB` 覆盖；验证 CLI 单测与集成测试绿；实测 `cargo test --test auth_cli_test --test cli_refusal_test` 14 + 6 绿（exit 0）、`cargo test --lib -- auth_cmd` 12 绿；短密码阈值取 `sebas_webui::auth::MIN_PASSWORD_LEN`；`add` 的确认文案已按模式串语义改写（不再声称「全部 API 都要登录」）
 
 ## 5. 棒 4：前端
 
@@ -69,7 +69,7 @@
 - [ ] 7.1 AGENTS.md：crate 表补 auth 相关模块、沙箱菜谱去掉 `enabled` / `auth = false`、退休键清单更新、auth 三态说明、`CREATE TABLE` 归属那句按 D9 修订
 - [ ] 7.2 `config/config.toml.example`：删 `enabled` 与「phase 1 has no login」注释，补 `[service.webui] auth` 模式串与 `allow_non_loopback_bind`；验证示例配置能解析
 - [ ] 7.3 README、`tests/acceptance/COVERAGE.md`、`docs/architecture/process-ipc-subcommands.md` 同步（`auth` 子命令回到可用清单）
-- [ ] 7.4 直接改主规格 Purpose（`webui`、`single-process-workbench`）中「无登录 / 取代登录」措辞；验证 `openspec validate --specs` 全绿
+- [x] 7.4 直接改主规格 Purpose（`webui`、`single-process-workbench`）中「无登录 / 取代登录」措辞；验证 `openspec validate --specs` 全绿；已改 `webui` 与 `single-process-workbench` 的 Purpose，`openspec validate --specs` 42 passed / 0 failed；另逐条核对主规格里所有「无登录 / 本阶段无鉴权」措辞均已被本 change 的 delta 覆盖（`agent-task-center` 的 hook 要求与 `webui` 的目录列举要求无需 delta）
 - [ ] 7.5 delta 同步进主规格（`webui-user-management`、`auth-cli`、`webui`、`single-process-workbench`、`provider-management`、`webui-ws-rpc`、`usage-statistics`、`agent-skills`、`react-webui`、`agent-task-center`、`testsuite-webui-browser`）；验证 `openspec validate --specs` 全绿
 - [ ] 7.6 全量门禁：`cargo test --workspace`、`invoke testsuite-e2e`、`invoke testsuite-acceptance`、前端 `pnpm test`、Playwright（main / native / react / dead-core + 鉴权套件）
 - [ ] 7.7 沙箱联调（端口 9877，`SEBAS_HOME` / `HOME` 钉进一次性目录，跑完删）：① 不配 auth → 直达；② `auth = "rbac"` + `sebas auth add` → 登录、viewer 写 403、last-root 保护；③ `auth = "rbac"` 零用户 → 拒绝启动；④ `auth = "token"` + env token → Bearer 200 / 错 token 401 / `?token=` 换 cookie / WS `?token=`；⑤ 非 loopback 无 auth 无 opt-in → 拒绝启动，加 opt-in 后放行；红线：不触碰 9797 与真实 `~/.sebas`
