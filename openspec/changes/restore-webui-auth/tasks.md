@@ -12,7 +12,7 @@
 | 5 | 6.1–6.6 | 集成测试 + e2e / 验收 / Playwright 鉴权旅程绿 |
 | 6 | 7.1–7.7 | 文档同步 + delta 同步进主规格 + 全量门禁绿 + 沙箱五场景联调通过 |
 
-理由：auth 核心（棒 1）不依赖接线，先让单测把历史行为钉住；HTTP 接线（棒 2）要等 `WebUiState` 形状与 `config` 模式串都落好；CLI（棒 3）只碰根 crate，可与棒 2 并行但要等 `auth_repo` 归属定案；前端（棒 4）依赖 `/api/auth/me` 的真实响应形状，必须在棒 2 之后；套件（棒 5）依赖前四棒全部落地；文档与 delta 同步放最后，避免中途反复改主规格。
+理由：auth 核心（棒 1）不依赖接线，先让单测把历史行为钉住；HTTP 接线（棒 2）要等 `WebUiState` 形状与 `config` 模式串都落好；CLI（棒 3）只碰根 crate，可与棒 2 并行但要等 `auth_repo` 归属定案；前端（棒 4）按规格钉死的 `/api/auth/me` 契约实现，文件面与棒 2 不相交，可并行；套件（棒 5）依赖前四棒全部落地；文档与 delta 同步放最后，避免中途反复改主规格。
 
 ## 1. 棒 0：规格与协调
 
@@ -25,12 +25,12 @@
 
 ## 2. 棒 1：后端 auth 核心
 
-- [ ] 2.1 抬回 `rbac.rs` / `user_store.rs` / `auth.rs` / `admin_auth.rs` 到 `crates/sebas-webui/src/`（路径翻译 `sebas-webui/**` → `crates/sebas-webui/**`，逐处对齐而非整文件覆盖）；验证 `cargo check -p sebas-webui` 通过
-- [ ] 2.2 `crates/sebas-webui/Cargo.toml` 补回 `sebas-db`、`sebas-schema-derive`、`sha2`、`hmac`、`getrandom`、`hex`、`rusqlite`(bundled)，版本按当前 workspace 核对；验证 `cargo tree -p sebas-webui` 无重复版本、`cargo check -p sebas-webui` 通过
-- [ ] 2.3 新增 `crates/sebas-webui/src/auth_repo.rs`：`UserRow`（`SchemaColumns` + `ActiveRecord`）与 `AUTH_TABLES` 注册表、`user_version = 1` 兼容性判定（不符即拒绝，不迁移不删）；连接一律 `sebas_db::conn::open`、写事务 `transaction_immediate`；验证 `tests/persistence_single_writer_contract_test.rs` 与 `tests/persistence_runtime_test.rs` 绿
-- [ ] 2.4 新增 `crates/sebas-webui/src/token_auth.rs`：env-only token、常量时间比较、Bearer / `?token=` / 换 HttpOnly cookie、身份恒为 root、无用户库；验证新增单测覆盖错 token、空 token、缺头、`?token=` 换 cookie、WS query
-- [ ] 2.5 `src/config.rs`：删 `ServiceWebUiConfig.enabled` 及其默认值函数；`auth` 改为 `Option<String>` 模式串；新增 `rejected_config_keys(raw)` 定点拒绝 `service.webui.enabled` 与非模式串 `auth`（**不得**用 `deny_unknown_fields`，`allowed_roots` 容忍保留）；`retired_config_keys` 去掉 `service.webui.auth` 分支；验证 `webui_retained_keys_parse_with_defaults` / `retired_config_keys_are_named_and_parse_succeeds` / `clean_config_has_no_retired_keys` / `unknown_key_in_retained_section_still_fails` 改写后绿，且新用例覆盖「`enabled` 拒绝」「`auth = false` 拒绝」「`auth = "rbac"` / `"token"` / `""` / 未知词」
-- [ ] 2.6 历史单测回归：`user_store` 13 / `auth` 7 / `admin_auth` 7 / `rbac` 4 条按当前 API 形状对齐后全绿；验证 `cargo test -p sebas-webui` 绿
+- [x] 2.1 抬回 `rbac.rs` / `user_store.rs` / `auth.rs` / `admin_auth.rs` 到 `crates/sebas-webui/src/`（路径翻译 `sebas-webui/**` → `crates/sebas-webui/**`，逐处对齐而非整文件覆盖）；验证 `cargo check -p sebas-webui` 通过；`rbac.rs` / `admin_auth.rs` 与参考逐字节一致，`user_store.rs` / `auth.rs` 逐处对齐（`Identity.username` 改 `Option<String>`、删 `setup_root` / `needs_setup`、新增 `mode()` / `identity_from_parts()` / `user_count()` / `extract_webui_session_cookie()`）
+- [x] 2.2 `crates/sebas-webui/Cargo.toml` 补回 `sebas-db`、`sebas-schema-derive`、`sha2`、`hmac`、`getrandom`、`hex`、`rusqlite`(bundled)，版本按当前 workspace 核对；验证 `cargo tree -p sebas-webui` 无重复版本、`cargo check -p sebas-webui` 通过；无新增重复版本，`cargo clippy -p sebas-webui --all-targets -- -D warnings` 干净
+- [x] 2.3 新增 `crates/sebas-webui/src/auth_repo.rs`：`UserRow`（`SchemaColumns` + `ActiveRecord`）与 `AUTH_TABLES` 注册表、`user_version = 1` 兼容性判定（不符即拒绝，不迁移不删）；连接一律 `sebas_db::conn::open`、写事务 `transaction_immediate`；验证 `tests/persistence_single_writer_contract_test.rs` 与 `tests/persistence_runtime_test.rs` 绿；DDL 文本与历史逐字一致，`AUTH_TABLES` 不喂 `schema::open_and_sync`（不迁移不删库），`user_version = 1`、高版本拒绝
+- [x] 2.4 新增 `crates/sebas-webui/src/token_auth.rs`：env-only token、常量时间比较、Bearer / `?token=` / 换 HttpOnly cookie、身份恒为 root、无用户库；验证新增单测覆盖错 token、空 token、缺头、`?token=` 换 cookie、WS query；7 条单测覆盖错 token / 空 token / 缺头 / `?token=` 换 cookie / WS 顺序；Bearer 权威（错 Bearer 不回退 cookie）
+- [x] 2.5 `src/config.rs`：删 `ServiceWebUiConfig.enabled` 及其默认值函数；`auth` 改为 `Option<String>` 模式串；新增 `rejected_config_keys(raw)` 定点拒绝 `service.webui.enabled` 与非模式串 `auth`（**不得**用 `deny_unknown_fields`，`allowed_roots` 容忍保留）；`retired_config_keys` 去掉 `service.webui.auth` 分支；验证 `webui_retained_keys_parse_with_defaults` / `retired_config_keys_are_named_and_parse_succeeds` / `clean_config_has_no_retired_keys` / `unknown_key_in_retained_section_still_fails` 改写后绿，且新用例覆盖「`enabled` 拒绝」「`auth = false` 拒绝」「`auth = "rbac"` / `"token"` / `""` / 未知词」；已验证 `cargo test --lib config` 26 绿、`config_test` 12 + `config_env_test` 4 绿（含示例配置仍可解析），连带清掉 `tests/support/mod.rs` 与 `tests/real_agent_e2e_test.rs` 里的 `enabled`；另补 `allow_non_loopback_bind`（默认 false，供 3.6 的闸与 CLI 旗标复用）
+- [x] 2.6 历史单测回归：`user_store` 13 / `auth` 7 / `admin_auth` 7 / `rbac` 4 条按当前 API 形状对齐后全绿；验证 `cargo test -p sebas-webui` 绿；实测 `cargo test -p sebas-webui --lib` 262 绿（user_store 13 / auth 7 / admin_auth 7 / rbac 4 / token_auth 7 / auth_repo 2），`cargo test -p sebas-webui` 全绿，persistence 两份 5 + 3 绿
 
 ## 3. 棒 2：HTTP 接线与启动闸
 
@@ -50,10 +50,10 @@
 ## 5. 棒 4：前端
 
 - [ ] 5.1 抬回 `react/app/LoginView.tsx`、`react/state/auth-store.ts`、`react/app/auth.module.css`（**不要** `SetupView`）；验证 `pnpm test` 绿
-- [ ] 5.2 `client.ts`：auth + users 函数、`setUnauthorizedHandler`、`isAuthExempt`；`App.tsx` 状态门按 `/api/auth/me` 的模式分支（未配置不探测、rbac 走登录页、token 提示 `/?token=`）；验证前端单测覆盖三态
+- [ ] 5.2 `client.ts`：auth + users 函数、`setUnauthorizedHandler`、`isAuthExempt`；`App.tsx` 状态门按启动时一次 `GET /api/auth/me` 的 `mode` 分支（off 直达、rbac 走登录页、token 提示 `/?token=`）；验证前端单测覆盖三态
 - [ ] 5.3 `Shell.tsx`：身份与角色展示位、登出；`SettingsPage.tsx`：Users 段（root 专用，自我行的危险控件禁用）；验证前端单测绿
 - [ ] 5.4 `views/role-visibility.ts`：`role: null` 保持「无角色门（auth 未配置）」语义并把注释改准（未认证状态不渲染 Shell，`null` 不会在 rbac/token 模式下到达谓词）；验证既有可见性单测仍绿
-- [ ] 5.5 `ws.ts`：token 模式用 `?token=`、401 断开不亮断连横幅（沿用 `setAuthGated`）；验证 WS 单测绿
+- [ ] 5.5 `ws.ts`：未认证时 `setAuthGated(true)` 且 401 断开不亮断连横幅；token 模式凭换得的 cookie 连接（前端不把 token 拼进 WS URL）；验证 WS 单测绿
 
 ## 6. 棒 5：测试与套件
 

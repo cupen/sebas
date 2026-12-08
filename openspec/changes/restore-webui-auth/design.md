@@ -45,7 +45,7 @@ webui 是默认功能（恒随进程启动、打开即用），但 auth 面在�
 
 ### D4 token 模式：env-only + Bearer + `?token=` + 换 cookie
 
-token 只从 env `SEBAS_WEBUI_TOKEN` 读，不进配置文件、不落盘、不进 argv。API 认 `Authorization: Bearer <token>`；`/ws` 认 `?token=<token>`（浏览器 WS 不能设头）；浏览器首次以 `/?token=<token>` 打开时换一张 HttpOnly cookie（同 `sebas_webui_session` 名，值是内存会话 id，不回写 token 本身）。比较用常量时间。身份恒为 root（`Identity { user_id: 0, username: None, role: Root }`）；无用户库、不注册 `/api/users*`；`/api/auth/me` 报告 `mode: "token"`。
+token 只从 env `SEBAS_WEBUI_TOKEN` 读，不进配置文件、不落盘、不进 argv。API 认 `Authorization: Bearer <token>`；`/ws` 认 `?token=<token>`（浏览器 WS 不能设头）；浏览器首次以 `/?token=<token>` 打开时换一张 HttpOnly cookie（同 `sebas_webui_session` 名，值是内存会话 id，不回写 token 本身）。换得 cookie 之后 API 与 `/ws` 升级一律认该 cookie；`?token=` 只是无法带 cookie 的客户端（非浏览器 WS / curl）的等价呈递。比较用常量时间。身份恒为 root（`Identity { user_id: 0, username: None, role: Root }`）；无用户库、不注册 `/api/users*`；`/api/auth/me` 报告 `mode: "token"`。
 
 token 缺失或为空 → 启动即拒绝（stderr 点名 env 名）。
 
@@ -96,7 +96,7 @@ AGENTS.md 那句「`CREATE TABLE` 只允许在根 crate」在本棒修订为：c
 
 ### D10 前端沿用现存门禁骨架
 
-复用 `ws.ts` 的 `setAuthGated` / `Role` 词表 / `role-visibility.ts` / 401 不进通知层；补 `LoginView`、`auth-store`、`client.ts` 的 auth + users 函数与 `setUnauthorizedHandler`、`App.tsx` 状态门（**不**要 `SetupView`）、`Shell` 身份与登出、`SettingsPage` 的 Users 段。`role-visibility.ts` 的 `role: null` 保持「无角色门（auth 未配置）」语义并在注释里写清——未认证状态永远不渲染 Shell（rbac 走登录页、token 走令牌提示页），因此 `null` 不会在 rbac/token 模式下到达可见性谓词，也就不需要把谓词改成对 `null` 拒绝。auth 未配置时前端不探测 `/api/auth/me`。token 模式未认证时只提示用 `/?token=<token>`，不提供粘贴框。
+复用 `ws.ts` 的 `setAuthGated` / `Role` 词表 / `role-visibility.ts` / 401 不进通知层；补 `LoginView`、`auth-store`、`client.ts` 的 auth + users 函数与 `setUnauthorizedHandler`、`App.tsx` 状态门（**不**要 `SetupView`）、`Shell` 身份与登出、`SettingsPage` 的 Users 段。`role-visibility.ts` 的 `role: null` 保持「无角色门（auth 未配置）」语义并在注释里写清——未认证状态永远不渲染 Shell（rbac 走登录页、token 走令牌提示页），因此 `null` 不会在 rbac/token 模式下到达可见性谓词，也就不需要把谓词改成对 `null` 拒绝。前端启动时探测一次 `GET /api/auth/me`（恒 200、免会话）以确定模式——不依赖 `/api/summary` 的 `has_auth`（它在 auth 开启时本身受门禁，且布尔区分不了 rbac / token）。token 模式未认证时只提示用 `/?token=<token>`，不提供粘贴框。
 
 ### D11 规格恢复路径与 `own-sebas-agent` 协调
 

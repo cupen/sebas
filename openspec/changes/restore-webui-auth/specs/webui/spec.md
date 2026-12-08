@@ -796,8 +796,9 @@ NOT 注册 `/api/users*`；token 缺失或为空 SHALL 拒绝启动；比较 SHA
 SHALL 只接受 `{"username","password"}`：缺字段 SHALL 400；未知用户、密码错误与
 被禁用账户 SHALL 得到同一条 401 文案；同一来源 IP 30 秒内超过 5 次尝试 SHALL
 429，成功 SHALL 下发 `sebas_webui_session` cookie（HttpOnly、SameSite=Lax、24
-小时不活动过期）。`GET /api/auth/me` SHALL 恒 200 并报告模式、`authenticated`、
-`username` 与 `role`。logout SHALL 使会话失效并清除该 cookie。
+小时不活动过期）。`GET /api/auth/me` SHALL 恒 200 并报告 `mode`（`off` / `rbac` /
+`token`）、`authenticated`、`username`（可空）与 `role`（可空）。logout SHALL 使
+会话失效并清除该 cookie。
 
 #### Scenario: login 成功下发会话 cookie
 

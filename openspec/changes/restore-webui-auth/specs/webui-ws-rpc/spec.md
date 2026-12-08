@@ -2,7 +2,7 @@
 
 ### Requirement: 鉴权与连接姿态不变
 
-`/ws` 的鉴权拦截与既有连接生命周期（协议级 ping/pong 心跳、断线重连由客户端承担）SHALL 不因协议层改变。auth 已配置（`[service.webui] auth = "rbac"` 或 `"token"`）时，`/ws` 升级 SHALL 要求有效会话凭据——`rbac` 模式认 `sebas_webui_session` cookie，`token` 模式认 `?token=<token>`——未认证的升级 SHALL 在升级完成前被拒（不建立 socket；对应 API 形状为 401），协议层不参与该判定。auth 未配置（键缺省或空串）时不存在鉴权门：满足请求来源护栏（见 `webui` 能力的 Host 与同源要求）的升级请求 SHALL 照常服务。
+`/ws` 的鉴权拦截与既有连接生命周期（协议级 ping/pong 心跳、断线重连由客户端承担）SHALL 不因协议层改变。auth 已配置（`[service.webui] auth = "rbac"` 或 `"token"`）时，`/ws` 升级 SHALL 要求有效会话凭据——`rbac` 模式认 `sebas_webui_session` cookie，`token` 模式认换得的同名会话 cookie 或 `?token=<token>`——未认证的升级 SHALL 在升级完成前被拒（不建立 socket；对应 API 形状为 401），协议层不参与该判定。auth 未配置（键缺省或空串）时不存在鉴权门：满足请求来源护栏（见 `webui` 能力的 Host 与同源要求）的升级请求 SHALL 照常服务。
 
 #### Scenario: 未认证升级仍被拒
 
