@@ -4,8 +4,10 @@
  * 认证请求 403），这里只决定「无权限的入口不呈现」（spec：呈现层优化，
  * 不构成防线）。
  *
- * `role = null` 的语义是「宿主未启用登录鉴权」（auth=false 的单机形态，
- * 角色探面不带角色）：一切入口保持既有可用——映射表只在鉴权开启时收窄。
+ * `role = null` 的语义是「宿主未启用登录鉴权」（auth 未配置，角色探面不带
+ * 角色）：一切入口保持既有可用——映射表只在鉴权开启时收窄。**未认证状态
+ * 永远不渲染 Shell**（rbac 走登录页、token 走令牌提示页），因此 `null` 不会
+ * 在 rbac / token 模式下到达这些谓词，也就不需要把谓词改成对 `null` 拒绝。
  * 各谓词与 spec「RBAC 角色与权限执法」权限矩阵逐行对应：
  *
  * | 入口 | 权限档 | root | admin | member | viewer |
@@ -14,6 +16,7 @@
  * | Provider/默认选择写入口（fix-webui-qa-round10 3.2） | settings.manage | ✓ | ✓ | | |
  * | Skills 删除入口（fix-webui-qa-round11 2.2） | settings.manage 档 | ✓ | ✓ | | |
  * | 「新建会话」入口（sessions.write） | sessions.write | ✓ | ✓ | ✓ | |
+ * | Settings → Users 分区 | users.manage | ✓ | | | |
  */
 
 import type { Role } from '../api/client.js'
@@ -57,4 +60,14 @@ export function canManageSkills(role: Role | null): boolean {
 /** 「新建会话」入口（sessions.write）：viewer 之外全部可建。 */
 export function canCreateSessions(role: Role | null): boolean {
   return role === null || role !== 'viewer'
+}
+
+/**
+ * Settings → Users 分区（users.manage）：仅 root。与上面三个谓词不同，
+ * `role = null` **不**放开——auth 未配置时没有用户面可管理（`/api/users*`
+ * 未注册），分区保持隐藏；token 模式同样隐藏（该面不注册），由分区自身的
+ * 模式判定（SettingsPage 的 `authMode`）收口。
+ */
+export function canManageUsers(role: Role | null): boolean {
+  return role === 'root'
 }

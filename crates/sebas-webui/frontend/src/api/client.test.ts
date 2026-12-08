@@ -6,7 +6,15 @@
  */
 
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { api, ApiError, NetworkError, parseBackendHint, withQuery } from './client.js'
+import {
+  api,
+  ApiError,
+  isAuthExempt,
+  NetworkError,
+  parseBackendHint,
+  setUnauthorizedHandler,
+  withQuery,
+} from './client.js'
 import { resetNotices, subscribeNotices, type NoticeState } from '../notify.js'
 
 const fetchMock = vi.fn()
@@ -138,6 +146,161 @@ describe('api wire shapes', () => {
     expect(JSON.parse(String(init.body))).toEqual({ recipe: 'claude' })
     expect(res.agent_created).toBe(true)
     expect(res.path).toContain('agent-tools/claude')
+  })
+})
+
+/**
+ * Auth + users wire shapes（restore-webui-auth）：请求体逐字钉死，响应形状与
+ * 服务端契约对齐（`me` 三态恒 200；login/logout 与 `/api/users*` 只在 rbac
+ * 模式注册）。
+ */
+describe('auth wire shapes', () => {
+  it('authMe GETs /api/auth/me and returns the tri-state mode payload', async () => {
+    vi.stubGlobal('fetch', fetchMock)
+    fetchMock.mockResolvedValue(
+      okResponse({ mode: 'token', authenticated: true, username: null, role: 'root' }),
+    )
+
+    const info = await api.authMe()
+
+    const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit]
+    expect(url).toBe('/api/auth/me')
+    expect(init.method).toBeUndefined()
+    expect(info).toEqual({ mode: 'token', authenticated: true, username: null, role: 'root' })
+  })
+
+  it('authLogin posts exactly {username, password}', async () => {
+    vi.stubGlobal('fetch', fetchMock)
+    fetchMock.mockResolvedValue(okResponse({ status: 'ok', username: 'op' }))
+
+    await api.authLogin('op', 'secret')
+
+    const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit]
+    expect(url).toBe('/api/auth/login')
+    expect(init.method).toBe('POST')
+    expect(JSON.parse(String(init.body))).toEqual({ username: 'op', password: 'secret' })
+  })
+
+  it('authLogout posts to /api/auth/logout with no credentials on the wire', async () => {
+    vi.stubGlobal('fetch', fetchMock)
+    fetchMock.mockResolvedValue(okResponse({ status: 'ok' }))
+
+    await api.authLogout()
+
+    const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit]
+    expect(url).toBe('/api/auth/logout')
+    expect(init.method).toBe('POST')
+    expect(JSON.parse(String(init.body))).toEqual({})
+  })
+
+  it('users requests carry the exact routes and bodies', async () => {
+    vi.stubGlobal('fetch', fetchMock)
+    fetchMock.mockResolvedValue(okResponse({ users: [], user: { id: 1 }, status: 'ok' }))
+
+    await api.usersList()
+    await api.usersCreate('op', 'secret123', 'admin')
+    await api.usersSetPassword(7, 'newsecret')
+    await api.usersSetRole(7, 'viewer')
+    await api.usersSetEnabled(7, false)
+    await api.usersDelete(7)
+
+    const calls = fetchMock.mock.calls as [string, RequestInit][]
+    expect(calls.map(([url]) => url)).toEqual([
+      '/api/users',
+      '/api/users',
+      '/api/users/7/password',
+      '/api/users/7/role',
+      '/api/users/7/enabled',
+      '/api/users/7',
+    ])
+    expect(calls.map(([, init]) => init.method ?? 'GET')).toEqual([
+      'GET',
+      'POST',
+      'POST',
+      'POST',
+      'POST',
+      'DELETE',
+    ])
+    expect(JSON.parse(String(calls[1]![1].body))).toEqual({
+      username: 'op',
+      password: 'secret123',
+      role: 'admin',
+    })
+    expect(JSON.parse(String(calls[2]![1].body))).toEqual({ password: 'newsecret' })
+    expect(JSON.parse(String(calls[3]![1].body))).toEqual({ role: 'viewer' })
+    expect(JSON.parse(String(calls[4]![1].body))).toEqual({ enabled: false })
+    expect(calls[5]![1].body).toBeUndefined()
+  })
+
+  it('usersCreate resolves the {user} envelope the server answers with (201)', async () => {
+    vi.stubGlobal('fetch', fetchMock)
+    const user = {
+      id: 3,
+      username: 'op',
+      role: 'member',
+      enabled: true,
+      created_at_unix: 1,
+      updated_at_unix: 2,
+    }
+    fetchMock.mockResolvedValue(okResponse({ user }))
+
+    await expect(api.usersCreate('op', 'secret123', 'member')).resolves.toEqual({ user })
+  })
+})
+
+describe('401 handling (restore-webui-auth)', () => {
+  afterEach(() => setUnauthorizedHandler(null))
+
+  it('isAuthExempt covers the three auth endpoints and nothing else', () => {
+    expect(isAuthExempt('/api/auth/me')).toBe(true)
+    expect(isAuthExempt('/api/auth/login')).toBe(true)
+    expect(isAuthExempt('/api/auth/logout')).toBe(true)
+    // A 401 on the users surface means the session expired: it must trigger
+    // the login wall, so it is NOT exempt.
+    expect(isAuthExempt('/api/users')).toBe(false)
+    expect(isAuthExempt('/api/users/7/role')).toBe(false)
+    expect(isAuthExempt('/api/summary')).toBe(false)
+  })
+
+  it('fires the unauthorized handler for a protected 401', async () => {
+    vi.stubGlobal('fetch', fetchMock)
+    fetchMock.mockResolvedValue(errorResponse(401, { error: 'login required' }))
+    const handler = vi.fn()
+    setUnauthorizedHandler(handler)
+
+    await api.summary().catch(() => undefined)
+    expect(handler).toHaveBeenCalledTimes(1)
+  })
+
+  it('does not fire it for the auth endpoints themselves (no login loop)', async () => {
+    vi.stubGlobal('fetch', fetchMock)
+    fetchMock.mockResolvedValue(errorResponse(401, { error: 'Invalid username or password.' }))
+    const handler = vi.fn()
+    setUnauthorizedHandler(handler)
+
+    await api.authLogin('op', 'bad').catch(() => undefined)
+    await api.authMe().catch(() => undefined)
+    expect(handler).not.toHaveBeenCalled()
+  })
+
+  it('fires it for a 401 on the users surface (session expired mid-use)', async () => {
+    vi.stubGlobal('fetch', fetchMock)
+    fetchMock.mockResolvedValue(errorResponse(401, { error: 'login required' }))
+    const handler = vi.fn()
+    setUnauthorizedHandler(handler)
+
+    await api.usersList().catch(() => undefined)
+    expect(handler).toHaveBeenCalledTimes(1)
+  })
+
+  it('does not fire it for non-401 rejections', async () => {
+    vi.stubGlobal('fetch', fetchMock)
+    fetchMock.mockResolvedValue(errorResponse(403, { error: 'forbidden' }))
+    const handler = vi.fn()
+    setUnauthorizedHandler(handler)
+
+    await api.usersList().catch(() => undefined)
+    expect(handler).not.toHaveBeenCalled()
   })
 })
 

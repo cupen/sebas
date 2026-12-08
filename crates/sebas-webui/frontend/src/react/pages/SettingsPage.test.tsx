@@ -1,12 +1,13 @@
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import type { About, AgentKindInfo, ProviderAdmin } from '../../api/client.js'
+import { api, type About, type AgentKindInfo, type ProviderAdmin, type UserRecord } from '../../api/client.js'
 import {
   AboutPanel,
   AgentsPanel,
   EnvPanel,
   ModelsPanel,
   SettingsPage,
+  UsersPanel,
   visibleSections,
 } from './SettingsPage.js'
 
@@ -30,8 +31,17 @@ describe('settings section visibility', () => {
     const ids = visibleSections('root').map((section) => section.id)
     expect(ids).toEqual(['general', 'appearance', 'models', 'agents', 'skills', 'env', 'about'])
     expect(ids).not.toContain('services')
+    // auth 未配置（缺省 mode = off）：没有用户面可管理。
     expect(ids).not.toContain('users')
     expect(ids).not.toContain('aliases')
+  })
+
+  it('offers Users to root in rbac mode only', () => {
+    expect(visibleSections('root', 'rbac').map((section) => section.id)).toContain('users')
+    // token 模式不注册 `/api/users*`；非 root 角色无 users.manage。
+    expect(visibleSections('root', 'token').map((section) => section.id)).not.toContain('users')
+    expect(visibleSections('admin', 'rbac').map((section) => section.id)).not.toContain('users')
+    expect(visibleSections('viewer', 'rbac').map((section) => section.id)).not.toContain('users')
   })
 })
 
@@ -264,6 +274,141 @@ describe('SettingsPage window body', () => {
     expect(models.getAttribute('aria-current')).toBe('page')
     expect(within(region).getByRole('button', { name: '通用' }).getAttribute('aria-current')).toBeNull()
     expect(within(region).getByText('Provider 目录；凭据只显示是否已配置，config.toml 行为只读。')).toBeTruthy()
+  })
+})
+
+describe('UsersPanel (rbac root-only)', () => {
+  const users: UserRecord[] = [
+    {
+      id: 1,
+      username: 'root-op',
+      role: 'root',
+      enabled: true,
+      created_at_unix: 1_700_000_000,
+      updated_at_unix: 1_700_000_100,
+    },
+    {
+      id: 2,
+      username: 'bob',
+      role: 'member',
+      enabled: true,
+      created_at_unix: 1_700_000_200,
+      updated_at_unix: 1_700_000_300,
+    },
+  ]
+
+  function mutate() {
+    return {
+      create: vi.fn(async () => ({})),
+      role: vi.fn(async () => ({})),
+      enabled: vi.fn(async () => ({})),
+      password: vi.fn(async () => ({})),
+      remove: vi.fn(async () => ({})),
+    }
+  }
+
+  /** 用户行的容器（`<strong>` → 左列 → 行）。 */
+  function rowOf(name: string): HTMLElement {
+    const strong = screen.getByText(name)
+    const row = strong.closest('div')?.parentElement
+    expect(row).toBeTruthy()
+    return row as HTMLElement
+  }
+
+  /** antd 在两个汉字之间插空格（`停 用`），按去空白文本取按钮。 */
+  function buttonIn(row: HTMLElement, text: string): HTMLButtonElement {
+    const hit = within(row)
+      .getAllByRole('button')
+      .find((button) => button.textContent?.replace(/\s+/g, '') === text)
+    expect(hit, `row button ${text}`).toBeTruthy()
+    return hit as HTMLButtonElement
+  }
+
+  it('lists users and disables the dangerous controls on the current user row', async () => {
+    render(<UsersPanel username="root-op" load={async () => ({ users })} mutate={mutate()} />)
+    expect(await screen.findByText('root-op')).toBeTruthy()
+    expect(screen.getByText('bob')).toBeTruthy()
+
+    // Self row: role select, enable/disable and delete are disabled (the
+    // server answers 400 for self-demote / self-disable / self-delete).
+    const selfRole = screen.getByLabelText('root-op 的角色') as HTMLInputElement
+    expect(selfRole.disabled).toBe(true)
+    const selfRow = rowOf('root-op')
+    expect(buttonIn(selfRow, '删除').disabled).toBe(true)
+    expect(buttonIn(selfRow, '停用').disabled).toBe(true)
+    // Resetting one's own password stays available (not a self-lock).
+    expect(buttonIn(selfRow, '重置密码').disabled).toBe(false)
+
+    // Other rows stay fully operable.
+    const otherRole = screen.getByLabelText('bob 的角色') as HTMLInputElement
+    expect(otherRole.disabled).toBe(false)
+    expect(buttonIn(rowOf('bob'), '删除').disabled).toBe(false)
+  })
+
+  it('creates a user with the {username, password, role} payload and gates short passwords', async () => {
+    const m = mutate()
+    render(<UsersPanel username="root-op" load={async () => ({ users })} mutate={m} />)
+    await screen.findByText('bob')
+
+    fireEvent.click(screen.getByRole('button', { name: '新建用户' }))
+    fireEvent.change(screen.getByLabelText('新用户名'), { target: { value: ' carol ' } })
+    fireEvent.change(screen.getByLabelText('新用户密码'), { target: { value: 'short' } })
+    fireEvent.click(screen.getByRole('button', { name: /创\s*建/ }))
+    // Client-side gate: no request leaves, the dialog stays open.
+    expect(m.create).not.toHaveBeenCalled()
+    expect(screen.getAllByText('密码至少需要 8 个字符').length).toBeGreaterThan(0)
+
+    fireEvent.change(screen.getByLabelText('新用户密码'), { target: { value: 'longenough' } })
+    fireEvent.click(screen.getByRole('button', { name: /创\s*建/ }))
+    await waitFor(() => expect(m.create).toHaveBeenCalledWith('carol', 'longenough', 'member'))
+  })
+
+  it('drives role / enabled / delete / password mutations with the user id', async () => {
+    const m = mutate()
+    render(<UsersPanel username="root-op" load={async () => ({ users })} mutate={m} />)
+    await screen.findByText('bob')
+
+    const bobRow = rowOf('bob')
+    fireEvent.click(buttonIn(bobRow, '停用'))
+    await waitFor(() => expect(m.enabled).toHaveBeenCalledWith(2, false))
+
+    fireEvent.click(buttonIn(bobRow, '删除'))
+    const confirm = within(await screen.findByRole('dialog')).getByRole('button', {
+      name: /删\s*除/,
+    })
+    fireEvent.click(confirm)
+    await waitFor(() => expect(m.remove).toHaveBeenCalledWith(2))
+
+    fireEvent.click(buttonIn(bobRow, '重置密码'))
+    fireEvent.change(screen.getByLabelText('新密码'), { target: { value: 'brandnew1' } })
+    fireEvent.click(screen.getByRole('button', { name: /保\s*存/ }))
+    await waitFor(() => expect(m.password).toHaveBeenCalledWith(2, 'brandnew1'))
+  })
+
+  it('renders the Users section in the settings rail for a root in rbac mode', async () => {
+    // 先清掉上一条用例写下的「上次分区」，避免挂载会真发请求的面板。
+    localStorage.removeItem('lastSettingsSection')
+    render(<SettingsPage role="root" username="root-op" authMode="rbac" />)
+    const region = screen.getByRole('region', { name: '设置' })
+    const nav = within(region).getByRole('complementary', { name: '设置分区' })
+    expect(within(nav).getAllByRole('button').map((button) => button.textContent)).toContain('用户')
+  })
+
+  it('never mounts the users panel for an identity that cannot see the section', async () => {
+    // A remembered `users` section must not fire GET /api/users when the
+    // section is not offered (auth off / token / non-root).
+    localStorage.setItem('lastSettingsSection', 'users')
+    const usersList = vi.spyOn(api, 'usersList').mockResolvedValue({ users: [] })
+
+    render(<SettingsPage role={null} username={null} />)
+    await waitFor(() =>
+      expect(screen.getByRole('region', { name: '设置' })).toBeTruthy(),
+    )
+    expect(usersList).not.toHaveBeenCalled()
+    expect(screen.queryByText('仅 root 可见；服务端 403 仍是最终防线。')).toBeNull()
+
+    usersList.mockRestore()
+    localStorage.removeItem('lastSettingsSection')
   })
 })
 

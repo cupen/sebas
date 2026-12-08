@@ -12,6 +12,7 @@ import {
   canManageAgents,
   canManageProviders,
   canManageSkills,
+  canManageUsers,
 } from './role-visibility.js'
 import type { Role } from '../api/client.js'
 
@@ -20,20 +21,22 @@ interface Row {
   role: Role | null
   agentsWrite: boolean
   newSession: boolean
+  users: boolean
 }
 
 /** spec 权限矩阵 + design「前端隐藏入口清单」的呈现层投影（逐格对照）。 */
 const TABLE: readonly Row[] = [
-  // auth=false 宿主（角色探面不带角色）：全部保持既有可用。
-  { role: null, agentsWrite: true, newSession: true },
+  // auth 未配置宿主（角色探面不带角色）：除 Users（无用户面可管理）外全部
+  // 保持既有可用——「无 auth 一切照旧」。
+  { role: null, agentsWrite: true, newSession: true, users: false },
   // root：全量。
-  { role: 'root', agentsWrite: true, newSession: true },
-  // admin：+settings.manage 档（agents 写）。
-  { role: 'admin', agentsWrite: true, newSession: true },
+  { role: 'root', agentsWrite: true, newSession: true, users: true },
+  // admin：+settings.manage 档（agents 写），无用户管理。
+  { role: 'admin', agentsWrite: true, newSession: true, users: false },
   // member：只有 sessions.write——agents 写入口隐藏，会话入口保留。
-  { role: 'member', agentsWrite: false, newSession: true },
+  { role: 'member', agentsWrite: false, newSession: true, users: false },
   // viewer：只读——写入口全部隐藏。
-  { role: 'viewer', agentsWrite: false, newSession: false },
+  { role: 'viewer', agentsWrite: false, newSession: false, users: false },
 ]
 
 describe('role→入口可见性映射表（gate-agent-directory-writes 2.1）', () => {
@@ -41,6 +44,17 @@ describe('role→入口可见性映射表（gate-agent-directory-writes 2.1）',
     for (const row of TABLE) {
       expect(canManageAgents(row.role), `agentsWrite @ ${row.role}`).toBe(row.agentsWrite)
       expect(canCreateSessions(row.role), `newSession @ ${row.role}`).toBe(row.newSession)
+      expect(canManageUsers(row.role), `users @ ${row.role}`).toBe(row.users)
+    }
+  })
+
+  // （restore-webui-auth）用户管理面是 users.manage 档：仅 root。`null` 也不
+  // 放开——auth 未配置时 `/api/users*` 根本未注册；未认证态永不渲染 Shell，
+  // 所以 rbac / token 模式下 `null` 不会到达这里。
+  it('Users 分区仅 root（users.manage），null 与其余角色一律隐藏', () => {
+    expect(canManageUsers('root')).toBe(true)
+    for (const role of [null, 'admin', 'member', 'viewer'] as const) {
+      expect(canManageUsers(role as Role | null), `users @ ${role}`).toBe(false)
     }
   })
 

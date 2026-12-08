@@ -49,11 +49,11 @@
 
 ## 5. 棒 4：前端
 
-- [ ] 5.1 抬回 `react/app/LoginView.tsx`、`react/state/auth-store.ts`、`react/app/auth.module.css`（**不要** `SetupView`）；验证 `pnpm test` 绿
-- [ ] 5.2 `client.ts`：auth + users 函数、`setUnauthorizedHandler`、`isAuthExempt`；`App.tsx` 状态门按启动时一次 `GET /api/auth/me` 的 `mode` 分支（off 直达、rbac 走登录页、token 提示 `/?token=`）；验证前端单测覆盖三态
-- [ ] 5.3 `Shell.tsx`：身份与角色展示位、登出；`SettingsPage.tsx`：Users 段（root 专用，自我行的危险控件禁用）；验证前端单测绿
-- [ ] 5.4 `views/role-visibility.ts`：`role: null` 保持「无角色门（auth 未配置）」语义并把注释改准（未认证状态不渲染 Shell，`null` 不会在 rbac/token 模式下到达谓词）；验证既有可见性单测仍绿
-- [ ] 5.5 `ws.ts`：未认证时 `setAuthGated(true)` 且 401 断开不亮断连横幅；token 模式凭换得的 cookie 连接（前端不把 token 拼进 WS URL）；验证 WS 单测绿
+- [x] 5.1 抬回 `react/app/LoginView.tsx`、`react/state/auth-store.ts`、`react/app/auth.module.css`（**不要** `SetupView`）；验证 `pnpm test` 绿；实测 `pnpm test` 52 文件 / 463 用例全绿（exit 0）；新增 `TokenHintView.tsx`，无 `SetupView`
+- [x] 5.2 `client.ts`：auth + users 函数、`setUnauthorizedHandler`、`isAuthExempt`；`App.tsx` 状态门按启动时一次 `GET /api/auth/me` 的 `mode` 分支（off 直达、rbac 走登录页、token 提示 `/?token=`）；验证前端单测覆盖三态；`isAuthExempt` 只豁免三个 `/api/auth/*`（users 面 401 仍触发重新登录）；`App.test.tsx` 覆盖五态 + token query 剥离 + 未认证零受保护请求
+- [x] 5.3 `Shell.tsx`：身份与角色展示位、登出；`SettingsPage.tsx`：Users 段（root 专用，自我行的危险控件禁用）；验证前端单测绿；登出控件只在 rbac 模式出现（token/off 无登出端点）；用户段自我行的危险控件禁用并有单测
+- [x] 5.4 `views/role-visibility.ts`：`role: null` 保持「无角色门（auth 未配置）」语义并把注释改准（未认证状态不渲染 Shell，`null` 不会在 rbac/token 模式下到达谓词）；验证既有可见性单测仍绿；另加 `canManageUsers`（纯新增，既有谓词未改）；`role-visibility.test.ts` 仍绿
+- [x] 5.5 `ws.ts`：未认证时 `setAuthGated(true)` 且 401 断开不亮断连横幅；token 模式凭换得的 cookie 连接（前端不把 token 拼进 WS URL）；验证 WS 单测绿；`onclose` 只在「socket 曾打开且闸门关闭」时上报断连（未认证 401 关闭不亮横幅，真实掉线仍上报，有单测）；前端不把 token 拼进 WS URL
 
 ## 6. 棒 5：测试与套件
 

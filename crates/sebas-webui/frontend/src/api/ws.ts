@@ -558,7 +558,12 @@ export class WsClient {
       else this.unopenedCloses = 0
       if (this.unopenedCloses > WsClient.MAX_UNOPENED_RECONNECTS) this.everOpened = false
       if (this.closedByUser) return
-      this.onStateChange?.(false)
+      // （restore-webui-auth）未认证的升级被拒（典型 401：socket 从未打开）
+      // 与鉴权闸主动关闭（登出/会话失效）都**不亮断连横幅**——未认证态本就
+      // 没有连接可言，横幅只会把「该登录了」说成「服务器断了」。WS API 拿不
+      // 到升级拒绝的 HTTP 状态码，故以「从未打开过」为疑似判据（与
+      // scheduleReconnect 的静默等待同一口径）。已建立过的连接掉线照旧上报。
+      if (openedThisSocket && !this.authGated) this.onStateChange?.(false)
       this.scheduleReconnect()
     }
 
