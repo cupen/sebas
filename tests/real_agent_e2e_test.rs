@@ -216,12 +216,13 @@ channel_path = "core-channel.sock"
 # `[service.webui] enabled` 已随 restore-webui-auth 删除（解析即拒）；WebUI
 # 恒随进程启动，端口由下方 spawn 形态的 `--webui-port` 决定。
 
-# Router validate requires >=1 provider with a base_url; never dialed here
-# (ACP sessions bypass the router entirely). Custom (non-preset) name:
-# preset names like `anthropic` forbid explicit base_url slots.
+# Seed provider (form/static info only — the kernel reads the state-store
+# registry, and ACP sessions never dial it). A real-endpoint row needs a
+# model face.
 [provider.e2e-dummy]
 api_key = "sk-real-agent-e2e-dummy"
-base_url_anthropic = "https://api.anthropic.com"
+base_url = "https://api.anthropic.com"
+models = ["claude-sonnet-4"]
 {e2e_claude_provider}
 [router]
 listen = "127.0.0.1:{router_port}"
@@ -229,10 +230,9 @@ usage_db = "{usage}"
 "#,
             downloads = fs_string(&path.join("downloads")),
             usage = fs_string(&path.join("usage.db")),
-            // Written ONLY when the token env var is set: router validate
-            // rejects an api_key_env pointing at an unset variable, which
-            // would kill the core at startup even though this provider is
-            // never dialed by the opencode journey.
+            // Written ONLY when the token env var is set: the stanza feeds the
+            // claude journey's agent-defaults catalog check and is never dialed
+            // by the opencode journey.
             e2e_claude_provider = e2e_claude_provider_stanza(),
         );
         std::fs::write(&config_path, &toml)
@@ -270,9 +270,8 @@ usage_db = "{usage}"
         ]
     }
 
-    /// Extra vars forwarded verbatim when set: `[provider.e2e-claude]`
-    /// resolves its auth token from the core's env (`api_key_env`), so the
-    /// var must reach the core child for the claude env-token path.
+    /// Extra vars forwarded verbatim when set: the claude journey's CLI reads
+    /// its auth token from the environment, so the var must reach the child.
     fn passthrough_envs(&self) -> Vec<(&'static str, String)> {
         let mut v = Vec::new();
         if let Ok(tok) = std::env::var(ANTHROPIC_TOKEN_ENV) {
@@ -352,19 +351,15 @@ fn anthropic_model() -> String {
 }
 
 /// The `[provider.e2e-claude]` stanza, present only when the token env var is
-/// set: router validate rejects an `api_key_env` pointing at an unset
-/// variable, and an unconditional stanza would kill the core at startup even
-/// though this provider is never dialed by the opencode journey. No secret
-/// lands in the file — `api_key_env` names the variable, the core reads its
-/// value from its own environment.
+/// set (it feeds the claude journey's agent-defaults catalog check). Seeds are
+/// form/static info only — they never feed the kernel and are never dialed, so
+/// no credential lands in the file.
 fn e2e_claude_provider_stanza() -> String {
     match std::env::var(ANTHROPIC_TOKEN_ENV) {
         Ok(tok) if !tok.is_empty() => format!(
-            "\n# Env-token auth for the claude journey: api_key_env is read from the \
-             CORE's environment at spawn-resolution time. `models` feeds the \
-             agent-defaults catalog check.\n[provider.e2e-claude]\napi_key_env = \
-             \"SEBAS_E2E_ANTHROPIC_AUTH_TOKEN\"\nbase_url_anthropic = \"{}\"\nmodels = \
-             [\"{}\"]\n",
+            "\n# Seed for the claude journey's agent-defaults catalog check (never \
+             dialed; the kernel reads the state-store registry).\n[provider.e2e-claude]\
+             \nbase_url = \"{}\"\nmodels = [\"{}\"]\n",
             anthropic_base_url(),
             anthropic_model()
         ),

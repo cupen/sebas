@@ -470,27 +470,6 @@ fn rejection_from_dispatch(e: sebas_dispatch::error::DispatchError) -> SessionRe
     }
 }
 
-/// 代码内置 preset 表的 JSON 形状（make-core-own-provider-data 1.3；与 core
-/// channel 的 presets 域 / router `/admin/presets` 同一 wire：name + 三槽位 +
-/// api_key_env + models）。preset 数据跟随代码，只读、无存储副本。models 是
-/// 条目列表（id + 能力标记；redesign-provider-models-settings 1.2）。
-fn preset_table_value() -> serde_json::Value {
-    let out: Vec<serde_json::Value> = sebas_provider::config::presets()
-        .iter()
-        .map(|p| {
-            serde_json::json!({
-                "name": p.name,
-                "base_url_anthropic": p.base_url_anthropic,
-                "base_url_openai_chat": p.base_url_openai_chat,
-                "base_url_openai_responses": p.base_url_openai_responses,
-                "api_key_env": p.api_key_env,
-                "models": p.models.iter().map(sebas_provider::config::PresetModel::to_entry).collect::<Vec<_>>(),
-            })
-        })
-        .collect();
-    serde_json::json!({ "presets": out })
-}
-
 /// In-process backend over the router. Used by `sebas run --webui`, where the
 /// webui lives in the same process as the session authority.
 pub struct InProcessBackend {
@@ -910,11 +889,6 @@ impl SessionBackend for InProcessBackend {
     }
 
     async fn state_snapshot(&self, domain: &str) -> Option<serde_json::Value> {
-        // preset 表是只读代码数据，不依赖状态库（make-core-own-provider-data
-        // 1.3）：无论引擎是否初始化都可读。
-        if domain == "presets" {
-            return Some(preset_table_value());
-        }
         // In-process backend: use the engine when available.
         let engine = sebas_dispatch::state_store::engine()?;
         match domain {

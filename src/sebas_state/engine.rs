@@ -331,10 +331,7 @@ mod tests {
             .expect("settings domain keeps working");
         assert!(engine.load_settings().await.unwrap().is_some());
         let state = engine.load_persisted_state().await;
-        assert_eq!(
-            state.mode,
-            sebas_dispatch::provider_state::ProviderMode::Off
-        );
+        assert!(state.providers.is_empty());
     }
 
     /// persist-session-map 2.1/2.2：会话映射的引擎读写经 projects 库单写

@@ -8,8 +8,7 @@
 //!
 //! - provider 数据（`providers` CRUD delta + `deleted` 墓碑 + `model_aliases`）
 //!   落 `settings.db` 的 `providers` / `model_aliases` 表；
-//! - runtime 决策（`mode` + `default_selection`）落 `settings` 表的
-//!   `runtime_state` 键。
+//! - 默认选择（`default_selection`）落 `settings` 表的 `runtime_state` 键。
 //!
 //! ## 引擎不可用时
 //!
@@ -27,9 +26,8 @@
 //! - retire-legacy-state-json：**回退也删掉**（文件既不写也不读、不导入）。
 //!
 //! 遗留 v0/v1 文件的语义是**读入拒绝**：即便盘上还留着旧 `state.json`，它的
-//! `mode` / `default_selection` / `providers` 一律不进库。
+//! `default_selection` / `providers` 一律不进库。
 
-use crate::provider_state::ProviderMode;
 use sebas_models::project::ProjectRow;
 use sebas_models::session_map::SessionMapRow;
 use serde::{Deserialize, Serialize};
@@ -241,33 +239,20 @@ pub fn engine() -> Option<&'static (dyn StateStoreEngine + Send + Sync)> {
 /// 一条记录：字段名 -> 值。Provider CRUD 用。
 pub type Item = Map<String, Value>;
 
-// provider 状态词表与 overlay wire 形状已迁往 `sebas_domain::provider`
-// （add-domain-layer 3.3，design D5「仍是词表的部分」），原位再导出。
+// provider 状态词表已迁往 `sebas_domain::provider`（add-domain-layer 3.3，
+// design D5「仍是词表的部分」），原位再导出。
 pub use sebas_domain::provider::{DefaultSelection, ModelAliasEntry};
 
 /// 目标 schema 版本号。`PersistedState::default()` 和 `save()` 都写这个版本。
 pub const STATE_VERSION_V2: u32 = 2;
-/// 旧版 schema：没有 `version` 字段或 version=1 — 只含 mode + default_provider_for_direct。
-pub const STATE_VERSION_V1: u32 = 1;
 
-/// Runtime 「DIRECT 默认」选择（openspec/specs/provider-management/spec.md）。
+/// 默认选择 `(provider, model)`（openspec/specs/provider-management/spec.md）。
 ///
-/// 把旧 `default_provider_for_direct: Option<String>` 和 overlay item 上的
-/// `default_model` 合并到一个 `(provider, model)` 元组：
-/// - `provider`：DIRECT 模式下默认启用的 provider 名（必须存在于 `providers`
-///   或 `router_cfg`，否则 spawn-time 兜底回退 Off + warn）；
-/// - `model`：spawn 时追加的 `--model <id>`（仅在 Direct 模式下生效；Router
-///   模式由 router 自己路由）。
+/// 内核回合在调用方没有显式指定模型时用它：
+/// - `provider`：默认启用的 provider 名；
+/// - `model`：缺省 = 该 provider 行 `models` 的首条。
 ///
-/// Overlay item 上的 `default_model` 仍是 UI 源（`/provider` 详情面板的「默认
-/// model」文本框），但 spawn 时只信 `default_selection.model`。"set as default"
-/// 动作负责把 overlay 的 `default_model` 同步进 `default_selection.model`（见
-/// `sebas_dispatch::engine::provider_card::handle_set_default_direct` 的 merge helper）。
-///
-/// 内存聚合视图：runtime（state.json）+ provider 数据（providers.json）。
-///
-/// 仅作为 load() 的返回值与 update() 闭包的操作对象；`save()` 会把它**拆开**
-/// 写回两个文件（providers/deleted → providers.json；其余 → state.json）。
+/// 仅作为 load() 的返回值与 update() 闭包的操作对象。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PersistedState {
     #[serde(default = "default_state_version")]
@@ -277,15 +262,8 @@ pub struct PersistedState {
     #[serde(default)]
     pub deleted: Vec<String>,
     #[serde(default)]
-    pub mode: ProviderMode,
-    /// openspec/specs/provider-management/spec.md：DIRECT 模式默认 (provider, model)。serde 别名接受旧字段
-    /// `default_provider_for_direct` —— 旧 state.json 解析到这里时
-    /// `model=None`，upgrade step 在 `repair_mode` 后落地为新 wire 形状。
-    #[serde(default, alias = "default_provider_for_direct")]
     pub default_selection: Option<DefaultSelection>,
-    /// 模型别名（add-state-store 5.3）：router admin API 拥有。随状态库
-    /// 流转——DB 侧存 model_aliases 表，文件侧透传 providers.json 的
-    /// `model_aliases` 段。
+    /// 模型别名：随状态库流转，DB 侧存 model_aliases 表。
     #[serde(default)]
     pub model_aliases: BTreeMap<String, ModelAliasEntry>,
 }
@@ -300,7 +278,6 @@ impl Default for PersistedState {
             version: STATE_VERSION_V2,
             providers: BTreeMap::new(),
             deleted: Vec::new(),
-            mode: ProviderMode::default(),
             default_selection: None,
             model_aliases: BTreeMap::new(),
         }
@@ -363,15 +340,15 @@ fn block_on_engine<F: std::future::Future>(fut: F) -> F::Output {
 /// 读当前状态。引擎在场时**只走库**；不在场时按 default 呈现并 warn 点名成因
 /// ——绝不回退读 `state.json` / `providers.json`（retire-legacy-state-json 3.2）。
 ///
-/// tombstone repair 在读时统一施加（`repair_mode`）：`mode` 指向已删除
-/// provider 时重置为 Off。读时修比写时修安全——写时拿不到 providers +
-/// deleted 的最新视图。
+/// tombstone repair 在读时统一施加（`repair_default_selection`）：
+/// `default_selection` 指向已删除 provider 时清空。读时修比写时修安全——
+/// 写时拿不到 providers + deleted 的最新视图。
 pub fn load() -> PersistedState {
     let Some(engine) = engine() else {
         tracing::warn!("{}", unavailable_cause().unwrap_or_default());
         return PersistedState::default();
     };
-    repair_mode(block_on_engine(engine.load_persisted_state()))
+    repair_default_selection(block_on_engine(engine.load_persisted_state()))
 }
 
 /// 读当前状态的异步形态（runtime-safe）：与 [`load`] 同语义（引擎不在场按
@@ -382,7 +359,7 @@ pub async fn load_async() -> PersistedState {
         tracing::warn!("{}", unavailable_cause().unwrap_or_default());
         return PersistedState::default();
     };
-    repair_mode(engine.load_persisted_state().await)
+    repair_default_selection(engine.load_persisted_state().await)
 }
 
 /// 写状态。引擎不在场时以 typed 错误拒绝——**不写文件**、也不静默丢弃写
@@ -421,10 +398,6 @@ where
 /// "delete default provider" 原子操作：删除 provider + 同步清掉
 /// `default_selection`（若指向被删的）+ 写盘。
 ///
-/// mode 的清理留给 load() 的 `repair_mode`：如果 mode 还指向刚被删的
-/// provider，下次 load 会重置为 Off（repair 时机 = 读时，比写时更安全——
-/// 写时拿不到 providers + deleted 的最新视图）。
-///
 /// 返回改后的 state（无论闭包是否真改了东西）。
 pub fn delete_provider_and_clear_default(id: &str) -> anyhow::Result<PersistedState> {
     update(|s| {
@@ -441,87 +414,15 @@ pub fn delete_provider_and_clear_default(id: &str) -> anyhow::Result<PersistedSt
 // ---- 域 mutation 分发（core channel 服务端与 webui InProcessBackend 共用；
 // make-core-own-provider-data 1.1/1.2：单一实现避免两侧漂移）----
 
-/// providers 域条目的已知字段集（make-core-own-provider-data 1.2）。未知
-/// 字段 = 非法 payload，mutation 以 typed rejection 拒绝（不静默吞错）。
-/// `name` 是卡片表单写入的展示名；其余与 router `ProviderConfig` /
-/// `/provider` 表单字段一一对应。
-///
-/// （revamp-provider-editor 1.1）公开只读：BFF 的 PUT merge 需要同一份清单
-/// 才能把「未知字段」原样透传回域层校验（单一定义，避免 merge 与写入校验
-/// 各自维护一份而漂移）。
-pub const PROVIDER_ITEM_KNOWN_FIELDS: &[&str] = &[
-    "name",
-    "preset",
-    "base_url_anthropic",
-    "base_url_openai_chat",
-    "base_url_openai_responses",
-    "api_key",
-    "api_key_env",
-    "default_model",
-    "protocol",
-    "models",
-    "model_map",
-];
-
-/// 校验单个 provider 条目（1.2）并就地归一化 `models`（task 1.1「写回为
-/// 条目」）：未知字段 / 类型错误 → Err（错误信息含 provider 名与字段名，
-/// 调用方把它作为 rejection cause 透传）；`models` 数组元素经 router 侧
-/// `ModelEntry` 兼容反序列化（裸字符串 → 仅隐含 text 的条目），未知能力
-/// 标记 → 显式拒绝；逗号分隔字符串 → 条目数组。写出的 `models` 一律是
-/// `{"id", "tags"}` 条目对象的规范数组。preset 派生条目显式写 URL 的拒绝
-/// 在 router 侧 resolve 管线里管（core 不复制该规则——条目形状合法性在
-/// 此把关即可，避免跨 crate 语义复制）。
+/// 校验单个 provider 条目并写回规范形状。**校验事实源只有一处**——
+/// [`sebas_provider::config::validate_provider_item`]（`config.toml` 种子与
+/// 状态库写路径共用）；本函数只把它的结果折成 store 侧的错误串，并让
+/// `item` 变成「校验后条目」的 wire 形状（models 去重去空白、匿名行不带
+/// `api_key`）。
 fn validate_and_normalize_provider_item(name: &str, item: &mut Item) -> Result<(), String> {
-    for key in item.keys() {
-        if !PROVIDER_ITEM_KNOWN_FIELDS.contains(&key.as_str()) {
-            return Err(format!("put: provider '{name}' 含未知字段 '{key}'"));
-        }
-    }
-    for field in [
-        "preset",
-        "api_key",
-        "api_key_env",
-        "default_model",
-        "protocol",
-    ] {
-        if let Some(v) = item.get(field)
-            && !v.is_null()
-            && !v.is_string()
-        {
-            return Err(format!(
-                "put: provider '{name}' 字段 '{field}' 必须是字符串"
-            ));
-        }
-    }
-    match item.get("models") {
-        None | Some(Value::Null) => {
-            item.remove("models");
-        }
-        Some(Value::String(s)) => {
-            let entries: Vec<Value> = s
-                .split(',')
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(sebas_provider::models::ModelEntry::text_only)
-                .map(|e| serde_json::to_value(&e).expect("ModelEntry serializes"))
-                .collect();
-            item.insert("models".into(), Value::Array(entries));
-        }
-        Some(Value::Array(arr)) => {
-            let mut entries = Vec::with_capacity(arr.len());
-            for el in arr {
-                let e: sebas_provider::models::ModelEntry = serde_json::from_value(el.clone())
-                    .map_err(|e| format!("put: provider '{name}' 字段 'models' 条目非法: {e}"))?;
-                entries.push(serde_json::to_value(&e).expect("ModelEntry serializes"));
-            }
-            item.insert("models".into(), Value::Array(entries));
-        }
-        Some(_) => {
-            return Err(format!(
-                "put: provider '{name}' 字段 'models' 必须是条目数组或逗号分隔字符串"
-            ));
-        }
-    }
+    let entry = sebas_provider::config::validate_provider_item(name, item)
+        .map_err(|e| format!("put: {e}"))?;
+    *item = entry.to_item();
     Ok(())
 }
 
@@ -594,13 +495,12 @@ pub async fn providers_mutation(
                 .ok_or_else(|| "save: 缺少 state 字段".to_string())?;
             let mut incoming: PersistedState = serde_json::from_value(raw)
                 .map_err(|e| format!("save: 非法 PersistedState: {e}"))?;
-            // 校验每个条目（1.2：与 put 同一把关）并归一化 models（1.1）。
+            // 校验每个条目（与 put 同一把关）并写回规范形状。
             for (name, item) in &mut incoming.providers {
                 validate_and_normalize_provider_item(name, item)?;
             }
-            // 保留 mode/default_selection（admin 面不管运行时状态，只写 provider 数据）。
+            // 保留 default_selection（admin 面不管默认选择，只写 provider 数据）。
             let mut merged = incoming;
-            merged.mode = state.mode.clone();
             merged.default_selection = state.default_selection.clone();
             engine
                 .save_persisted_state(merged)
@@ -614,65 +514,39 @@ pub async fn providers_mutation(
 // ---- providers 域抓取 op（add-fetch-models D5：provider 域上的只读动作，
 // ---- 与 put/delete/save 同域；不落任何存储分区）----
 
-/// 纯解析：provider 条目（含 preset 代码表物化）→ 抓取目标 `(url, key)`。
-/// URL 槽位优先级 openai_chat → openai_responses → anthropic（specs delta
-/// 原文；失败不回退其他槽位，由 [`sebas_provider::probe::fetch_models`] 的
-/// 单 URL 语义承担）。无可用槽位 → Err（typed rejection naming that
-/// reason，且不发上游请求）。
-///
-/// 密钥解析优先级：条目明文 `api_key` → 条目 `api_key_env` → preset 代码表
-/// `api_key_env`（preset 派生条目不落盘 env 名时跟随代码）。两者皆无 →
-/// `None`：跳过 Authorization 头（与旧卡片探测同一姿态）。
-/// 条目是否声明进程内 fake（`protocol = "fake"`）：无端点、无凭据、零网络，
-/// 探测面与抓取面都必须走场景清单而不是 HTTP。
+/// 条目是否声明进程内 fake（`base_url = "fake://"`）：无上游端点、无凭据、
+/// 零网络，探测面与抓取面都必须走场景清单而不是 HTTP。
 pub fn is_fake_provider_item(item: &Item) -> bool {
-    item.get("protocol")
+    item.get("base_url")
         .and_then(Value::as_str)
-        .is_some_and(sebas_provider::inprocess::is_fake_protocol)
+        .is_some_and(sebas_provider::inprocess::is_fake_base_url)
 }
 
+/// 纯解析：provider 条目 → 抓取目标 `(url, key)`。URL 只有一个来源——
+/// `{base_url}/v1/models`（[`sebas_provider::probe::models_url`]），没有候选
+/// 列表、不回退。缺 `base_url` → Err（typed rejection naming that reason，
+/// 且不发上游请求）；`fake://` 行没有上游端点，同样 Err（抓取面据
+/// [`is_fake_provider_item`] 先走场景清单分支）。
+///
+/// 密钥只读条目明文 `api_key`（空串 = 匿名 → `None`，请求带空的
+/// `x-api-key`）。**不读任何环境变量**。
 pub fn provider_fetch_target(item: &Item) -> Result<(String, Option<String>), String> {
-    let slots = (
-        crate::engine::provider_card::effective_field(item, "base_url_openai_chat"),
-        crate::engine::provider_card::effective_field(item, "base_url_openai_responses"),
-        crate::engine::provider_card::effective_field(item, "base_url_anthropic"),
-    );
-    let (url, _kind) = sebas_provider::probe::resolve_fetch_url(
-        slots.0.as_deref(),
-        slots.1.as_deref(),
-        slots.2.as_deref(),
-    )
-    .ok_or_else(|| "未配置任何 base URL 槽位".to_string())?;
-    // 密钥：明文 → env 名（条目 → preset 代码表）→ None。
-    let plain = item
+    let base_url = item
+        .get("base_url")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "缺少 base_url".to_string())?;
+    if sebas_provider::inprocess::is_fake_base_url(base_url) {
+        return Err("fake:// 行没有上游端点".to_string());
+    }
+    let key = item
         .get("api_key")
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string);
-    let key = if let Some(k) = plain {
-        Some(k)
-    } else {
-        let env_name = item
-            .get("api_key_env")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .or_else(|| {
-                let preset_name = item.get("preset").and_then(Value::as_str)?;
-                sebas_provider::config::presets()
-                    .iter()
-                    .find(|p| p.name == preset_name)
-                    .map(|p| p.api_key_env.to_string())
-            })
-            .filter(|s| !s.is_empty());
-        match env_name.and_then(|name| std::env::var(name).ok()) {
-            Some(v) if !v.trim().is_empty() => Some(v),
-            _ => None,
-        }
-    };
-    Ok((url, key))
+    Ok((sebas_provider::probe::models_url(base_url), key))
 }
 
 /// providers 域抓取 op（core channel 与 webui InProcessBackend 共用；spec
@@ -692,8 +566,7 @@ pub async fn providers_fetch_models(
         .providers
         .get(name)
         .ok_or_else(|| format!("fetch_models: provider '{name}' 不存在（store 无此条目）"))?;
-    // 进程内 fake（`protocol = "fake"`）没有上游可抓：探测面直接给场景模型
-    // 清单，零网络、零凭据——否则它会因「未配置任何 base URL」被拒。
+    // 进程内 fake 没有上游可抓：探测面直接给场景模型清单，零网络、零凭据。
     if is_fake_provider_item(item) {
         return Ok(sebas_provider::inprocess::scenario_model_ids());
     }
@@ -1148,35 +1021,24 @@ pub async fn agents_mutation(
     }
 }
 
-/// repair-on-load：若 mode 指向 `deleted` 墓碑里的 provider，重置为 Off。
+/// repair-on-load：若 `default_selection` 指向 `deleted` 墓碑里的 provider，
+/// 清空它。
 ///
-/// **只修 tombstone，不修「not in providers」** —— 后者是合法状态（用户
-/// 切到 Direct 模式但还没配任何 provider 时常见），不能误伤。这是「删除
-/// default provider」操作的兜底 —— 即便两次写中间崩了，下次 load 也能
-/// 自愈，不会让 `Direct{ deleted_provider }` 卡在那里。
-///
-/// "missing provider" 的判断留给 spawn-time `compute_provider_resolution`
-/// 兜底（找不到就回退 Off + warn），不放在持久化层。
-fn repair_mode(mut s: PersistedState) -> PersistedState {
-    let tombstoned_provider = match &s.mode {
-        ProviderMode::Direct { provider } => {
-            if s.deleted.iter().any(|d| d == provider) {
-                Some(provider.clone())
-            } else {
-                None
-            }
-        }
-        _ => None,
-    };
-    if let Some(provider) = tombstoned_provider {
+/// **只修 tombstone，不修「not in providers」** —— 后者是合法状态（默认选择
+/// 指向一个还没配好的 provider），不能误伤。这是「删除 default provider」
+/// 操作的兜底：即便两次写中间崩了，下次 load 也能自愈。
+fn repair_default_selection(mut s: PersistedState) -> PersistedState {
+    let tombstoned = s
+        .default_selection
+        .as_ref()
+        .map(|d| d.provider.clone())
+        .filter(|p| s.deleted.iter().any(|d| d == p));
+    if let Some(provider) = tombstoned {
         tracing::info!(
             provider = %provider,
-            "mode points to a tombstoned provider, resetting to Off (repair-on-load)"
+            "default selection points to a tombstoned provider, clearing it (repair-on-load)"
         );
-        s.mode = ProviderMode::Off;
-        if s.default_selection.as_ref().map(|d| d.provider.as_str()) == Some(provider.as_str()) {
-            s.default_selection = None;
-        }
+        s.default_selection = None;
     }
     s
 }
@@ -1185,59 +1047,41 @@ fn repair_mode(mut s: PersistedState) -> PersistedState {
 mod tests {
     use super::*;
 
-    /// add-fetch-models 1.4 验收：preset 派生 provider 无存储 URL 时抓取仍
-    /// 发起——`provider_fetch_target` 从代码表物化出抓取 URL（deepseek 的
-    /// openai_chat 槽位），不因「条目未落盘 url」而拒绝。本测试只断言解析
-    /// 结果（纯函数，不外联）：全路径的 mock 上游往返由 core channel 侧
-    /// `tests/state_channel_contract_test.rs` 对自定义 provider 覆盖。
+    /// 抓取目标只有一个来源：`{base_url}/v1/models` + 条目明文 key；不读
+    /// 任何环境变量（纯函数，不外联）。
     #[test]
-    fn preset_derived_provider_resolves_fetch_target_from_code_table() {
+    fn fetch_target_is_the_anthropic_models_url_with_the_plaintext_key() {
         let mut item = Map::new();
-        item.insert("name".into(), Value::String("my-deepseek".into()));
-        item.insert("preset".into(), Value::String("deepseek".into()));
-        item.insert("api_key".into(), Value::String("sk-preset-derived".into()));
-
-        let (url, key) = provider_fetch_target(&item).expect("preset table materializes a URL");
-        assert_eq!(
-            url,
-            format!("{}/models", "https://api.deepseek.com"),
-            "fetch URL comes from the preset code table's openai_chat slot"
+        item.insert(
+            "base_url".into(),
+            Value::String("https://api.deepseek.com/anthropic".into()),
         );
-        assert_eq!(key.as_deref(), Some("sk-preset-derived"));
+        item.insert("api_key".into(), Value::String("sk-plain".into()));
+        let (url, key) = provider_fetch_target(&item).expect("base_url resolves");
+        assert_eq!(url, "https://api.deepseek.com/anthropic/v1/models");
+        assert_eq!(key.as_deref(), Some("sk-plain"));
 
-        // 无明文 key 时跟随代码表 api_key_env 解析（env 未设置 → None，仍可
-        // 发起匿名抓取——与卡片探测同一姿态），绝不因此拒绝。
-        let mut item = item.clone();
-        item.remove("api_key");
+        // 匿名行（空 key）→ None，仍可发起抓取。
+        item.insert("api_key".into(), Value::String("  ".into()));
         let (_, key) = provider_fetch_target(&item).expect("still resolvable");
-        let env_set = std::env::var("DEEPSEEK_API_KEY").is_ok_and(|v| !v.trim().is_empty());
-        assert_eq!(
-            key.is_some(),
-            env_set,
-            "key resolution follows the code-table env name"
-        );
+        assert_eq!(key, None);
     }
 
-    /// add-fetch-models 1.2 验收（解析层）：无任何槽位、无 preset → Err。
+    /// 缺 base_url（空白视同未配置）→ Err，且不发上游请求。
     #[test]
-    fn provider_fetch_target_rejects_when_no_usable_base_url() {
+    fn provider_fetch_target_rejects_when_no_base_url() {
+        assert!(provider_fetch_target(&Map::new()).is_err());
         let mut item = Map::new();
-        item.insert("name".into(), Value::String("bare".into()));
-        assert!(provider_fetch_target(&item).is_err());
-
-        // 空白槽位视同未配置。
-        item.insert("base_url_openai_chat".into(), Value::String("  ".into()));
-        item.insert("base_url_anthropic".into(), Value::String("".into()));
+        item.insert("base_url".into(), Value::String("  ".into()));
         assert!(provider_fetch_target(&item).is_err());
     }
 
-    /// 进程内 fake（`protocol = "fake"`）：无端点却**不是**探测拒绝——它由
-    /// 场景清单应答，抓取面据此走零网络分支。
+    /// 进程内 fake（`base_url = "fake://"`）：无上游端点却**不是**探测拒绝
+    /// ——它由场景清单应答，抓取面据此走零网络分支。
     #[test]
     fn fake_provider_item_is_recognized_and_has_no_fetch_target() {
         let mut item = Map::new();
-        item.insert("name".into(), Value::String("fake".into()));
-        item.insert("protocol".into(), Value::String("fake".into()));
+        item.insert("base_url".into(), Value::String("fake://".into()));
         assert!(is_fake_provider_item(&item));
         assert!(
             provider_fetch_target(&item).is_err(),
@@ -1245,86 +1089,56 @@ mod tests {
         );
 
         let mut http = Map::new();
-        http.insert("protocol".into(), Value::String("anthropic".into()));
+        http.insert("base_url".into(), Value::String("https://x".into()));
         assert!(!is_fake_provider_item(&http));
         assert!(!is_fake_provider_item(&Map::new()));
     }
 
-    /// redesign-provider-models-settings 1.1 验收：遗留字符串 models 列表
-    /// 可读且无错（归一化为仅隐含 text 的条目）；写回（put/save 落库形状）
-    /// 一律是 `{"id","tags"}` 条目对象。
+    /// 写路径 = `sebas_provider::config` 的单一校验：models 去空白去重并写回
+    /// 规范形状；未知字段、缺 models 的真端点行、fake 行带 key 一律拒绝。
     #[test]
-    fn provider_models_legacy_strings_read_and_normalize_to_entries() {
+    fn provider_item_validation_is_the_shared_contract() {
         let mut item = Map::new();
-        item.insert(
-            "base_url_anthropic".into(),
-            Value::String("https://x".into()),
-        );
-        item.insert("models".into(), serde_json::json!(["m1", "m2"]));
-        validate_and_normalize_provider_item("lg", &mut item).expect("legacy list reads");
-        assert_eq!(
-            item.get("models"),
-            Some(&serde_json::json!([
-                {"id": "m1", "tags": []},
-                {"id": "m2", "tags": []},
-            ])),
-            "write-back is the entry-object shape"
-        );
+        item.insert("base_url".into(), Value::String("https://x".into()));
+        item.insert("models".into(), serde_json::json!([" m1 ", "m2", "m1"]));
+        validate_and_normalize_provider_item("ds", &mut item).expect("valid row");
+        assert_eq!(item.get("models"), Some(&serde_json::json!(["m1", "m2"])));
+        assert!(!item.contains_key("api_key"), "匿名行不写回 api_key");
 
         let mut item = Map::new();
-        item.insert("models".into(), Value::String("m1, m2".into()));
-        validate_and_normalize_provider_item("cm", &mut item).expect("comma string reads");
-        assert_eq!(
-            item.get("models"),
-            Some(&serde_json::json!([
-                {"id": "m1", "tags": []},
-                {"id": "m2", "tags": []},
-            ]))
-        );
+        item.insert("base_url".into(), Value::String("https://x".into()));
+        item.insert("protocol".into(), Value::String("anthropic".into()));
+        let err = validate_and_normalize_provider_item("old", &mut item).unwrap_err();
+        assert!(err.contains("protocol"), "{err}");
 
         let mut item = Map::new();
-        item.insert("models".into(), Value::Null);
-        validate_and_normalize_provider_item("nn", &mut item).expect("null models");
-        assert!(item.get("models").is_none());
+        item.insert("base_url".into(), Value::String("https://x".into()));
+        let err = validate_and_normalize_provider_item("nomodels", &mut item).unwrap_err();
+        assert!(err.contains("models"), "{err}");
+
+        let mut item = Map::new();
+        item.insert("base_url".into(), Value::String("fake://".into()));
+        item.insert("api_key".into(), Value::String("sk-x".into()));
+        assert!(validate_and_normalize_provider_item("f", &mut item).is_err());
+
+        let mut item = Map::new();
+        item.insert("base_url".into(), Value::String("fake://".into()));
+        validate_and_normalize_provider_item("f", &mut item).expect("fake row needs no models");
+        assert!(is_fake_provider_item(&item));
     }
 
-    /// redesign-provider-models-settings 1.4 验收（store 侧）：条目对象带
-    /// 标记写出；未知标记显式拒绝（不静默吞）；`text` 拒收（隐含不落盘）；
-    /// 非数组非字符串类型拒绝。
+    /// 旧条目形状（`{"id","tags"}` 对象数组）在写路径被点名拒绝——不做静默
+    /// 兼容。
     #[test]
-    fn provider_models_entry_writes_canonical_unknown_tags_rejected() {
+    fn legacy_model_entry_objects_are_rejected() {
         let mut item = Map::new();
+        item.insert("base_url".into(), Value::String("https://x".into()));
         item.insert(
             "models".into(),
-            serde_json::json!([{"id": "m1", "tags": ["vision"]}]),
+            serde_json::json!([{"id": "m1", "tags": []}]),
         );
-        validate_and_normalize_provider_item("en", &mut item).expect("entries write");
-        assert_eq!(
-            item.get("models"),
-            Some(&serde_json::json!([{"id": "m1", "tags": ["vision"]}])),
-        );
-
-        let mut item = Map::new();
-        item.insert(
-            "models".into(),
-            serde_json::json!([{"id": "m1", "tags": ["telepathy"]}]),
-        );
-        let err = validate_and_normalize_provider_item("um", &mut item).unwrap_err();
-        assert!(err.contains("um") && err.contains("telepathy"), "{err}");
-
-        let mut item = Map::new();
-        item.insert(
-            "models".into(),
-            serde_json::json!([{"id": "m1", "tags": ["text"]}]),
-        );
-        assert!(
-            validate_and_normalize_provider_item("tx", &mut item).is_err(),
-            "text must never be stored"
-        );
-
-        let mut item = Map::new();
-        item.insert("models".into(), serde_json::json!(42));
-        assert!(validate_and_normalize_provider_item("nm", &mut item).is_err());
+        let err = validate_and_normalize_provider_item("lg", &mut item).unwrap_err();
+        assert!(err.contains("models"), "{err}");
     }
 
     fn item_with(fields: &[(&str, &str)]) -> Item {
@@ -1337,47 +1151,38 @@ mod tests {
 
     // ---- repair-on-load（纯函数，无需文件） ----
 
-    /// repair-on-load：mode 指向 deleted provider → 自动重置为 Off + 清 default。
+    /// repair-on-load：默认选择指向 deleted provider → 清空。
     #[test]
-    fn repair_mode_clears_stale_direct_pointer() {
+    fn repair_clears_default_selection_pointing_at_a_tombstone() {
         let s = PersistedState {
             version: STATE_VERSION_V2,
             providers: BTreeMap::from([(
                 "deepseek".to_string(),
-                item_with(&[("name", "deepseek")]),
+                item_with(&[("base_url", "https://x")]),
             )]),
             deleted: vec!["openai".to_string()],
-            mode: ProviderMode::Direct {
-                provider: "openai".into(),
-            },
             default_selection: Some(DefaultSelection::new("openai")),
             model_aliases: BTreeMap::new(),
         };
-        let repaired = repair_mode(s);
-        assert_eq!(repaired.mode, ProviderMode::Off);
+        let repaired = repair_default_selection(s);
         assert_eq!(repaired.default_selection, None);
     }
 
-    /// repair-on-load 不动「mode 指向不在 providers 里」的情况（合法状态：
-    /// 切到 Direct 但还没配 provider）。
+    /// repair-on-load 不动「默认选择指向不在 providers 里」的情况（合法状态：
+    /// 默认选择先设、provider 还没配好）。
     #[test]
-    fn repair_mode_keeps_pointer_to_missing_provider_when_no_tombstone() {
+    fn repair_keeps_default_selection_without_a_tombstone() {
         let s = PersistedState {
             version: STATE_VERSION_V2,
             providers: BTreeMap::new(),
             deleted: Vec::new(),
-            mode: ProviderMode::Direct {
-                provider: "ghost".into(),
-            },
-            default_selection: None,
+            default_selection: Some(DefaultSelection::new("ghost")),
             model_aliases: BTreeMap::new(),
         };
-        let repaired = repair_mode(s);
+        let repaired = repair_default_selection(s);
         assert_eq!(
-            repaired.mode,
-            ProviderMode::Direct {
-                provider: "ghost".into()
-            }
+            repaired.default_selection,
+            Some(DefaultSelection::new("ghost"))
         );
     }
 
@@ -1391,9 +1196,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let state_p = dir.path().join("state.json");
         let prov_p = dir.path().join("providers.json");
-        let state_body = r#"{"version":2,"mode":{"kind":"direct","provider":"legacy"},"default_selection":{"provider":"legacy"}}"#;
-        let prov_body =
-            r#"{"providers":{"legacy":{"name":"legacy"}},"deleted":["openai"]}"#;
+        let state_body = r#"{"version":2,"default_selection":{"provider":"legacy"}}"#;
+        let prov_body = r#"{"providers":{"legacy":{"name":"legacy"}},"deleted":["openai"]}"#;
         std::fs::write(&state_p, state_body).unwrap();
         std::fs::write(&prov_p, prov_body).unwrap();
 
@@ -1414,8 +1218,8 @@ mod tests {
     /// 退休的环境变量无效果：即便把它们指向含值的文件，`load()` 仍取库。
     #[test]
     fn retired_file_env_vars_have_no_effect() {
-        // 锁序：env 锁在外、引擎锁在内（与 crud/provider_card 同序），否则与
-        // 「持引擎锁再取 env 锁」的调用方构成跨线程锁序反转。
+        // 锁序：env 锁在外、引擎锁在内，否则与「持引擎锁再取 env 锁」的
+        // 调用方构成跨线程锁序反转。
         let _lock = crate::test_util::lock_state_file();
         let _engine = crate::test_engine::install_fresh();
         let dir = tempfile::tempdir().unwrap();
@@ -1423,7 +1227,7 @@ mod tests {
         let bogus_overlay = dir.path().join("elsewhere-providers.json");
         std::fs::write(
             &bogus_state,
-            r#"{"version":2,"mode":{"kind":"router"}}"#,
+            r#"{"version":2,"default_selection":{"provider":"ghost"}}"#,
         )
         .unwrap();
         std::fs::write(
@@ -1446,7 +1250,6 @@ mod tests {
 
         assert_eq!(s, PersistedState::default(), "退休变量不得改变读取来源");
         assert!(!s.providers.contains_key("ghost"));
-        assert_eq!(s.mode, ProviderMode::Off);
     }
 
     /// 库不可用 → `load()` 按 default 呈现（不读文件），`save()` 以 typed
@@ -1470,12 +1273,12 @@ mod tests {
             version: STATE_VERSION_V2,
             providers: BTreeMap::from([(
                 "deepseek".to_string(),
-                item_with(&[("name", "deepseek"), ("preset", "deepseek")]),
+                item_with(&[
+                    ("base_url", "https://api.deepseek.com/anthropic"),
+                    ("api_key", "sk-x"),
+                ]),
             )]),
             deleted: vec!["openai".to_string()],
-            mode: ProviderMode::Direct {
-                provider: "openai".into(),
-            },
             default_selection: Some(DefaultSelection::new("openai")),
             model_aliases: BTreeMap::new(),
         };
@@ -1484,8 +1287,7 @@ mod tests {
         let loaded = load();
         assert!(loaded.providers.contains_key("deepseek"));
         assert!(loaded.deleted.contains(&"openai".to_string()));
-        // mode 指向 tombstone → repair 为 Off + 清 default。
-        assert_eq!(loaded.mode, ProviderMode::Off);
+        // 默认选择指向 tombstone → repair 清空。
         assert_eq!(loaded.default_selection, None);
     }
 

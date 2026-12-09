@@ -1504,7 +1504,11 @@ mod provider_role_gate {
         backend.set_state_domain(
             "providers",
             Some(serde_json::json!({
-                "providers": {"anthropic": {"name": "anthropic"}},
+                "providers": {"anthropic": {
+                    "base_url": "https://example.test",
+                    "api_key": "sk-fixture",
+                    "models": ["model-a"]
+                }},
                 "deleted": []
             })),
         );
@@ -1649,6 +1653,22 @@ mod provider_role_gate {
             "member 删除 provider 必须 403: {v}"
         );
 
+        // 默认选择的写面同属 settings.manage（权限表 `/api/provider-defaults` 行）。
+        for (method, body) in [
+            (
+                "PUT",
+                Some(r#"{"provider":"anthropic","model":"model-a"}"#.to_string()),
+            ),
+            ("DELETE", None),
+        ] {
+            let (status, v) = request(&app, method, "/api/provider-defaults", Some(&member), body).await;
+            assert_eq!(
+                status,
+                StatusCode::FORBIDDEN,
+                "member {method} /api/provider-defaults 必须 403: {v}"
+            );
+        }
+
         // 读面对 member 保留（spec「Read access … remains available」）。
         let (status, _) = request(&app, "GET", "/api/providers", Some(&member), None).await;
         assert_eq!(status, StatusCode::OK, "member 读 provider 列表放行");
@@ -1676,6 +1696,12 @@ mod provider_role_gate {
                 Some(r#"{"api_key":"sk-x"}"#.to_string()),
             ),
             ("DELETE", "/api/providers/anthropic", None),
+            (
+                "PUT",
+                "/api/provider-defaults",
+                Some(r#"{"provider":"anthropic","model":"model-a"}"#.to_string()),
+            ),
+            ("DELETE", "/api/provider-defaults", None),
         ] {
             let (status, v) = request(&app, method, uri, Some(&viewer), body).await;
             assert_eq!(
@@ -1721,6 +1747,22 @@ mod provider_role_gate {
         )
         .await;
         assert_eq!(status, StatusCode::OK, "root 删除放行: {v}");
+
+        let (status, v) = request(
+            &app,
+            "PUT",
+            "/api/provider-defaults",
+            Some(&admin),
+            Some(r#"{"provider":"anthropic","model":"model-a"}"#.into()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "admin 设默认放行: {v}");
+        assert_eq!(v["default_provider"], "anthropic", "{v}");
+        assert_eq!(v["default_model"], "model-a", "{v}");
+        let (status, v) = request(&app, "DELETE", "/api/provider-defaults", Some(&root), None).await;
+        assert_eq!(status, StatusCode::OK, "root 清默认放行: {v}");
+        assert!(v["default_provider"].is_null(), "{v}");
+        assert!(v["default_model"].is_null(), "{v}");
     }
 
     /// spec 场景「Probe stays ungated」：`POST /api/providers/{name}/probe` 是只读

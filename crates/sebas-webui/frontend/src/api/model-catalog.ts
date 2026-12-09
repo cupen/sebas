@@ -3,11 +3,10 @@
  * SPA-side seam that turns the raw provider admin payload plus the defaults
  * payload into the shape the composer's two-level selector consumes.
  *
- * One place owns the "reading" of the catalog; the `models` structure is due
- * to be reshaped by a later change, so NOTHING here interprets it — no
- * ordering semantics, no `[1m]`-suffix explanation. Ids and names pass
- * through verbatim; entry lists are normalized only in the sense that a
- * provider without models contributes no models (never a fabricated one).
+ * One place owns the "reading" of the catalog: ids and names pass through
+ * verbatim, and a provider without models contributes no models (never a
+ * fabricated one). Model ids are opaque strings — no ordering semantics, no
+ * `[1m]`-suffix interpretation.
  */
 
 import type { ProviderAdmin, ModelAliasEntry } from './client.js'
@@ -49,8 +48,8 @@ export function toModelCatalog(
 ): ModelCatalog {
   const pairs: ModelCatalogPair[] = []
   for (const p of providers) {
-    for (const m of p.models ?? []) {
-      pairs.push({ provider: p.name, model: m.id })
+    for (const model of p.models ?? []) {
+      pairs.push({ provider: p.name, model })
     }
   }
   return {

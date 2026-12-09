@@ -3,22 +3,19 @@
 //! [`CompletionClient`] 契约（供应商协议只在 `sebas-llm` 内实现），
 //! 本模块只做目标解析与标题清洗；5s 超时、无重试、失败静默。
 //!
-//! - 目标解析（[`resolve_title_target`]）：URL 槽位 `base_url_anthropic`
-//!   优先（Anthropic 协议）、`base_url_openai_chat` 兜底（OpenAI chat
-//!   协议）；凭据 = 条目明文 `api_key` → `api_key_env` 环境变量 → 无。
-//!   provider 与 model 取 providers 域 `default_selection`（调用方解析，
-//!   本模块只吃单条 provider 条目）。
+//! - 目标解析（[`resolve_title_target`]）：provider 行只有一个端点——
+//!   `base_url`（Anthropic Messages 根），凭据 = 条目明文 `api_key`（空 =
+//!   匿名）。`fake://` 行没有 HTTP 端点 → `None`（进程内 fake 不产标题）。
 //! - 生成（[`generate_title`]）：`max_tokens` 压小（64）、单轮 prompt
-//!   「只返回标题原文」；应答形状由 `sebas-llm` 的两种协议族各自解析。
-//!   任何失败（未配 URL / 网络 / 4xx5xx / 超时 / 空答）→ `None`，调用方
-//!   静默回退首条消息预览。
+//!   「只返回标题原文」。任何失败（未配 URL / 网络 / 4xx5xx / 超时 / 空答）
+//!   → `None`，调用方静默回退首条消息预览。
 //! - 清洗（[`sanitize_title`]）：换行折叠为空格、掐头去尾、≤40 codepoints
 //!   截断；空串 → `None`。
 //!
 //! 本模块**不**新增对 sebas-agent / sebas-router 的依赖（决策 6），也不
 //! 阻塞回合路径——调用方在 `tokio::spawn` 里跑它。
 
-use sebas_llm::{Auth, CompletionClient, CompletionRequest};
+use sebas_llm::{Auth, CompletionClient, CompletionRequest, ProviderProtocol};
 use serde_json::Value;
 use std::sync::Arc;
 use std::time::Duration;
@@ -30,62 +27,39 @@ pub const TITLE_MAX_TOKENS: u32 = 64;
 /// 标题长度上限（codepoints；design 初值，行为合同只要求「有上限」）。
 pub const TITLE_MAX_CODEPOINTS: usize = 40;
 
-/// URL 槽位的协议族（决定请求形状与路径拼接）——唯一定义在 `sebas-llm`。
-pub use sebas_llm::ProviderProtocol as TitleProtocol;
-
-/// 一次标题调用的目标：URL、凭据、模型与协议族。
+/// 一次标题调用的目标：端点、凭据与模型（只有 Anthropic Messages 一种形状）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TitleTarget {
     pub url: String,
-    pub protocol: TitleProtocol,
     pub key: Option<String>,
     pub model: String,
 }
 
-impl TitleTarget {
-    /// 凭据只经内存注入（`Auth` 的 `Debug` 脱敏）；匿名时 Anthropic 仍带
-    /// 空的 `x-api-key`、OpenAI 不带鉴权头（既有行为）。
-    fn auth(&self) -> Option<Auth> {
-        match self.protocol {
-            TitleProtocol::Anthropic => Some(Auth::ApiKey(self.key.clone().unwrap_or_default())),
-            TitleProtocol::OpenAiChat => self.key.clone().map(Auth::Bearer),
-        }
-    }
-}
-
 /// 标题生成专用客户端（5s 总超时由 `sebas-llm` 的客户端装配）。
 pub fn title_client(target: &TitleTarget) -> Arc<dyn CompletionClient> {
-    target
-        .protocol
-        .completion_client(target.url.clone(), target.auth(), TITLE_TIMEOUT)
+    // 匿名时仍带空的 `x-api-key`（与回合客户端同一形状）；凭据只经内存注入。
+    ProviderProtocol::Anthropic.completion_client(
+        target.url.clone(),
+        Some(Auth::ApiKey(target.key.clone().unwrap_or_default())),
+        TITLE_TIMEOUT,
+    )
 }
 
 fn nonempty(s: Option<&str>) -> Option<&str> {
     s.map(str::trim).filter(|s| !s.is_empty())
 }
 
-/// provider 条目 + 默认模型 → 标题调用目标。槽位优先级 anthropic →
-/// openai_chat；两者皆未配 → `None`（调用方静默回退，不发请求）。
+/// provider 条目 + 默认模型 → 标题调用目标。缺 `base_url`、`fake://` 行、
+/// 空模型名 → `None`（调用方静默回退，不发请求）。
 pub fn resolve_title_target(item: &crate::state_store::Item, model: &str) -> Option<TitleTarget> {
     let model = nonempty(Some(model))?.to_string();
-    let anthropic = nonempty(item.get("base_url_anthropic").and_then(Value::as_str));
-    let openai = nonempty(item.get("base_url_openai_chat").and_then(Value::as_str));
-    let (base, protocol) = match anthropic {
-        Some(base) => (base, TitleProtocol::Anthropic),
-        None => (openai?, TitleProtocol::OpenAiChat),
-    };
-    // 凭据：明文 api_key → api_key_env 环境变量 → None（匿名请求）。
-    let plain = nonempty(item.get("api_key").and_then(Value::as_str)).map(str::to_string);
-    let key = plain.or_else(|| {
-        let env_name = nonempty(item.get("api_key_env").and_then(Value::as_str))?;
-        std::env::var(env_name)
-            .ok()
-            .filter(|v| !v.trim().is_empty())
-    });
+    let base = nonempty(item.get("base_url").and_then(Value::as_str))?;
+    if sebas_provider::inprocess::is_fake_base_url(base) {
+        return None;
+    }
     Some(TitleTarget {
-        url: protocol.endpoint(base),
-        protocol,
-        key,
+        url: ProviderProtocol::Anthropic.endpoint(base),
+        key: nonempty(item.get("api_key").and_then(Value::as_str)).map(str::to_string),
         model,
     })
 }
@@ -135,40 +109,30 @@ mod tests {
     use super::*;
     use std::io::{Read, Write};
 
-    /// 槽位与凭据优先级：anthropic > openai_chat；明文 key > env；两者皆无
-    /// URL → None。
+    /// 目标解析：只有 `base_url` 一个来源；明文 key 透传、空 key = 匿名；
+    /// 缺 `base_url` 或 `fake://` 行 → None。
     #[test]
-    fn resolve_title_target_follows_slot_priority() {
+    fn resolve_title_target_uses_the_single_base_url() {
         let mut item = crate::state_store::Item::new();
-        assert!(resolve_title_target(&item, "m").is_none(), "无槽位 → None");
+        assert!(resolve_title_target(&item, "m").is_none(), "无 base_url → None");
 
-        item.insert(
-            "base_url_openai_chat".into(),
-            Value::String("https://chat.example/v1".into()),
-        );
-        let t = resolve_title_target(&item, "deepseek-chat").unwrap();
-        assert_eq!(t.url, "https://chat.example/v1/chat/completions");
-        assert_eq!(t.protocol, TitleProtocol::OpenAiChat);
-
-        item.insert(
-            "base_url_anthropic".into(),
-            Value::String("https://anth.example/".into()),
-        );
+        item.insert("base_url".into(), Value::String("https://anth.example/".into()));
         let t = resolve_title_target(&item, "claude-x").unwrap();
         assert_eq!(t.url, "https://anth.example/v1/messages");
-        assert_eq!(t.protocol, TitleProtocol::Anthropic);
+        assert_eq!(t.key, None, "无 key = 匿名");
 
         item.insert("api_key".into(), Value::String("sk-plain".into()));
         let t = resolve_title_target(&item, "m").unwrap();
         assert_eq!(t.key.as_deref(), Some("sk-plain"));
-        item.remove("api_key");
-        item.insert(
-            "api_key_env".into(),
-            Value::String("SEBAS_TITLE_TEST_KEY".into()),
+
+        item.insert("api_key".into(), Value::String("  ".into()));
+        assert_eq!(resolve_title_target(&item, "m").unwrap().key, None);
+
+        item.insert("base_url".into(), Value::String("fake://".into()));
+        assert!(
+            resolve_title_target(&item, "m").is_none(),
+            "进程内 fake 没有 HTTP 端点，不产标题"
         );
-        // env 未设置 → None（匿名）；设置了 → 跟随。
-        let t = resolve_title_target(&item, "m").unwrap();
-        assert_eq!(t.key, None);
     }
 
     /// 空模型名 = 未配置默认模型 → None（spec「no default provider … falls
@@ -176,10 +140,7 @@ mod tests {
     #[test]
     fn blank_model_yields_no_target() {
         let mut item = crate::state_store::Item::new();
-        item.insert(
-            "base_url_anthropic".into(),
-            Value::String("https://x".into()),
-        );
+        item.insert("base_url".into(), Value::String("https://x".into()));
         assert!(resolve_title_target(&item, "").is_none());
         assert!(resolve_title_target(&item, "   ").is_none());
     }
@@ -218,7 +179,6 @@ mod tests {
         });
         let target = TitleTarget {
             url: format!("http://{addr}/v1/messages"),
-            protocol: TitleProtocol::Anthropic,
             key: Some("sk-x".into()),
             model: "test-model".into(),
         };
@@ -229,35 +189,6 @@ mod tests {
         )
         .await;
         assert_eq!(title.as_deref(), Some("会话 标题"), "解析 + 清洗一步到位");
-    }
-
-    /// OpenAI 形状（choices[0].message.content）解析出标题。
-    #[tokio::test]
-    async fn generate_title_parses_openai_shape() {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        std::thread::spawn(move || {
-            for stream in listener.incoming().flatten() {
-                let mut s = stream;
-                let mut buf = [0u8; 4096];
-                let _ = s.read(&mut buf);
-                let body = r#"{"choices":[{"message":{"role":"assistant","content":"翻译请求"}}]}"#;
-                let resp = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                    body.len(),
-                    body
-                );
-                let _ = s.write_all(resp.as_bytes());
-            }
-        });
-        let target = TitleTarget {
-            url: format!("http://{addr}/chat/completions"),
-            protocol: TitleProtocol::OpenAiChat,
-            key: None,
-            model: "test-model".into(),
-        };
-        let title = generate_title(&title_client(&target), &target, "hello").await;
-        assert_eq!(title.as_deref(), Some("翻译请求"));
     }
 
     /// HTTP 失败 / 连接失败 / 畸形响应 → None（静默，不 panic、不外泄错误）。
@@ -276,7 +207,6 @@ mod tests {
         });
         let target = TitleTarget {
             url: format!("http://{addr}/v1/messages"),
-            protocol: TitleProtocol::Anthropic,
             key: None,
             model: "m".into(),
         };
@@ -289,7 +219,6 @@ mod tests {
         // 连接被拒（端口 1 无监听者）。
         let target = TitleTarget {
             url: "http://127.0.0.1:1/v1/messages".into(),
-            protocol: TitleProtocol::Anthropic,
             key: None,
             model: "m".into(),
         };
@@ -318,7 +247,6 @@ mod tests {
         });
         let target = TitleTarget {
             url: format!("http://{addr2}/v1/messages"),
-            protocol: TitleProtocol::Anthropic,
             key: None,
             model: "m".into(),
         };

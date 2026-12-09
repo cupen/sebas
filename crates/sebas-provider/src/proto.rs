@@ -1,10 +1,8 @@
 //! 上游 provider 的 API 协议面（原 `sebas-router::proto` 的 `WireProtocol`）。
 //!
-//! 纯透传模式下决定请求/响应的格式归约（Anthropic 客户端走 Anthropic
-//! provider，OpenAI 同理），不做协议转换。OpenAI 家族拆两档：`OpenAiChat`
-//! （chat completions 及其余 OpenAI 端点）与 `OpenAiResponses`（Responses
-//! API）——两者可指向 provider 的不同 base_url 槽位（见
-//! `crate::config::ProviderConfig::url_for`），wire 格式仍同族。
+//! 工作台内核只拨 Anthropic Messages；这里保留的 OpenAI 两档**只服务
+//! `sebas fake-provider`**（按请求路径归约应答形状，让场景模型的错误面在
+//! OpenAI 家族下也有对应形状），不再是 provider 行上的可配项。
 //!
 //! Renamed from `Protocol` to disambiguate from
 //! `sebas_acp::AgentProtocol` (which carries the same meaning but at the

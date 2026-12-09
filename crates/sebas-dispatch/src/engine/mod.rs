@@ -11,7 +11,6 @@ mod checkpoint;
 mod events;
 mod inbound;
 mod maps;
-pub mod provider_card;
 pub mod stall;
 
 pub use events::{
@@ -34,7 +33,6 @@ use crate::card_events::{
 use crate::card_state::{CardState, CardUsage};
 use crate::cards::CardConfig;
 use crate::commands::{Command, RouterAction};
-use crate::crud::ProviderForms;
 use crate::state::{Mapping, SessionMap};
 use sebas_acp::manager::SessionManager;
 use sebas_acp::session::{DriverCommand, DriverEvent};
@@ -282,12 +280,6 @@ pub struct DispatchHandle {
     /// SetMode 失败的非终态 `Error` 到达时取走：失败据实翻卡 + 写 turn 流
     /// 事件契约。随事件消费或会话终结清空，无持久化。
     auto_mode_switches: AutoModeSwitchMap,
-    /// Provider CRUD 表单实例（`/provider` 命令 + 卡片回调路由）。
-    /// 未接线（None）时 `/provider` 落到 HelpText，表单回调仅记日志。
-    /// `ProviderForms` 包含 preset + custom 两张表单（共享同一个 overlay 文件），
-    /// 列表卡上有两个「＋ 新增」按钮分别走对应表单；编辑/删除按 item.preset
-    /// 是否设置路由到对应表单。
-    provider_forms: Option<Arc<ProviderForms>>,
     /// SessionManager handle used by WebUI close (kills the child process)
     /// and by tests that drive `web_send_message` flows. `None` for router
     /// instances that never spawn a child (e.g. pure mapping tests).
@@ -442,7 +434,6 @@ impl Clone for DispatchHandle {
             card_cfg: self.card_cfg.clone(),
             perm_cards: self.perm_cards.clone(),
             auto_mode_switches: self.auto_mode_switches.clone(),
-            provider_forms: self.provider_forms.clone(),
             mgr: self.mgr.clone(),
             native: self.native.clone(),
             active_session: self.active_session.clone(),
@@ -492,34 +483,23 @@ impl DispatchHandle {
         card_cfg: CardConfig,
         channel_buffer: usize,
     ) -> (Self, mpsc::Receiver<Out>) {
-        Self::new_with_provider_form(map, card_cfg, channel_buffer, None, None)
+        Self::new_with_details(map, card_cfg, channel_buffer, None, None)
     }
 
     /// 带 SessionManager 的构造（生产/WebUI 用法）。
     pub fn new_with_manager(
         map: SessionMap,
         card_cfg: CardConfig,
+        channel_buffer: usize,
         mgr: Arc<SessionManager>,
     ) -> (Self, mpsc::Receiver<Out>) {
-        Self::new_with_details(map, card_cfg, 256, None, Some(mgr), None)
-    }
-
-    /// 带 provider CRUD 表单的完整构造（root crate 启动时注入）。
-    pub fn new_with_provider_form(
-        map: SessionMap,
-        card_cfg: CardConfig,
-        channel_buffer: usize,
-        provider_forms: Option<Arc<ProviderForms>>,
-        mgr: Option<Arc<SessionManager>>,
-    ) -> (Self, mpsc::Receiver<Out>) {
-        Self::new_with_details(map, card_cfg, channel_buffer, provider_forms, mgr, None)
+        Self::new_with_details(map, card_cfg, channel_buffer, Some(mgr), None)
     }
 
     fn new_with_details(
         map: SessionMap,
         card_cfg: CardConfig,
         channel_buffer: usize,
-        provider_forms: Option<Arc<ProviderForms>>,
         mgr: Option<Arc<SessionManager>>,
         native: crate::native_bridge::NativeBridge,
     ) -> (Self, mpsc::Receiver<Out>) {
@@ -537,7 +517,6 @@ impl DispatchHandle {
                 card_cfg: Arc::new(RwLock::new(card_cfg)),
                 perm_cards: PermCardMap::default(),
                 auto_mode_switches: AutoModeSwitchMap::default(),
-                provider_forms,
                 mgr,
                 native: Arc::new(RwLock::new(native)),
                 active_session: Arc::new(RwLock::new(None)),

@@ -293,8 +293,12 @@ pub fn build_router_with_auth(
             "/api/permissions/{request_id}/answer",
             post(api::answer_permission),
         )
-        .route("/api/provider-presets", get(routes::provider_presets))
-        .route("/api/provider-defaults", get(routes::provider_defaults))
+        .route(
+            "/api/provider-defaults",
+            get(routes::provider_defaults)
+                .put(routes::provider_defaults_set)
+                .delete(routes::provider_defaults_clear),
+        )
         .route("/api/providers", get(routes::providers_list))
         .route("/api/about", get(api::about))
         // add-usage-statistics 3.1：usage 时序聚合反代。
@@ -396,12 +400,6 @@ pub fn build_router_with_auth(
             axum::routing::put(routes::provider_update).delete(routes::provider_delete),
         )
         .route("/api/providers/{name}/probe", post(routes::provider_probe))
-        // revamp-provider-editor 2.1：草稿探测（POST-only + loopback origin，
-        // 与其余 provider 写面同守卫；权限表按只读 probe 豁免）。
-        .route(
-            "/api/providers/probe-draft",
-            post(routes::provider_probe_draft),
-        )
         // add-agent-settings-and-session-titles 4.1：agent 管理面（增删改）；
         // 读面 GET /api/agents 在 core 路由里（driver-free catalog）。
         .route("/api/agents", post(routes::agent_create))
@@ -464,8 +462,8 @@ fn is_protected_path(path: &str) -> bool {
 /// | 路由面 | 方法 | 权限 |
 /// |---|---|---|
 /// | `/api/users*`（列表/创建/改密/改角色/启停/删除） | 全部 | `users.manage`（仅 root） |
-/// | `/api/providers*` 写（增/改/删，含 key 材料） | 非安全方法 | `settings.manage`（root/admin）；`POST /api/providers/{name}/probe` 与 `POST /api/providers/probe-draft` 是只读拨测，豁免 |
-/// | `/api/provider-presets`、`/api/provider-defaults` | 全部 | 无（认证即可读） |
+/// | `/api/providers*` 写（增/改/删，含 key 材料） | 非安全方法 | `settings.manage`（root/admin）；`POST /api/providers/{name}/probe` 是只读拨测，豁免 |
+/// | `/api/provider-defaults` 写（设默认 / 清默认） | 非安全方法 | `settings.manage`（root/admin）；GET 只读 |
 /// | `/api/skills*` 写（sync 投影 / 删除改仓） | 非安全方法 | `settings.manage` |
 /// | `/api/agents*` 写（增/改/删；`agents.manage` 折叠进 settings 档） | 非安全方法 | `settings.manage` |
 /// | `/api/settings` 写（卡片/显示偏好） | 非安全方法 | `settings.manage` |
@@ -484,16 +482,15 @@ pub fn required_permission(path: &str, method: &str) -> Option<Permission> {
         return Some(Permission::UsersManage);
     }
     // provider 管理面：变更面挂 settings.manage；读面保持登录门；
-    // `POST /api/providers/{name}/probe` 与 `POST /api/providers/probe-draft`
-    // 都是只读拨测，不执法。
+    // `POST /api/providers/{name}/probe` 只读拨测不执法。
     if path == "/api/providers" || path.starts_with("/api/providers/") {
-        if method == "POST" && (path.ends_with("/probe") || path == "/api/providers/probe-draft") {
+        if method == "POST" && path.ends_with("/probe") {
             return None;
         }
         return mutating.then_some(Permission::SettingsManage);
     }
-    if path == "/api/provider-presets" || path == "/api/provider-defaults" {
-        return None;
+    if path == "/api/provider-defaults" {
+        return mutating.then_some(Permission::SettingsManage);
     }
     // skills 管理面：读维持登录门；删除与 sync（投影 + 清理落点）都是可触发
     // 删除效果的写动作，与 provider 变更面同键。
@@ -1721,44 +1718,6 @@ mod auth_guard_tests {
         .await;
         assert_ne!(status, StatusCode::FORBIDDEN, "probe 不按角色执法: {body}");
 
-        // revamp-provider-editor：草稿探测同样是只读豁免（缺 base_url → 400，
-        // 不是 403——角色门没有拦它）。
-        let (status, body) = req_simple(
-            app.clone(),
-            "POST",
-            "/api/providers/probe-draft",
-            Some(&bob),
-            Some("{}".to_string()),
-        )
-        .await;
-        assert_ne!(
-            status,
-            StatusCode::FORBIDDEN,
-            "草稿探测不按角色执法: {status} {body}"
-        );
-        assert_eq!(status, StatusCode::BAD_REQUEST, "缺 base_url → 400: {body}");
-
-        // 一个合法草稿（协议 fake、零网络）被真正服务——只读豁免不只是「没被
-        // 403」，而是 member 能拿到结果（provider-management「Draft probe
-        // stays ungated」：the probe is served）。
-        let (status, body) = req_simple(
-            app.clone(),
-            "POST",
-            "/api/providers/probe-draft",
-            Some(&bob),
-            Some(r#"{"protocol":"fake"}"#.to_string()),
-        )
-        .await;
-        assert_eq!(
-            status,
-            StatusCode::OK,
-            "member 的合法草稿探测必须被服务: {status} {body}"
-        );
-        assert!(
-            body.contains("test/full"),
-            "草稿探测回场景模型清单: {body}"
-        );
-
         // 未登录仍被登录门拦。
         let (status, _) = req_simple(app, "POST", "/api/providers", None, None).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
@@ -2254,14 +2213,14 @@ mod auth_guard_tests {
             );
         }
         assert_eq!(required_permission("/api/providers/anthropic/probe", "POST"), None);
-        // revamp-provider-editor 2.1：草稿探测与编辑态 probe 同为只读豁免。
-        assert_eq!(
-            required_permission("/api/providers/probe-draft", "POST"),
-            None
-        );
         assert_eq!(required_permission("/api/providers", "GET"), None);
-        assert_eq!(required_permission("/api/provider-presets", "GET"), None);
         assert_eq!(required_permission("/api/provider-defaults", "GET"), None);
+        for method in ["PUT", "DELETE"] {
+            assert_eq!(
+                required_permission("/api/provider-defaults", method),
+                Some(Permission::SettingsManage)
+            );
+        }
         // skills / agents 写面 settings.manage，读面无词。
         assert_eq!(
             required_permission("/api/skills/sync", "POST"),
@@ -2303,561 +2262,6 @@ mod auth_guard_tests {
             assert_eq!(required_permission(uri, "GET"), None, "{uri}");
             assert_eq!(required_permission(uri, "POST"), None, "{uri}");
         }
-    }
-}
-
-#[cfg(test)]
-mod provider_editor_route_tests {
-    //! （revamp-provider-editor 1.1/2.1/2.2/3.1）provider 编辑器后端的路由级
-    //! 单测：create 只写提交字段、PUT 经真实 store 的保全 merge、草稿探测的
-    //! 405/403/不落库/无 Authorization 头/失败净化/fake 场景清单，以及
-    //! `/api/provider-presets` 的 fake 入口门标志。
-
-    use super::*;
-    use crate::session_backend::{FakeBackend, InProcessBackend};
-    use axum::extract::ConnectInfo;
-    use http_body_util::BodyExt;
-    use sebas_dispatch::test_engine::{EngineGuard, install_fresh};
-    use sebas_dispatch::{DispatchHandle, SessionMap};
-    use std::net::{IpAddr, SocketAddr};
-    use tower::ServiceExt;
-
-    fn test_addr() -> SocketAddr {
-        SocketAddr::new(IpAddr::from([127, 0, 0, 1]), 12345)
-    }
-
-    /// 发一个请求（可选 origin / body），返回 `(status, body)`。
-    async fn request(
-        app: Router,
-        method: &str,
-        uri: &str,
-        origin: Option<&str>,
-        body: Option<String>,
-    ) -> (StatusCode, String) {
-        let mut builder = axum::http::Request::builder()
-            .method(method)
-            .uri(uri)
-            .header("host", "127.0.0.1:12345")
-            .extension(ConnectInfo(test_addr()));
-        if let Some(o) = origin {
-            builder = builder.header("origin", o);
-        }
-        if body.is_some() {
-            builder = builder.header("content-type", "application/json");
-        }
-        let req = builder.body(Body::from(body.unwrap_or_default())).unwrap();
-        let resp = app.oneshot(req).await.unwrap();
-        let status = resp.status();
-        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
-        (status, String::from_utf8_lossy(&bytes).to_string())
-    }
-
-    /// 无 store 依赖的面（草稿探测、presets 500 以外的路由姿态）。
-    fn fake_app() -> Router {
-        build_router_with(
-            Arc::new(FakeBackend::new()),
-            RouterInfo::default(),
-            CardConfig::default(),
-            WebUiOptions::default(),
-        )
-    }
-
-    /// 真 store 的 app：InProcessBackend + 全新内存引擎（guard 必须活到测试结束，
-    /// 全局引擎是进程级槽）。
-    fn engine_app() -> (Router, Arc<InProcessBackend>, EngineGuard) {
-        let guard = install_fresh();
-        let (dispatch, _out_rx) = DispatchHandle::new(SessionMap::new());
-        let backend = Arc::new(InProcessBackend::new(dispatch));
-        let app = build_router_with(
-            backend.clone(),
-            RouterInfo::default(),
-            CardConfig::default(),
-            WebUiOptions::default(),
-        );
-        (app, backend, guard)
-    }
-
-    /// store 里 provider 条目的当前落盘形状（不经 admin 行投影）。
-    async fn stored_item(backend: &Arc<InProcessBackend>, name: &str) -> serde_json::Value {
-        let snapshot = backend
-            .state_snapshot("providers")
-            .await
-            .expect("providers snapshot");
-        snapshot
-            .get("providers")
-            .and_then(|p| p.get(name))
-            .cloned()
-            .unwrap_or(serde_json::Value::Null)
-    }
-
-    const FULL_SEED: &str = r#"{
-        "name": "p1",
-        "protocol": "openai",
-        "base_url_anthropic": "https://anth.example",
-        "base_url_openai_chat": "https://chat.example/v1",
-        "api_key": "sk-stored",
-        "default_model": "m1",
-        "models": [{"id": "m1", "tags": ["vision"]}],
-        "model_map": {"a": "b"}
-    }"#;
-
-    /// create 只写提交字段（不做 merge、不补默认值）。
-    #[tokio::test]
-    async fn provider_create_writes_exactly_the_submitted_fields() {
-        let (app, backend, _engine) = engine_app();
-        let (status, body) = request(
-            app,
-            "POST",
-            "/api/providers",
-            None,
-            Some(r#"{"name":"p1","api_key":"sk-1"}"#.to_string()),
-        )
-        .await;
-        assert_eq!(status, StatusCode::CREATED, "{body}");
-        let item = stored_item(&backend, "p1").await;
-        let obj = item.as_object().expect("stored item is an object");
-        assert_eq!(obj.len(), 2, "create 只写提交字段: {item}");
-        assert_eq!(obj["name"], "p1");
-        assert_eq!(obj["api_key"], "sk-1");
-    }
-
-    /// PUT 经真实 store 的部分更新：省略的字段保留（编辑器不暴露的
-    /// protocol / model_map / 模型目录 / OpenAI 槽位一次保存不被抹掉）。
-    #[tokio::test]
-    async fn provider_update_preserves_omitted_fields_in_the_store() {
-        let (app, backend, _engine) = engine_app();
-        let (status, body) = request(
-            app.clone(),
-            "POST",
-            "/api/providers",
-            None,
-            Some(FULL_SEED.to_string()),
-        )
-        .await;
-        assert_eq!(status, StatusCode::CREATED, "{body}");
-        let (status, body) = request(
-            app,
-            "PUT",
-            "/api/providers/p1",
-            None,
-            Some(r#"{"default_model":"m2","api_key":""}"#.to_string()),
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK, "{body}");
-        let item = stored_item(&backend, "p1").await;
-        assert_eq!(item["default_model"], "m2");
-        assert_eq!(item["api_key"], "sk-stored", "空 key 保留存量: {item}");
-        assert_eq!(item["protocol"], "openai", "{item}");
-        assert_eq!(item["model_map"], serde_json::json!({"a": "b"}), "{item}");
-        assert_eq!(
-            item["models"],
-            serde_json::json!([{"id": "m1", "tags": ["vision"]}]),
-            "{item}"
-        );
-        assert_eq!(item["base_url_openai_chat"], "https://chat.example/v1");
-        assert_eq!(item["base_url_anthropic"], "https://anth.example");
-    }
-
-    /// PUT 的清除语义经真实 store：空串清槽位、null 清 key、`models: []` 留空目录。
-    #[tokio::test]
-    async fn provider_update_clears_explicit_empty_and_null_fields() {
-        let (app, backend, _engine) = engine_app();
-        let (status, body) = request(
-            app.clone(),
-            "POST",
-            "/api/providers",
-            None,
-            Some(FULL_SEED.to_string()),
-        )
-        .await;
-        assert_eq!(status, StatusCode::CREATED, "{body}");
-        let (status, body) = request(
-            app,
-            "PUT",
-            "/api/providers/p1",
-            None,
-            Some(r#"{"base_url_openai_chat":"","api_key":null,"models":[]}"#.to_string()),
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK, "{body}");
-        let item = stored_item(&backend, "p1").await;
-        assert!(
-            item.get("base_url_openai_chat").is_none(),
-            "空串必须清该槽位: {item}"
-        );
-        assert!(item.get("api_key").is_none(), "null 必须清 key: {item}");
-        assert_eq!(
-            item["models"],
-            serde_json::json!([]),
-            "空目录原样保留: {item}"
-        );
-        assert_eq!(item["base_url_anthropic"], "https://anth.example");
-    }
-
-    /// 未知字段仍交给域层拒绝（400；不被 merge 静默吞掉）。
-    #[tokio::test]
-    async fn provider_update_rejects_unknown_fields_through_the_domain_layer() {
-        let (app, backend, _engine) = engine_app();
-        let (status, _body) = request(
-            app.clone(),
-            "POST",
-            "/api/providers",
-            None,
-            Some(FULL_SEED.to_string()),
-        )
-        .await;
-        assert_eq!(status, StatusCode::CREATED);
-        let (status, body) = request(
-            app,
-            "PUT",
-            "/api/providers/p1",
-            None,
-            Some(r#"{"surprise_field":1}"#.to_string()),
-        )
-        .await;
-        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
-        assert!(body.contains("surprise_field"), "{body}");
-        let item = stored_item(&backend, "p1").await;
-        assert_eq!(item["protocol"], "openai", "拒绝的写入不落任何字段: {item}");
-    }
-
-    /// 草稿探测：POST-only（GET → 405）+ 非 loopback origin（403）。
-    #[tokio::test]
-    async fn draft_probe_is_post_only_and_origin_checked() {
-        let app = fake_app();
-        let (status, _) =
-            request(app.clone(), "GET", "/api/providers/probe-draft", None, None).await;
-        assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
-        let (status, _) = request(
-            app,
-            "POST",
-            "/api/providers/probe-draft",
-            Some("https://evil.example"),
-            Some(r#"{"base_url":"https://x"}"#.to_string()),
-        )
-        .await;
-        assert_eq!(status, StatusCode::FORBIDDEN);
-    }
-
-    /// 无 key 的草稿探测：上游请求不带 Authorization 头；返回 `{models}`。
-    #[tokio::test]
-    async fn draft_probe_without_key_sends_no_authorization_header() {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind mock upstream");
-        let addr = listener.local_addr().expect("mock addr");
-        let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            use std::io::{Read, Write};
-            if let Ok((mut s, _)) = listener.accept() {
-                let mut buf = [0u8; 4096];
-                let n = s.read(&mut buf).unwrap_or(0);
-                let _ = tx.send(String::from_utf8_lossy(&buf[..n]).to_string());
-                let body = r#"{"object":"list","data":[{"id":"m1"},{"id":"m2"}]}"#;
-                let resp = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                    body.len(),
-                    body
-                );
-                let _ = s.write_all(resp.as_bytes());
-            }
-        });
-
-        let app = fake_app();
-        let (status, body) = request(
-            app,
-            "POST",
-            "/api/providers/probe-draft",
-            None,
-            Some(serde_json::json!({"base_url": format!("http://{addr}")}).to_string()),
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK, "{body}");
-        let v: serde_json::Value = serde_json::from_str(&body).expect("json body");
-        assert_eq!(v["models"], serde_json::json!(["m1", "m2"]), "{v}");
-        assert!(v.get("provider").is_none(), "草稿探测响应只含 models: {v}");
-
-        let head = rx
-            .recv_timeout(std::time::Duration::from_secs(5))
-            .expect("mock upstream saw the request");
-        assert!(head.starts_with("GET /v1/models"), "{head}");
-        assert!(
-            !head.to_ascii_lowercase().contains("authorization:"),
-            "无 key 不得带 Authorization 头: {head}"
-        );
-    }
-
-    /// `protocol = "fake"`：回场景清单、零网络（base_url 指向关闭端口也不拨）。
-    #[tokio::test]
-    async fn draft_probe_fake_protocol_answers_the_scenario_catalogue() {
-        let app = fake_app();
-        let (status, body) = request(
-            app,
-            "POST",
-            "/api/providers/probe-draft",
-            None,
-            Some(
-                serde_json::json!({
-                    "protocol": "fake",
-                    "base_url": "http://127.0.0.1:1",
-                })
-                .to_string(),
-            ),
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK, "{body}");
-        let v: serde_json::Value = serde_json::from_str(&body).expect("json body");
-        assert_eq!(
-            v["models"],
-            serde_json::json!(sebas_provider::inprocess::scenario_model_ids())
-        );
-    }
-
-    /// 草稿探测不落库：store 里没有任何 provider 条目。
-    #[tokio::test]
-    async fn draft_probe_persists_nothing() {
-        let (app, backend, _engine) = engine_app();
-        let (status, body) = request(
-            app,
-            "POST",
-            "/api/providers/probe-draft",
-            None,
-            Some(r#"{"protocol":"fake"}"#.to_string()),
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK, "{body}");
-        let snapshot = backend
-            .state_snapshot("providers")
-            .await
-            .expect("providers snapshot");
-        let providers = snapshot
-            .get("providers")
-            .and_then(serde_json::Value::as_object)
-            .expect("providers object");
-        assert!(providers.is_empty(), "草稿探测不落库: {snapshot}");
-    }
-
-    /// 上游失败：502 + 净化原因（不含 key 材料）。
-    #[tokio::test]
-    async fn draft_probe_failure_is_sanitized() {
-        // 拿一个确定关闭的端口（绑定后立即释放）。
-        let closed = std::net::TcpListener::bind("127.0.0.1:0").expect("bind closed port");
-        let addr = closed.local_addr().expect("closed addr");
-        drop(closed);
-
-        let app = fake_app();
-        let (status, body) = request(
-            app,
-            "POST",
-            "/api/providers/probe-draft",
-            None,
-            Some(
-                serde_json::json!({
-                    "base_url": format!("http://{addr}"),
-                    "api_key": "sk-leaky-draft",
-                })
-                .to_string(),
-            ),
-        )
-        .await;
-        assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
-        assert!(!body.contains("sk-leaky-draft"), "错误串不得含 key: {body}");
-        assert!(body.contains("草稿探测失败"), "{body}");
-    }
-
-    /// `/api/provider-presets` 追加 `fake_entry_enabled`（debug 构建为真）与
-    /// 每个 preset 条目的 `api_key_env_set`（布尔，env 就绪提示）。
-    #[tokio::test]
-    async fn provider_presets_carries_the_fake_entry_flag_and_env_status() {
-        let (app, _backend, _engine) = engine_app();
-        let (status, body) = request(app, "GET", "/api/provider-presets", None, None).await;
-        assert_eq!(status, StatusCode::OK, "{body}");
-        let v: serde_json::Value = serde_json::from_str(&body).expect("json body");
-        assert_eq!(
-            v["fake_entry_enabled"],
-            serde_json::Value::Bool(true),
-            "debug 构建必须报 fake 入口开启: {v}"
-        );
-        let presets = v["presets"]
-            .as_array()
-            .filter(|p| !p.is_empty())
-            .expect("preset 表仍随响应下发");
-        for entry in presets {
-            assert!(
-                entry["api_key_env_set"].is_boolean(),
-                "每个 preset 条目必须带布尔 api_key_env_set: {entry}"
-            );
-            assert!(entry["name"].is_string(), "{entry}");
-        }
-    }
-
-    /// 草稿探测带明文 key：上游请求带 `Authorization: Bearer <key>`，响应只含
-    /// `{models}` 且不回显 key（provider-management「key material never reaches
-    /// the result」/ webui「draft probe answers without storing」）。
-    #[tokio::test]
-    async fn draft_probe_with_key_sends_bearer_and_echoes_no_key() {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind mock upstream");
-        let addr = listener.local_addr().expect("mock addr");
-        let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            use std::io::{Read, Write};
-            if let Ok((mut s, _)) = listener.accept() {
-                let mut buf = [0u8; 4096];
-                let n = s.read(&mut buf).unwrap_or(0);
-                let _ = tx.send(String::from_utf8_lossy(&buf[..n]).to_string());
-                let body = r#"{"object":"list","data":[{"id":"m1"},{"id":"m2"}]}"#;
-                let resp = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                    body.len(),
-                    body
-                );
-                let _ = s.write_all(resp.as_bytes());
-            }
-        });
-
-        let app = fake_app();
-        let (status, body) = request(
-            app,
-            "POST",
-            "/api/providers/probe-draft",
-            None,
-            Some(
-                serde_json::json!({
-                    "base_url": format!("http://{addr}"),
-                    "api_key": "sk-draft-live",
-                })
-                .to_string(),
-            ),
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK, "{body}");
-        let v: serde_json::Value = serde_json::from_str(&body).expect("json body");
-        assert_eq!(v["models"], serde_json::json!(["m1", "m2"]), "{v}");
-        assert!(
-            !body.contains("sk-draft-live"),
-            "响应不得回显 key 材料: {body}"
-        );
-
-        let head = rx
-            .recv_timeout(std::time::Duration::from_secs(5))
-            .expect("mock upstream saw the request");
-        assert!(head.starts_with("GET /v1/models"), "{head}");
-        assert!(
-            head.to_ascii_lowercase()
-                .contains("authorization: bearer sk-draft-live"),
-            "带 key 时必须作为 Bearer 凭据发出: {head}"
-        );
-    }
-
-    /// `api_key_env` 不得触发任何进程环境读取：提交 `PATH`（恒在进程中）时，
-    /// 上游请求不带 Authorization，响应也不回显该环境值——凭据外泄路径的
-    /// 回归守卫（安全修复）。
-    #[tokio::test]
-    async fn draft_probe_ignores_api_key_env_names() {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind mock upstream");
-        let addr = listener.local_addr().expect("mock addr");
-        let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            use std::io::{Read, Write};
-            if let Ok((mut s, _)) = listener.accept() {
-                let mut buf = [0u8; 4096];
-                let n = s.read(&mut buf).unwrap_or(0);
-                let _ = tx.send(String::from_utf8_lossy(&buf[..n]).to_string());
-                let body = r#"{"object":"list","data":[{"id":"m1"},{"id":"m2"}]}"#;
-                let resp = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                    body.len(),
-                    body
-                );
-                let _ = s.write_all(resp.as_bytes());
-            }
-        });
-
-        let leaked = std::env::var("PATH").expect("PATH is always set in the test process");
-        let app = fake_app();
-        let (status, body) = request(
-            app,
-            "POST",
-            "/api/providers/probe-draft",
-            None,
-            Some(
-                serde_json::json!({
-                    "base_url": format!("http://{addr}"),
-                    "api_key_env": "PATH",
-                })
-                .to_string(),
-            ),
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK, "{body}");
-        let v: serde_json::Value = serde_json::from_str(&body).expect("json body");
-        assert_eq!(v["models"], serde_json::json!(["m1", "m2"]), "{v}");
-        assert!(!body.contains(&leaked), "响应不得回显环境变量值: {body}");
-
-        let head = rx
-            .recv_timeout(std::time::Duration::from_secs(5))
-            .expect("mock upstream saw the request");
-        assert!(head.starts_with("GET /v1/models"), "{head}");
-        assert!(
-            !head.to_ascii_lowercase().contains("authorization:"),
-            "api_key_env 绝不得解析为上游凭据: {head}"
-        );
-    }
-
-    /// 门的覆盖面只在 UI 渲染：store 照常接受 `protocol = "fake"` 行，且该行
-    /// 不携带任何端点或凭据（fake-provider-upstream「the gate does not restrict
-    /// the store」/「fake control stores no endpoint or credential」）。
-    #[tokio::test]
-    async fn provider_create_accepts_fake_rows_with_no_endpoint_or_key() {
-        let (app, backend, _engine) = engine_app();
-        let (status, body) = request(
-            app,
-            "POST",
-            "/api/providers",
-            None,
-            Some(r#"{"name":"fakey","protocol":"fake"}"#.to_string()),
-        )
-        .await;
-        assert_eq!(status, StatusCode::CREATED, "{body}");
-        let item = stored_item(&backend, "fakey").await;
-        let obj = item.as_object().expect("stored item is an object");
-        assert_eq!(obj.len(), 2, "fake 行只写 name + protocol: {item}");
-        assert_eq!(obj["protocol"], "fake", "{item}");
-        for absent in [
-            "base_url_anthropic",
-            "base_url_openai_chat",
-            "api_key",
-            "api_key_env",
-        ] {
-            assert!(
-                obj.get(absent).is_none(),
-                "fake 行不得携带端点/凭据 '{absent}': {item}"
-            );
-        }
-    }
-
-    /// 编辑态抓取的 store 探测对 fake 行回场景清单（provider-management
-    /// 「fake provider probe answers from the scenario catalogue」）：无 URL 的
-    /// fake 行若走 HTTP 路径会因「未配置任何 base URL」被 400 拒绝，200 + 场景
-    /// 清单即证明零外呼的短路生效。
-    #[tokio::test]
-    async fn store_probe_of_a_fake_row_answers_the_scenario_catalogue() {
-        let (app, _backend, _engine) = engine_app();
-        let (status, body) = request(
-            app.clone(),
-            "POST",
-            "/api/providers",
-            None,
-            Some(r#"{"name":"fakey","protocol":"fake"}"#.to_string()),
-        )
-        .await;
-        assert_eq!(status, StatusCode::CREATED, "{body}");
-        let (status, body) = request(app, "POST", "/api/providers/fakey/probe", None, None).await;
-        assert_eq!(status, StatusCode::OK, "{body}");
-        let v: serde_json::Value = serde_json::from_str(&body).expect("json body");
-        assert_eq!(
-            v["models"],
-            serde_json::json!(sebas_provider::inprocess::scenario_model_ids()),
-            "{v}"
-        );
     }
 }
 

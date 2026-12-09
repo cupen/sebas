@@ -16,7 +16,7 @@
 //!
 //! 两种激活面：
 //!
-//! - provider 级：`protocol = "fake"` 的 provider 行（根 crate 的解析层据此
+//! - provider 级：`base_url = "fake://"` 的 provider 行（根 crate 的解析层据此
 //!   装配本客户端，并跳过端点与凭据要求）；
 //! - model 级：[`FakeModelFallback`] 包在真实客户端外，模型名为 `fake` /
 //!   `fake/<scenario>` 时改走本模块（`test/*` 不拦截——真实 provider 上的
@@ -36,17 +36,21 @@ use sebas_llm::{LlmClient, LlmError, LlmEvent, LlmRequest, LlmTurn};
 use crate::anthropic_wire::AnthropicMessage;
 use crate::test_provider::{self, Scenario};
 
-/// provider 行上声明「进程内 fake」的 protocol 值。
-pub const FAKE_PROTOCOL: &str = "fake";
+/// provider 行上声明「进程内 fake」的 base_url 方案。
+pub const FAKE_BASE_URL: &str = "fake://";
 
-/// provider 行的 protocol 是否声明进程内 fake（大小写与首尾空白不敏感）。
-pub fn is_fake_protocol(protocol: &str) -> bool {
-    protocol.trim().eq_ignore_ascii_case(FAKE_PROTOCOL)
+/// provider 行的 base_url 是否声明进程内 fake（方案大小写与首尾空白不敏感；
+/// 必须整段匹配方案——`fakehost://` 是真端点）。
+pub fn is_fake_base_url(base_url: &str) -> bool {
+    let trimmed = base_url.trim();
+    trimmed.len() >= FAKE_BASE_URL.len()
+        && trimmed.as_bytes()[..FAKE_BASE_URL.len()]
+            .eq_ignore_ascii_case(FAKE_BASE_URL.as_bytes())
 }
 
 /// model 级激活：`fake` / `fake/<scenario>`。
 pub fn is_fake_model(model: &str) -> bool {
-    model == FAKE_PROTOCOL || model.starts_with("fake/")
+    model == "fake" || model.starts_with("fake/")
 }
 
 /// 进程内 fake 客户端：无状态、无 HTTP、无凭据。
@@ -433,12 +437,14 @@ mod tests {
     }
 
     #[test]
-    fn protocol_detection_is_explicit() {
-        assert!(is_fake_protocol("fake"));
-        assert!(is_fake_protocol(" FAKE "));
-        assert!(!is_fake_protocol("anthropic"));
-        assert!(!is_fake_protocol("auto"));
-        assert!(!is_fake_protocol(""));
+    fn base_url_detection_is_explicit() {
+        assert!(is_fake_base_url("fake://"));
+        assert!(is_fake_base_url(" FAKE:// "));
+        assert!(is_fake_base_url("Fake://anything"));
+        assert!(!is_fake_base_url("fakehost://x"));
+        assert!(!is_fake_base_url("https://api.anthropic.com"));
+        assert!(!is_fake_base_url("fake"));
+        assert!(!is_fake_base_url(""));
     }
 
     #[test]

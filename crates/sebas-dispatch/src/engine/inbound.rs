@@ -17,7 +17,6 @@ use sebas_channels::{ChannelAction, ChannelEvent, ChannelKey};
 use sebas_domain::session::{SessionMode, SessionPhase};
 use serde_json::Value;
 use std::collections::BTreeMap;
-use std::sync::Arc;
 use std::time::Duration;
 
 /// Sentinel value passed as `msg_id` in `Out::SendCard` for help cards.
@@ -95,81 +94,50 @@ impl DispatchHandle {
         }
     }
 
-    /// 表单容器提交回调：按负载里的 `form` 字段路由到已接线的 CRUD 表单
-    /// （provider-preset / provider-custom 共两张）或「Provider 管理」主卡的
-    /// 新交互（bead sebas-63f.5：provider-mode / provider-default-direct /
-    /// provider-list-select / provider-set-default-direct /
-    /// provider-delete-confirm / provider-create-preset / provider-create-custom）。
-    /// 未接线的表单仅记日志，不静默吞掉。
+    /// 表单容器提交回调。本期没有接线的 CRUD 表单：带 ACP 按钮标记的负载
+    /// 重入按钮路径（权限回复不能被吞），其余在 WARN 级点名未接线的表单名
+    /// ——不静默吞掉点击。
     async fn on_form_cb(
         &self,
         key: ChannelKey,
         value: Value,
-        form_value: BTreeMap<String, Value>,
-        message_id: Option<String>,
+        _form_value: BTreeMap<String, Value>,
+        _message_id: Option<String>,
     ) {
         tracing::debug!(?key, ?value, "form callback received");
         let form_name = value.get("form").and_then(Value::as_str).unwrap_or("");
-
-        // Provider 管理主卡的新 form 名（select_static / 按钮的 callback
-        // value 共用此判别字段）。先于既有 provider_forms 路由尝试——
-        // 任何本模块接管的 form 名都不会落到既有表单上。
-        if let Some(out) =
-            super::provider_card::dispatch(self, &key, &value, &form_value, message_id.clone())
-                .await
-        {
-            self.emit(out).await;
+        // Wire drift must never swallow a click silently: a form-routed
+        // payload carrying ACP button markers (session_id/request_id)
+        // re-enters the button path so permission replies still land;
+        // anything else is surfaced at WARN (not debug) so routing gaps
+        // stay visible at default log levels.
+        let acp_button_payload =
+            value.get("session_id").is_some() || value.get("request_id").is_some();
+        if acp_button_payload {
+            tracing::warn!(
+                ?value,
+                "form-routed callback carries ACP button payload; retrying as button"
+            );
+            let action = ChannelAction {
+                session_id: value
+                    .get("session_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string(),
+                request_id: value
+                    .get("request_id")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+                decision: value
+                    .get("decision")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+                value,
+            };
+            self.on_button(key, action).await;
             return;
         }
-
-        let routed = match &self.provider_forms {
-            Some(forms) => {
-                if let Some(form) = forms.dispatch(form_name) {
-                    let out = form
-                        .handle(key.clone(), &value, &form_value, message_id)
-                        .await;
-                    self.emit(out).await;
-                    true
-                } else {
-                    false
-                }
-            }
-            None => false,
-        };
-        if !routed {
-            // Wire drift must never swallow a click silently: a form-routed
-            // payload carrying ACP button markers (session_id/request_id)
-            // re-enters the button path so permission replies still land;
-            // anything else is surfaced at WARN (not debug) so routing gaps
-            // stay visible at default log levels.
-            let acp_button_payload =
-                value.get("session_id").is_some() || value.get("request_id").is_some();
-            if acp_button_payload {
-                tracing::warn!(
-                    ?value,
-                    "form-routed callback carries ACP button payload; retrying as button"
-                );
-                let action = ChannelAction {
-                    session_id: value
-                        .get("session_id")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default()
-                        .to_string(),
-                    request_id: value
-                        .get("request_id")
-                        .and_then(Value::as_str)
-                        .map(str::to_owned),
-                    decision: value
-                        .get("decision")
-                        .and_then(Value::as_str)
-                        .map(str::to_owned),
-                    value,
-                };
-                self.on_button(key, action).await;
-                return;
-            }
-            tracing::warn!(?form_name, "form callback for unwired form; ignored");
-        }
+        tracing::warn!(?form_name, "form callback for unwired form; ignored");
     }
 
     async fn on_text(&self, key: ChannelKey, text: String, reply_to: Option<String>) {
@@ -255,7 +223,6 @@ impl DispatchHandle {
             Command::Webui => {
                 self.request_watchdog_webui(key).await;
             }
-            Command::Provider => self.on_provider(key).await,
             Command::PassThrough(p) => {
                 // 原生会话续聊（make-feishu-optional-webui-primary）：key 已是
                 // agent-* 前缀 → 走桥，不经 acp 的 route_text/continue_session。
@@ -525,100 +492,6 @@ impl DispatchHandle {
                 return;
             }
         }
-        // Provider 管理主卡的新按钮（mode / 设默认 / 删除 / ＋ 新增预设/自定义
-        // / 探测 model 列表 / 探测 apply / 返回）。优先路由于既有 provider_forms，
-        // 避免模式按钮被误投到既有 form 的 `{form, op, id}` 分发上。
-        if let Some(p) = payload.as_ref()
-            && p.get("form").and_then(Value::as_str).is_some_and(|f| {
-                matches!(
-                    f,
-                    super::provider_card::FORM_MODE
-                        | super::provider_card::FORM_SET_DEFAULT_DIRECT
-                        | super::provider_card::FORM_DELETE_CONFIRM
-                        | super::provider_card::FORM_CREATE_PRESET
-                        | super::provider_card::FORM_CREATE_CUSTOM
-                        | super::provider_card::FORM_PROBE
-                        | super::provider_card::FORM_PROBE_APPLY
-                        | super::provider_card::FORM_BACK
-                )
-            })
-        {
-            let message_id = action
-                .value
-                .pointer("/context/open_message_id")
-                .and_then(Value::as_str)
-                .map(str::to_owned);
-            if let Some(out) =
-                super::provider_card::dispatch(self, &key, p, &BTreeMap::new(), message_id).await
-            {
-                self.emit(out).await;
-                return;
-            }
-        }
-
-        // Provider CRUD 按钮（新增/编辑/删除）与 ACP 会话无关，优先路由，
-        // 避免权限卡的 session 存活检查误伤（例如聊天里没有活跃会话时仍可管理 provider）。
-        if let Some(forms) = &self.provider_forms {
-            let payload = action.value.pointer("/action/value").cloned();
-            let op = payload
-                .as_ref()
-                .and_then(Value::as_object)
-                .and_then(|p| p.get("op"))
-                .and_then(Value::as_str);
-            let target = match op {
-                // create 按钮：payload.form 直接指明走 preset 还是 custom。
-                Some("create") => payload
-                    .as_ref()
-                    .and_then(Value::as_object)
-                    .and_then(|p| p.get("form"))
-                    .and_then(Value::as_str)
-                    .and_then(|n| forms.dispatch(n))
-                    .map(Arc::clone),
-                // edit/delete：按存储里 item.preset 是否设置判定走哪张表单。
-                Some("edit") | Some("delete") => {
-                    let id = payload
-                        .as_ref()
-                        .and_then(Value::as_object)
-                        .and_then(|p| p.get("id"))
-                        .and_then(Value::as_str);
-                    match id {
-                        Some(id) => forms.pick_for_edit(id).await,
-                        None => None,
-                    }
-                }
-                _ => None,
-            };
-            if let Some(form) = target {
-                let message_id = action
-                    .value
-                    .pointer("/context/open_message_id")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned);
-                let out = form
-                    .handle(
-                        key,
-                        payload.as_ref().unwrap_or(&Value::Null),
-                        &BTreeMap::new(),
-                        message_id,
-                    )
-                    .await;
-                self.emit(out).await;
-                return;
-            }
-            // 「取消」单独走 ProviderForms::cancel：直接渲染双入口列表卡
-            // （保留「＋ 新增（预设/自定义）」），不走单表单的 handle()，
-            // 否则会出现「取消后只剩一个 ＋ 新增按钮」的回归。
-            if op == Some("cancel") {
-                let message_id = action
-                    .value
-                    .pointer("/context/open_message_id")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned);
-                let out = forms.cancel(key, message_id).await;
-                self.emit(out).await;
-                return;
-            }
-        }
         // （下方保留原有的 ACP 按钮处理兜底：权限卡、ACP 操作按钮等）
         // If the session is gone (process exited / daemon restarted), the
         // permission reply has nowhere to go — tell the user instead of sending
@@ -790,17 +663,6 @@ impl DispatchHandle {
         })
         .await;
         Ok(())
-    }
-
-    /// `/provider`：渲染 Provider 管理主卡（mode + default-direct + 列表 +
-    /// 详情/新建面板，bead sebas-63f.5）。未接线时退回帮助。
-    async fn on_provider(&self, key: ChannelKey) {
-        if self.provider_forms.is_some() {
-            let out = super::provider_card::render_main_card(self, &key).await;
-            self.emit(out).await;
-        } else {
-            self.emit(Out::HelpText { key }).await;
-        }
     }
 
     async fn spawn_new(&self, key: ChannelKey, prompt: String, input_msg_id: Option<String>) {

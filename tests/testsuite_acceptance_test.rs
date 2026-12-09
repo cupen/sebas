@@ -470,19 +470,15 @@ mod model_and_provider {
             "the unavailable body must carry an operator-facing cause: {before}"
         );
 
-        // 1) 注册：哑 key + 指向 fake 上游的 anthropic 槽位 + 条目化模型目录。
+        // 1) 注册：哑 key + 指向 fake 上游的 base_url + 模型 id 列表。
         let (status, body) = post_json(
             &cli,
             &format!("{}/api/providers", sb.webui_url()),
             serde_json::json!({
                 "name": "fake",
-                "protocol": "anthropic",
-                "base_url_anthropic": fake.base_url,
+                "base_url": fake.base_url,
                 "api_key": "sk-fake-upstream-dummy",
-                "models": [
-                    { "id": "test/full", "tags": [] },
-                    { "id": "test/vision", "tags": ["vision"] }
-                ]
+                "models": ["test/full", "test/vision"]
             }),
         )
         .await
@@ -547,21 +543,12 @@ mod model_and_provider {
             .find(|p| p["name"] == "fake")
             .unwrap_or_else(|| panic!("registered provider must be listed: {listed}"));
         assert_eq!(row["api_key_configured"], true, "key is configured: {row}");
-        assert_eq!(row["base_url_anthropic"], fake.base_url.as_str());
-        let models = row["models"].as_array().expect("models entries");
-        assert!(
-            models.iter().any(|m| m["id"] == "test/full"),
-            "the model catalog round-trips: {row}"
-        );
-        let vision = models
-            .iter()
-            .find(|m| m["id"] == "test/vision")
-            .expect("vision entry");
-        assert!(
-            vision["tags"]
-                .as_array()
-                .is_some_and(|tags| tags.iter().any(|t| t == "vision")),
-            "capability tags are stored per entry: {vision}"
+        assert_eq!(row["base_url"], fake.base_url.as_str());
+        assert_eq!(row["usable"], true, "the row is kernel-serviceable: {row}");
+        assert_eq!(
+            row["models"],
+            serde_json::json!(["test/full", "test/vision"]),
+            "the model catalog round-trips as plain ids: {row}"
         );
 
         // 3) 默认 selection 经首启导入可见（provider 与本轮注册同一权威）。
@@ -630,8 +617,7 @@ mod model_and_provider {
             .put(format!("{}/api/providers/fake", sb.webui_url()))
             .json(&serde_json::json!({
                 "name": "fake",
-                "protocol": "anthropic",
-                "base_url_anthropic": fake.base_url,
+                "base_url": fake.base_url,
                 "api_key": "",
                 "models": ["test/full", "test/edited"]
             }))
@@ -693,7 +679,7 @@ mod model_and_provider {
 
     /// Built-in `sebas` slot journey（own-sebas-agent 6.x）：`agent: "sebas"`
     /// 的会话跑**进程内**内核（无子进程、无安装），provider 经 BFF 登记；
-    /// 本旅程的上游是**进程内 fake provider**（`protocol = "fake"`）——零假上游
+    /// 本旅程的上游是**进程内 fake provider**（`base_url = "fake://"`）——零假上游
     /// 子进程、零端口、零凭据。
     /// 断言：会话落 native 派发形 key、工具环收敛到 `test/full` 场景的确定性
     /// 终文本、模型面来自 provider 注册表（默认取模型面首个）。
@@ -718,7 +704,7 @@ mod model_and_provider {
             &format!("{}/api/providers", sb.webui_url()),
             serde_json::json!({
                 "name": "sebasup",
-                "protocol": "fake",
+                "base_url": "fake://",
                 "models": ["test/full", "test/text"],
             }),
         )

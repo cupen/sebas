@@ -619,8 +619,8 @@ test.describe('fix-webui-qa-round3 review 补层', () => {
       const created = await request.post('/api/providers', {
         data: {
           name: providerName,
-          base_url_anthropic: 'http://127.0.0.1:1/v1',
-          models: [{ id: 'probe-m', tags: [] }],
+          base_url: 'http://127.0.0.1:1',
+          models: ['probe-m'],
         },
       })
       expect(created.ok(), `provider create: ${await created.text()}`).toBe(true)

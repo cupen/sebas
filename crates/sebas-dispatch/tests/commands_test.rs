@@ -40,9 +40,14 @@ fn parses_help() {
     assert!(matches!(parse_command("/help"), Command::Help));
 }
 
+/// `/provider` 卡片命令已随 IM provider 卡片路径一起删除：现在按未知命令
+/// 透传。
 #[test]
-fn parses_provider() {
-    assert!(matches!(parse_command("/provider"), Command::Provider));
+fn provider_command_is_no_longer_parsed() {
+    assert_eq!(
+        parse_command("/provider"),
+        Command::PassThrough("/provider".into())
+    );
 }
 
 #[test]

@@ -3,11 +3,11 @@
 //! 本 crate 承接原 `sebas-router` 中与**网关运行**无关、但工作台与测试基础设施
 //! 需要的那部分：
 //!
-//! - [`models`]：静态模型能力表与 provider 模型条目（`ModelEntry` / 能力标记）；
-//! - [`config`]：内置 provider preset 表与顶层 `[provider.*]` 定义类型
-//!   （`ProviderConfig` / `ProviderPreset` / `parse_provider_seeds`）；
-//! - [`proto`]：上游协议面 `WireProtocol`（provider base_url 槽位选择共用）；
-//! - [`probe`]：`/v1/models` 一次性抓取；
+//! - [`config`]：provider 条目契约（`base_url` / `api_key` / `models`）与
+//!   `config.toml` 顶层 `[provider.*]` 种子解析——**校验只此一处**；
+//! - [`probe`]：`{base_url}/v1/models` 一次性抓取；
+//! - [`inprocess`]：进程内 fake provider 客户端（`base_url = "fake://"`）；
+//! - [`proto`]：上游协议面 `WireProtocol`（`sebas fake-provider` 路由面用）；
 //! - [`anthropic_wire`] / [`agent_loop`] / [`test_provider`] / [`fake_provider`]：
 //!   `sebas fake-provider` 假上游与 `test/<scenario>` 场景模型；
 //! - [`sse`]：场景响应流式计量所需的 `UsageInfo`。
@@ -29,7 +29,6 @@ pub mod config;
 pub mod fake_provider;
 /// 进程内 fake provider 客户端：零进程、零端口、零凭据（fake-provider-inprocess）。
 pub mod inprocess;
-pub mod models;
 pub mod probe;
 /// 上游 provider 的 API 协议面（原 `sebas-router::proto` 的 `WireProtocol`）。
 pub mod proto;

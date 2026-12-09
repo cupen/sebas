@@ -166,6 +166,12 @@ fn append_frame_texts(ev: &serde_json::Value) -> Vec<String> {
 /// 沙箱注入 provider 的 key（fake-provider journal 里看到的认证真值）。
 const SEBAS_E2E_KEY: &str = "sk-sebas-e2e-injected";
 
+/// 登记给内置内核的模型 id：**故意不是场景 id**（`test` / `test/*` 走上游
+/// 场景表，会绕过内置工具环规则与 `--scenario` 剧本）。真端点行必须带模型面
+/// （条目契约），因此登记一个上游视作未知 id 的模型——与旧「无模型面 → 兜底
+/// 模型」的形状一致。
+const SEBAS_E2E_MODEL: &str = "claude-sonnet-4-5";
+
 /// 组装「内置 sebas 槽位 → fake-provider 上游」栈（单进程：工作台与 in-process
 /// webui 同属一个 `sebas` child，无独立 webui 进程）。`scenario` 是可选
 /// `(文件名, 剧本 JSON)`：`None` 走 fake 内置规则（带 tools 无 tool_result →
@@ -186,22 +192,22 @@ async fn spawn_sebas_fake_provider_stack(
     (sb, fake, core)
 }
 
-/// BFF 建 provider（写入状态库）——内置内核的端点/密钥解析源。
+/// BFF 建 provider（写入状态库）——内置内核的端点/密钥/模型面解析源。
 ///
-/// **故意不登记模型面**：fake-provider 对已知场景 id（`test`、`test/text`…）走
-/// 场景应答，会绕过内置工具环规则与 `--scenario` 剧本；无模型面时内核落到兜底
-/// 模型（上游视作未知 id），内置规则与剧本才生效——这是本套件多数旅程依赖的
-/// 形状。带模型面的注册（含 UI 切换生效）由浏览器套件 `tasks.py` 的 native
-/// 装配覆盖。
+/// 模型面登记 [`SEBAS_E2E_MODEL`]（**故意不是场景 id**）：fake-provider 对已知
+/// 场景 id（`test`、`test/text`…）走场景应答，会绕过内置工具环规则与
+/// `--scenario` 剧本；上游视作未知 id 时内置规则与剧本才生效——这是本套件多数
+/// 旅程依赖的形状。带场景模型面的注册（含 UI 切换生效）由浏览器套件
+/// `tasks.py` 的 native 装配覆盖。
 async fn register_sebas_provider(cli: &reqwest::Client, sb: &Sandbox, base_url: &str) {
     let (status, body) = post_json(
         cli,
         &format!("{}/api/providers", sb.webui_url()),
         serde_json::json!({
             "name": "sebasup",
-            "protocol": "anthropic",
-            "base_url_anthropic": base_url,
+            "base_url": base_url,
             "api_key": SEBAS_E2E_KEY,
+            "models": [SEBAS_E2E_MODEL],
         }),
     )
     .await
@@ -233,7 +239,7 @@ async fn spawn_sebas_fake_stack(sub: &str) -> (Sandbox, tokio::process::Child) {
     (sb, core)
 }
 
-/// BFF 建**进程内 fake** provider（`protocol = "fake"`）：无端点、无凭据。
+/// BFF 建**进程内 fake** provider（`base_url = "fake://"`）：无端点、无凭据。
 ///
 /// 与 [`register_sebas_provider`] 同理**故意不登记模型面**：默认模型落
 /// `fake-provider`（非场景 id），进程内 fake 因此走内置工具环规则，既有旅程
@@ -242,7 +248,7 @@ async fn register_sebas_fake_provider(cli: &reqwest::Client, sb: &Sandbox) {
     let (status, body) = post_json(
         cli,
         &format!("{}/api/providers", sb.webui_url()),
-        serde_json::json!({ "name": "sebasup", "protocol": "fake" }),
+        serde_json::json!({ "name": "sebasup", "base_url": "fake://" }),
     )
     .await
     .expect("create in-process fake provider via BFF");
@@ -8868,7 +8874,7 @@ mod agent_catalog {
 // 「首回合零延迟、标题就绪后列表行原地更新；归档→恢复后标题仍在」的进程级
 // 证据。标题上游是本地 one-shot stub（anthropic 形状、可调延迟、NDJSON
 // journal 记下出站请求）——core 侧 auto_title 模块 reqwest 直连 provider 的
-// base_url_anthropic，不经 router、不碰真实上游。
+// base_url，不经 router、不碰真实上游。
 //
 // 聚焦头部的可视化原地更新（dashboard 渲染层）由 testsuite-webui / 主 agent
 // GUI 回归承担；这里钉的是 wire 半边：行投影（rail 重取读源）与
@@ -8887,7 +8893,7 @@ mod auto_title {
 
     /// 沙箱 + 标题上游 + provider 装配。spawn 前写 defaults.json（状态目录
     /// 的首启一次性导入通道：default provider = titlep / title-model）；起
-    /// core/webui 后经 BFF 建 provider（base_url_anthropic 指向本地 stub）。
+    /// core/webui 后经 BFF 建 provider（base_url 指向本地 stub）。
     /// stub 的应答被**闩住**（release 文件出现才放行）——「标题在途」窗口由
     /// 测试确定性控制。core/webui 句柄由调用方持有（kill_on_drop）。
     async fn sandbox_with_title_provider(
@@ -8911,8 +8917,9 @@ mod auto_title {
             &format!("{}/api/providers", sb.webui_url()),
             serde_json::json!({
                 "name": "titlep",
-                "base_url_anthropic": format!("http://127.0.0.1:{port}"),
+                "base_url": format!("http://127.0.0.1:{port}"),
                 "api_key": "sk-title-stub",
+                "models": ["title-model"],
             }),
         )
         .await
@@ -9644,7 +9651,7 @@ mod builtin_sebas_agent {
             .unwrap_or_else(|| panic!("no sebas execution body: {summary}"))
     }
 
-    /// 进程内 fake provider（`protocol = "fake"`）：**零子进程、零端口、零凭据**
+    /// 进程内 fake provider（`base_url = "fake://"`）：**零子进程、零端口、零凭据**
     /// 也能让内置 `sebas` 槽位可达并跑完一整回合——沙箱里自始至终只有工作台
     /// 一个进程。断言可达性翻转、探测面的场景清单、场景模型应答与本地用量
     /// 入账（全链路的每一段都被触达）。
@@ -9751,9 +9758,9 @@ mod builtin_sebas_agent {
             &format!("{}/api/providers", sb.webui_url()),
             serde_json::json!({
                 "name": "deadup",
-                "protocol": "anthropic",
-                "base_url_anthropic": format!("http://127.0.0.1:{dead}"),
+                "base_url": format!("http://127.0.0.1:{dead}"),
                 "api_key": "sk-dead-endpoint",
+                "models": ["real-model"],
             }),
         )
         .await

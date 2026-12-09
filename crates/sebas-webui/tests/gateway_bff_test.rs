@@ -3,8 +3,8 @@
 //! 的 state seam（retire-webui-router-surface 后 reload 代理已退役，
 //! webui 不再直连 router 进程）。
 //!
-//! - 3.2：create → GET 立即读到新值（无重启）；update / delete / aliases
-//!   / presets 走同一 seam。
+//! - 3.2：create → GET 立即读到新值（无重启）；update / delete / 默认选择
+//!   走同一 seam。
 //! - 3.3：core 不可达时 mutation 503、GET 不返回陈数据。
 //! - 既有守卫不变：GET → 405；非 loopback origin → 403。
 
@@ -143,10 +143,7 @@ fn snapshot_router_info() -> RouterInfo {
         has_auth: true,
         providers: vec![sebas_webui::models::ProviderInfo {
             name: "snapshot-provider".into(),
-            base_url_anthropic: Some("https://snapshot.example".into()),
-            base_url_openai_chat: None,
-            base_url_openai_responses: None,
-            preset: None,
+            base_url: Some("https://snapshot.example".into()),
         }],
     }
 }
@@ -246,28 +243,33 @@ async fn provider_create_is_immediately_visible_without_restart() {
     let v: serde_json::Value = serde_json::from_str(&body).unwrap();
     assert_eq!(v["providers"].as_array().unwrap().len(), 0, "{body}");
 
-    // 创建（preset deepseek；写经 providers 域落 core 状态库）。
+    // 创建（base_url + key + models；写经 providers 域落 core 状态库）。
     let (status, body) = json_request(
         &app,
         "POST",
         "/api/providers",
-        Some(r#"{"name":"alpha","preset":"deepseek","api_key":"sk-a"}"#.into()),
+        Some(
+            r#"{"name":"alpha","base_url":"https://api.deepseek.com/anthropic","api_key":"sk-a","models":["ds-chat","ds-reasoner"]}"#
+                .into(),
+        ),
     )
     .await;
     assert_eq!(status, StatusCode::CREATED, "{body}");
 
-    // GET 立即读到新值（无重启），preset 槽位从代码表物化。
+    // GET 立即读到新值（无重启）：行投影只有 base_url / models / 布尔。
     let (status, body) = json_request(&app, "GET", "/api/providers", None).await;
     assert_eq!(status, StatusCode::OK);
     let v: serde_json::Value = serde_json::from_str(&body).unwrap();
     let rows = v["providers"].as_array().unwrap();
     assert_eq!(rows.len(), 1, "{body}");
     assert_eq!(rows[0]["name"], "alpha");
-    assert_eq!(rows[0]["preset"], "deepseek");
+    assert_eq!(rows[0]["base_url"], "https://api.deepseek.com/anthropic");
     assert_eq!(
-        rows[0]["base_url_anthropic"], "https://api.deepseek.com/anthropic",
-        "preset 派生槽位由代码表物化: {body}"
+        rows[0]["models"],
+        serde_json::json!(["ds-chat", "ds-reasoner"]),
+        "{body}"
     );
+    assert_eq!(rows[0]["usable"], true, "{body}");
     assert_eq!(rows[0]["api_key_configured"], true, "明文 key → configured");
     assert!(!body.contains("sk-a"), "列表不得携带 key 材料: {body}");
 
@@ -286,7 +288,10 @@ async fn provider_mutation_semantics_preserved_over_core_store() {
         &app,
         "POST",
         "/api/providers",
-        Some(r#"{"name":"alpha","preset":"deepseek","api_key":"sk-keep"}"#.into()),
+        Some(
+            r#"{"name":"alpha","base_url":"https://api.deepseek.com/anthropic","api_key":"sk-keep","models":["ds-chat"]}"#
+                .into(),
+        ),
     )
     .await;
     assert_eq!(status, StatusCode::CREATED);
@@ -296,7 +301,7 @@ async fn provider_mutation_semantics_preserved_over_core_store() {
         &app,
         "POST",
         "/api/providers",
-        Some(r#"{"name":"alpha","preset":"deepseek"}"#.into()),
+        Some(r#"{"name":"alpha","base_url":"https://x","models":["m"]}"#.into()),
     )
     .await;
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
@@ -306,7 +311,10 @@ async fn provider_mutation_semantics_preserved_over_core_store() {
         &app,
         "PUT",
         "/api/providers/alpha",
-        Some(r#"{"name":"alpha","preset":"deepseek","api_key":""}"#.into()),
+        Some(
+            r#"{"name":"alpha","base_url":"https://api.deepseek.com/anthropic","api_key":"","models":["ds-chat"]}"#
+                .into(),
+        ),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
@@ -316,15 +324,28 @@ async fn provider_mutation_semantics_preserved_over_core_store() {
         .to_string();
     assert_eq!(key, "sk-keep", "空 key 提交须保留旧值");
 
-    // 非法条目（未知字段）→ 400（core 校验，typed rejection）。
+    // 非法条目 → 400（core 校验，typed rejection）：未知字段、已退休字段、
+    // 真端点行缺 models。
+    for payload in [
+        r#"{"name":"alpha","bogus_field":1}"#,
+        r#"{"name":"alpha","preset":"deepseek"}"#,
+        r#"{"name":"alpha","base_url":"https://x"}"#,
+    ] {
+        let (status, body) =
+            json_request(&app, "PUT", "/api/providers/alpha", Some(payload.into())).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{payload} → {body}");
+    }
+    // 创建期同一把关：缺 base_url 直接拒收（库里不会有「存得进去却永远
+    // 不可达」的行）。
     let (status, body) = json_request(
         &app,
-        "PUT",
-        "/api/providers/alpha",
-        Some(r#"{"name":"alpha","bogus_field":1}"#.into()),
+        "POST",
+        "/api/providers",
+        Some(r#"{"name":"urlless","api_key":"sk-x","models":["m"]}"#.into()),
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(body.contains("base_url"), "{body}");
 
     // 删除 → 200 且列表回到空。
     let (status, _) = json_request(&app, "DELETE", "/api/providers/alpha", None).await;
@@ -338,18 +359,12 @@ async fn provider_mutation_semantics_preserved_over_core_store() {
     assert_eq!(status, StatusCode::NOT_FOUND);
 }
 
-/// 3.2：presets 读 seam（代码表直出）。
+/// preset 表已随契约收敛删除：`/api/provider-presets` 不再注册（404）。
 #[tokio::test]
-async fn presets_served_from_code_table_via_backend() {
+async fn provider_presets_route_is_retired() {
     let (app, _mem) = app_with_core_store().await;
     let (status, body) = json_request(&app, "GET", "/api/provider-presets", None).await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
-    let presets = v["presets"].as_array().unwrap();
-    assert!(
-        presets.iter().any(|p| p["name"] == "deepseek"),
-        "preset 表随代码: {body}"
-    );
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
 }
 
 /// 3.3 验收：core 不可达时 mutation 返回 503，GET 不返回过期数据（503）。
@@ -366,7 +381,7 @@ async fn unreachable_core_answers_503_without_stale_snapshot() {
         &app,
         "POST",
         "/api/providers",
-        Some(r#"{"name":"x","preset":"deepseek"}"#.into()),
+        Some(r#"{"name":"x","base_url":"https://x","models":["m"]}"#.into()),
     )
     .await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
@@ -381,9 +396,9 @@ async fn unreachable_core_answers_503_without_stale_snapshot() {
 #[tokio::test]
 async fn provider_probe_fetches_models_without_persisting() {
     let _g = reset_store().await;
-    // 本地 mock /models：记录 Authorization，回固定 id 列表。
-    let authz: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
-    let authz_clone = authz.clone();
+    // 本地 mock /v1/models：记录整条请求，回固定 id 列表。
+    let seen: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_clone = seen.clone();
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     std::thread::spawn(move || {
@@ -393,12 +408,7 @@ async fn provider_probe_fetches_models_without_persisting() {
             let mut buf = [0u8; 4096];
             let _ = s.read(&mut buf);
             let req = String::from_utf8_lossy(&buf).to_string();
-            if let Some(line) = req
-                .lines()
-                .find(|l| l.to_ascii_lowercase().starts_with("authorization"))
-            {
-                authz_clone.lock().unwrap().push(line.to_string());
-            }
+            seen_clone.lock().unwrap().push(req);
             let body = r#"{"object":"list","data":[{"id":"bff-m1"},{"id":"bff-m2"}]}"#;
             let resp = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -410,7 +420,7 @@ async fn provider_probe_fetches_models_without_persisting() {
     });
 
     let (app, mem) = app_with_core_store().await;
-    let mock = format!("http://{addr}/v1");
+    let mock = format!("http://{addr}");
 
     // 普通编辑路径建一个自定义 provider（明文 key 只进 store）。
     let (status, body) = json_request(
@@ -420,8 +430,9 @@ async fn provider_probe_fetches_models_without_persisting() {
         Some(
             serde_json::json!({
                 "name": "mocko",
-                "base_url_openai_chat": mock,
-                "api_key": "sk-bff-secret-9"
+                "base_url": mock,
+                "api_key": "sk-bff-secret-9",
+                "models": ["seed-model"]
             })
             .to_string(),
         ),
@@ -445,10 +456,14 @@ async fn provider_probe_fetches_models_without_persisting() {
         !body.contains("sk-bff-secret-9"),
         "no key in response: {body}"
     );
-    // 上游请求带 Bearer key。
-    let last = authz.lock().unwrap().last().cloned().unwrap_or_default();
+    // 上游请求只有一个目标：GET {base_url}/v1/models，带 x-api-key。
+    let last = seen.lock().unwrap().last().cloned().unwrap_or_default();
     assert!(
-        last.to_ascii_lowercase().contains("bearer sk-bff-secret-9"),
+        last.starts_with("GET /v1/models"),
+        "probe 打 {mock}/v1/models: {last}"
+    );
+    assert!(
+        last.to_ascii_lowercase().contains("x-api-key: sk-bff-secret-9"),
         "upstream call authenticated: {last}"
     );
     // 抓取不落盘：store 快照逐字节一致（选择模型是后续普通编辑）。
@@ -466,23 +481,23 @@ async fn provider_probe_unknown_provider_answers_404() {
     assert!(body.contains("不存在"), "{body}");
 }
 
-/// probe：无可用 base url → 400，且不发起上游请求。
+/// probe：无可用 base_url → 400，且不发起上游请求。写路径已拒收这种条目，
+/// 只能由存量脏行（直接进库）触发。
 #[tokio::test]
 async fn provider_probe_without_base_url_answers_400() {
     let _g = reset_store().await;
-    let (app, _mem) = app_with_core_store().await;
-    let (status, body) = json_request(
-        &app,
-        "POST",
-        "/api/providers",
-        Some(r#"{"name":"urlless"}"#.into()),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let (app, mem) = app_with_core_store().await;
+    mem.state.lock().unwrap().providers.insert(
+        "urlless".into(),
+        serde_json::json!({"api_key": "sk-x", "models": ["m"]})
+            .as_object()
+            .cloned()
+            .expect("provider item is a JSON object"),
+    );
 
     let (status, body) = json_request(&app, "POST", "/api/providers/urlless/probe", None).await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
-    assert!(body.contains("base URL"), "{body}");
+    assert!(body.contains("base_url"), "{body}");
 }
 
 /// probe：core 不可达 → 诚实 503（不伪造成功、不回退）。
@@ -571,6 +586,67 @@ async fn router_api_defaults_reads_core_store_and_degrades_honestly() {
     let app = app_with_unreachable_core().await;
     let (status, body) = json_request(&app, "GET", "/api/provider-defaults", None).await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+}
+
+/// provider-defaults 写面：PUT 设默认（未知 provider 404；模型不在该行
+/// 400），DELETE 清默认。
+#[tokio::test]
+async fn provider_defaults_write_routes() {
+    let _g = ENV_LOCK.lock().await;
+    let _reset = reset_store().await;
+    let (app, _mem) = app_with_core_store().await;
+
+    let (status, body) = json_request(
+        &app,
+        "POST",
+        "/api/providers",
+        Some(r#"{"name":"alpha","base_url":"https://a","models":["a-1","a-2"]}"#.into()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+
+    // 未知 provider → 404。
+    let (status, body) = json_request(
+        &app,
+        "PUT",
+        "/api/provider-defaults",
+        Some(r#"{"provider":"ghost"}"#.into()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+
+    // 模型不在该行 → 400，点名该行的可选模型。
+    let (status, body) = json_request(
+        &app,
+        "PUT",
+        "/api/provider-defaults",
+        Some(r#"{"provider":"alpha","model":"nope"}"#.into()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(body.contains("a-1"), "{body}");
+
+    // 合法 → 200，GET 读回。
+    let (status, body) = json_request(
+        &app,
+        "PUT",
+        "/api/provider-defaults",
+        Some(r#"{"provider":"alpha","model":"a-2"}"#.into()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (_, body) = json_request(&app, "GET", "/api/provider-defaults", None).await;
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["default_provider"], "alpha", "{v}");
+    assert_eq!(v["default_model"], "a-2", "{v}");
+
+    // DELETE 清默认。
+    let (status, body) = json_request(&app, "DELETE", "/api/provider-defaults", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (_, body) = json_request(&app, "GET", "/api/provider-defaults", None).await;
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert!(v["default_provider"].is_null(), "{v}");
+    assert!(v["default_model"].is_null(), "{v}");
 }
 
 // ---- add-agent-settings-and-session-titles 4.1/4.2：agent 管理面 ----

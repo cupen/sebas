@@ -9,11 +9,11 @@
  * 构建信息时如实降级为 'unknown'，行不隐藏。Env Vars 是服务端策划的只读清单
  * （敏感项只显示是否已设置，不泄漏值）。Models 段承载 provider 管理
  * （/api/providers* 由 core 状态库提供）：沙箱里 store 真实可写，
- * create/edit/delete 持久化（S5a/S5b）。最小 preset 新建只要 preset + key
- * （实例名默认取 preset 名）；自定义新建要 name + 一个 base URL（存为
- * `base_url_anthropic`，revamp-provider-editor 起只有一个 URL 输入）。
- * 抓取入口住在 provider 编辑器内（models.spec.ts 覆盖）；S5b 钉无 base URL
- * 的诚实无入口形态（不再有 router 代理面）。
+ * create/edit/delete 持久化（S5a/S5b）。provider 条目只有三个字段：
+ * `base_url`（Anthropic Messages 端点根，或 `fake://`）、`api_key`（可空 =
+ * 匿名）、`models`（模型 id 数组，首条即默认模型）。抓取入口住在 provider
+ * 编辑器内（models.spec.ts 覆盖）；S5b 钉缺字段的诚实拒绝（内置 preset 表
+ * 已随条目契约一起删除）。
  */
 import { expect, test } from '@playwright/test'
 import {
@@ -21,7 +21,6 @@ import {
   ErrorCollector,
   getAbout,
   listRouterProviders,
-  pickSelectOption,
   resetState,
   SettingsModal,
 } from './helpers/index'
@@ -146,19 +145,29 @@ test.describe('设置面', () => {
   })
 
   test.describe('写降级', () => {
-    test('S4 defaults read parity; set-default stays local, provider seeded via API', async ({ page }) => {
+    test('S4 defaults read parity; set/clear default persists through the write routes', async ({
+      page,
+    }) => {
       const settings = new SettingsModal(page)
 
       await resetState(page.request)
       // workbench-agent-wire-fix 3.3：/api/agent-defaults 端点退役——读回
-      // 404，诚实性改由 UI 的「no default set」与写降级路径共同承担。
+      // 404，诚实性改由 UI 的「未设置默认」文案与写路径共同承担。
       const gone = await page.request.get('/api/agent-defaults')
       expect(gone.status()).toBe(404)
+      // 共享 store 跨旅程留存（resetState 只收会话与项目）：先把默认选择
+      // 清干净，本旅程的读面对账才从「未设置」起。
+      expect((await page.request.delete('/api/provider-defaults')).status()).toBe(200)
       // make-core-own-provider-data：provider 列表来自 core 状态库（空库
-      // 起）——为 default-dialog 旅程经 API 预置一行。
+      // 起）——为默认选择旅程经 API 预置一行（真实端点行必须带模型面）。
       const seededName = `spec-default-${Date.now()}`
       const seeded = await page.request.post('/api/providers', {
-        data: { name: seededName, preset: 'deepseek', api_key: 'sk-spec' },
+        data: {
+          name: seededName,
+          base_url: 'http://127.0.0.1:9',
+          api_key: 'sk-spec',
+          models: ['spec-model', 'spec-model-2'],
+        },
       })
       expect(seeded.status()).toBe(201)
       await page.goto('/')
@@ -166,19 +175,35 @@ test.describe('设置面', () => {
       // Default section is Generic — defaults live under Models.
       await settings.openSection('模型')
 
-      // React Models 面板把默认值呈现为只读文案（默认来自 /api/provider-defaults，
-      // 新建会话预选走 last-used；旧 set-default 对话框已随蓝图退役）。
-      await expect(settings.panel.getByText(/未设置默认|默认：/)).toBeVisible({
+      // React Models 面板把默认值呈现为文案（默认来自 /api/provider-defaults，
+      // 新建会话预选走 last-used）。
+      await expect(settings.panel.getByText('未设置默认')).toBeVisible({
         timeout: 10_000,
       })
       // provider 行仍在列表中（真值来自 core store）。
-      const firstRow = settings.panel
+      const seededRow = settings.panel
         .getByText(seededName, { exact: true })
         .locator('xpath=../..')
-      await expect(firstRow).toBeVisible({ timeout: 10_000 })
+      await expect(seededRow).toBeVisible({ timeout: 10_000 })
+
+      // 写路径：设为默认 → PUT /api/provider-defaults（model 省略 = 该行
+      // 模型面首条），读面随之翻转。
+      await seededRow.getByRole('button', { name: /设为默认/ }).click()
+      await expect
+        .poll(async () => (await page.request.get('/api/provider-defaults')).json())
+        .toEqual({ default_provider: seededName, default_model: 'spec-model' })
+      await expect(settings.panel.getByText(`默认：${seededName} / spec-model`)).toBeVisible()
+
+      // 清默认 → DELETE /api/provider-defaults，读面回到双 null。
+      await settings.panel.getByRole('button', { name: /清除默认/ }).click()
+      await expect
+        .poll(async () => (await page.request.get('/api/provider-defaults')).json())
+        .toEqual({ default_provider: null, default_model: null })
+      await expect(settings.panel.getByText('未设置默认')).toBeVisible()
+
       // 旧的全局默认写入口已退役：面板不提供「设为新建会话的默认」。
       await expect(
-        settings.panel.getByRole('button', { name: /设为新建会话的默认|设为默认/ }),
+        settings.panel.getByRole('button', { name: /设为新建会话的默认/ }),
       ).toHaveCount(0)
       // 全局默认无服务端持久化面（端点已退役）。
       expect((await page.request.get('/api/agent-defaults')).status()).toBe(404)
@@ -187,7 +212,7 @@ test.describe('设置面', () => {
       expect(collector.clean()).toEqual([])
     })
 
-    test('S5a create/edit journeys persist through the core store (minimal forms)', async ({
+    test('S5a create/edit journeys persist through the core store (three-field item)', async ({
       page,
     }) => {
       const settings = new SettingsModal(page)
@@ -212,11 +237,13 @@ test.describe('设置面', () => {
       await expect(editor.getByRole('alert')).toContainText('provider 名称必填')
       expect(postCalls).toBe(0)
 
-      // A named create now SUCCEEDS with the minimal input (name + one base
-      // URL); dialog closes, list refreshes.
+      // A named create with a base URL + model face SUCCEEDS; dialog closes,
+      // list refreshes.
       const probeName = `spec-create-${Date.now()}`
       await editor.getByLabel('provider 名称').fill(probeName)
-      await editor.getByLabel('Base URL').fill('http://127.0.0.1:9/v1')
+      await editor.getByLabel('Base URL').fill('http://127.0.0.1:9')
+      await editor.getByLabel('API Key').fill('sk-spec-create')
+      await editor.getByLabel('模型列表').fill('spec-m1, spec-m2')
       await editor.getByRole('button', { name: cjk('创建') }).click()
       await expect(editor).toBeHidden({ timeout: 10_000 })
       await expect
@@ -241,48 +268,43 @@ test.describe('设置面', () => {
       await expect(editDialog).toBeHidden({ timeout: 10_000 })
       await expect(probeRow()).toBeVisible({ timeout: 10_000 })
 
-      // Preset create: selecting a built-in preset seeds the instance name
-      // from the code table (no URL / model inputs are rendered); saving
-      // persists the provider under that name. Re-run hygiene: the editor
-      // rejects a duplicate instance name against the list it has loaded, so
-      // drop a leftover row first AND reload the panel so the check sees it.
-      await page.request.delete('/api/providers/anthropic')
-      await page.reload()
-      await settings.openViaSidebar()
-      await settings.openSection('模型')
-      await settings.panel.getByRole('button', { name: '新建 provider' }).click()
-      const presetEditor = page.getByRole('dialog', { name: '新建 provider' })
-      await pickSelectOption(
-        page,
-        presetEditor.getByRole('combobox', { name: '内置 preset' }),
-        'anthropic',
-      )
-      await expect(presetEditor.getByLabel('provider 名称')).toHaveValue('anthropic')
-      // preset 行不渲染 Base URL 与模型条目输入。
-      await expect(presetEditor.getByLabel('Base URL')).toHaveCount(0)
-      await expect(presetEditor.getByLabel('添加模型')).toHaveCount(0)
-      await presetEditor.getByRole('button', { name: cjk('创建') }).click()
-      await expect(presetEditor).toBeHidden({ timeout: 10_000 })
-      const presetResp = await page.request.get('/api/providers')
-      const presetBody = (await presetResp.json()) as {
-        providers?: Array<{ name: string; preset: string | null; models: Array<{ id: string }> }>
+      // API truth: the row carries the three-field item (the key is never
+      // echoed, models are plain ids with the first as default) and is
+      // kernel-serviceable.
+      const body = (await (await page.request.get('/api/providers')).json()) as {
+        providers?: Array<{
+          name: string
+          base_url: string
+          api_key_configured: boolean
+          models: string[]
+          usable: boolean
+        }>
       }
-      const presetRow = presetBody.providers?.find((p) => p.name === 'anthropic')
-      expect(presetRow?.preset).toBe('anthropic')
-      expect((presetRow?.models ?? []).map((m) => m.id)).toContain('claude-opus-4-20250514')
+      const row = body.providers?.find((p) => p.name === probeName)
+      expect(row?.base_url).toBe('http://127.0.0.1:9')
+      expect(row?.api_key_configured).toBe(true)
+      expect(row?.models).toEqual(['spec-m1', 'spec-m2'])
+      expect(row?.usable).toBe(true)
       await settings.close()
 
       expect(collector.clean()).toEqual([])
     })
 
-    test('S5b delete persists; fetch entry hidden without a base URL', async ({ page }) => {
+    test('S5b delete persists; malformed items are refused with typed 400s', async ({
+      page,
+    }) => {
       const settings = new SettingsModal(page)
 
       await resetState(page.request)
       // Seed a row over the API so the delete journey owns a known target.
       const seededName = `spec-delete-${Date.now()}`
       const seeded = await page.request.post('/api/providers', {
-        data: { name: seededName, preset: 'deepseek', api_key: 'sk-spec' },
+        data: {
+          name: seededName,
+          base_url: 'http://127.0.0.1:9',
+          api_key: 'sk-spec',
+          models: ['spec-model'],
+        },
       })
       expect(seeded.status()).toBe(201)
       await page.goto('/')
@@ -302,38 +324,32 @@ test.describe('设置面', () => {
         .poll(async () => (await listRouterProviders(page.request)).includes(seededName))
         .toBe(false)
 
-      // The fetch entry lives inside the provider editor and exists only for
-      // providers with a usable base URL. A URL-less provider's editor renders
-      // no entry at all (and the API answers a typed 400 — never a fabricated
-      // success).
+      // Typed rejections (never a fabricated success): a row without a base
+      // URL, a real-endpoint row without a model face, and a retired field are
+      // all refused with a 400 naming the field — and none of them lands.
       await settings.close()
-      const urllessName = `spec-nourl-${Date.now()}`
-      const urlless = await page.request.post('/api/providers', {
-        data: { name: urllessName },
-      })
-      expect(urlless.status()).toBe(201)
-      await page.reload()
-      await settings.openViaSidebar()
-      await settings.openSection('模型')
-      const urllessRow = settings.panel
-        .getByText(urllessName, { exact: true })
-        .locator('xpath=../..')
-      await expect(urllessRow).toBeVisible({ timeout: 10_000 })
-      await urllessRow.getByRole('button', { name: /编\s*辑/ }).click()
-      const urllessEditor = page.getByRole('dialog', { name: /编辑 provider：/ })
-      await expect(urllessEditor.getByRole('button', { name: cjk('保存') })).toBeVisible()
-      await expect(
-        urllessEditor.getByRole('button', { name: '从 URL 抓取模型' }),
-      ).toHaveCount(0)
-      await urllessEditor.getByRole('button', { name: cjk('取消') }).click()
-      await expect(urllessEditor).toBeHidden({ timeout: 10_000 })
-      const probe = await page.request.post(
-        `/api/providers/${encodeURIComponent(urllessName)}/probe`,
-      )
-      expect(probe.status()).toBe(400)
-      const probeBody = (await probe.json()) as { error?: string }
-      expect(probeBody.error ?? '').toContain('base URL')
-      await settings.close()
+      const rejected = async (data: Record<string, unknown>): Promise<string> => {
+        const resp = await page.request.post('/api/providers', { data })
+        expect(resp.status()).toBe(400)
+        const body = (await resp.json()) as { error?: string }
+        return body.error ?? ''
+      }
+      expect(await rejected({ name: 'spec-nourl', models: ['m'] })).toContain('base_url')
+      expect(
+        await rejected({ name: 'spec-nomodels', base_url: 'http://127.0.0.1:9' }),
+      ).toContain('models')
+      expect(
+        await rejected({
+          name: 'spec-retired',
+          base_url: 'http://127.0.0.1:9',
+          models: ['m'],
+          preset: 'deepseek',
+        }),
+      ).toContain('preset')
+      const names = await listRouterProviders(page.request)
+      expect(names).not.toContain('spec-nourl')
+      expect(names).not.toContain('spec-nomodels')
+      expect(names).not.toContain('spec-retired')
 
       expect(collector.clean()).toEqual([])
     })

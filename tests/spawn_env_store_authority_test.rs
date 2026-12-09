@@ -81,16 +81,16 @@ impl sebas_dispatch::state_store::StateStoreEngine for FakeEngine {
     }
 }
 
-/// seed 库里的 provider（带 default_model）。
+/// seed 库里的 provider（模型面首条即默认模型）。
 fn seed_store_provider(name: &str, default_model: &str) {
     let inner = fake_inner();
     let mut item = serde_json::Map::new();
     item.insert(
-        "base_url_anthropic".into(),
+        "base_url".into(),
         serde_json::json!("https://store.example/anthropic"),
     );
     item.insert("api_key".into(), serde_json::json!("sk-store"));
-    item.insert("default_model".into(), serde_json::json!(default_model));
+    item.insert("models".into(), serde_json::json!([default_model]));
     inner.providers.lock().unwrap().insert(name.into(), item);
 }
 
