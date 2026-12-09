@@ -1563,29 +1563,38 @@ impl DispatchHandle {
         // 空串 = 操作者显式切换、无权限请求关联）。失败路径不写成功条目
         // （MODE_UNCHANGED_MARKER 错误由 report_auto_mode_switch_failed /
         // typed 错误面承载）。
-        if let DriverEvent::ModeChanged { .. } = event {
+        let settled_mode_switch = if let DriverEvent::ModeChanged { .. } = event {
             // 操作者显式切换成功：在途标记取走（成功回执是下面那条契约条目）。
-            let _ = self.pending_mode_switches.write().await.remove(session_id);
-        }
+            self.pending_mode_switches.write().await.remove(session_id)
+        } else {
+            None
+        };
         if let DriverEvent::ModeChanged { mode, .. } = event
             && let Some(key) = self.map.lookup_key_by_session(session_id).await
         {
             self.map
                 .set_effective_mode(&key, Some(SessionMode::from_wire(mode)))
                 .await;
-            self.transcript_push(
-                session_id,
-                TurnEntry::permission_mode_result(
-                    0,
-                    serde_json::json!({
-                        "request_id": "",
-                        "ok": true,
-                        "mode": mode,
-                        "detail": "权限模式已切换",
-                    }),
-                ),
-            )
-            .await;
+            // 请求词与切换前的 desired 相同 = 什么都没变（创建期缺省 ask 最常见）：
+            // effective 照实更新，但不为一次空切换写回执。
+            let unchanged = settled_mode_switch
+                .as_ref()
+                .is_some_and(|p| p.mode.eq_ignore_ascii_case(p.previous.as_str()));
+            if !unchanged {
+                self.transcript_push(
+                    session_id,
+                    TurnEntry::permission_mode_result(
+                        0,
+                        serde_json::json!({
+                            "request_id": "",
+                            "ok": true,
+                            "mode": mode,
+                            "detail": "权限模式已切换",
+                        }),
+                    ),
+                )
+                .await;
+            }
             self.publish_updated(&key).await;
         }
         // AvailableCommands（session-slash-commands 2.1）：agent 广告的命令
@@ -1973,7 +1982,10 @@ impl DispatchHandle {
     /// 操作者显式 mode 切换失败（sebas-da14，spec「失败显示非致命错误且保持原
     /// 显示」）：① 写 turn 流事件契约条目（`permission_mode_result` ok=false，
     /// detail = driver 原因）；② 把 desired 回滚到切换前的值并发布 Updated——
-    /// 下拉复位到切换前的档位，意图与执行体事实不再分叉。
+    /// 下拉复位到切换前的档位，意图与执行体事实不再静默分叉。
+    /// 请求词与切换前的 desired 相同（创建期缺省 ask）时没有可报告的变化：回滚
+    /// 照做（恒等于现状），回执不写——否则每个用缺省模式建的会话都会在不支持
+    /// mode 的 agent 上落一条「切换失败」。
     async fn report_mode_switch_failed(
         &self,
         session_id: &str,
@@ -1987,14 +1999,16 @@ impl DispatchHandle {
             %cause,
             "operator mode switch failed; desired mode rolled back"
         );
-        let payload = serde_json::json!({
-            "request_id": "",
-            "ok": false,
-            "mode": mode,
-            "detail": cause,
-        });
-        self.transcript_push(session_id, TurnEntry::permission_mode_result(0, payload))
-            .await;
+        if !mode.eq_ignore_ascii_case(previous.as_str()) {
+            let payload = serde_json::json!({
+                "request_id": "",
+                "ok": false,
+                "mode": mode,
+                "detail": cause,
+            });
+            self.transcript_push(session_id, TurnEntry::permission_mode_result(0, payload))
+                .await;
+        }
         if let Some(key) = self.map.lookup_key_by_session(session_id).await {
             self.map.set_desired_mode(&key, previous).await;
             self.publish_updated(&key).await;

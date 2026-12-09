@@ -1248,3 +1248,70 @@ async fn operator_mode_switch_failure_writes_receipt_and_rolls_back_desired() {
         "重复失败事件不写第二条契约条目"
     );
 }
+
+#[tokio::test]
+async fn default_mode_switch_at_creation_writes_no_receipt() {
+    // 创建期请求的 mode 与切换前的 desired 相同（缺省 ask）：执行体接受或如实
+    // 拒绝都没有可报告的变化——回执不写（否则每个用缺省模式建的会话都会在
+    // 不支持 mode 的 agent 上落一条「切换失败」）。
+    use sebas_acp::session::DriverEvent;
+    use sebas_channels::ChannelKey;
+    use sebas_dispatch::engine::DispatchHandle;
+    use sebas_dispatch::state::{Mapping, SessionMap};
+    use sebas_domain::session::SessionMode;
+
+    let map = SessionMap::new();
+    let key = ChannelKey::feishu("oc_mode_default", None);
+    map.insert(key.clone(), Mapping::active("s1"))
+        .await
+        .unwrap();
+    let (router, _out_rx) = DispatchHandle::new(map.clone());
+
+    router
+        .register_pending_mode_switch("s1", "ask", SessionMode::Ask)
+        .await;
+    router
+        .apply_event_to_out(
+            "s1".into(),
+            &DriverEvent::Error {
+                session_id: "s1".into(),
+                message:
+                    "set mode \"ask\" 需要支持权限模式的执行体；当前 ACP agent 未广告任何会话模式，模式未变"
+                        .into(),
+                terminal: false,
+            },
+        )
+        .await;
+    let turns = router.session_turns(&key, 0).await.unwrap();
+    assert!(
+        !turns
+            .iter()
+            .any(|e| e.element_type == "permission_mode_result".into()),
+        "空切换不写失败回执: {turns:?}"
+    );
+    assert_eq!(
+        map.get(&key).await.map(|m| m.desired_mode),
+        Some(SessionMode::Ask),
+        "desired 停在缺省档"
+    );
+
+    router
+        .register_pending_mode_switch("s1", "ask", SessionMode::Ask)
+        .await;
+    router
+        .apply_event_to_out(
+            "s1".into(),
+            &DriverEvent::ModeChanged {
+                session_id: "s1".into(),
+                mode: "ask".into(),
+            },
+        )
+        .await;
+    let turns = router.session_turns(&key, 0).await.unwrap();
+    assert!(
+        !turns
+            .iter()
+            .any(|e| e.element_type == "permission_mode_result".into()),
+        "空切换不写成功回执: {turns:?}"
+    );
+}
