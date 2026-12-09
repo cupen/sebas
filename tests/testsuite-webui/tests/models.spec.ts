@@ -555,7 +555,8 @@ test.describe('模型管理覆盖', () => {
       await expect(editor.getByLabel('API Key')).toHaveCount(0)
       await expect(editor.getByLabel('添加模型')).toHaveCount(0)
       await editor.getByRole('button', { name: '从 URL 抓取模型' }).click()
-      await expect(editor.getByText(/场景模型清单/)).toBeVisible({ timeout: 10_000 })
+      // The fake hint line above also names the catalogue, so match the fetched note.
+      await expect(editor.getByText(/场景模型清单（\d+ 个）/)).toBeVisible({ timeout: 10_000 })
 
       await editor.getByRole('button', { name: cjk('创建') }).click()
       await expect(editor).toBeHidden({ timeout: 10_000 })
