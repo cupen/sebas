@@ -288,6 +288,46 @@ describe('AgentsPanel', () => {
       }),
     )
   })
+
+  it('opens a custom ACP agent with its stored argv and writes argv[0] back', async () => {
+    const update = vi.fn(async () => ({}))
+    const custom: AgentKindInfo = {
+      id: 'mine',
+      display: 'mine',
+      display_raw: null,
+      reachable: true,
+      driver_raw: 'acp',
+      path_raw: '/opt/bin/myagent',
+      args: ['acp', '--flag'],
+      work_dir: null,
+      sessions_dir: null,
+    }
+    render(
+      <AgentsPanel
+        role="admin"
+        load={async () => ({ agents: [agents[0]!, custom] })}
+        update={update}
+      />,
+    )
+    await screen.findByText('mine')
+    fireEvent.click(screen.getByRole('button', { name: /编\s*辑/ }))
+    // 命令框以存量 path + 参数预填（不是硬编码 opencode）；参数区为空，
+    // 否则同一份参数会被写两遍。
+    const command = screen.getByLabelText('ACP 命令') as HTMLInputElement
+    expect(command.value).toBe('/opt/bin/myagent acp --flag')
+    expect((screen.getByLabelText('启动参数') as HTMLInputElement).value).toBe('')
+    fireEvent.change(command, { target: { value: '/opt/bin/other acp' } })
+    fireEvent.click(screen.getByRole('button', { name: /保\s*存/ }))
+    await waitFor(() =>
+      expect(update).toHaveBeenCalledWith('mine', {
+        driver: 'acp',
+        path: '/opt/bin/other',
+        args: ['acp'],
+        display: null,
+        work_dir: null,
+      }),
+    )
+  })
 })
 
 describe('SettingsPage window body', () => {

@@ -883,6 +883,8 @@ interface AgentForm {
   shape: 'keep' | 'opencode' | 'custom'
   command: string
   args: string
+  /** 编辑态的存量参数（形态切回「保持现有启动定义」时原样回填）。 */
+  storedArgs: string
   workDir: string
 }
 
@@ -984,19 +986,26 @@ export function AgentsPanel({
       shape: 'opencode',
       command: 'opencode acp',
       args: '',
+      storedArgs: '',
       workDir: '',
     })
   }
 
   function openEdit(agent: AgentKindInfo): void {
     setFormError(null)
+    const storedArgs = (agent.args ?? []).join(' ')
+    // 存量启动定义如实预填：非 opencode 预设的 agent 落在「自定义 ACP 命令」
+    // （命令框 = path + 全部参数），否则切到该形态保存会把库里的 argv[0]
+    // 覆盖成 opencode。
+    const custom = Boolean(agent.path_raw) && agent.path_raw !== 'opencode'
     setForm({
       mode: 'edit',
       id: agent.id,
       display: agent.display_raw ?? (agent.display !== agent.id ? agent.display : ''),
-      shape: 'keep',
-      command: 'opencode acp',
-      args: (agent.args ?? []).join(' '),
+      shape: custom ? 'custom' : 'keep',
+      command: [agent.path_raw ?? '', ...(agent.args ?? [])].filter(Boolean).join(' '),
+      args: custom ? '' : storedArgs,
+      storedArgs,
       workDir: agent.work_dir ?? '',
     })
   }
@@ -1175,7 +1184,17 @@ export function AgentsPanel({
               aria-label="启动定义"
               value={form.shape}
               options={shapeOptions.map((option) => ({ ...option }))}
-              onChange={(value) => setForm({ ...form, shape: value as AgentForm['shape'] })}
+              onChange={(value) => {
+                const shape = value as AgentForm['shape']
+                // 编辑态切形态时参数只留一份：keep 回填存量参数；custom 的参数
+                // 在命令框里、opencode 预设自带 `acp` 基线——否则同一份参数会
+                // 被写两遍。
+                setForm(
+                  form.mode === 'edit'
+                    ? { ...form, shape, args: shape === 'keep' ? form.storedArgs : '' }
+                    : { ...form, shape },
+                )
+              }}
             />
             {form.shape === 'custom' ? (
               <Input

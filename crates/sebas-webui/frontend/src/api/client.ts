@@ -553,9 +553,9 @@ export interface AgentKindInfo {
   driver_raw?: string
   /**
    * （fix-webui-qa-round14 4.8，D-4-4）store 行的存量启动 path（未兜底）：
-   * 编辑表单切「启动定义」到 claude 形态时 path 预填以它——不得以硬编码
-   * `claude` 覆盖存量值（agent-settings「以存储值预填」明文）。键缺省 =
-   * 未设置（config 种子行 / 内置行不携带）。
+   * 编辑表单的「自定义 ACP 命令」以它（加存量参数）预填——不得以硬编码
+   * `opencode` 覆盖存量 argv[0]（agent-settings「以存储值预填」明文）。键
+   * 缺省 = 未设置（config 种子行 / 内置行不携带）。
    */
   path_raw?: string
   args?: string[]
@@ -570,9 +570,10 @@ export interface AgentKindInfo {
 
 /**
  * agents 域 mutation 的 launch 定义载荷（add-agent-settings-and-session-titles
- * 5.3）：与 core 校验词表逐字对齐。`driver` 封闭于 `claude` | `acp`（opencode
- * 是表单预设 = `acp` + `["opencode","acp"]`，不是驱动）。POST 需要完整定义；
- * PUT 是**部分更新**——只提交改动面，未提交的字段保留存量，显式 `null` 清除。
+ * 5.3）：与 core 校验词表逐字对齐。`driver` 封闭于 `acp`（opencode 是表单
+ * 预设 = `driver: "acp"` + `path: "opencode"` + `args: ["acp"]`，不是驱动）。
+ * POST 需要完整定义；PUT 是**部分更新**——只提交改动面，未提交的字段保留
+ * 存量，显式 `null` 清除。
  */
 export interface AgentLaunchPayload {
   driver: string
