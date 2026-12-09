@@ -280,20 +280,25 @@ export interface ProviderPreset {
   base_url_openai_chat: string | null
   base_url_openai_responses: string | null
   api_key_env: string
+  /** 该 preset 的 `api_key_env` 在工作台进程里是否已设置为非空；缺省 = 未声明，按 false 处理。 */
+  api_key_env_set?: boolean
   models: ProviderModelEntry[]
 }
 
 /** provider 创建/编辑 payload（admin API 的键值子集）。`models` 是模型条目
  *  目录（条目对象数组；add-fetch-models 起抓取结果的挑选经普通编辑写入）。
- *  `api_key_env` 不再是表单输入（preset 的 env 名只是无明文 key 时的隐式
- *  回退）；仅编辑路径静默回填存量值以防整体替换丢字段。 */
+ *
+ *  （revamp-provider-editor 4.1/5.1）编辑路径的 `PUT` 是 merge：缺省的键保留
+ *  旧值、显式 `null`/空串清除该键，所以载荷**只带用户实际编辑过的键**，隐藏
+ *  字段（`protocol` / `model_map` / 两个 OpenAI 槽）绝不靠前端回填。`api_key`
+ *  是例外：缺省或空串保留旧 key，仅 `null` 清除（编辑态「清除已保存的 key」）。 */
 export interface ProviderPayload {
   name?: string
   preset?: string
   base_url_anthropic?: string
   base_url_openai_chat?: string
   base_url_openai_responses?: string
-  api_key?: string
+  api_key?: string | null
   api_key_env?: string
   default_model?: string
   protocol?: string
@@ -1414,7 +1419,13 @@ export const api = {
     get<{ default_provider: string | null; default_model: string | null }>(
       '/api/provider-defaults',
     ),
-  providerPresets: () => get<{ presets: ProviderPreset[] }>('/api/provider-presets'),
+  /**
+   * 内置 preset 表（只读，跟随代码）。`fake_entry_enabled` 是
+   * （revamp-provider-editor 3.1）下发的 UI fake 入口门：缺省 = 未声明，按
+   * 关闭处理，调用方不得假定它一定存在。
+   */
+  providerPresets: () =>
+    get<{ presets: ProviderPreset[]; fake_entry_enabled?: boolean }>('/api/provider-presets'),
   providerCreate: (payload: ProviderPayload) =>
     post<{ created: string }>('/api/providers', payload),
   providerUpdate: (name: string, payload: ProviderPayload) =>
@@ -1431,6 +1442,20 @@ export const api = {
     post<{ provider: string; models: string[] }>(
       `/api/providers/${encodeURIComponent(name)}/probe`,
     ),
+  /**
+   * （revamp-provider-editor 8.1）草稿探测 `POST /api/providers/probe-draft`：
+   * 用编辑器里**尚未入库**的端点与凭据试探上游，打 `{base_url}/v1/models`。
+   * 只读、不落库；失败抛 ApiError（message 是净化后的原因，绝无 key 材料）。
+   * `protocol = "fake"` 的草稿没有上游——路由直接回场景模型清单（零网络、
+   * 零凭据）。未填 key 时不带 `api_key` 键，上游请求也就没有 auth 头。
+   * **绝不携带 `api_key_env`**：草稿探测路由不解析环境变量（按名字读进程环境
+   * 会把凭据送到客户端指定的 URL），env 名只在保存后由内核解析。
+   */
+  probeDraft: (draft: {
+    base_url: string
+    api_key?: string
+    protocol?: string
+  }) => post<{ models: string[] }>('/api/providers/probe-draft', draft),
 
   // Project registry (Workbench left rail).
   projects,
