@@ -3984,3 +3984,156 @@ mod restore_route_tests {
         }
     }
 }
+#[cfg(test)]
+mod session_detail_focus_tests {
+    //! add-shell-cli 1.1/1.2（webui delta「Session detail can be read without
+    //! focusing」）：`GET /api/sessions/{key}` 的 `focus` 三态 + `entries_after`
+    //! 增量回归。读写都走真 router（middleware/JSON 投影同生产形态）。
+
+    use super::*;
+    use crate::models::RouterInfo;
+    use crate::session_backend::FakeBackend;
+    use axum::body::Body;
+    use axum::extract::ConnectInfo;
+    use http_body_util::BodyExt;
+    use serde_json::Value;
+    use std::net::{IpAddr, SocketAddr};
+    use tower::ServiceExt;
+
+    fn app(backend: Arc<FakeBackend>) -> Router {
+        build_router_with(
+            backend,
+            RouterInfo::default(),
+            CardConfig::default(),
+            WebUiOptions::default(),
+        )
+    }
+
+    fn info(reference: &str) -> sebas_dispatch::SessionInfo {
+        sebas_dispatch::SessionInfo {
+            channel: "web".into(),
+            key: reference.into(),
+            session_id: None,
+            status: sebas_domain::session::SessionPhase::Active,
+            phase: None,
+            user_prompt: None,
+            last_active_unix: 0,
+            project_dir: None,
+            current_model: None,
+            available_models: None,
+            agent_kind: None,
+            usage: None,
+            backend: None,
+            pending: Vec::new(),
+            remote: None,
+            desired_mode: sebas_dispatch::engine::ask_mode(),
+            effective_mode: None,
+            msg_count: 0,
+            available_commands: Vec::new(),
+            turn_engaged: false,
+            spawn_failure_reason: None,
+            parked_approvals: 0,
+            label: None,
+            first_prompt_preview: None,
+            task_id: None,
+        }
+    }
+
+    fn enc(reference: &str) -> String {
+        sebas_channels::key::encode_channel_key("web", reference)
+    }
+
+    async fn get(app: Router, uri: &str) -> (StatusCode, Value) {
+        let req = Request::builder()
+            .method("GET")
+            .uri(uri)
+            .header("host", "127.0.0.1:12345")
+            .extension(ConnectInfo(SocketAddr::new(
+                IpAddr::from([127, 0, 0, 1]),
+                12345,
+            )))
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+        let status = resp.status();
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let v = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        (status, v)
+    }
+
+    async fn seeded() -> (Router, Arc<FakeBackend>) {
+        let backend = Arc::new(FakeBackend::new());
+        backend
+            .set_sessions(vec![info("web-a"), info("web-b")])
+            .await;
+        // a 是原聚焦会话；读 b 的详情不得搬动指针。
+        backend
+            .set_focus(Some(sebas_channels::key::ChannelKey::new("web", "web-a")))
+            .await;
+        (app(backend.clone()), backend)
+    }
+
+    #[tokio::test]
+    async fn focus_zero_leaves_the_pointer_alone() {
+        let (app, backend) = seeded().await;
+        let (status, _) = get(app, &format!("/api/sessions/{}?focus=0", enc("web-b"))).await;
+        assert_eq!(status, StatusCode::OK);
+        let focused = backend.focused().await.expect("a 仍聚焦");
+        assert_eq!(focused.reference, "web-a", "focus=0 不得搬动显示指针");
+    }
+
+    #[tokio::test]
+    async fn absent_focus_keeps_the_old_focusing_behavior() {
+        let (app, backend) = seeded().await;
+        let (status, _) = get(app, &format!("/api/sessions/{}", enc("web-b"))).await;
+        assert_eq!(status, StatusCode::OK);
+        let focused = backend.focused().await.expect("读详情照旧聚焦");
+        assert_eq!(focused.reference, "web-b");
+    }
+
+    #[tokio::test]
+    async fn invalid_focus_is_a_typed_rejection_and_moves_nothing() {
+        let (app, backend) = seeded().await;
+        let (status, resp) = get(app, &format!("/api/sessions/{}?focus=maybe", enc("web-b"))).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "resp: {resp}");
+        assert!(
+            resp["error"].as_str().unwrap_or_default().contains("focus"),
+            "400 文案点名 focus: {resp}"
+        );
+        let focused = backend.focused().await.expect("a 仍聚焦");
+        assert_eq!(focused.reference, "web-a", "拒绝不得搬动显示指针");
+    }
+
+    /// 1.2 回归：`entries_after` 仍是开区间增量读取，缺省聚焦行为不变。
+    #[tokio::test]
+    async fn entries_after_incremental_read_still_works() {
+        let backend = Arc::new(FakeBackend::new());
+        let mut a = info("web-a");
+        let mut b = info("web-b");
+        b.session_id = Some("s-b".into());
+        a.session_id = Some("s-a".into());
+        backend.set_sessions(vec![a, b]).await;
+        backend
+            .set_focus(Some(sebas_channels::key::ChannelKey::new("web", "web-a")))
+            .await;
+        let app = app(backend.clone());
+        backend.push_turn("s-b", "prompt", "first").await;
+        backend.push_turn("s-b", "content", "second").await;
+
+        // 全量（缺省）：两条都在，且照旧聚焦。
+        let (status, full) = get(app.clone(), &format!("/api/sessions/{}", enc("web-b"))).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(full["entries"].as_array().unwrap().len(), 2);
+
+        // 增量：entries_after=0 → 只回 position > 0 的条目。
+        let (status, inc) = get(
+            app,
+            &format!("/api/sessions/{}?entries_after=0&focus=0", enc("web-b")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let entries = inc["entries"].as_array().unwrap();
+        assert_eq!(entries.len(), 1, "incremental payload: {inc}");
+        assert_eq!(entries[0]["content"], "second");
+    }
+}

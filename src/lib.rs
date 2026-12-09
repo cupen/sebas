@@ -40,6 +40,9 @@ pub(crate) mod provider_slot;
 pub mod run;
 pub mod sebas_state;
 mod session_boot;
+/// `sebas shell` — 运行中工作台的 CLI 控制面板（add-shell-cli；纯 HTTP
+/// 客户端：零进程生命周期、零状态库、零落盘）。
+pub mod shell_cmd;
 /// 操作者级 skill 仓 + 多 backend 方言投影（add-agent-skills）。
 pub mod skills;
 /// `sebas skills` 命令行面（add-agent-skills 4.1–4.4；core 逻辑在
