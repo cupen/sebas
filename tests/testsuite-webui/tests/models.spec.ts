@@ -17,6 +17,11 @@
  * 人工 capability tags、按 id 去重），保存与否走普通编辑流；行内 🔍 与
  * 「只读结果列表 + 逐条挑选」UI 已删除。
  *
+ * revamp-provider-editor：模型列表是**动态表单**（条目行 + 底部添加输入，
+ * 逗号 textarea 已退役）；编辑器只有一个 Base URL 输入（存为
+ * `base_url_anthropic`），存量只存 OpenAI 槽的行仍可经 store 探测抓取；抓取
+ * 按钮文案是「从 URL 抓取模型」，新建态走草稿探测路由（保存前不写库）。
+ *
  * ## 模型面判别器（B2.2；own-sebas-agent 5.4 改写）
  *
  * 判别器是 **agent 是否通告模型面**（ACP `configOptions` 的 `model` 选择器）。
@@ -34,7 +39,7 @@
  *   的诚实缺省由 session-mgmt.spec 的 claude 档旅程承载。）
  * 共同契约：拒绝不销毁会话、不伪造成功。
  */
-import { expect, test } from '@playwright/test'
+import { expect, test, type Locator } from '@playwright/test'
 import http from 'node:http'
 import type { AddressInfo } from 'node:net'
 import {
@@ -154,7 +159,18 @@ test.describe('模型管理覆盖', () => {
     })
   })
 
-  test.describe('settings provider 编辑与编辑器内抓取（redesign-provider-models-settings + revamp-settings-nav-and-models-editor）', () => {
+  test.describe('settings provider 编辑与编辑器内抓取（redesign-provider-models-settings + revamp-settings-nav-and-models-editor + revamp-provider-editor）', () => {
+    /** 编辑器里的条目行（动态表单：每条一行，带删除按钮）。 */
+    const entryRow = (editor: Locator, id: string) =>
+      editor.getByRole('button', { name: `删除模型 ${id}` })
+
+    /** 底部添加输入：回车添加一条。 */
+    async function addModel(editor: Locator, id: string): Promise<void> {
+      const box = editor.getByLabel('添加模型')
+      await box.fill(id)
+      await box.press('Enter')
+    }
+
     test('3.2 providers are editable: model entries with capability tags persist; browsing stays probe-free', async ({
       page,
     }) => {
@@ -162,6 +178,7 @@ test.describe('模型管理覆盖', () => {
 
       await resetState(page.request)
       // Seed a custom provider over the API; the UI edit journey then owns it.
+      await page.request.delete('/api/providers/editable')
       const created = await page.request.post('/api/providers', {
         data: {
           name: 'editable',
@@ -187,14 +204,16 @@ test.describe('模型管理覆盖', () => {
         .getByText('editable', { exact: true })
         .locator('xpath=../..')
       await expect(row).toBeVisible({ timeout: 10_000 })
-      // revamp…4.1: the provider row no longer carries a fetch button.
-      await expect(row.getByRole('button', { name: '抓取模型列表' })).toHaveCount(0)
+      // The provider row carries no fetch button (the entry lives in the editor).
+      await expect(row.getByRole('button', { name: '从 URL 抓取模型' })).toHaveCount(0)
 
-      // Model entries are editable through the editor's comma-separated list;
-      // an existing entry keeps its capability tags across the save.
+      // Model entries are a dynamic form: the stored entry keeps its capability
+      // tags, and a new entry is added through the add input.
       await row.getByRole('button', { name: /编\s*辑/ }).click()
       const editor = page.getByRole('dialog', { name: /编辑 provider：editable/ })
-      await editor.getByLabel('模型列表').fill('entry-a, entry-b')
+      await expect(entryRow(editor, 'entry-a')).toBeVisible({ timeout: 10_000 })
+      await addModel(editor, 'entry-b')
+      await expect(entryRow(editor, 'entry-b')).toBeVisible()
       await editor.getByRole('button', { name: cjk('保存') }).click()
       await expect(editor).toBeHidden({ timeout: 10_000 })
 
@@ -256,7 +275,10 @@ test.describe('模型管理覆盖', () => {
         await resetState(page.request)
         // Ordinary edit path: create a custom provider pointed at the fake
         // upstream (core dials 127.0.0.1 only — sandbox-safe), pre-seeded with
-        // one manually tagged entry whose id the upstream also serves.
+        // one manually tagged entry whose id the upstream also serves. The row
+        // stores only the legacy OpenAI slot: the editor offers a single
+        // (Anthropic) base URL input, and the fetch still dials the stored row.
+        await page.request.delete('/api/providers/fetchable')
         const created = await page.request.post('/api/providers', {
           data: {
             name: 'fetchable',
@@ -280,15 +302,14 @@ test.describe('模型管理覆盖', () => {
         // the editor leaves the stored catalog untouched.
         await row.getByRole('button', { name: /编\s*辑/ }).click()
         let editor = page.getByRole('dialog', { name: /编辑 provider：fetchable/ })
-        await expect(
-          editor.getByRole('button', { name: '抓取模型列表' }),
-        ).toBeVisible({ timeout: 10_000 })
-        await editor.getByRole('button', { name: '抓取模型列表' }).click()
-
-        // The draft now lists the upstream ids in order.
-        await expect(editor.getByLabel('模型列表')).toHaveValue('fetch-m-1, fetch-m-2', {
+        await expect(editor.getByRole('button', { name: '从 URL 抓取模型' })).toBeVisible({
           timeout: 10_000,
         })
+        await editor.getByRole('button', { name: '从 URL 抓取模型' }).click()
+
+        // The draft now lists the upstream ids as entry rows, in order.
+        await expect(entryRow(editor, 'fetch-m-1')).toBeVisible({ timeout: 10_000 })
+        await expect(entryRow(editor, 'fetch-m-2')).toBeVisible()
 
         // Fetch persists nothing by itself.
         expect(await storedEntries()).toEqual([{ id: 'fetch-m-2', tags: ['vision'] }])
@@ -301,22 +322,89 @@ test.describe('模型管理覆盖', () => {
         // flow — the wholesale replacement (dedup by id) reaches the store.
         await row.getByRole('button', { name: /编\s*辑/ }).click()
         editor = page.getByRole('dialog', { name: /编辑 provider：fetchable/ })
-        await expect(
-          editor.getByRole('button', { name: '抓取模型列表' }),
-        ).toBeVisible({ timeout: 10_000 })
-        await editor.getByRole('button', { name: '抓取模型列表' }).click()
+        await expect(editor.getByRole('button', { name: '从 URL 抓取模型' })).toBeVisible({
+          timeout: 10_000,
+        })
+        await editor.getByRole('button', { name: '从 URL 抓取模型' }).click()
         // fetch-m-1 只在抓取完成后出现在草稿里（存量目录只有 fetch-m-2）——
         // 以它为同步锚点。
-        await expect(editor.getByLabel('模型列表')).toHaveValue(
-          'fetch-m-1, fetch-m-2',
-          { timeout: 10_000 },
-        )
+        await expect(entryRow(editor, 'fetch-m-1')).toBeVisible({ timeout: 10_000 })
         await editor.getByRole('button', { name: cjk('保存') }).click()
         await expect(editor).toBeHidden({ timeout: 10_000 })
         await expect.poll(storedEntries, { timeout: 10_000, intervals: [250] }).toEqual([
           { id: 'fetch-m-1', tags: [] },
           { id: 'fetch-m-2', tags: ['vision'] },
         ])
+      } finally {
+        await new Promise<void>((resolve) => upstream.close(() => resolve()))
+      }
+
+      expect(collector.clean()).toEqual([])
+    })
+
+    test('the create editor fetches from the unsaved base URL and writes nothing', async ({
+      page,
+    }) => {
+      const settings = new SettingsModal(page)
+
+      const upstreamModels = ['draft-m-1', 'draft-m-2']
+      const upstream = http.createServer((_req, res) => {
+        res.setHeader('content-type', 'application/json')
+        res.end(
+          JSON.stringify({
+            object: 'list',
+            data: upstreamModels.map((id) => ({ id, object: 'model' })),
+          }),
+        )
+      })
+      await new Promise<void>((resolve) => upstream.listen(0, '127.0.0.1', resolve))
+      const port = (upstream.address() as AddressInfo).port
+
+      try {
+        await resetState(page.request)
+        await page.request.delete('/api/providers/draft-seam')
+        await page.goto('/')
+        await settings.openViaSidebar()
+        await settings.openSection('模型')
+
+        await settings.panel.getByRole('button', { name: '新建 provider' }).click()
+        const editor = page.getByRole('dialog', { name: '新建 provider' })
+        await editor.getByLabel('provider 名称').fill('draft-seam')
+        await editor.getByLabel('Base URL').fill(`http://127.0.0.1:${port}`)
+
+        // The create editor offers the same fetch entry (draft probe route).
+        await editor.getByRole('button', { name: '从 URL 抓取模型' }).click()
+        await expect(entryRow(editor, 'draft-m-1')).toBeVisible({ timeout: 10_000 })
+        await expect(entryRow(editor, 'draft-m-2')).toBeVisible()
+
+        // Nothing is persisted before the save.
+        const before = await page.request.get('/api/providers')
+        const beforeBody = (await before.json()) as { providers?: Array<{ name: string }> }
+        expect(beforeBody.providers?.some((p) => p.name === 'draft-seam')).toBe(false)
+
+        // Cancelling discards the fetched list; saving lands it.
+        await editor.getByRole('button', { name: cjk('取消') }).click()
+        await expect(editor).toBeHidden({ timeout: 10_000 })
+
+        await settings.panel.getByRole('button', { name: '新建 provider' }).click()
+        const reopened = page.getByRole('dialog', { name: '新建 provider' })
+        await reopened.getByLabel('provider 名称').fill('draft-seam')
+        await reopened.getByLabel('Base URL').fill(`http://127.0.0.1:${port}`)
+        await reopened.getByRole('button', { name: '从 URL 抓取模型' }).click()
+        await expect(entryRow(reopened, 'draft-m-1')).toBeVisible({ timeout: 10_000 })
+        await reopened.getByRole('button', { name: cjk('创建') }).click()
+        await expect(reopened).toBeHidden({ timeout: 10_000 })
+
+        const after = await page.request.get('/api/providers')
+        const afterBody = (await after.json()) as {
+          providers?: Array<{ name: string; models: Array<{ id: string }> }>
+        }
+        expect(
+          afterBody.providers?.find((p) => p.name === 'draft-seam')?.models.map((m) => m.id),
+        ).toEqual(upstreamModels)
+
+        await page.request.delete('/api/providers/draft-seam')
+        await settings.close()
       } finally {
         await new Promise<void>((resolve) => upstream.close(() => resolve()))
       }
@@ -366,10 +454,8 @@ test.describe('模型管理覆盖', () => {
         await expect(row).toBeVisible({ timeout: 10_000 })
         await row.getByRole('button', { name: /编\s*辑/ }).click()
         const editor = page.getByRole('dialog', { name: /编辑 provider：dialog-seam/ })
-        await editor.getByRole('button', { name: '抓取模型列表' }).click()
-        await expect(editor.getByLabel('模型列表')).toHaveValue('dlg-m-1, dlg-m-2', {
-          timeout: 10_000,
-        })
+        await editor.getByRole('button', { name: '从 URL 抓取模型' }).click()
+        await expect(entryRow(editor, 'dlg-m-1')).toBeVisible({ timeout: 10_000 })
         await editor.getByRole('button', { name: cjk('保存') }).click()
         await expect(editor).toBeHidden({ timeout: 10_000 })
 
@@ -416,6 +502,7 @@ test.describe('模型管理覆盖', () => {
       const settings = new SettingsModal(page)
 
       await resetState(page.request)
+      await page.request.delete('/api/providers/urlless')
       const created = await page.request.post('/api/providers', {
         data: { name: 'urlless' },
       })
@@ -432,9 +519,63 @@ test.describe('模型管理覆盖', () => {
       await row.getByRole('button', { name: /编\s*辑/ }).click()
       const editor = page.getByRole('dialog', { name: /编辑 provider：urlless/ })
       await expect(editor.getByRole('button', { name: cjk('保存') })).toBeVisible()
-      await expect(editor.getByRole('button', { name: '抓取模型列表' })).toHaveCount(0)
+      await expect(editor.getByRole('button', { name: '从 URL 抓取模型' })).toHaveCount(0)
       await editor.getByRole('button', { name: cjk('取消') }).click()
       await expect(editor).toBeHidden({ timeout: 10_000 })
+      await settings.close()
+
+      expect(collector.clean()).toEqual([])
+    })
+
+    test('the gated fake control stores only protocol=fake and its fetch answers the scenario catalogue', async ({
+      page,
+    }) => {
+      const settings = new SettingsModal(page)
+
+      await resetState(page.request)
+      const name = `fake-ui-${Date.now()}`
+      await page.request.delete(`/api/providers/${name}`)
+
+      await page.goto('/')
+      await settings.openViaSidebar()
+      await settings.openSection('模型')
+
+      await settings.panel.getByRole('button', { name: '新建 provider' }).click()
+      const editor = page.getByRole('dialog', { name: '新建 provider' })
+      // The Playwright sandbox is a debug build, so the workbench reports the
+      // fake entry as enabled and the control renders.
+      const fakeSwitch = editor.getByRole('switch', { name: '测试用：进程内 fake provider' })
+      await expect(fakeSwitch).toBeVisible({ timeout: 10_000 })
+      await editor.getByLabel('provider 名称').fill(name)
+      await fakeSwitch.click()
+
+      // On: URL / credential / model-entry inputs disappear, the fetch entry
+      // stays and answers from the scenario catalogue (zero network).
+      await expect(editor.getByLabel('Base URL')).toHaveCount(0)
+      await expect(editor.getByLabel('API Key')).toHaveCount(0)
+      await expect(editor.getByLabel('添加模型')).toHaveCount(0)
+      await editor.getByRole('button', { name: '从 URL 抓取模型' }).click()
+      await expect(editor.getByText(/场景模型清单/)).toBeVisible({ timeout: 10_000 })
+
+      await editor.getByRole('button', { name: cjk('创建') }).click()
+      await expect(editor).toBeHidden({ timeout: 10_000 })
+
+      // The stored row carries no endpoint or credential — only the protocol.
+      const listed = await page.request.get('/api/providers')
+      const body = (await listed.json()) as {
+        providers?: Array<{
+          name: string
+          protocol: string | null
+          base_url_anthropic: string | null
+          api_key_configured: boolean
+        }>
+      }
+      const row = body.providers?.find((p) => p.name === name)
+      expect(row?.protocol).toBe('fake')
+      expect(row?.base_url_anthropic ?? null).toBeNull()
+      expect(row?.api_key_configured).toBe(false)
+
+      await page.request.delete(`/api/providers/${name}`)
       await settings.close()
 
       expect(collector.clean()).toEqual([])
