@@ -1,0 +1,246 @@
+# Spec Delta
+
+## MODIFIED Requirements
+
+### Requirement: Provider management page
+
+The WebUI settings SHALL provide a provider management page backed by the
+core-owned provider store (see `provider-management`), reached through the
+WebUI's `/api/providers` surface. It SHALL support: listing providers with
+name, preset-or-custom mark, base URL slots, key-configured state, kernel
+availability, and each model entry's capability tags; creating a provider
+either from a preset or as custom; editing an existing provider; and deleting
+a provider. Fetching a provider's official model list is specified separately
+by the `Fetch models from the provider's official base URL` requirement, not
+here.
+
+The editor SHALL be one form whose field set follows the preset selection.
+With a preset selected it SHALL offer the instance name (defaulting to the
+preset name), the API key, and the default model only; it SHALL NOT render
+the base URL slots, the model entries, or a protocol input. Without a preset
+it SHALL offer the instance name, the API key, the default model, the model
+entries, the Anthropic base URL slot, and — behind an Advanced disclosure
+collapsed by default — the two OpenAI base URL slots and `api_key_env`. The
+model rename map SHALL NOT be a user input, and a save SHALL leave it as
+stored. The editor SHALL NOT offer a protocol input.
+
+The model list SHALL be a list of entries the operator may add to and remove
+from freely, each entry carrying an id and its capability tags (`text`
+implicit, with `vision`, `audio`, and `video` selectable). The list SHALL be
+editable for custom providers; a preset-derived provider's editor SHALL NOT
+offer it.
+
+The default model control SHALL offer the editor's current model entries (the
+preset's code-table entries for a preset-derived provider) plus a free-text
+value; an empty value SHALL mean the first model entry.
+
+The editor and every provider row SHALL report whether the built-in `sebas`
+kernel can resolve that provider, naming the missing piece. This report SHALL
+NOT block saving.
+
+The editor SHALL render a control that stores a provider with
+`protocol = "fake"` only while the workbench reports the fake entry as enabled
+(see `fake-provider-upstream`).
+
+Secret inputs SHALL never be pre-filled, and an empty secret submit SHALL
+preserve the stored key. Mutations SHALL surface their errors (duplicate,
+validation, unavailable) in the page. Choosing an option inside any select
+control of the provider editor SHALL NOT close the editor. A submit SHALL be
+rejected only for a missing or duplicate instance name.
+
+#### Scenario: preset-derived provider shows read-only URLs
+
+- **WHEN** the user opens provider `glm` (preset-derived) for editing
+- **THEN** the editor offers the instance name, the API key, and the default
+  model only; neither the base URL slots nor the model entries are rendered,
+  while the provider row keeps showing the preset's code-owned URLs read-only
+
+#### Scenario: create from preset
+
+- **WHEN** the user creates a provider from preset `glm` entering an API key
+  and a default model
+- **THEN** the create request carries the preset selection, the key, and the
+  default model, but no base URL fields and no model entries, and the provider
+  appears in the list
+
+#### Scenario: custom provider full editing
+
+- **WHEN** the user creates a custom provider filling the Anthropic base URL
+- **THEN** the create succeeds and the edit form exposes all three slots —
+  the two OpenAI slots under the Advanced disclosure — for later adjustment
+
+#### Scenario: probe from the page
+
+- **WHEN** the user runs a fetch on a provider with a usable base URL
+- **THEN** the page shows the returned model ids without leaving the page
+
+#### Scenario: delete reflects immediately
+
+- **WHEN** the user deletes provider `alpha` from the page
+- **THEN** the provider disappears from the list without a page reload
+
+#### Scenario: preset instance name defaults without input
+
+- **WHEN** the user creates from preset `glm` without opening the Advanced
+  disclosure
+- **THEN** the provider is stored under the name `glm`, and renaming it is
+  the only path to a second instance of the same preset
+
+#### Scenario: custom provider minimal input
+
+- **WHEN** the user creates a custom provider entering only an instance name
+- **THEN** the create succeeds with warnings about the missing endpoint and
+  credential, without the operator opening the Advanced disclosure
+
+#### Scenario: advanced section collapsed by default
+
+- **WHEN** the provider editor opens in either mode
+- **THEN** the two OpenAI base URL slots and `api_key_env` are behind a
+  collapsed disclosure, and none of them is submitted as a user-entered value
+  unless the operator opens it
+
+#### Scenario: multiple model entries with capability tags
+
+- **WHEN** the user adds several model entries to a custom provider and marks
+  one as `vision`
+- **THEN** the list preserves order, that entry carries `vision` alongside
+  the implicit `text`, and the others carry `text` alone
+
+#### Scenario: model list is editable for a custom provider
+
+- **WHEN** the user adds a model entry to a custom provider
+- **THEN** the entry is stored on that provider without altering any preset's
+  code-table data
+
+#### Scenario: model list is editable for a preset-derived provider
+
+- **WHEN** an API client adds a model entry to a preset-derived provider
+- **THEN** the entry is stored on that provider without altering the preset's
+  code-table data, and the settings editor keeps offering no model-list input
+  for that provider
+
+#### Scenario: preset-derived model list stays as stored
+
+- **WHEN** the user saves a preset-derived provider after changing only its
+  default model
+- **THEN** the provider's stored model list is unchanged
+
+#### Scenario: kernel availability is reported
+
+- **WHEN** a custom provider has no Anthropic base URL
+- **THEN** the editor and the provider row both report that the built-in
+  kernel cannot resolve it, naming the missing endpoint, and the provider can
+  still be saved
+
+#### Scenario: selecting an option does not close the editor
+
+- **WHEN** the user picks a preset, a default model, or a capability tag
+  inside the provider editor
+- **THEN** the editor stays open and the chosen value is retained
+
+#### Scenario: secret is preserved on empty submit
+
+- **WHEN** the user edits a provider and submits with the API key field left
+  empty
+- **THEN** the stored key is unchanged and no key material was rendered
+
+### Requirement: Fetch models from the provider's official base URL
+
+The WebUI provider surface SHALL offer a fetch action that retrieves the model ids the
+provider's official base URL currently serves. The action SHALL live inside the
+provider editor, next to the Models block heading — the provider row SHALL NOT carry
+a fetch button. It SHALL be available in the editor for custom providers, while creating
+as well as while editing, and for preset-derived providers as a connectivity check; it
+SHALL be hidden when the provider has no usable base URL. Fetching
+SHALL persist nothing by itself: the returned ids replace the editor's in-memory model
+list wholesale (deduplicated by id; an existing entry whose id also appears in the
+fetched list keeps its manually assigned capability tags), and the replacement reaches
+the stored provider only through the editor's normal save. For a preset-derived
+provider, whose editor exposes no model list, the fetch SHALL report the upstream model
+count and SHALL NOT modify any list. A failed fetch SHALL leave the editor's model list untouched and report the sanitized reason; a failure SHALL NOT
+be presented as an empty successful list.
+
+#### Scenario: fetch lists the official model ids
+
+- **WHEN** the operator opens the provider editor and runs fetch on a provider whose
+  base URL serves a model list
+- **THEN** the returned ids replace the editor's in-memory model list, and the
+  provider's stored data is unchanged until the operator saves the editor
+
+#### Scenario: fetch lists the official model ids into the editor
+
+- **WHEN** the operator opens the provider editor and runs fetch on a provider whose
+  base URL serves model ids `m1`, `m2`
+- **THEN** the editor's model list is replaced by `m1`, `m2`, and the provider's
+  stored data is unchanged until the operator saves the editor
+
+#### Scenario: fetch before the provider is stored
+
+- **WHEN** the operator runs fetch from the create editor for a provider that is not
+  yet stored
+- **THEN** the editor's model list is replaced by the returned ids and no provider is
+  written
+
+#### Scenario: picking a fetched model edits the list
+
+- **WHEN** a fetch returns model ids and the operator saves the editor
+- **THEN** the fetched ids join the provider's stored model list through the ordinary
+  editor save, each with the implicit text capability and no invented parameters
+
+#### Scenario: picking tags is preserved for surviving ids
+
+- **WHEN** the editor lists model `m1` tagged `vision` and a fetch returns `m1`, `m2`
+- **THEN** after the replacement `m1` still carries its `vision` tag and `m2` starts
+  with no capability tags beyond the implicit text capability
+
+#### Scenario: preset-derived fetch is a connectivity check
+
+- **WHEN** the operator runs fetch on a preset-derived provider
+- **THEN** the editor reports the upstream model count, no model list changes, and the
+  provider's stored data is unchanged
+
+#### Scenario: cancelling the editor discards the fetch
+
+- **WHEN** the operator runs fetch and then closes the editor without saving
+- **THEN** the provider's stored model list is unchanged
+
+#### Scenario: no base URL means no fetch entry
+
+- **WHEN** a provider has no usable base URL
+- **THEN** the editor renders no fetch action for it
+
+#### Scenario: failure is reported honestly
+
+- **WHEN** the upstream fetch fails
+- **THEN** the editor's model list keeps its prior content and the surface shows the
+  sanitized reason, not an empty list presented as success
+
+## ADDED Requirements
+
+### Requirement: Draft probe route
+
+The WebUI SHALL serve `POST /api/providers/probe-draft` from the workbench process: it
+probes an endpoint and credential supplied in the request body, returns the model ids,
+and persists nothing. The route SHALL be POST-only under the same origin check as the
+other provider mutations, SHALL be ungated like `POST /api/providers/{name}/probe`,
+SHALL never echo key material, and SHALL report a sanitized reason on failure.
+
+#### Scenario: draft probe answers without storing
+
+- **WHEN** a client posts an Anthropic base URL and a key to the draft probe route
+- **THEN** the response lists the upstream model ids and no provider field is written
+
+#### Scenario: draft probe is post-only and origin-checked
+
+- **WHEN** a GET hits the draft probe route, or a POST carries a non-loopback origin
+- **THEN** the response is 405 for the GET and 403 for the foreign origin
+
+#### Scenario: draft probe failure is sanitized
+
+- **WHEN** the upstream the draft probe dials is unreachable
+- **THEN** the response carries the sanitized reason and no key material
+
+#### Scenario: draft probe without a key
+
+- **WHEN** the request body carries no key
+- **THEN** the upstream request carries no authorization header

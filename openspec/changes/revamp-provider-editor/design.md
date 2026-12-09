@@ -1,0 +1,100 @@
+# Design
+
+## Context
+
+现状（事实已核）：
+
+- 表单在 `crates/sebas-webui/frontend/src/react/pages/SettingsPage.tsx` 的 `ModelsPanel`：8 个只有 placeholder 的裸输入框；无 API Key 输入（只有 `api_key_env`）；模型列表是逗号分隔 textarea；`抓取模型列表` 只在编辑态出现；页面只**显示**默认 provider/model，不能设置。
+- 后端 `PUT /api/providers/{name}`（`crates/sebas-webui/src/routes.rs::provider_update`）是整体替换，只特判 `api_key`（空/缺 → 保留旧值）。UI 表单不含 `protocol` / `model_map`，所以任何一次 UI 编辑都会静默丢掉这两字段。
+- 域层 `put`（`crates/sebas-dispatch/src/state_store.rs`）拒绝未知字段、校验类型、归一化 `models`；`settings` 域已有 `set_defaults` / `clear_defaults` op，但**没有 HTTP 路由**。
+- 内置内核只讲 Anthropic Messages（`src/provider_resolution.rs::resolve_provider_item`）：`protocol = "openai"` 直接 `NoEndpoint`；端点只取 `base_url_anthropic`（条目或 preset）；凭据 = 明文 `api_key` > `api_key_env`（读**工作台进程** env）> preset 默认 env 名。
+- 探测：`sebas_provider::probe::{resolve_fetch_url, fetch_models, fetch_client}`（单 URL、5s、`data[].id`、key 可缺省）；`POST /api/providers/{name}/probe` 要求 provider 已入库。
+- preset 代码表：`anthropic` / `deepseek` / `kimi` / `glm` / `minimax` / `ark` 有 Anthropic 槽；`openai` / `dashscope` / `gemini` 没有。
+- 现行 `webui` / `provider-management` 规范与本次决策有 5 处冲突（preset 行模型可编辑、preset URL 只读展示、custom 必填 wire protocol、`api_key_env` 不得作为输入、三槽全空拒绝提交），已在本 change 的 spec 增量里改写。
+
+## Goals / Non-Goals
+
+**Goals:**
+
+- 让「填什么、填完能不能用」在表单里自明：字段集随 preset 联动、API Key 可粘贴、内核可用性如实提示、新建即可探测。
+- 结构上堵住「UI 编辑丢字段」这一类缺陷（后端 merge，而不是前端记得回填）。
+- 保持数据面不变：store schema、域层 op、preset 代码表、内核解析链都不动。
+
+**Non-Goals:**
+
+- 默认 provider / model 的设置与清除（域层 op 已有、缺 HTTP 路由，另立项）。
+- 内核协议扩展；config.toml 种子行可编辑；模型别名；删除二次确认。
+- preset 行存量 URL 副本的一次性清理。
+- 后端拒绝 fake 行（门只作用于 UI）。
+
+## Decisions
+
+### D1 单表单 + preset 联动（而非两条路径 / 向导）
+
+选 preset → 表单只留 名称（默认 = preset 名）/ API Key / 默认模型，Base URL 与模型目录**不渲染**；不选 preset → 自定义端点表单。备选「两条路径」被否：编辑态仍要按行类型分叉，preset 与自定义的差别最终都落到「隐藏」上，分叉只是多一层结构。列表行仍显示 URL 与模型 chips，所以隐藏不等于信息丢失。
+
+### D2 preset 行模型目录不提供（新建与编辑都只读）
+
+规范原文要求「preset 派生与自定义 alike 可编辑」，本 change 收窄为仅自定义行；store 仍接受 API 写入的 preset 行模型列表（存量与脚本不受影响）。理由：preset 行的模型面来自代码表，UI 暴露编辑会立刻把代码表种子复制成条目副本，重演「URL 副本」那类漂移。
+
+### D3 凭据：明文 `api_key` 密码框 + 高级 `api_key_env`
+
+密码框（可切显）→ 明文 `api_key` 写入 `settings.db`；编辑态不回显，空提交保留旧值，显式 `null` 清除（编辑态给「清除已保存的 key」）。`api_key_env` 保留为高级项（与原规范「SHALL NOT be a user input field」冲突，已改写）。备选「只做环境变量引导」被否：内核读的是工作台进程 env，用户仍需改服务端环境并重启。
+
+### D4 不暴露 `protocol` 输入
+
+恒 `auto`；存量 `protocol` 靠 D8 保全。理由：内核只讲 Anthropic，暴露 protocol 只会让用户把行钉成内核不可用；fake 用独立开关（D10）。原规范「custom 创建必须含 wire protocol」已改写。
+
+### D5 模型条目列表（自定义行）
+
+每条一行：id + `vision` / `audio` / `video` 开关（`text` 隐含）+ 删除；底部添加输入支持逗号/换行批量；重复 id 就地报错。顺序即请求顺序，首条是兜底默认模型。
+
+### D6 抓取：整体替换草稿、不可撤销
+
+与现行规范一致（去重、id 幸存者保留标签、保存才落库）。新增两点：新建态经草稿探测路由可用（D7）；preset 行没有模型区，抓取只报上游模型数量，不改任何列表。
+
+### D7 草稿探测路由 `POST /api/providers/probe-draft`
+
+body：`{base_url_anthropic?, base_url_openai_chat?, base_url_openai_responses?, api_key?, api_key_env?, protocol?}`。实现直接复用 `sebas_provider::probe::{resolve_fetch_url, fetch_models, fetch_client}`（不落库、不经 `state_mutate`）；`protocol = "fake"` 回 `sebas_provider::inprocess::scenario_model_ids()`（零网络）。响应只有 `{models: string[]}`，失败回净化原因。路由注册进 `router_mutations`（POST-only + loopback origin），权限表按只读 probe 豁免。备选「先保存再抓」被否：新建时仍无从验证。
+
+### D8 `PUT /api/providers/{name}` 改 merge
+
+在 `routes.rs::provider_update` 内以 store 旧条目为基底套用请求里**出现的键**：缺省 → 保留；`null` / 空串 → 移除该键；`api_key` 例外——缺省或空串保留，仅 `null` 移除。`models: []` 保留为空数组（自定义行清空模型）。未知字段仍由域层 `validate_and_normalize_provider_item` 拒绝。`POST`（create）不变。备选「前端回填」被否：防线在前端，以后新增隐藏字段会再漏一次。仓内 PUT 调用方只有前端与两处测试（`tests/testsuite_acceptance_test.rs`、`tests/testsuite-webui/tests/conversation.spec.ts`），都带全字段，行为不变。
+
+### D9 内核可用性徽标（前端纯本地判定）
+
+一处纯函数，镜像 `resolve_provider_item` 的准入：Anthropic 端点（行/草稿的 `base_url_anthropic` 或 preset 代码表）+ 凭据（列表用后端 `api_key_configured`；草稿用「填了明文 key 或 env 名」）+ `protocol ≠ openai`；`fake` 视为可用。表单顶部与列表每行共用，报告不阻塞保存。后端仍是最终裁决（建会话时如实报错）。
+
+### D10 fake 门控
+
+后端 `cfg!(debug_assertions) || env SEBAS_WEBUI_ALLOW_FAKE_PROVIDER=1` → 经 `GET /api/provider-presets` 响应追加 `fake_entry_enabled: bool`（Models 页已加载该端点，零额外请求）；前端仅在为真时渲染「测试用：进程内 fake provider」开关。开关开启时 URL / 凭据 / 模型区隐藏，保存只写 `protocol: "fake"`（+ 可选模型面），抓取按钮回场景模型清单。备选搭 `/api/about`：Models 面板不加载它，多一次请求。
+
+### D11 校验只拦名称
+
+前端只拦名称必填与重名（重名由后端 409 兜底）；三槽全空、URL 非 http(s)、缺凭据、默认模型不在列表一律警告。原规范「三槽全空拒绝提交」已改写。
+
+### D12 测试策略
+
+vitest（字段集联动、key 不回显/空提交保留、条目增删与标签、抓取整体替换、徽标四态、警告不阻塞）；cargo test（merge 五态、草稿探测不落库 / 净化 / POST-only / origin / 权限豁免、create 不变）；Playwright `models.spec.ts` 与 `settings.spec.ts` 按新表单改写（逗号 textarea → 条目列表；preset 行不再有模型输入；按钮与标签文案）。
+
+## Risks / Trade-offs
+
+- **明文 key 落盘 `settings.db`** → 与写在 `config.toml` 同级风险；列表只显示已配/未配、编辑不回显、提供显式清除；文档写明。
+- **草稿探测让客户端驱动服务端拨号任意 URL（SSRF 面）且凭据经请求体** → 沿用既有 probe 姿态：loopback origin guard、只回 id 列表、错误净化、不落盘、不入日志；auth 模式下不要求 `settings.manage`（与既有 probe 一致，属已知取舍）。
+- **前端可用性镜像与后端解析漂移** → 规则收进一个纯函数 + 四态单测；后端裁决为准。
+- **PUT 语义变更是 BREAKING** → 仓内调用方已核（均带全字段）；proposal 已标注；回滚只需改回 replace，不需要数据修复。
+- **preset 行存量 URL 副本**（旧 UI 写入）→ merge 会保留它们，preset 更新仍不生效；本次不清理，记为后续项。
+- **隐藏字段让用户在编辑 preset 行时看不到代码表 URL / 模型** → 列表行仍展示 URL 与模型 chips。
+
+## Migration Plan
+
+1. 后端先行：merge 语义 + 草稿探测路由 + `fake_entry_enabled` 下发（前端未改时行为兼容）。
+2. 前端表单重做 + 列表徽标 + fake 开关。
+3. 测试改写与补齐（vitest / cargo test / Playwright）。
+4. 无数据迁移；回滚可前后端独立回退，merge 改回 replace 不需要数据修复。
+
+## Open Questions
+
+- preset 行存量 URL 副本是否做一次性清理（不影响本次行为，另立项）。
+- 默认 provider / model 的 HTTP 写路由（域层 op 已有，另立项）。
+- fake 门是否演进成更广的「测试特性」标志位（当前只服务 fake 入口）。
