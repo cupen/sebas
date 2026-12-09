@@ -47,7 +47,7 @@ bd dolt push            # Push beads data to remote
 | `sebas-models` | core 各表的 **ActiveRecord struct**（一表一 struct、一行一实例）+ 返回 struct 实例的域查询。依赖 `sebas-db`/`sebas-domain`。 |
 | 根 crate `sebas_state` | 域接线：五表注册表（core 五表的手写 DDL 只在这里；webui 自有库 `auth.db` 的 DDL 归其写入者 crate `sebas-webui/src/auth_repo.rs`）、`DbStateEngine`（dispatch 端口实现）、`StateWriter` 域包装、PersistedState/CardConfig 存储胶水。 |
 | `sebas-llm` | **叶子 crate**（`cargo tree -p sebas-llm` 不得出现 `sebas-*`）：Anthropic / OpenAI wire、`Message`/`ContentBlock`/`Usage`/`LlmRequest`/`LlmEvent`、`trait LlmClient`、SSE 解析与脚本化 fake。 |
-| `sebas-provider` | provider 目录 / preset / 探测、模型表；`test/<scenario>` 场景模型与 `sebas fake-provider`（`--listen` / `--journal` / `--scenario`）都在这里（wire 已归 `sebas-llm`）。前端模型目录与本地用量之外，provider 真值只有状态库注册表。 |
+| `sebas-provider` | provider 条目契约（`base_url` / `api_key` / `models` 三字段，唯一校验处）与探测；`test/<scenario>` 场景模型与 `sebas fake-provider`（`--listen` / `--journal` / `--scenario`）都在这里（wire 已归 `sebas-llm`）。前端模型目录与本地用量之外，provider 真值只有状态库注册表。 |
 | `sebas-webui` | 浏览器唯一客户端：React 前端 + JSON HTTP API + WebSocket。鉴权按 `[service.webui] auth` 模式串可选：缺省/`""` 不开（Host 护栏 + WS 同源）、`"rbac"` 多账户四角色 + 密码（`auth.db` 归本 crate：`auth_repo.rs` + `user_store.rs`）、`"token"` 单 token 视为 root；行 struct 按写入者归属。 |
 | `sebas-acp` | 通用 ACP 会话驱动（agent-client-protocol v1 over stdio，任何 ACP CLI 都能接）；`claude` 桥已停放到 `drafts/claude-bridge/`。 |
 | `sebas-dispatch` | 会话调度与状态（`DispatchHandle`、会话表、用量账本写入者）。 |
@@ -238,8 +238,8 @@ can read `ok: true` even with an empty agent catalogue (known 偏差，bd
 - **`sebas fake-provider`**（`sebas-provider` 内的独立子命令）：真听
   Anthropic `/v1/messages` 的假上游，bind 后 stdout 打 `fake-provider
   listening addr=127.0.0.1:<port>`。把 provider 经 BFF
-  `POST /api/providers`（`protocol = "anthropic"`、哑 key、`base_url_anthropic`
-  指该 addr）登记进状态库，`agent = "sebas"`（内置内核）会话就能跑真实回合
+  `POST /api/providers`（哑 key、`base_url` 指该 addr、`models` 带至少一个
+  模型 id）登记进状态库，`agent = "sebas"`（内置内核）会话就能跑真实回合
   路径。内置规则零剧本驱动标准工具环（带 tools 无 tool_result →
   tool_use；有 → 终文本），秒回也让限流场景确定性复现。
   `--journal <path>` 逐行 NDJSON 记 method/path/headers/body，透传断言（key
@@ -248,8 +248,8 @@ can read `ok: true` even with an empty agent catalogue (known 偏差，bd
 - **进程内 fake provider（零进程 / 零端口 / 零凭据）**：不需要 journal 或
   `--scenario` 剧本时用它代替上面的假上游——应答形状逐字同源（同一张场景表 +
   同一套内置工具环规则），只是传输换成内存帧，解析仍走真实 SSE 链。两种激活面：
-  - provider 级：`POST /api/providers` 登记 `{"name":"fake","protocol":"fake"}`
-    ——**无 `base_url`、无 `api_key`** 即可解析，内置内核立即可达（无需重启）。
+  - provider 级：`POST /api/providers` 登记 `{"name":"fake","base_url":"fake://"}`
+    ——**无端点、无 `api_key`** 即可解析，内置内核立即可达（无需重启）。
     `models` 可选：声明则按模型面走场景模型；不声明则默认模型落非场景 id
     `fake-provider` → 内置工具环规则（与既有「故意不登记模型面」的 e2e 形状一致）。
   - model 级：任意 provider 上把模型名写成 `fake` / `fake/<scenario>`，该回合走
@@ -259,14 +259,8 @@ can read `ok: true` even with an empty agent catalogue (known 偏差，bd
   - 人工沙箱：`invoke testsuite-webui-sandbox --fake`（或 `TESTSUITE_FAKE=1`）起
     一个内置内核可达、只有工作台一个进程的验收沙箱（与 `--native` 同时给出时以
     `--fake` 为准）。
-  - 边界：Settings → Models 编辑器**仍不暴露 protocol 输入**，但 fake 行有独立入口——
-    「测试用：进程内 fake provider」开关**按门渲染**（revamp-provider-editor 3.1/9.1）：
-    `GET /api/provider-presets` 下发 `fake_entry_enabled`（debug 构建恒真，或工作台进程
-    环境 `SEBAS_WEBUI_ALLOW_FAKE_PROVIDER=1`），前端仅在为真时渲染该开关；开关开启时
-    URL / 凭据 / 模型条目区隐藏，保存只写 `protocol = "fake"`（无 URL、无 key），抓取
-    按钮回场景模型清单。门**只作用于 UI**：后端 store 仍接受任何客户端写入的 fake 行，
-    内核照常解析（release 构建经 BFF 建 fake 行照旧可用）。`config.toml` 的
-    `[provider.*]` 只是表单种子、不喂内核。
+  - 边界：Settings → Models 表单可以直接建 fake 行（Base URL 填 `fake://`、API Key
+    留空）；`config.toml` 的 `[provider.*]` 只是表单种子、不喂内核。
 
 场景模型（`test/<scenario>`）住在 `sebas-provider`：请求体的 `model` 决定应答
 形状，未知场景回落到 bare `test` 的 echo，零凭据、零外呼、形状确定——
@@ -289,7 +283,8 @@ can read `ok: true` even with an empty agent catalogue (known 偏差，bd
 **内置 `sebas` 内核的沙箱要点**（own-sebas-agent 4b）：
 
 - **可达性只看 provider 注册表**（`settings.db` providers）：至少一个 provider
-  能解析出 endpoint + key（或声明 `protocol = "fake"` 的进程内 fake——见上）即可达；
+  能解析出 `base_url`（+ 可选 key）与模型面（或声明 `base_url = "fake://"` 的
+  进程内 fake——见上）即可达；
   空注册表 → `/api/summary` 的 `sebas` body
   `ok: false`、`POST /api/sessions` 409，cause 指向 Settings → Models（不提
   安装、二进制或 env 变量名）。**注册后无需重启**：provider 槽位是活的，
@@ -329,8 +324,10 @@ can read `ok: true` even with an empty agent catalogue (known 偏差，bd
    host = "127.0.0.1"
    port = 9877
 
-   [provider.anthropic]          # optional; seeds the Settings → Models form
+   [provider.sandbox]            # optional; seeds the Settings → Models form
+   base_url = "https://api.anthropic.com"
    api_key = "sk-sandbox-dummy"
+   models = ["claude-sonnet-4-5"]
    ```
 
    `[acp.agents.*]` is only a **seed** source: startup imports entries into
@@ -387,10 +384,10 @@ of marking the task done.
   真实凭据也不该找——入口凭据缺失即拒绝（非零退出 + 设置指引，不启动任何进程）。
   绝不读取或复制运行实例（`~/.sebas`）的凭据与状态文件。
 - **凭据**（二选一）：A. shell 导出 `ANTHROPIC_AUTH_TOKEN`（或
-  `ANTHROPIC_API_KEY`，可选 `ANTHROPIC_BASE_URL` 指网关，缺省官方
-  `https://api.anthropic.com`）；B. `SEBAS_SMOKE_PROVIDER_JSON` 指向一份**专用**
-  provider JSON（`{"base_url_anthropic": "https://…", "api_key": "sk-…"}`，
-  可选 `default_model` / `models`，也接受 `{"api_key_env": "变量名"}`）——指向
+  `ANTHROPIC_API_KEY`）+ `ANTHROPIC_MODEL`（provider 行必须带模型面），可选
+  `ANTHROPIC_BASE_URL` 指网关（缺省官方 `https://api.anthropic.com`）；B.
+  `SEBAS_SMOKE_PROVIDER_JSON` 指向一份**专用** provider JSON
+  （`{"base_url": "https://…", "api_key": "sk-…", "models": ["…"]}`）——指向
   真实 `~/.sebas` 之下会被拒绝。两份都只作为**取值来源**：冒烟经
   `POST /api/providers` 把它们登记成状态库里的 provider 行，**不再**把
   `ANTHROPIC_*` 继承给工作台进程。
@@ -407,9 +404,9 @@ of marking the task done.
   `--keep` 保留现场）；退出码 0 = 通过，非 0 = 拒绝或回合失败。
 - **agent 注意**：允许做的是**哑凭据演练**——起 `sebas fake-provider
   --listen 127.0.0.1:0`，把它的 `http://127.0.0.1:<port>` 写进一份位于
-  `~/.sebas` 之外的 provider JSON（`api_key` 用假值），再
-  `SEBAS_SMOKE_PROVIDER_JSON=<该 JSON> invoke smoke-real`。这验证的是配方自身
-  逻辑（登记、建会话、收尾）；面向真实上游的那一次必须由 operator 亲手跑。
+  `~/.sebas` 之外的 provider JSON（`api_key` 用假值、`models` 给一个模型 id），
+  再 `SEBAS_SMOKE_PROVIDER_JSON=<该 JSON> invoke smoke-real`。这验证的是配方
+  自身逻辑（登记、建会话、收尾）；面向真实上游的那一次必须由 operator 亲手跑。
 
 ## QA 验收（qa/，一键）
 

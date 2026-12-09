@@ -25,7 +25,7 @@ sebas 是一个单进程 Agent 工作台：Web UI 与会话核心跑在同一个
 - **Agent 工作台**：一个 `sebas` 进程 = 会话核心 + Web UI；按项目组织会话，多会话并行、互不干扰。
 - **权限审批**：工具权限请求以按钮形式呈现，支持允许一次 / 允许本会话 / 拒绝（Auto 档直通）。
 - **两种 Agent 执行体**：`sebas`（**进程内**自研内核，无需安装任何二进制）、`acp`（任意 Agent Client Protocol CLI，如 `opencode`）。
-- **Provider 注册表**：Anthropic / OpenAI 双协议直连上游（DeepSeek、Kimi、GLM 等），端点与密钥只存在状态库；前端模型目录与本地用量账本同源。
+- **Provider 注册表**：一个 provider 三个字段——`base_url`（Anthropic Messages 端点根）、可选 `api_key`、模型 id 列表 `models`（首条即默认模型）；端点与密钥只存在状态库；前端模型目录与本地用量账本同源。
 - **项目与任务**：项目注册 / 目录浏览 / 会话归属；任务中心用 beads（`bd`）做存储，看板与认领竞速由 sebas 薄封装。
 - **Skills 仓**：agentskills 布局的本地 skill 仓，`sebas skills list|add|remove|sync` 与 Settings → Skills 同源。
 
@@ -139,14 +139,16 @@ docker run -d --name sebas \
 ## 模型与 Provider
 
 Provider 真相只有状态库注册表：Settings → Models（或 BFF `POST /api/providers`）登记的
-provider 带协议、端点与密钥，内置 `sebas` 内核的会话在创建时把密钥经内存注入内核
-（不落盘、不进子进程 env、不进 argv）。`config.toml` 的 `[provider.*]` 段只是
+provider 只有三个字段——**一个** `base_url`（Anthropic Messages 端点根）、可选 `api_key`
+与模型 id 列表 `models`（首条即默认模型），内置 `sebas` 内核的会话在创建时把密钥经内存
+注入内核（不落盘、不进子进程 env、不进 argv）。`config.toml` 的 `[provider.*]` 段只是
 表单种子。
 
 ### 本地假上游（`sebas fake-provider`，测试与演示用）
 
 零 token 的 Anthropic `/v1/messages` 假上游：确定性应答、可编排剧本、请求留痕。把
-provider 的 `base_url_anthropic` 指向它，即可在无真实凭据的沙箱里跑完整回合路径。
+provider 的 `base_url` 指向它（登记时带至少一个模型 id），即可在无真实凭据的沙箱里跑
+完整回合路径。
 
 ```bash
 # 随机端口启动，stdout 打可解析的 ready 行：fake-provider listening addr=127.0.0.1:<port>
@@ -198,7 +200,7 @@ sebas/
 │   ├── sebas-acp/        # 通用 ACP 驱动（任何 ACP CLI 都能接）
 │   ├── sebas-webui/      # WebUI：React 前端 + HTTP API + WS（auth 模式串可选）
 │   ├── sebas-dispatch/   # 会话调度与状态（映射、命令、权限状态机）
-│   ├── sebas-provider/   # provider 目录 / 场景模型 / `sebas fake-provider`
+│   ├── sebas-provider/   # provider 条目契约 / 场景模型 / `sebas fake-provider`
 │   ├── sebas-channels/   # 通道中立抽象（本期无 IM 实现）
 │   └── sebas-domain/ sebas-db/ sebas-models/ sebas-schema-derive/ libactor/
 ├── drafts/               # 停放区（claude 桥、v1 内核、xtask），不在 workspace members

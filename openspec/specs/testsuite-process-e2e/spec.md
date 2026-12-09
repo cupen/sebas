@@ -207,7 +207,7 @@ test 模型 journey 的价值在于其**证明力**，套件 SHALL 按以下标�
 
 ### Requirement: test 模型场景 journey（内置 agent 通路）
 
-套件 SHALL 以场景模型（`test/<scenario>`）驱动进程级验收 journey，覆盖核心功能集中**LLM 形状相关**的工作台能力，全程零真实凭据、零真实上游外呼；沙箱装配为单进程工作台（内置 agent 旅程无 agent 桩；ACP 通路旅程另配 `fake-acp-agent`），模型经 provider 配置走场景载体。载体 SHALL 是**进程内 fake provider**（`protocol = "fake"`：零进程、零端口、零凭据）或 `sebas fake-provider` 独立上游（需要 journal、`--scenario` 剧本或拨号透传断言时）；两种载体 SHALL 给出同一套场景形状。场景与被覆盖能力的对应关系 SHALL 按 `extend-test-model-scenarios` 的覆盖矩阵执行：
+套件 SHALL 以场景模型（`test/<scenario>`）驱动进程级验收 journey，覆盖核心功能集中**LLM 形状相关**的工作台能力，全程零真实凭据、零真实上游外呼；沙箱装配为单进程工作台（内置 agent 旅程无 agent 桩；ACP 通路旅程另配 `fake-acp-agent`），模型经 provider 配置走场景载体。载体 SHALL 是**进程内 fake provider**（`base_url = "fake://"`：零进程、零端口、零凭据）或 `sebas fake-provider` 独立上游（需要 journal、`--scenario` 剧本或拨号透传断言时）；两种载体 SHALL 给出同一套场景形状。场景与被覆盖能力的对应关系 SHALL 按 `extend-test-model-scenarios` 的覆盖矩阵执行：
 
 - **sebas kernel 工具环 journey**（`test/tool-use`）：tool_use → 权限请求 → 批准 → 工具执行 → tool_result → 终文本 → Done；
 - **并行权限 journey**（`test/tools-parallel`）：一回合多个 tool_use 各自产生独立权限请求，逐一批准/拒绝后回合继续；
@@ -271,6 +271,6 @@ test 模型 journey 的价值在于其**证明力**，套件 SHALL 按以下标�
 
 #### Scenario: 进程内 fake 载体跑通同一场景
 
-- **WHEN** 一条 journey 以 `protocol = "fake"` 的 provider 行驱动 `test/<scenario>` 回合
+- **WHEN** 一条 journey 以 `base_url = "fake://"` 的 provider 行驱动 `test/<scenario>` 回合
 - **THEN** 回合的块顺序、stop_reason 与确定性 usage 与 HTTP 假上游载体一致
 - **AND** 沙箱内没有任何假上游子进程，也没有真实上游外呼

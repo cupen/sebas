@@ -2029,7 +2029,7 @@ fabricating a session.
 
 #### Scenario: fake provider row satisfies the precondition
 
-- **WHEN** the registry holds a provider row with `protocol = "fake"` and no endpoint or key
+- **WHEN** the registry holds a provider row with `base_url = "fake://"` and no endpoint or key
 - **THEN** the slot is available and a session turn completes from the in-process fake
 - **AND** no child process is spawned and no outbound request is made
 
