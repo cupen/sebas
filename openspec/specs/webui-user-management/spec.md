@@ -1,5 +1,3 @@
-> 二期草稿（moved out of the phase-one product by lean-workbench-phase1）. Not part of the current CLI validation surface.
-
 # webui-user-management Specification
 
 ## Purpose
@@ -15,16 +13,19 @@ root 的用户管理界面，以及 RBAC 角色权限的服务端执法与会话
 记录 SHALL 至少包含：唯一用户名、角色、PBKDF2-HMAC-SHA256 密码哈希
 （随机盐 + 迭代次数随记录保存）、启用标志、创建/更新时间。明文密码
 SHALL 绝不落盘。用户名唯一性 SHALL 大小写不敏感（`Alice` 与 `alice`
-视为同一用户名，拒绝重复注册）。
+视为同一用户名，拒绝重复注册）。该文件 SHALL 仅在
+`[service.webui] auth = "rbac"` 时被打开与初始化；`auth` 未配置、为空串
+或为 `"token"` 时 SHALL NOT 创建、读取或写入它。已存在且 `user_version`
+为 1 的库 SHALL 直接可用，SHALL NOT 被迁移或删除。
 
 #### Scenario: 首次访问建库
 
-- **WHEN** auth.db 不存在且 webui 以鉴权开启启动
+- **WHEN** auth.db 不存在且进程以 `auth = "rbac"` 启动
 - **THEN** 文件被创建并初始化为零用户状态，不产生默认账户
 
 #### Scenario: 密码不落明文
 
-- **WHEN** 任一用户经任意途径（设置页、CLI、环境变量）建立或改密
+- **WHEN** 任一用户经任意途径（CLI、环境变量、用户管理面）建立或改密
 - **THEN** auth.db 文件内容中检索不到该明文密码，只存在盐与哈希
 
 #### Scenario: 用户名大小写不敏感唯一
@@ -32,37 +33,10 @@ SHALL 绝不落盘。用户名唯一性 SHALL 大小写不敏感（`Alice` 与 `
 - **WHEN** 已存在用户 `alice`，再尝试创建 `Alice`
 - **THEN** 创建被拒绝并提示用户名已存在
 
-### Requirement: 首启 root 引导
+#### Scenario: 未开 rbac 时不触碰用户库
 
-鉴权开启且用户库零用户时，SHALL 提供两条引导路径，且不自动生成任何
-默认凭据：
-
-1. **设置页**：`GET /api/auth/me` 报告 `needs_setup: true`，前端渲染
-   首启设置页（自定义用户名 + 密码 + 确认密码）；`POST /api/auth/setup`
-   接受该表单并创建 **root** 角色用户，成功后自动建立会话进入工作台。
-   该端点在用户库非零时 SHALL 一律拒绝（409）。
-2. **环境变量**：`SEBAS_WEBUI_USER` + `SEBAS_WEBUI_PASSWORD` 在启动时
-   建立 root，优先于设置页。
-
-设置页与 setup 端点 SHALL 与其它受保护 API 一样受非安全方法同源校验，
-且创建的 root 密码 SHALL 满足最小长度 8（不满足即 400，不做静默降级）。
-
-#### Scenario: 设置页创建 root
-
-- **WHEN** 零用户时 `POST /api/auth/setup` 提交 `{username: "cupen",
-  password: "long-enough"}` 且两次输入一致
-- **THEN** 创建 root 成功，响应携带会话 cookie，`/api/auth/me` 报告
-  该用户已认证
-
-#### Scenario: 已有用户后 setup 拒绝
-
-- **WHEN** 用户库非零时任何来源调用 `POST /api/auth/setup`
-- **THEN** 返回 409，不创建任何用户
-
-#### Scenario: 弱密码拒绝
-
-- **WHEN** setup 表单提交长度小于 8 的密码
-- **THEN** 返回 400 并提示密码过短，用户库保持零用户
+- **WHEN** `auth` 未配置、为空串或为 `"token"` 时进程启动并服务请求
+- **THEN** 不创建、不读取、不写入 auth.db，沙箱目录里不出现该文件
 
 ### Requirement: 用户管理（root 专用）
 
@@ -77,7 +51,10 @@ SHALL 提供用户管理 HTTP 面（列表/创建/改角色/重置密码/启停/
   自己行的改密/重置自己密码路径；
 - 重置密码与禁用 SHALL 使该用户的既有会话立即失效；
 - 删除用户 SHALL 同时清除其所有会话；
-- 创建用户 SHALL 指定角色（root/admin/member/viewer）与初始密码。
+- 创建用户 SHALL 指定角色（root/admin/member/viewer）与初始密码，初始
+  密码长度 SHALL 不小于 8（不满足即 400，不做静默降级）。
+
+`auth` 未配置或为 `"token"` 时该面 SHALL NOT 注册（404）。
 
 #### Scenario: root 列表用户
 
@@ -116,6 +93,16 @@ SHALL 提供用户管理 HTTP 面（列表/创建/改角色/重置密码/启停/
 - **WHEN** root 提交 `{username, password, role: "member"}`
 - **THEN** 用户创建成功并可立即用该凭据登录，权限按 member 生效
 
+#### Scenario: 创建密码过短被拒
+
+- **WHEN** root 提交长度小于 8 的初始密码
+- **THEN** 返回 400 并提示密码过短，用户库不新增用户
+
+#### Scenario: 非 rbac 模式无用户管理面
+
+- **WHEN** `auth` 未配置或为 `"token"` 时请求任一 `/api/users*` 端点
+- **THEN** 返回 404，不存在用户管理面
+
 ### Requirement: RBAC 角色与权限执法
 
 角色集 SHALL 固定为四档，角色到权限的映射由服务端代码定义（不可经
@@ -125,7 +112,7 @@ API 修改）：
 |---|---|---|---|---|
 | 用户管理（users.manage） | ✓ | | | |
 | 系统设置（卡片/显示偏好写，settings.manage） | ✓ | ✓ | | |
-| 服务控制（watchdog 服务启停/升级/回滚，services.control） | ✓ | ✓ | | |
+| 服务控制（services.control） | ✓ | ✓ | | |
 | 会话与项目写（创建/发消息/归档/恢复/项目增删，sessions.write） | ✓ | ✓ | ✓ | |
 | 只读（工作台读面 + `/ws` 事件流） | ✓ | ✓ | ✓ | ✓ |
 
@@ -139,15 +126,10 @@ SHALL 被拒绝（401，与凭据错误同文案），其既有会话立即失�
 只读视图（读转录与元数据），SHALL NOT 因打开会话而触发 `switch` 等
 sessions.write 操作；switch 语义（切换活跃焦点）保持写档执法不变。
 
-provider 管理面（`/api/providers*`、`/api/provider-presets`、
-`/api/provider-defaults`、`/api/model-aliases*`）的角色执法由本能力声明：
-变更面（创建 / 编辑 / 删除 provider 含密钥、编辑模型别名、改默认
-provider/model 选择）SHALL 挂 `settings.manage`（root 与 admin），member 与
-viewer 只读——服务端 SHALL 以 403 拒绝其变更请求且不落库，前端 SHALL 隐藏或
-禁用其变更入口；读面维持登录门。该执法档位原属 `provider-management` 现行
-规格，随登录面一并移入本草稿（own-sebas-agent），恢复时挪回。router 进程
-自身的下游 token 鉴权（`[router] auth_token`，默认关闭）不在本能力范围，
-暂不改动。
+provider 变更面的角色执法由 `provider-management` 声明（该要求已随登录面恢复
+挪回该能力；模型别名命名空间已退休，不在本能力范围），本能力不重复定义。
+本要求仅在 `auth` 配置为 `"rbac"` 或 `"token"` 时生效；`auth = "token"` 的
+请求 SHALL 视为 root，拥有上表全部权限。
 
 #### Scenario: viewer 只读
 
@@ -167,16 +149,15 @@ viewer 只读——服务端 SHALL 以 403 拒绝其变更请求且不落库，�
 
 #### Scenario: member 不能碰设置与服务
 
-- **WHEN** member 会话调用 `POST /api/settings` 或 `/api/admin/services`
-  类控制面
+- **WHEN** member 会话调用 `POST /api/settings` 或任一服务控制面端点
 - **THEN** 返回 403
 
 #### Scenario: router BFF 仅登录门
 
-- **WHEN** member 会话调用 `/api/providers` 读面（原 `/router/api/*` 面）
-- **THEN** 不因角色被 403（登录门与自身 origin 守卫照常生效）；provider/
-  别名**变更面**按本能力上文的 `settings.manage` 档位执法（member 写面
-  403），本场景仅覆盖读面
+- **WHEN** member 会话调用 `/api/providers` 读面
+- **THEN** 不因角色被 403（登录门与请求来源护栏照常生效）；provider 的
+  **变更面**按 `provider-management` 的 `settings.manage` 档位执法（member
+  写面 403），本场景仅覆盖读面
 
 #### Scenario: admin 不能管用户
 
@@ -209,6 +190,11 @@ viewer 只读——服务端 SHALL 以 403 拒绝其变更请求且不落库，�
 - **THEN** 「新建会话」入口与 Settings → Agents 的写入口（New/Edit/Delete）
   不呈现；只读浏览（agent 列表、会话读面）不受影响
 
+#### Scenario: token 模式视为 root
+
+- **WHEN** `auth = "token"` 下携带有效 token 的请求调用任一受保护端点
+- **THEN** 请求按 root 权限放行，不因角色被 403
+
 ### Requirement: 会话绑定用户
 
 登录建立的会话 SHALL 绑定到具体用户 id；角色不快照进会话，SHALL 按
@@ -219,6 +205,9 @@ cookie 语义（HttpOnly、SameSite=Lax、24h 不活动过期、按 IP 登录限
 
 `/api/auth/me` 返回的 `role` SHALL 在界面有展示位（如侧栏用户区），
 操作员能随时看到当前生效角色。
+
+本要求仅适用于 `auth = "rbac"`。`auth = "token"` 时不建用户会话：请求按
+token 判定，通过即视为 root，身份里 SHALL NOT 出现用户 id 与用户名。
 
 #### Scenario: me 返回身份与角色
 
@@ -239,3 +228,42 @@ cookie 语义（HttpOnly、SameSite=Lax、24h 不活动过期、按 IP 登录限
 
 - **WHEN** 用户注销或会话超过 24h 不活动
 - **THEN** 会话失效，后续请求返回 401 并回到登录页
+
+#### Scenario: token 模式不绑定用户
+
+- **WHEN** `auth = "token"` 下携带有效 token 请求 `GET /api/auth/me`
+- **THEN** 响应不含 `username`，`role` 为 root，身份不与任何用户库记录关联
+
+### Requirement: 首启引导只有 CLI 与 env
+
+`auth = "rbac"` 且用户库零用户时，进程 SHALL 拒绝启动：向 stderr 输出
+点名引导路径的说明并以非零退出码结束。SHALL NOT 自动生成任何默认凭据，
+SHALL NOT 提供首启设置页，SHALL NOT 暴露 `POST /api/auth/setup`。两条
+引导路径：
+
+1. **CLI**：`sebas auth add <name>`（零用户库缺省建 root）。
+2. **环境变量**：`SEBAS_WEBUI_USER` + `SEBAS_WEBUI_PASSWORD` 在启动时
+   建立 root；用户库已非零时该引导 SHALL 让位（不覆盖、不报错）。
+
+env 引导与 CLI 的短密码（少于 8 字符）SHALL 仅产生告警，不拒绝启动。
+
+#### Scenario: 零用户拒绝启动
+
+- **WHEN** 配置 `auth = "rbac"`、用户库零用户且未给出 env 引导时启动
+- **THEN** 进程以非零退出码结束，stderr 点名 `sebas auth add <name>` 与
+  `SEBAS_WEBUI_USER` / `SEBAS_WEBUI_PASSWORD`，不监听任何端口
+
+#### Scenario: env 引导建 root
+
+- **WHEN** 零用户库下带着 `SEBAS_WEBUI_USER` 与 `SEBAS_WEBUI_PASSWORD` 启动
+- **THEN** 该用户以 root 角色建入用户库，进程正常启动并可登录
+
+#### Scenario: env 引导让位
+
+- **WHEN** 用户库已非零时带着 `SEBAS_WEBUI_USER` / `SEBAS_WEBUI_PASSWORD` 启动
+- **THEN** 既有用户不被覆盖、不报错，进程正常启动
+
+#### Scenario: 无设置页与 setup 端点
+
+- **WHEN** 任意来源请求首启设置页或 `POST /api/auth/setup`
+- **THEN** 请求不被受理（404），不存在创建 root 的 HTTP 入口

@@ -15,8 +15,9 @@
 //!   单元测试用的是中性夹具表，这里补真域形状（projects 行走 projects 库
 //!   写者，single-state-dir 分层）；
 //!
-//! lean-workbench-phase1 移除了登录面（auth.db / user_store），R1 的第二库
-//! 竞争级证明随之退役；单写 actor 的契约仍由本文件的其它用例覆盖。
+//! restore-webui-auth 把登录面作为可选模式抬回：`auth.db` 归 webui crate
+//! （`auth_repo.rs`），不经 `StateWriter` 单写 actor，R1 的第二库竞争级证明
+//! 仍不适用；单写 actor 的契约仍由本文件的其它用例覆盖。
 //!
 //! 全部用例只走进程内 SQLite，不起任何网络/浏览器设施。
 

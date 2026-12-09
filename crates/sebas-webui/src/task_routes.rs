@@ -7,14 +7,16 @@
 //!   `.beads/` 才 `bd init`；无论如何强制 `events-journal = true`），失败
 //!   以 503 + `bd` stderr 原文呈现，不 panic、不假装空列表。
 //! - **词表在 WebUI 边界校验**（design D10）：assignee / reviewer 必须 ∈
-//!   已配置 agent kind ∪ Settings → Agents 的 store 行 ∪ 内置 `sebas`，否则
-//!   400 且**不调** `bd`。
-//! - **无登录阶段没有评审闸门**（lean-workbench-phase1 D3）：没有可信的
-//!   调用者身份，close 一律按操作者放行。
+//!   已注册用户名（仅 rbac）∪ 已配置 agent kind ∪ Settings → Agents 的
+//!   store 行 ∪ 内置 `sebas`，否则 400 且**不调** `bd`。
+//! - **评审闸门在 WebUI 层**（design D4/D10）：close 仅人或 issue 的
+//!   `reviewer` 元数据点名的 agent 可调；其他 agent 403，beads 不受影响。
+//!   `auth` 未配置或为 `token` 模式时没有用户名，闸门不执法（与无登录期一致）。
 
 use crate::api::{api_error, normalize_project_rows};
+use crate::auth::Identity;
 use crate::beads_client::{
-    BeadsError, CreateTaskRequest, DEFAULT_TIMEOUT, IN_REVIEW_LABEL, TaskFilter,
+    BeadsError, BeadsIssue, CreateTaskRequest, DEFAULT_TIMEOUT, IN_REVIEW_LABEL, TaskFilter,
 };
 use crate::server::WebUiState;
 use axum::Json;
@@ -31,9 +33,25 @@ pub(crate) struct ProjectCtx {
     pub(crate) dir: PathBuf,
 }
 
-/// 本阶段无登录，没有可信的调用者身份：`bd` 的 `--actor` 一律留空，由
-/// beads 自己的解析规则处理（空 actor 不写入审计）。
-const ACTOR: &str = "";
+/// 调用者身份：webui 登录名（空 = 没有用户名，`bd` 走自己的 actor 解析）。
+struct Caller {
+    name: String,
+}
+
+impl Caller {
+    fn from_identity(identity: Option<axum::extract::Extension<Identity>>) -> Self {
+        Self {
+            name: identity
+                .and_then(|axum::extract::Extension(identity)| identity.username)
+                .unwrap_or_default(),
+        }
+    }
+
+    /// 非空才作为 `--actor` 下发（避免把空串写进审计）。
+    fn bd_actor(&self) -> &str {
+        &self.name
+    }
+}
 
 /// 项目 id → 目录。store 不可达是 503 + cause，未知 id / 越界 / 远程项目
 /// 一律 404（与项目列表的隐藏语义一致，不回显服务端路径）。
@@ -247,10 +265,26 @@ fn store_agent_ids(snapshot: &serde_json::Value) -> Vec<String> {
         .collect()
 }
 
-/// 词表（design D10）：本阶段无登录用户，principal 集合只剩已配置的 agent
-/// 身份（见 [`agent_principals`]）。
-async fn known_principals(state: &WebUiState) -> BTreeSet<String> {
-    agent_principals(state).await
+/// 词表（design D10）：已注册用户名（仅 rbac）∪ agent 身份集合（见
+/// [`agent_principals`]）。用户库不可达是 503（无法校验就不放行）。
+#[allow(clippy::result_large_err)] // axum Response 是 handler 错误面的常态形状
+async fn known_principals(state: &WebUiState) -> Result<BTreeSet<String>, Response> {
+    let mut set = BTreeSet::new();
+    if let Some(store) = state.auth.rbac().and_then(|handle| handle.user_store()) {
+        let users = store.list().map_err(|error| {
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({
+                    "error": format!("用户库不可达，无法校验 assignee: {error}"),
+                    "code": "user_store_unavailable",
+                })),
+            )
+                .into_response()
+        })?;
+        set.extend(users.into_iter().map(|user| user.username));
+    }
+    set.extend(agent_principals(state).await);
+    Ok(set)
 }
 
 /// 词表校验：`None`/空值放行；未知 principal 400 且不调 `bd`。
@@ -321,6 +355,7 @@ pub async fn tasks_list(
 pub async fn tasks_create(
     State(state): State<WebUiState>,
     Path(id): Path<String>,
+    identity: Option<axum::extract::Extension<Identity>>,
     Json(body): Json<serde_json::Value>,
 ) -> Response {
     let project = match resolve_project(&state, &id).await {
@@ -330,7 +365,10 @@ pub async fn tasks_create(
     let Some(title) = body_str(&body, "title") else {
         return api_error(StatusCode::BAD_REQUEST, "title 必填");
     };
-    let known = known_principals(&state).await;
+    let known = match known_principals(&state).await {
+        Ok(known) => known,
+        Err(response) => return response,
+    };
     let assignee = body_str(&body, "assignee");
     let reviewer = body_str(&body, "reviewer");
     for (field, value) in [("assignee", assignee), ("reviewer", reviewer)] {
@@ -348,10 +386,11 @@ pub async fn tasks_create(
         reviewer: reviewer.map(str::to_string),
         labels: Vec::new(),
     };
+    let caller = Caller::from_identity(identity);
     match state
         .tasks
         .client()
-        .create(&project.dir, ACTOR, &request)
+        .create(&project.dir, caller.bd_actor(), &request)
         .await
     {
         Ok(issue) => (StatusCode::CREATED, Json(issue)).into_response(),
@@ -382,6 +421,7 @@ pub async fn tasks_show(
 pub async fn tasks_claim(
     State(state): State<WebUiState>,
     Path((id, task_id)): Path<(String, String)>,
+    identity: Option<axum::extract::Extension<Identity>>,
 ) -> Response {
     let project = match resolve_project(&state, &id).await {
         Ok(project) => project,
@@ -390,10 +430,11 @@ pub async fn tasks_claim(
     if let Err(response) = ensure_ready(&state.tasks, &project).await {
         return response;
     }
+    let caller = Caller::from_identity(identity);
     match state
         .tasks
         .client()
-        .claim(&project.dir, ACTOR, &task_id)
+        .claim(&project.dir, caller.bd_actor(), &task_id)
         .await
     {
         Ok(issue) => Json(issue).into_response(),
@@ -405,6 +446,7 @@ pub async fn tasks_claim(
 pub async fn tasks_release(
     State(state): State<WebUiState>,
     Path((id, task_id)): Path<(String, String)>,
+    identity: Option<axum::extract::Extension<Identity>>,
 ) -> Response {
     let project = match resolve_project(&state, &id).await {
         Ok(project) => project,
@@ -413,10 +455,11 @@ pub async fn tasks_release(
     if let Err(response) = ensure_ready(&state.tasks, &project).await {
         return response;
     }
+    let caller = Caller::from_identity(identity);
     match state
         .tasks
         .client()
-        .unclaim(&project.dir, ACTOR, &task_id)
+        .unclaim(&project.dir, caller.bd_actor(), &task_id)
         .await
     {
         Ok(issue) => Json(issue).into_response(),
@@ -428,6 +471,7 @@ pub async fn tasks_release(
 pub async fn tasks_assign(
     State(state): State<WebUiState>,
     Path((id, task_id)): Path<(String, String)>,
+    identity: Option<axum::extract::Extension<Identity>>,
     Json(body): Json<serde_json::Value>,
 ) -> Response {
     let project = match resolve_project(&state, &id).await {
@@ -437,17 +481,21 @@ pub async fn tasks_assign(
     let Some(assignee) = body_str(&body, "assignee") else {
         return api_error(StatusCode::BAD_REQUEST, "assignee 必填");
     };
-    let known = known_principals(&state).await;
+    let known = match known_principals(&state).await {
+        Ok(known) => known,
+        Err(response) => return response,
+    };
     if let Err(response) = validate_principal("assignee", Some(assignee), &known) {
         return response;
     }
     if let Err(response) = ensure_ready(&state.tasks, &project).await {
         return response;
     }
+    let caller = Caller::from_identity(identity);
     match state
         .tasks
         .client()
-        .assign(&project.dir, ACTOR, &task_id, assignee)
+        .assign(&project.dir, caller.bd_actor(), &task_id, assignee)
         .await
     {
         Ok(issue) => Json(issue).into_response(),
@@ -459,6 +507,7 @@ pub async fn tasks_assign(
 pub async fn tasks_review(
     State(state): State<WebUiState>,
     Path((id, task_id)): Path<(String, String)>,
+    identity: Option<axum::extract::Extension<Identity>>,
 ) -> Response {
     let project = match resolve_project(&state, &id).await {
         Ok(project) => project,
@@ -467,10 +516,11 @@ pub async fn tasks_review(
     if let Err(response) = ensure_ready(&state.tasks, &project).await {
         return response;
     }
+    let caller = Caller::from_identity(identity);
     match state
         .tasks
         .client()
-        .add_label(&project.dir, ACTOR, &task_id, IN_REVIEW_LABEL)
+        .add_label(&project.dir, caller.bd_actor(), &task_id, IN_REVIEW_LABEL)
         .await
     {
         Ok(issue) => Json(issue).into_response(),
@@ -478,11 +528,12 @@ pub async fn tasks_review(
     }
 }
 
-/// `POST .../{task_id}/close`（3.8）：`{"reason":"cancelled"}` 记录取消
-/// 原因。本阶段无登录，不区分人 / agent 调用者。
+/// `POST .../{task_id}/close`（3.8）：评审闸门——人是放行的，agent 必须
+/// 是 issue 的 reviewer；`{"reason":"cancelled"}` 记录取消原因。
 pub async fn tasks_close(
     State(state): State<WebUiState>,
     Path((id, task_id)): Path<(String, String)>,
+    identity: Option<axum::extract::Extension<Identity>>,
     Json(body): Json<serde_json::Value>,
 ) -> Response {
     let project = match resolve_project(&state, &id).await {
@@ -492,15 +543,32 @@ pub async fn tasks_close(
     if let Err(response) = ensure_ready(&state.tasks, &project).await {
         return response;
     }
-    // 本阶段无登录：没有可信的 agent 身份，关闭一律按操作者放行
-    // （lean-workbench-phase1 D3「no login in this phase」）。
+    let caller = Caller::from_identity(identity);
+    // 有用户名才有身份可裁决（rbac）；`auth` 未配置与 `token` 模式没有
+    // 用户名，close 路径不做身份检查，也不额外 `bd show`（与无登录期一致）。
+    if !caller.name.is_empty() {
+        let issue: BeadsIssue = match state.tasks.client().show(&project.dir, &task_id).await {
+            Ok(issue) => issue,
+            Err(error) => return beads_error_response(error),
+        };
+        // agent 身份 = 名字落在 agent 身份集合里（config ∪ store ∪ 内置
+        // `sebas`，P2-1）；人类（注册用户名但非 agent kind）恒放行
+        // （spec「Human always may close」）。
+        let agents = agent_principals(&state).await;
+        if agents.contains(&caller.name) && issue.reviewer() != Some(caller.name.as_str()) {
+            return api_error(
+                StatusCode::FORBIDDEN,
+                format!("agent {} 不是该任务的 reviewer，无权关闭", caller.name),
+            );
+        }
+    }
     let reason = body_str(&body, "reason");
     // 闸门已在 WebUI 裁决：`--force` 只用来穿过 `bd close` 的
     // 「actor ≠ assignee」自检（人类代关 agent 认领的任务正是这个场景）。
     match state
         .tasks
         .client()
-        .close(&project.dir, ACTOR, &task_id, reason, true)
+        .close(&project.dir, caller.bd_actor(), &task_id, reason, true)
         .await
     {
         Ok(issue) => Json(issue).into_response(),
@@ -512,6 +580,7 @@ pub async fn tasks_close(
 pub async fn tasks_comment(
     State(state): State<WebUiState>,
     Path((id, task_id)): Path<(String, String)>,
+    identity: Option<axum::extract::Extension<Identity>>,
     Json(body): Json<serde_json::Value>,
 ) -> Response {
     let project = match resolve_project(&state, &id).await {
@@ -524,10 +593,11 @@ pub async fn tasks_comment(
     if let Err(response) = ensure_ready(&state.tasks, &project).await {
         return response;
     }
+    let caller = Caller::from_identity(identity);
     match state
         .tasks
         .client()
-        .comment(&project.dir, ACTOR, &task_id, text)
+        .comment(&project.dir, caller.bd_actor(), &task_id, text)
         .await
     {
         Ok(comment) => (StatusCode::CREATED, Json(comment)).into_response(),

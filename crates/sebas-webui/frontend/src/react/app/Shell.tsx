@@ -8,8 +8,8 @@ import {
   type PointerEvent as ReactPointerEvent,
   type ReactNode,
 } from 'react'
-import { Button, Drawer, Modal, Tag } from 'antd'
-import { api, type Role, type SessionRow } from '../../api/client.js'
+import { Button, Drawer, Dropdown, Modal, Tag } from 'antd'
+import { api, type AuthMode, type Role, type SessionRow } from '../../api/client.js'
 import { sharedWs } from '../../api/shared-ws.js'
 import { notify, setFatal, setWsDown } from '../../notify.js'
 import { canCreateSessions } from '../../views/role-visibility.js'
@@ -37,9 +37,15 @@ import styles from './shell.module.css'
 
 export interface ShellProps {
   sessions: SessionStore
-  /** 本阶段无登录：null = 不按角色裁剪入口（保留给后续角色化界面）。 */
+  /** `null` = 不按角色裁剪入口（auth 未配置的单机形态）。 */
   role: Role | null
   username: string | null
+  /**
+   * `/api/auth/me` 报告的模式；缺省 = `off`。只有 `rbac` 有会话可注销，
+   * 因此只有它渲染登出控件（off 无登录、token 无 logout 端点）。
+   */
+  authMode?: AuthMode
+  onLogout?: () => void | Promise<void>
 }
 
 const ROLE_LABEL: Record<Role, string> = {
@@ -86,7 +92,7 @@ export function resolveSessionKey(raw: string, rows: readonly SessionRow[]): str
   return hit?.encoded_key ?? raw
 }
 
-export function Shell({ sessions, role, username }: ShellProps) {
+export function Shell({ sessions, role, username, authMode = 'off', onLogout }: ShellProps) {
   const { pathname, route } = useRoute()
   const summary = useStore(sessions.store, (state) => state.summary)
   const list = useStore(sessions.store, (state) => state.list)
@@ -410,6 +416,17 @@ export function Shell({ sessions, role, username }: ShellProps) {
     document.title = project ? `${project.name} · sebas` : 'sebas 工作台'
   }, [project])
 
+  /**
+   * 登出（仅 rbac）：先上 WS 闸——`/ws` 的鉴权只在升级时校验，服务端不会因
+   * 会话注销掐断已打开的 socket，闸侧收口「登出即断开且不再自动重连」。
+   */
+  const canLogout = authMode === 'rbac' && onLogout !== undefined
+  async function logout(): Promise<void> {
+    sharedWs.setAuthGated(true)
+    await onLogout?.()
+    navigate('/')
+  }
+
   const railBody = (
     <div
       className={styles.railInner}
@@ -500,11 +517,29 @@ export function Shell({ sessions, role, username }: ShellProps) {
           <span className={styles.navIcon} data-icon="⚙" aria-hidden="true" />
           <span className={styles.navLabel}>设置</span>
         </Button>
-        <span className={styles.user} aria-label="本机工作台">
-          <span className={styles.navIcon} data-icon="◍" aria-hidden="true" />
-          <span className={styles.userName}>{username ?? '本机'}</span>
-          <span className={styles.role}>{role ? ROLE_LABEL[role] : '免登录'}</span>
-        </span>
+        {canLogout ? (
+          <Dropdown
+            trigger={['click']}
+            menu={{
+              items: [{ key: 'logout', label: '退出登录', danger: true }],
+              onClick: ({ key }) => {
+                if (key === 'logout') void logout()
+              },
+            }}
+          >
+            <Button className={styles.user} aria-label="用户菜单">
+              <span className={styles.navIcon} data-icon="◍" aria-hidden="true" />
+              <span className={styles.userName}>{username ?? '未登录'}</span>
+              <span className={styles.role}>{role ? ROLE_LABEL[role] : '免登录'}</span>
+            </Button>
+          </Dropdown>
+        ) : (
+          <span className={styles.user} aria-label="本机工作台">
+            <span className={styles.navIcon} data-icon="◍" aria-hidden="true" />
+            <span className={styles.userName}>{username ?? '本机'}</span>
+            <span className={styles.role}>{role ? ROLE_LABEL[role] : '免登录'}</span>
+          </span>
+        )}
       </div>
     </div>
   )
@@ -651,7 +686,7 @@ export function Shell({ sessions, role, username }: ShellProps) {
         destroyOnHidden
         focusable={{ focusTriggerAfterClose: false }}
       >
-        <SettingsPage role={role} username={username} />
+        <SettingsPage role={role} username={username} authMode={authMode} />
       </Modal>
 
       <NoticeHost

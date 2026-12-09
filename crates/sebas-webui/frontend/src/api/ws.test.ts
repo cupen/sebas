@@ -463,6 +463,54 @@ describe('WsClient', () => {
     vi.advanceTimersByTime(120_000)
     expect(FakeSocket.instances, '未认证态不重连').toHaveLength(1)
   })
+
+  // ─── restore-webui-auth：未认证的升级拒绝不亮断连横幅 ──────────────────────
+
+  it('a 401 upgrade rejection (socket never opened) raises no disconnect banner', () => {
+    // WS API 拿不到升级拒绝的 HTTP 状态码，只有 close 事件可观测；以「从未
+    // 打开过」为疑似未认证判据——不亮横幅、不排重连（静默等待）。
+    const states: boolean[] = []
+    const client = makeClient({ onStateChange: (connected: boolean) => states.push(connected) })
+    client.hostConnected()
+    FakeSocket.instances[0]!.drop() // 401: never opened
+    expect(states, '未认证的升级拒绝不亮断连横幅').toEqual([])
+    vi.advanceTimersByTime(120_000)
+    expect(FakeSocket.instances, '且不重试刷屏').toHaveLength(1)
+  })
+
+  it('a gate-driven close (logout / expired session) raises no disconnect banner', () => {
+    const states: boolean[] = []
+    const client = makeClient({ onStateChange: (connected: boolean) => states.push(connected) })
+    client.hostConnected()
+    FakeSocket.instances[0]!.open()
+    expect(states).toEqual([true])
+    client.setAuthGated(true) // 登出：闸侧主动关闭既有 socket
+    expect(FakeSocket.instances[0]!.readyState).toBe(FakeSocket.CLOSED)
+    expect(states, '登出不是断线').toEqual([true])
+  })
+
+  it('a real drop of an established connection still reports the disconnect', () => {
+    const states: boolean[] = []
+    const client = makeClient({ onStateChange: (connected: boolean) => states.push(connected) })
+    client.hostConnected()
+    FakeSocket.instances[0]!.open()
+    FakeSocket.instances[0]!.drop()
+    expect(states).toEqual([true, false])
+  })
+
+  it('login ungates and reconnects immediately, then reports the fresh connection', () => {
+    // 登录成功：撤闸 + reconnectNow 立即发起一次尝试（不等退避梯）。
+    const states: boolean[] = []
+    const client = makeClient({ onStateChange: (connected: boolean) => states.push(connected) })
+    client.hostConnected()
+    FakeSocket.instances[0]!.drop() // 登录前的 401 拒绝
+    client.setAuthGated(true)
+    client.setAuthGated(false)
+    client.reconnectNow()
+    expect(FakeSocket.instances).toHaveLength(2)
+    FakeSocket.instances[1]!.open()
+    expect(states).toEqual([true])
+  })
 })
 
 describe('jsonFrameCodec', () => {

@@ -764,6 +764,40 @@ export type PermissionDecision =
  */
 export type Role = 'root' | 'admin' | 'member' | 'viewer'
 
+/** 角色词表的规范顺序（新建/改角色下拉的数据源；跟随代码，不落配置）。 */
+export const ROLES: readonly Role[] = ['root', 'admin', 'member', 'viewer'] as const
+
+/**
+ * 鉴权模式（restore-webui-auth）：`[service.webui] auth` 的三态——缺省/空串
+ * = `off`（无门禁）、`rbac`（多用户 + 角色 + 密码）、`token`（单个 env
+ * token，恒为 root）。模式只由 `GET /api/auth/me` 报告，前端不猜。
+ */
+export type AuthMode = 'off' | 'rbac' | 'token'
+
+/**
+ * `GET /api/auth/me` 的响应（每种模式下恒 200、免登录门）。`role`/`username`
+ * 未认证时为 null；token 模式已认证时 `role` 为 `root`、`username` 为 null。
+ */
+export interface AuthInfo {
+  mode: AuthMode
+  authenticated: boolean
+  username: string | null
+  role: Role | null
+}
+
+/**
+ * `/api/users` 列表条目（仅 rbac 模式注册，仅 root 可读）：无任何哈希字段——
+ * 盐/哈希绝不 travels the wire，这里也不为它们留位。
+ */
+export interface UserRecord {
+  id: number
+  username: string
+  role: Role
+  enabled: boolean
+  created_at_unix: number
+  updated_at_unix: number
+}
+
 // ---- Skills 管理面（add-agent-skills 5.2）--------------------------------
 
 /**
@@ -851,6 +885,28 @@ export class NetworkError extends Error {
 }
 
 /**
+ * 401 全局处理器：受保护面（非豁免路径）拿到 401 即会话失效/未认证，宿主
+ * 据此上 WS 闸并回到登录墙。登录/登出/探活自身失败不走这里（否则登录失败
+ * 即循环跳转）。
+ */
+let onUnauthorized: (() => void) | null = null
+export function setUnauthorizedHandler(handler: (() => void) | null): void {
+  onUnauthorized = handler
+}
+
+/**
+ * 登录门自身的端点：它们的 401 是**业务应答**（凭据错误等），不触发全局
+ * 跳转。`/api/users*` **不**豁免——那里的 401 意味着会话过期，必须回登录页。
+ */
+export function isAuthExempt(path: string): boolean {
+  return (
+    path === '/api/auth/me' ||
+    path === '/api/auth/login' ||
+    path === '/api/auth/logout'
+  )
+}
+
+/**
  * 统一通知拦截的豁免名单（add-webui-tiered-notices D4/4.1，注释互链
  * `openspec/changes/add-webui-tiered-notices`）——**唯一清单**。名单内的
  * 调用点都已有内联错误呈现（表单就地报错 / 列表自带重试态），拦截器跳过
@@ -858,6 +914,11 @@ export class NetworkError extends Error {
  * 加进来（并注明调用点），否则会自动弹 warn。
  */
 const NOTIFY_EXEMPT_PATHS: RegExp[] = [
+  // 登录门（isAuthExempt 同名单）：登录/登出/探活自身失败就地呈现，且 401
+  // 本就整体不入通知层（见 reportForNotice）。
+  /^\/api\/auth\//,
+  // Settings → Users 分区（失败一律内联呈现）。
+  /^\/api\/users(\/|$)/,
   /^\/api\/env$/,
   /^\/api\/agents$/, // 新建会话对话框 / composer 目录（「目录不可用」内联态）
   /^\/api\/skills(\/|$)/,
@@ -887,7 +948,7 @@ const NOTIFY_EXEMPT_PATHS: RegExp[] = [
  * 再接（proposal Non-goals 同款姿态）。
  */
 function reportForNotice(method: string, path: string, message: string, status: number | null): void {
-  if (status === 401) return // 401 由调用方呈现，SHALL NOT 进入通知层
+  if (status === 401) return // 401 由调用方/登录墙呈现，SHALL NOT 进入通知层
   if (NOTIFY_EXEMPT_PATHS.some((re) => re.test(path))) return
   const action = method === 'GET' ? '加载失败' : '操作失败'
   notify({
@@ -917,6 +978,7 @@ async function doFetch(path: string, init?: RequestInit): Promise<Response> {
 
 async function unwrap<T>(resp: Response, path?: string, method = 'GET'): Promise<T> {
   if (resp.ok) return (await resp.json()) as T
+  if (resp.status === 401 && onUnauthorized && path && !isAuthExempt(path)) onUnauthorized()
   let message = `HTTP ${resp.status}`
   let code: string | null = null
   let count: number | null = null
@@ -1055,6 +1117,28 @@ const projects = {
 }
 
 export const api = {
+  // Auth（restore-webui-auth）：`me` 每种模式恒 200 且免登录门；login/logout
+  // 只在 rbac 模式注册（其它模式 404，前端根本不调用）。
+  authMe: () => get<AuthInfo>('/api/auth/me'),
+  /** 请求体恰为 `{username, password}`；成功即下发 HttpOnly 会话 cookie。 */
+  authLogin: (username: string, password: string) =>
+    post<{ status: string; username: string }>('/api/auth/login', { username, password }),
+  authLogout: () => post<{ status: string }>('/api/auth/logout'),
+
+  // Users 管理（仅 rbac 模式注册，仅 root；越权 403、用户名占用 409、短密码
+  // 400；最后启用的 root 与自我行由服务端拒绝）。密码/角色/启用变更与删除
+  // 按需踢目标用户会话（服务端职责）。
+  usersList: () => get<{ users: UserRecord[] }>('/api/users'),
+  usersCreate: (username: string, password: string, role: Role) =>
+    post<{ user: UserRecord }>('/api/users', { username, password, role }),
+  usersSetPassword: (id: number, password: string) =>
+    post<{ status: string }>(`/api/users/${id}/password`, { password }),
+  usersSetRole: (id: number, role: Role) =>
+    post<{ status: string }>(`/api/users/${id}/role`, { role }),
+  usersSetEnabled: (id: number, enabled: boolean) =>
+    post<{ status: string }>(`/api/users/${id}/enabled`, { enabled }),
+  usersDelete: (id: number) => del<{ status: string }>(`/api/users/${id}`),
+
   // Reads
   summary: () => get<Summary>('/api/summary'),
   sessions: () => get<SessionList>('/api/sessions'),
@@ -1521,6 +1605,7 @@ export interface FsBrowseResponse {
 
 async function unwrapText(resp: Response, path?: string, method = 'GET'): Promise<string> {
   if (resp.ok) return resp.text()
+  if (resp.status === 401 && onUnauthorized && path && !isAuthExempt(path)) onUnauthorized()
   let message = `HTTP ${resp.status}`
   try {
     const body = (await resp.json()) as { error?: string }

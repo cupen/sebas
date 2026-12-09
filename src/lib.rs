@@ -17,6 +17,9 @@ pub mod agent_kinds;
 /// Agent 目录的 store 侧 glue（add-agent-settings-and-session-titles）：
 /// config 种子导入、spawn 动态解析与注册表登记。
 pub mod agent_store;
+/// `sebas auth` 命令行面（restore-webui-auth 4.1）：WebUI 账户库的建户 /
+/// 改密 / 只读列表，env-only 路径（`SEBAS_WEBUI_AUTH_DB`），不读 config.toml。
+pub mod auth_cmd;
 /// 会话自动标题的触发编排（add-agent-settings-and-session-titles 6.2）。
 pub mod auto_title;
 /// 编译期构建信息（add-about-build-info）：About 面的 version / build_time /

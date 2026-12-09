@@ -3,17 +3,21 @@
 use crate::agent_kinds::{AgentKindProvider, ConfigAgentKindProvider};
 use crate::api;
 use crate::assets;
+use crate::auth::{AuthHandle, Identity};
 use crate::models::RouterInfo;
+use crate::rbac::Permission;
 use crate::routes;
 use crate::session_backend::SessionBackend;
 use crate::skills::{SkillsService, UnwiredSkills};
+use crate::token_auth::TokenAuth;
 use axum::Router;
 use axum::body::Body;
-use axum::extract::Request;
-use axum::http::{StatusCode, header};
+use axum::extract::{Request, State};
+use axum::http::request::Parts;
+use axum::http::{StatusCode, Uri, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use axum::serve;
 use sebas_dispatch::CardConfig;
 use std::sync::Arc;
@@ -50,6 +54,68 @@ impl BuildInfo {
     }
 }
 
+/// WebUI 鉴权态（restore-webui-auth D2/D4）：`[service.webui] auth` 的三态
+/// 在进程内的表示。装配方（根 crate `run`）按配置串选一态注入；未注入的
+/// 便捷入口（[`build_router`] / [`build_router_with`]）恒为 [`Self::Off`]，
+/// 行为与「auth 未配置」完全一致。
+#[derive(Clone, Default)]
+pub enum WebUiAuth {
+    /// `auth` 缺省 / `""`：全路由免登录，无 cookie、无角色。
+    #[default]
+    Off,
+    /// `auth = "rbac"`：多账户多角色 + 密码（用户库 + 会话表）。
+    Rbac(Arc<AuthHandle>),
+    /// `auth = "token"`：单 token（env-only），认出的身份恒为 root。
+    Token(Arc<TokenAuth>),
+}
+
+impl WebUiAuth {
+    /// 模式名（`/api/auth/me` 的 `mode` 词表：`off` / `rbac` / `token`）。
+    pub fn mode(&self) -> &'static str {
+        match self {
+            WebUiAuth::Off => crate::auth::MODE_OFF,
+            WebUiAuth::Rbac(_) => crate::auth::MODE_RBAC,
+            WebUiAuth::Token(_) => crate::token_auth::MODE_TOKEN,
+        }
+    }
+
+    /// 是否配置了鉴权（`off` 之外的两态）。
+    pub fn is_enabled(&self) -> bool {
+        !matches!(self, WebUiAuth::Off)
+    }
+
+    /// rbac 句柄（用户管理端点与零用户启动闸用）；其余两态为 `None`。
+    pub fn rbac(&self) -> Option<&AuthHandle> {
+        match self {
+            WebUiAuth::Rbac(handle) => Some(handle),
+            _ => None,
+        }
+    }
+
+    /// 从请求部件解析身份（rbac：会话 cookie；token：Bearer → 换发的 cookie）。
+    /// `off` 恒 `None`。token 的 `?token=` 只在 `/ws` 升级上认（见
+    /// [`Self::identity_for_request`]）——API 面不认 query token，避免 token
+    /// 进访问日志。
+    pub async fn identity_from_parts(&self, parts: &Parts) -> Option<Identity> {
+        match self {
+            WebUiAuth::Off => None,
+            WebUiAuth::Rbac(handle) => handle.identity_from_parts(parts).await,
+            WebUiAuth::Token(token) => token.identity_from_parts(parts).await,
+        }
+    }
+
+    /// 路由层的统一入口：`/ws` 升级额外认 token 模式的 `?token=<token>`
+    /// （浏览器 WS 不能设头），其余路径只认请求部件。
+    pub async fn identity_for_request(&self, parts: &Parts) -> Option<Identity> {
+        match self {
+            WebUiAuth::Token(token) if parts.uri.path() == "/ws" => {
+                token.identity_for_ws(parts).await
+            }
+            _ => self.identity_from_parts(parts).await,
+        }
+    }
+}
+
 /// Shared state for the WebUI server. All session data flows through the
 /// backend seam — the webui crate never touches `DispatchHandle` (the
 /// in-process case wraps it inside `InProcessBackend`; the standalone case
@@ -71,6 +137,9 @@ pub struct WebUiState {
     /// older than this are automatically removed on startup and on list
     /// requests.
     pub archive_retention_days: u64,
+    /// 鉴权态（restore-webui-auth D2）：`off` / `rbac` / `token` 三态之一。
+    /// 路由注册面（登录/登出/用户管理）与 `auth_guard` 的执法都按它分支。
+    pub auth: WebUiAuth,
     /// 工作区根目录（add-workspace-root）：恒有值的单一机器级边界。项目
     /// 注册、项目列表、browse-dirs 的起点与显式 root 都收敛到它之内；由
     /// 装配方经 `resolve_workspace_root`（env > config > cwd 回退 + 告警）
@@ -141,11 +210,24 @@ pub fn build_router(
 
 /// Build the axum Router with an explicit options set (agent kinds, workspace
 /// root, skills service, build info, retention and task-center switch).
+/// 鉴权按 `off` 装配（auth 未配置的行为）。
 pub fn build_router_with(
     backend: Arc<dyn SessionBackend>,
     router: RouterInfo,
     card_config: CardConfig,
     options: WebUiOptions,
+) -> Router {
+    build_router_with_auth(backend, router, card_config, options, WebUiAuth::Off)
+}
+
+/// Build the axum Router with an explicit auth state（restore-webui-auth 3.1
+/// 的接线入口）：路由注册面与 `auth_guard` 的执法都按 `auth` 的模式分支。
+pub fn build_router_with_auth(
+    backend: Arc<dyn SessionBackend>,
+    router: RouterInfo,
+    card_config: CardConfig,
+    options: WebUiOptions,
+    auth: WebUiAuth,
 ) -> Router {
     let WebUiOptions {
         agent_kinds,
@@ -162,6 +244,7 @@ pub fn build_router_with(
         card_config,
         agent_kinds,
         archive_retention_days,
+        auth: auth.clone(),
         workspace_root,
         skills,
         build,
@@ -174,6 +257,8 @@ pub fn build_router_with(
         .route("/", get(assets::index))
         .route("/assets/{*path}", get(assets::asset))
         .route("/health", get(routes::health))
+        // 鉴权状态探针：每种模式都注册且恒 200（前端启动时探一次定模式）。
+        .route("/api/auth/me", get(api::auth_me))
         .route(
             "/api/sessions",
             get(api::sessions_list).post(api::create_session),
@@ -282,6 +367,26 @@ pub fn build_router_with(
         .route("/ws", get(api::ws_handler))
         .with_state(state.clone());
 
+    // 登录/登出与用户管理面：**只在 rbac 模式注册**（restore-webui-auth
+    // D4/D13：`off` 与 `token` 没有用户库，这几个路径必须是 404）。
+    // `GET /api/auth/me` 例外——它在上面的 core 路由里，三态都有。
+    let auth_routes: Router = if matches!(auth, WebUiAuth::Rbac(_)) {
+        Router::new()
+            .route("/api/auth/login", post(api::auth_login))
+            .route("/api/auth/logout", post(api::auth_logout))
+            .route("/api/users", get(api::users_list).post(api::users_create))
+            .route(
+                "/api/users/{id}/password",
+                post(api::users_set_password),
+            )
+            .route("/api/users/{id}/role", post(api::users_set_role))
+            .route("/api/users/{id}/enabled", post(api::users_set_enabled))
+            .route("/api/users/{id}", delete(api::users_delete))
+            .with_state(state.clone())
+    } else {
+        Router::new().with_state(state.clone())
+    };
+
     // provider 管理面 mutation 子 router：独立子 router，守卫只套这一组
     // （POST-only + loopback origin check）。
     let router_mutations = Router::new()
@@ -306,11 +411,223 @@ pub fn build_router_with(
         .with_state(state.clone());
 
     core.merge(router_mutations)
+        .merge(auth_routes)
         .fallback(assets::spa_fallback)
-        // 请求来源护栏套在 merge 之后的全量路由上（含 SPA fallback 与
-        // WebSocket 升级）：Host 必须是 IP 字面量或 localhost，/ws 另加
-        // 同源规则，变更方法保留既有同源校验。
+        // 鉴权门（restore-webui-auth 3.1）：套在 merge 之后的全量路由上，
+        // 按路径选择——`/api/*` 与 `/ws` 要会话并按中央权限表执法；静态
+        // 资源、SPA fallback 与 `/health` 恒放行；`off` 模式整体直通。
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            auth_guard,
+        ))
+        // 请求来源护栏套在鉴权门之外（Host 护栏先于鉴权裁决）：Host 必须是
+        // IP 字面量或 localhost，/ws 另加同源规则，变更方法保留既有同源校验。
         .layer(axum::middleware::from_fn(request_source_guard))
+}
+
+// ─── 鉴权门（restore-webui-auth 3.1）────────────────────────────────────────
+
+/// 鉴权豁免路径：`GET /api/auth/me`（恒 200，报告模式与身份）与 rbac 的
+/// 登录/登出端点（登录本身不能要求会话）。
+fn is_auth_exempt_path(path: &str) -> bool {
+    path == "/api/auth/me" || path == "/api/auth/login" || path == "/api/auth/logout"
+}
+
+/// 只在 rbac 模式注册的路径面（登录/登出/用户管理）。`off` 与 `token` 模式
+/// 下它们**未注册**，鉴权门也不执法——请求落到 404（spec「token 模式无用户
+/// 库与用户管理面」/「无用户库的模式不提供密码登录」/「非 rbac 模式无用户
+/// 管理面」），而不是被登录门拦成 401。
+fn is_rbac_only_path(path: &str) -> bool {
+    path == "/api/auth/login"
+        || path == "/api/auth/logout"
+        || path == "/api/users"
+        || path.starts_with("/api/users/")
+}
+
+/// 需要会话的路径面：JSON API 与 WebSocket。静态 SPA 资源与 `/health`
+/// 保持公开（登录页因此能在未认证时加载）。
+fn is_protected_path(path: &str) -> bool {
+    path == "/ws" || path.starts_with("/api/")
+}
+
+/// RBAC 中央权限表（restore-webui-auth D7）：`路径 + 方法 → 所需权限`；
+/// `None` = 认证即可、不按角色执法（spec 权限表最后一行「只读」不设词，
+/// 故 GET 一律不挂词——只有 `/api/users*` 例外：用户管理面**全部**方法
+/// 仅限 root）。
+///
+/// | 路由面 | 方法 | 权限 |
+/// |---|---|---|
+/// | `/api/users*`（列表/创建/改密/改角色/启停/删除） | 全部 | `users.manage`（仅 root） |
+/// | `/api/providers*` 写（增/改/删，含 key 材料） | 非安全方法 | `settings.manage`（root/admin）；`POST /api/providers/{name}/probe` 是只读拨测，豁免 |
+/// | `/api/provider-presets`、`/api/provider-defaults` | 全部 | 无（认证即可读） |
+/// | `/api/skills*` 写（sync 投影 / 删除改仓） | 非安全方法 | `settings.manage` |
+/// | `/api/agents*` 写（增/改/删；`agents.manage` 折叠进 settings 档） | 非安全方法 | `settings.manage` |
+/// | `/api/settings` 写（卡片/显示偏好） | 非安全方法 | `settings.manage` |
+/// | `/api/sessions*`、`/api/projects*`、`/api/permissions/*` 写 | 非安全方法 | `sessions.write`（root/admin/member） |
+/// | `/api/fs/mkdir` | 非安全方法 | `sessions.write` |
+/// | 其余 `/api/*`（summary / 读面 / env / about / archive / browse-dirs）与 `/ws` | 全部 | 无（认证即可，viewer 可读） |
+/// | `/api/auth/{me,login,logout}` | — | 豁免路径（[`is_auth_exempt_path`]），不进本表 |
+///
+/// 已退休的 `/api/model-aliases*` 与 `/api/admin/*` **不注册路由**，本表也
+/// 不收它们——任何角色请求它们都落到 404（spec「retired router surface is
+/// gone」/「admin cluster requires adapter」）。
+pub fn required_permission(path: &str, method: &str) -> Option<Permission> {
+    let mutating = !is_safe_method(method);
+    // 用户管理面：列表也在内——非 root 一律 403，即使已认证。
+    if path == "/api/users" || path.starts_with("/api/users/") {
+        return Some(Permission::UsersManage);
+    }
+    // provider 管理面：变更面挂 settings.manage；读面保持登录门；
+    // `POST /api/providers/{name}/probe` 只读拨测不执法。
+    if path == "/api/providers" || path.starts_with("/api/providers/") {
+        if method == "POST" && path.ends_with("/probe") {
+            return None;
+        }
+        return mutating.then_some(Permission::SettingsManage);
+    }
+    if path == "/api/provider-presets" || path == "/api/provider-defaults" {
+        return None;
+    }
+    // skills 管理面：读维持登录门；删除与 sync（投影 + 清理落点）都是可触发
+    // 删除效果的写动作，与 provider 变更面同键。
+    if path == "/api/skills" || path == "/api/skills/sync" || path.starts_with("/api/skills/") {
+        return mutating.then_some(Permission::SettingsManage);
+    }
+    if path == "/api/settings" {
+        return mutating.then_some(Permission::SettingsManage);
+    }
+    // 会话与项目写（创建/发消息/取消/模型/mode/关闭/切换/pending 管理/归档/
+    // 恢复/项目增删排序/审批应答/任务面写）。
+    if path == "/api/sessions"
+        || path.starts_with("/api/sessions/")
+        || path == "/api/projects"
+        || path.starts_with("/api/projects/")
+        || path.starts_with("/api/permissions/")
+    {
+        return mutating.then_some(Permission::SessionsWrite);
+    }
+    // agent 目录写：agents.manage 折叠进 settings.manage 同档（root/admin）；
+    // GET 保持登录门（agent 列表是选 agent 建会话的前置数据）。
+    if path == "/api/agents" || path.starts_with("/api/agents/") {
+        return mutating.then_some(Permission::SettingsManage);
+    }
+    // 目录选择器新建子目录：为注册项目服务的 fs 写面，挂 sessions.write。
+    if path == "/api/fs/mkdir" {
+        return mutating.then_some(Permission::SessionsWrite);
+    }
+    None
+}
+
+/// `?token=` 参数是否在场（只看名字，不解码值）。token 模式下 `GET /` 用它
+/// 区分「普通访问」与「带 token 换 cookie」（后者在错 token 时必须 401）。
+fn query_has_token_param(uri: &Uri) -> bool {
+    uri.query().is_some_and(|query| {
+        query
+            .split('&')
+            .any(|pair| pair.split_once('=').is_some_and(|(name, _)| name == "token"))
+    })
+}
+
+/// 未认证响应（401 + `WWW-Authenticate: sebas-session`）。
+fn unauthorized() -> Response {
+    (
+        StatusCode::UNAUTHORIZED,
+        [(header::WWW_AUTHENTICATE, "sebas-session")],
+        axum::Json(serde_json::json!({ "error": "authentication required" })),
+    )
+        .into_response()
+}
+
+/// 鉴权门（restore-webui-auth 3.1）：按 `state.auth` 的模式分支执法。
+///
+/// 执行顺序：
+/// 1. token 模式的 `GET /?token=<token>` 一次性换 cookie（唯一在豁免面上做
+///    认证的入口）：token 正确 → 下发 HttpOnly cookie + `Referrer-Policy:
+///    no-referrer`；错 token → 401（常量时间比较在 `TokenAuth::verify`）；
+/// 2. 非受保护路径（静态资源 / SPA fallback / `/health`）与豁免路径放行；
+/// 3. `off` 模式整体直通（行为与今天完全一致）；
+/// 4. 身份解析：rbac 认会话 cookie（角色每请求实时解析，绝不快照），
+///    token 认 Bearer / 换发的 cookie（`/ws` 另认 `?token=`）；解析不出
+///    一律 401，fail-closed；
+/// 5. [`required_permission`] 中央表执法：角色不足 403；
+/// 6. 非安全方法同源校验（CSRF 防线，与 request-source 护栏同姿态）；
+/// 7. 把 [`Identity`] 塞进 request extensions 供 handler 读取（用户管理面
+///    的自指保护）。
+async fn auth_guard(State(state): State<WebUiState>, req: Request<Body>, next: Next) -> Response {
+    let path = req.uri().path().to_owned();
+    let method = req.method().as_str().to_owned();
+
+    // token 模式：浏览器首次以 `/?token=<token>` 打开时换一张 HttpOnly cookie
+    // （值是内存会话 id，不回写 token 本身），此后凭 cookie 通行。
+    if let WebUiAuth::Token(token) = &state.auth
+        && path == "/"
+        && method == "GET"
+        && query_has_token_param(req.uri())
+    {
+        return match token.exchange_query_token_for_cookie(req.uri()).await {
+            Some(exchange) => {
+                let mut resp = next.run(req).await;
+                let headers = resp.headers_mut();
+                if let Ok(value) = exchange.set_cookie.parse() {
+                    headers.insert(header::SET_COOKIE, value);
+                }
+                headers.insert(
+                    header::REFERRER_POLICY,
+                    header::HeaderValue::from_static("no-referrer"),
+                );
+                resp
+            }
+            None => unauthorized(),
+        };
+    }
+
+    // 首启设置页与 `POST /api/auth/setup` 不恢复：任何模式、任何来源都不
+    // 受理（404，spec「无设置页与 setup 端点」）——鉴权门不拦它。
+    if path == "/api/auth/setup" {
+        return next.run(req).await;
+    }
+
+    // 非 rbac 模式：登录/登出与用户管理面未注册，鉴权门不执法（落到 404）。
+    if !matches!(state.auth, WebUiAuth::Rbac(_)) && is_rbac_only_path(&path) {
+        return next.run(req).await;
+    }
+
+    if !is_protected_path(&path) || is_auth_exempt_path(&path) {
+        return next.run(req).await;
+    }
+    if !state.auth.is_enabled() {
+        return next.run(req).await;
+    }
+
+    let (parts, body) = req.into_parts();
+    let Some(identity) = state.auth.identity_for_request(&parts).await else {
+        // `/ws` 在升级前拒绝（不建立 socket）；API 一律 JSON 401。
+        return unauthorized();
+    };
+
+    if let Some(required) = required_permission(&path, &method)
+        && !identity.role.has(required)
+    {
+        return (
+            StatusCode::FORBIDDEN,
+            axum::Json(serde_json::json!({
+                "error": format!("权限不足：{} 角色无权执行该操作", identity.role),
+            })),
+        )
+            .into_response();
+    }
+
+    // CSRF：浏览器发起的跨站写请求会带 Origin 头——与 Host 不一致即拒绝。
+    // SameSite=Lax cookie 已挡掉绝大多数跨站携带，这里兜底非浏览器场景。
+    let mut req = Request::from_parts(parts, body);
+    if !is_safe_method(&method)
+        && let Some(resp) = cross_origin_rejection(&req)
+    {
+        return resp;
+    }
+
+    req.extensions_mut().insert(identity);
+    next.run(req).await
 }
 
 // ─── 请求来源护栏 ────────────────────────────────────────────────────────────
@@ -457,7 +774,7 @@ fn access_url(addr: std::net::SocketAddr) -> String {
     }
 }
 
-/// Run the WebUI server on the given listener.
+/// Run the WebUI server on the given listener（auth 未配置形态）。
 pub async fn run(
     backend: Arc<dyn SessionBackend>,
     router: RouterInfo,
@@ -465,17 +782,39 @@ pub async fn run(
     options: WebUiOptions,
     listener: tokio::net::TcpListener,
 ) {
+    run_with_auth(
+        backend,
+        router,
+        card_config,
+        options,
+        WebUiAuth::Off,
+        listener,
+    )
+    .await
+}
+
+/// Run the WebUI server on the given listener with an explicit auth state
+/// （restore-webui-auth 3.1/3.4 的装配入口）。
+pub async fn run_with_auth(
+    backend: Arc<dyn SessionBackend>,
+    router: RouterInfo,
+    card_config: CardConfig,
+    options: WebUiOptions,
+    auth: WebUiAuth,
+    listener: tokio::net::TcpListener,
+) {
     let addr = listener.local_addr().expect("bound listener");
-    // 引导用户：就绪日志直接给出可点开的访问地址。本阶段无登录，非 loopback
-    // 绑定必须打一条「无访问控制」警告（design D3）。
+    // 引导用户：就绪日志直接给出可点开的访问地址。「该地址无访问控制」警告
+    // 只在**无鉴权的显式放行**绑定下出现（restore-webui-auth D6：鉴权已配置
+    // 时暴露是操作者的明确选择，不告警）。
     let url = access_url(addr);
-    if !addr.ip().is_loopback() {
+    if !addr.ip().is_loopback() && !auth.is_enabled() {
         tracing::warn!(
             %addr,
-            "webui binds a non-loopback address: no access control in this phase (no login, no roles)"
+            "webui binds a non-loopback address without auth: no access control (no login, no roles)"
         );
     }
-    let app = build_router_with(backend, router, card_config, options);
+    let app = build_router_with_auth(backend, router, card_config, options, auth);
     tracing::info!(%url, "webui dashboard started");
     if let Err(e) = serve(
         listener,
@@ -708,11 +1047,13 @@ mod request_source_guard_tests {
     }
 
     /// 每个退役家族至少一条路径：没有注册路由，落到 API 兜底 404。
+    /// （restore-webui-auth 3.1：`/api/auth/me` 现在每种模式都注册且恒 200，
+    /// 登录/登出与用户管理面只在 rbac 注册——默认 `off` 装配下仍是 404。）
     #[tokio::test]
     async fn retired_routes_are_not_found() {
         for (method, uri) in [
-            ("GET", "/api/auth/me"),
             ("POST", "/api/auth/login"),
+            ("POST", "/api/auth/logout"),
             ("GET", "/api/users"),
             ("GET", "/api/admin/status"),
             ("GET", "/api/settings"),
@@ -724,6 +1065,26 @@ mod request_source_guard_tests {
         ] {
             let status = request(app(), method, uri, Some("127.0.0.1:9797"), None, false).await;
             assert_eq!(status, StatusCode::NOT_FOUND, "{method} {uri}");
+        }
+    }
+
+    /// 鉴权状态探针在**每种模式**下都注册且恒 200（未认证也不 401）。
+    #[tokio::test]
+    async fn auth_me_is_served_in_every_mode() {
+        for auth in [
+            WebUiAuth::Off,
+            WebUiAuth::Token(Arc::new(TokenAuth::new("t").unwrap())),
+        ] {
+            let app = build_router_with_auth(
+                Arc::new(FakeBackend::new()),
+                RouterInfo::default(),
+                CardConfig::default(),
+                WebUiOptions::default(),
+                auth,
+            );
+            let status = request(app, "GET", "/api/auth/me", Some("127.0.0.1:9797"), None, false)
+                .await;
+            assert_eq!(status, StatusCode::OK, "auth/me must be reachable");
         }
     }
 
@@ -839,6 +1200,1059 @@ mod request_source_guard_tests {
         )
         .await;
         assert_ne!(status, StatusCode::FORBIDDEN);
+    }
+}
+
+#[cfg(test)]
+mod auth_guard_tests {
+    //! 鉴权门的路由级测试（restore-webui-auth 3.1/3.3）：三态分支——
+    //! `off` 零影响；`rbac` 下 `/api`、`/ws` 要会话且按中央权限表执法，静态
+    //! 资源 / `/health` 放行；`token` 认 Bearer / 换发的 cookie / `/ws` 的
+    //! `?token=`，`GET /?token=` 一次性换 cookie。登录-使用-注销闭环、同源
+    //! 校验、限速与角色实时解析一并钉住。
+
+    use super::*;
+    use crate::models::RouterInfo;
+    use crate::rbac::Role;
+    use crate::session_backend::FakeBackend;
+    use axum::body::Body;
+    use axum::extract::ConnectInfo;
+    use http_body_util::BodyExt;
+    use sebas_dispatch::CardConfig;
+    use std::net::{IpAddr, SocketAddr};
+    use tower::ServiceExt;
+
+    const TOKEN: &str = "s3cret-token-value";
+
+    fn test_addr() -> SocketAddr {
+        SocketAddr::new(IpAddr::from([127, 0, 0, 1]), 12345)
+    }
+
+    fn app_with(auth: WebUiAuth) -> Router {
+        build_router_with_auth(
+            Arc::new(FakeBackend::new()),
+            RouterInfo::default(),
+            CardConfig::default(),
+            WebUiOptions::default(),
+            auth,
+        )
+    }
+
+    /// rbac 夹具：root alice + admin ada + member bob + viewer vic（小迭代数
+    /// 提速；tempdir 由调用方持有存活——AuthHandle 持有该库的连接）。
+    fn rbac_app() -> (Router, tempfile::TempDir, Arc<AuthHandle>) {
+        let dir = tempfile::tempdir().unwrap();
+        let auth = Arc::new(AuthHandle::open_with_iterations(
+            dir.path().join("auth.db"),
+            1000,
+        ));
+        let store = auth.user_store().expect("用户库在场");
+        store.setup_root("alice", "password8").unwrap();
+        store.create("ada", "password8", Role::Admin).unwrap();
+        store.create("bob", "password8", Role::Member).unwrap();
+        store.create("vic", "password8", Role::Viewer).unwrap();
+        (app_with(WebUiAuth::Rbac(auth.clone())), dir, auth)
+    }
+
+    /// 只有一个 root 的 rbac 夹具（零用户以外的最小形态）。
+    fn auth_on_app() -> (Router, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let auth = Arc::new(AuthHandle::open_with_iterations(
+            dir.path().join("auth.db"),
+            1000,
+        ));
+        auth.user_store()
+            .expect("用户库在场")
+            .setup_root("alice", "password8")
+            .unwrap();
+        (app_with(WebUiAuth::Rbac(auth)), dir)
+    }
+
+    fn token_app() -> (Router, Arc<TokenAuth>) {
+        let token = Arc::new(TokenAuth::new(TOKEN).expect("非空 token"));
+        (app_with(WebUiAuth::Token(token.clone())), token)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn req(
+        app: Router,
+        method: &str,
+        uri: &str,
+        cookie: Option<&str>,
+        origin: Option<&str>,
+        authorization: Option<&str>,
+        body: Option<String>,
+    ) -> (StatusCode, String, axum::http::HeaderMap) {
+        let mut builder = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("host", "127.0.0.1:12345")
+            .extension(ConnectInfo(test_addr()));
+        if let Some(c) = cookie {
+            builder = builder.header("cookie", c);
+        }
+        if let Some(o) = origin {
+            builder = builder.header("origin", o);
+        }
+        if let Some(a) = authorization {
+            builder = builder.header("authorization", a);
+        }
+        if body.is_some() {
+            builder = builder.header("content-type", "application/json");
+        }
+        let req = builder.body(Body::from(body.unwrap_or_default())).unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+        let status = resp.status();
+        let headers = resp.headers().clone();
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        (status, String::from_utf8_lossy(&bytes).to_string(), headers)
+    }
+
+    /// 简化版：只关心状态码与响应体。
+    async fn req_simple(
+        app: Router,
+        method: &str,
+        uri: &str,
+        cookie: Option<&str>,
+        body: Option<String>,
+    ) -> (StatusCode, String) {
+        let (status, body, _) = req(app, method, uri, cookie, None, None, body).await;
+        (status, body)
+    }
+
+    /// 走登录端点换会话 cookie（形如 `sebas_webui_session=…`）。
+    async fn login_cookie(app: &Router, username: &str, password: &str) -> String {
+        let login_req = Request::builder()
+            .method("POST")
+            .uri("/api/auth/login")
+            .header("content-type", "application/json")
+            .header("host", "127.0.0.1:12345")
+            .extension(ConnectInfo(test_addr()))
+            .body(Body::from(format!(
+                r#"{{"username":"{username}","password":"{password}"}}"#
+            )))
+            .unwrap();
+        let resp = app.clone().oneshot(login_req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "login as {username}");
+        resp.headers()
+            .get("set-cookie")
+            .and_then(|v| v.to_str().ok())
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .trim()
+            .to_string()
+    }
+
+    // ── off 模式 ──────────────────────────────────────────────────────────
+
+    /// `off`：全路由免登录（行为与今天完全一致），`me` 报 mode=off。
+    #[tokio::test]
+    async fn auth_off_keeps_routes_open() {
+        let app = app_with(WebUiAuth::Off);
+        let (status, _) = req_simple(app.clone(), "GET", "/api/summary", None, None).await;
+        assert_eq!(status, StatusCode::OK);
+
+        // `/ws` 不做鉴权拦截（升级本身因缺握手头失败，但不是 401）。
+        let (status, _, _) = req(app.clone(), "GET", "/ws", None, None, None, None).await;
+        assert_ne!(status, StatusCode::UNAUTHORIZED);
+
+        let (status, body, _) = req(app, "GET", "/api/auth/me", None, None, None, None).await;
+        assert_eq!(status, StatusCode::OK);
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["mode"], "off");
+        assert_eq!(v["authenticated"], false);
+        assert!(v["username"].is_null());
+        assert!(v["role"].is_null());
+    }
+
+    // ── rbac：登录门与豁免面 ──────────────────────────────────────────────
+
+    /// rbac：API 与 `/ws` 要会话（401），静态资源 / `/health` 放行。
+    #[tokio::test]
+    async fn auth_on_blocks_api_and_ws_but_not_static_or_health() {
+        let (app, _dir) = auth_on_app();
+
+        let (status, body, headers) =
+            req(app.clone(), "GET", "/api/summary", None, None, None, None).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert!(body.contains("authentication required"), "{body}");
+        assert_eq!(
+            headers
+                .get(axum::http::header::WWW_AUTHENTICATE)
+                .and_then(|v| v.to_str().ok()),
+            Some("sebas-session")
+        );
+
+        // WS 升级前拒绝（不建立 socket）。
+        let (status, _, _) = req(app.clone(), "GET", "/ws", None, None, None, None).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+        // 静态资源与 /health 放行。
+        let (status, _) = req_simple(app.clone(), "GET", "/health", None, None).await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, _) = req_simple(app.clone(), "GET", "/", None, None).await;
+        assert_eq!(status, StatusCode::OK, "SPA 入口必须公开可取");
+        let (status, _) = req_simple(app, "GET", "/sessions/deep-link", None, None).await;
+        assert_eq!(status, StatusCode::OK, "SPA fallback 必须公开可取");
+    }
+
+    /// 登录-使用-注销闭环 + `me` 恒 200 报告身份。
+    #[tokio::test]
+    async fn login_use_logout_round_trip() {
+        let (app, _dir) = auth_on_app();
+
+        // 错误密码 → 401。
+        let (status, _) = req_simple(
+            app.clone(),
+            "POST",
+            "/api/auth/login",
+            None,
+            Some(r#"{"username":"alice","password":"wrong"}"#.into()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+        // 缺字段 → 400。
+        let (status, _) = req_simple(
+            app.clone(),
+            "POST",
+            "/api/auth/login",
+            None,
+            Some(r#"{"username":"alice"}"#.into()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        // 正确密码 → 200 + cookie。
+        let login_req = Request::builder()
+            .method("POST")
+            .uri("/api/auth/login")
+            .header("content-type", "application/json")
+            .header("host", "127.0.0.1:12345")
+            .extension(ConnectInfo(test_addr()))
+            .body(Body::from(r#"{"username":"alice","password":"password8"}"#))
+            .unwrap();
+        let resp = app.clone().oneshot(login_req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let cookie = resp
+            .headers()
+            .get("set-cookie")
+            .and_then(|v| v.to_str().ok())
+            .unwrap()
+            .to_string();
+        assert!(cookie.starts_with("sebas_webui_session="), "{cookie}");
+        assert!(
+            cookie.contains("HttpOnly")
+                && cookie.contains("SameSite=Lax")
+                && cookie.contains("Path=/")
+                && cookie.contains("Max-Age=86400"),
+            "{cookie}"
+        );
+        let session = cookie.split(';').next().unwrap().trim().to_string();
+
+        // 带 cookie 的 API 请求放行。
+        let (status, _) = req_simple(app.clone(), "GET", "/api/summary", Some(&session), None).await;
+        assert_eq!(status, StatusCode::OK);
+
+        // me 报告已认证 + 用户名 + 角色（恒 200）。
+        let (status, body, _) = req(
+            app.clone(),
+            "GET",
+            "/api/auth/me",
+            Some(&session),
+            None,
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["mode"], "rbac");
+        assert_eq!(v["authenticated"], true);
+        assert_eq!(v["username"], "alice");
+        assert_eq!(v["role"], "root");
+        assert!(v.get("needs_setup").is_none(), "不恢复 needs_setup: {body}");
+        assert!(v.get("enabled").is_none(), "不恢复 enabled: {body}");
+
+        // 未认证的 me 也恒 200。
+        let (status, body, _) = req(app.clone(), "GET", "/api/auth/me", None, None, None, None).await;
+        assert_eq!(status, StatusCode::OK);
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["mode"], "rbac");
+        assert_eq!(v["authenticated"], false);
+
+        // 注销 → 同 cookie 失效 + 清 cookie。
+        let (status, _, headers) = req(
+            app.clone(),
+            "POST",
+            "/api/auth/logout",
+            Some(&session),
+            None,
+            None,
+            Some("{}".into()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let cleared = headers
+            .get("set-cookie")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+            .to_string();
+        assert!(cleared.contains("Max-Age=0"), "{cleared}");
+
+        let (status, _) = req_simple(app, "GET", "/api/summary", Some(&session), None).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+
+    /// 三种失败情形同一条 401 文案（未知用户 / 密码错 / 被禁用）。
+    #[tokio::test]
+    async fn credential_failures_share_one_401_body() {
+        let (app, _dir, auth) = rbac_app();
+        let uid = auth
+            .user_store()
+            .unwrap()
+            .get_by_username("bob")
+            .unwrap()
+            .unwrap()
+            .id;
+        auth.user_store().unwrap().set_enabled(uid, false).unwrap();
+
+        let mut bodies = Vec::new();
+        for body in [
+            r#"{"username":"nobody","password":"password8"}"#,
+            r#"{"username":"alice","password":"wrong-pass"}"#,
+            r#"{"username":"bob","password":"password8"}"#,
+        ] {
+            let (status, resp) = req_simple(
+                app.clone(),
+                "POST",
+                "/api/auth/login",
+                None,
+                Some(body.into()),
+            )
+            .await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+            bodies.push(resp);
+        }
+        assert_eq!(bodies[0], bodies[1], "未知用户与密码错必须同文案");
+        assert_eq!(bodies[1], bodies[2], "密码错与禁用账户必须同文案");
+    }
+
+    /// 有效会话但 Origin 与 Host 不同源 → 403（CSRF 兜底）。
+    #[tokio::test]
+    async fn cross_origin_mutation_rejected() {
+        let (app, _dir) = auth_on_app();
+        let cookie = login_cookie(&app, "alice", "password8").await;
+
+        let (status, _, _) = req(
+            app.clone(),
+            "POST",
+            "/api/sessions",
+            Some(&cookie),
+            Some("http://evil.example"),
+            None,
+            Some("{}".into()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+
+        let (status, _, _) = req(
+            app,
+            "GET",
+            "/api/summary",
+            Some(&cookie),
+            Some("http://127.0.0.1:12345"),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    /// 同一 IP 30 秒内第 6 次尝试 → 429（不校验凭据、不建会话）。
+    #[tokio::test]
+    async fn login_rate_limited_per_ip() {
+        let (app, _dir) = auth_on_app();
+        for _ in 0..5 {
+            let (status, _) = req_simple(
+                app.clone(),
+                "POST",
+                "/api/auth/login",
+                None,
+                Some(r#"{"username":"alice","password":"wrong"}"#.into()),
+            )
+            .await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED);
+        }
+        let (status, _) = req_simple(
+            app,
+            "POST",
+            "/api/auth/login",
+            None,
+            Some(r#"{"username":"alice","password":"password8"}"#.into()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    }
+
+    // ── rbac：中央权限表执法 ──────────────────────────────────────────────
+
+    /// spec「viewer 只读」：viewer 的会话/项目/设置写 403，读面放行；
+    /// 用户管理面 viewer 也 403。
+    #[tokio::test]
+    async fn viewer_writes_are_403_but_reads_pass() {
+        let (app, _dir, _auth) = rbac_app();
+        let vic = login_cookie(&app, "vic", "password8").await;
+
+        for (method, uri, body) in [
+            ("POST", "/api/sessions", Some(r#"{"agent":"native"}"#.to_string())),
+            ("POST", "/api/projects", Some(r#"{"path":"/tmp/x"}"#.to_string())),
+            ("POST", "/api/settings", Some("{}".to_string())),
+        ] {
+            let (status, resp) =
+                req_simple(app.clone(), method, uri, Some(&vic), body).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{method} {uri}: {resp}");
+        }
+
+        // 读面：认证即可（viewer 可读）。
+        let (status, _) = req_simple(app.clone(), "GET", "/api/summary", Some(&vic), None).await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, _) = req_simple(app, "GET", "/api/users", Some(&vic), None).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "用户管理面 viewer 也 403");
+    }
+
+    /// spec「admin 不能管用户」：用户管理仅 root（列表也在内）；root 通过且
+    /// 列表无哈希；匿名仍是 401（登录门先于角色执法）。
+    #[tokio::test]
+    async fn member_and_admin_cannot_manage_users_root_can() {
+        let (app, _dir, _auth) = rbac_app();
+        let bob = login_cookie(&app, "bob", "password8").await;
+        let ada = login_cookie(&app, "ada", "password8").await;
+        let alice = login_cookie(&app, "alice", "password8").await;
+
+        for (who, cookie) in [("member", &bob), ("admin", &ada)] {
+            let (status, body) =
+                req_simple(app.clone(), "GET", "/api/users", Some(cookie), None).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{who} 列表必须 403: {body}");
+            let (status, body) = req_simple(
+                app.clone(),
+                "POST",
+                "/api/users",
+                Some(cookie),
+                Some(r#"{"username":"x","password":"password8","role":"member"}"#.into()),
+            )
+            .await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{who} 建户必须 403: {body}");
+        }
+
+        // root 通过：列表 200、四个用户、无哈希字段。
+        let (status, body) = req_simple(app.clone(), "GET", "/api/users", Some(&alice), None).await;
+        assert_eq!(status, StatusCode::OK);
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["users"].as_array().expect("users array").len(), 4);
+        for leak in ["salt", "hash", "iterations"] {
+            assert!(!body.contains(leak), "列表泄漏 {leak}: {body}");
+        }
+
+        // 匿名仍是 401。
+        let (status, _) = req_simple(app, "GET", "/api/users", None, None).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+
+    /// member 持有 sessions.write：会话写到达 handler（绝不 401/403）。
+    #[tokio::test]
+    async fn member_session_writes_pass_the_role_gate() {
+        let (app, _dir, _auth) = rbac_app();
+        let bob = login_cookie(&app, "bob", "password8").await;
+
+        let (status, body) = req_simple(
+            app.clone(),
+            "POST",
+            "/api/sessions",
+            Some(&bob),
+            Some(r#"{"agent":"native"}"#.into()),
+        )
+        .await;
+        assert_ne!(status, StatusCode::FORBIDDEN, "member 会话写不得被角色拦: {body}");
+        assert_ne!(status, StatusCode::UNAUTHORIZED, "{body}");
+
+        // 已退休的 admin 控制面：任何角色都 404（不注册路由，中央表也不收）。
+        let (status, _) = req_simple(app, "GET", "/api/admin/status", Some(&bob), None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    /// provider 变更面挂 settings.manage：member 写在 RBAC 层 403；未登录
+    /// 仍被登录门拦 401（认证门先于角色执法）；probe 只读拨测不执法。
+    #[tokio::test]
+    async fn member_provider_write_is_role_blocked_at_the_rbac_layer() {
+        let (app, _dir, _auth) = rbac_app();
+        let bob = login_cookie(&app, "bob", "password8").await;
+        let (status, body) = req_simple(
+            app.clone(),
+            "POST",
+            "/api/providers",
+            Some(&bob),
+            Some("{}".to_string()),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::FORBIDDEN,
+            "member 的 provider 写必须被 RBAC 层拦截（settings.manage）: {status} {body}"
+        );
+
+        // probe 是只读拨测：member 不得被角色拦。
+        let (status, body) = req_simple(
+            app.clone(),
+            "POST",
+            "/api/providers/anthropic/probe",
+            Some(&bob),
+            Some("{}".to_string()),
+        )
+        .await;
+        assert_ne!(status, StatusCode::FORBIDDEN, "probe 不按角色执法: {body}");
+
+        // 未登录仍被登录门拦。
+        let (status, _) = req_simple(app, "POST", "/api/providers", None, None).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+
+    /// skills 面：读维持登录门；删除与 sync 都挂 settings.manage（root/admin）。
+    #[tokio::test]
+    async fn skills_endpoints_follow_provider_plane_permission_tier() {
+        let (app, _dir, _auth) = rbac_app();
+        let vic = login_cookie(&app, "vic", "password8").await;
+        let bob = login_cookie(&app, "bob", "password8").await;
+
+        let (status, body) = req_simple(app.clone(), "GET", "/api/skills", Some(&vic), None).await;
+        assert_eq!(status, StatusCode::OK, "viewer 读 skills 不得被角色拦: {body}");
+
+        for (method, uri, body) in [
+            ("DELETE", "/api/skills/definitely-absent", None),
+            ("POST", "/api/skills/sync", Some("{}".to_string())),
+        ] {
+            let (status, resp) =
+                req_simple(app.clone(), method, uri, Some(&bob), body).await;
+            assert_eq!(
+                status,
+                StatusCode::FORBIDDEN,
+                "member 的 skills {method} {uri} 必须 403: {resp}"
+            );
+            assert!(resp.contains("权限不足"), "类型化权限错误: {resp}");
+        }
+
+        let (status, _) = req_simple(app, "GET", "/api/skills", None, None).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+
+    /// agents 写执法矩阵：member/viewer 对任一写 403；root/admin 穿过角色
+    /// 执法到达 handler（绝不 401/403）；GET 全角色认证即可；匿名 401。
+    #[tokio::test]
+    async fn agents_write_matrix_follows_settings_manage_tier() {
+        let (app, _dir, _auth) = rbac_app();
+        let alice = login_cookie(&app, "alice", "password8").await;
+        let ada = login_cookie(&app, "ada", "password8").await;
+        let bob = login_cookie(&app, "bob", "password8").await;
+        let vic = login_cookie(&app, "vic", "password8").await;
+
+        for (method, uri, body) in [
+            ("POST", "/api/agents", Some(r#"{"id":"probe"}"#.to_string())),
+            ("PUT", "/api/agents/probe", Some("{}".to_string())),
+            ("DELETE", "/api/agents/probe", None),
+            ("POST", "/api/agents/install", Some(r#"{"recipe":"x"}"#.to_string())),
+        ] {
+            for (who, cookie) in [("member", &bob), ("viewer", &vic)] {
+                let (status, resp) =
+                    req_simple(app.clone(), method, uri, Some(cookie), body.clone()).await;
+                assert_eq!(
+                    status,
+                    StatusCode::FORBIDDEN,
+                    "{who} 的 agents {method} {uri} 必须 403: {resp}"
+                );
+            }
+            for (who, cookie) in [("root", &alice), ("admin", &ada)] {
+                let (status, resp) =
+                    req_simple(app.clone(), method, uri, Some(cookie), body.clone()).await;
+                assert_ne!(
+                    status,
+                    StatusCode::FORBIDDEN,
+                    "{who} 的 agents {method} {uri} 必须穿过角色执法: {resp}"
+                );
+                assert_ne!(status, StatusCode::UNAUTHORIZED, "{resp}");
+            }
+        }
+
+        for (who, cookie) in [
+            ("root", &alice),
+            ("admin", &ada),
+            ("member", &bob),
+            ("viewer", &vic),
+        ] {
+            let (status, body) =
+                req_simple(app.clone(), "GET", "/api/agents", Some(cookie), None).await;
+            assert_eq!(status, StatusCode::OK, "{who} 读 agent 目录必须放行: {body}");
+        }
+
+        let (status, _) =
+            req_simple(app, "POST", "/api/agents", None, Some("{}".into())).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+
+    /// 角色与启用状态每请求实时解析（无快照）：admin 降级 member 后同一
+    /// 会话的下一个写 403；禁用后同一会话 401。
+    #[tokio::test]
+    async fn role_and_enabled_resolve_live_per_request() {
+        let (app, _dir, auth) = rbac_app();
+        let ada = login_cookie(&app, "ada", "password8").await;
+
+        let (status, body) = req_simple(
+            app.clone(),
+            "POST",
+            "/api/agents",
+            Some(&ada),
+            Some(r#"{"id":"probe"}"#.into()),
+        )
+        .await;
+        assert_ne!(status, StatusCode::FORBIDDEN, "降级前必须穿过角色执法: {body}");
+
+        let uid = auth
+            .user_store()
+            .unwrap()
+            .get_by_username("ada")
+            .unwrap()
+            .unwrap()
+            .id;
+        auth.user_store().unwrap().set_role(uid, Role::Member).unwrap();
+
+        let (status, body) = req_simple(
+            app.clone(),
+            "POST",
+            "/api/agents",
+            Some(&ada),
+            Some(r#"{"id":"probe"}"#.into()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "降级后必须即时 403: {body}");
+
+        auth.user_store().unwrap().set_enabled(uid, false).unwrap();
+        let (status, _) = req_simple(
+            app,
+            "POST",
+            "/api/agents",
+            Some(&ada),
+            Some(r#"{"id":"probe"}"#.into()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "禁用后必须即时 401");
+    }
+
+    /// spec「禁用用户即刻失效」：禁用后既有会话的下一个请求 401。
+    #[tokio::test]
+    async fn disabled_users_existing_session_is_unauthorized() {
+        let (app, _dir, auth) = rbac_app();
+        let bob = login_cookie(&app, "bob", "password8").await;
+        let uid = auth
+            .user_store()
+            .unwrap()
+            .get_by_username("bob")
+            .unwrap()
+            .unwrap()
+            .id;
+        auth.user_store().unwrap().set_enabled(uid, false).unwrap();
+
+        let (status, _) = req_simple(app, "GET", "/api/summary", Some(&bob), None).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "禁用用户的既有会话必须 401");
+    }
+
+    /// 用户管理面 handler：自指操作 40x；改密 / 禁用 / 删除踢会话；短密码
+    /// 400；用户名撞车 409。
+    #[tokio::test]
+    async fn users_surface_enforces_self_protection_and_session_kicks() {
+        let (app, _dir, auth) = rbac_app();
+        let alice = login_cookie(&app, "alice", "password8").await;
+        let alice_id = auth
+            .user_store()
+            .unwrap()
+            .get_by_username("alice")
+            .unwrap()
+            .unwrap()
+            .id;
+        let bob_id = auth
+            .user_store()
+            .unwrap()
+            .get_by_username("bob")
+            .unwrap()
+            .unwrap()
+            .id;
+
+        // root 对自己：降权 / 禁用 / 删除一律 400（自锁防护）。
+        for (uri, body) in [
+            (
+                format!("/api/users/{alice_id}/role"),
+                r#"{"role":"member"}"#.to_string(),
+            ),
+            (
+                format!("/api/users/{alice_id}/enabled"),
+                r#"{"enabled":false}"#.to_string(),
+            ),
+        ] {
+            let (status, resp) = req_simple(app.clone(), "POST", &uri, Some(&alice), Some(body)).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}: {resp}");
+        }
+        let (status, resp) = req_simple(
+            app.clone(),
+            "DELETE",
+            &format!("/api/users/{alice_id}"),
+            Some(&alice),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "删自己必须 400: {resp}");
+
+        // root 仍可改自己密码（改密踢掉该用户全部会话——含自己这条）。
+        let (status, resp) = req_simple(
+            app.clone(),
+            "POST",
+            &format!("/api/users/{alice_id}/password"),
+            Some(&alice),
+            Some(r#"{"password":"newpassword8"}"#.to_string()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "自助改密必须可用: {resp}");
+        let (status, _) = req_simple(app.clone(), "GET", "/api/summary", Some(&alice), None).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "改密后自己的旧会话也失效");
+        // 新密码可登录。
+        let alice = login_cookie(&app, "alice", "newpassword8").await;
+
+        // 短密码 400。
+        let (status, resp) = req_simple(
+            app.clone(),
+            "POST",
+            "/api/users",
+            Some(&alice),
+            Some(r#"{"username":"shorty","password":"short","role":"member"}"#.to_string()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "短密码必须 400: {resp}");
+
+        // 用户名撞车 409（大小写不敏感）。
+        let (status, resp) = req_simple(
+            app.clone(),
+            "POST",
+            "/api/users",
+            Some(&alice),
+            Some(r#"{"username":"BOB","password":"password8","role":"member"}"#.to_string()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "撞车必须 409: {resp}");
+
+        // 未知 id 404。
+        let (status, _) = req_simple(
+            app.clone(),
+            "DELETE",
+            "/api/users/99999",
+            Some(&alice),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        // 重置密码踢会话：bob 的旧 cookie 立即 401。
+        let bob = login_cookie(&app, "bob", "password8").await;
+        let (status, _) = req_simple(app.clone(), "GET", "/api/summary", Some(&bob), None).await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, resp) = req_simple(
+            app.clone(),
+            "POST",
+            &format!("/api/users/{bob_id}/password"),
+            Some(&alice),
+            Some(r#"{"password":"brandnew8"}"#.to_string()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{resp}");
+        let (status, _) = req_simple(app, "GET", "/api/summary", Some(&bob), None).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "改密后旧会话必须 401");
+    }
+
+    /// rbac 模式下 `/api/users*` 与登录/登出注册；token 与 off 模式 404。
+    #[tokio::test]
+    async fn login_logout_and_users_routes_are_rbac_only() {
+        let (rbac, _dir, _auth) = rbac_app();
+        // rbac：路由在场（未认证 401，不是 404）。
+        for (method, uri) in [
+            ("POST", "/api/auth/login"),
+            ("POST", "/api/auth/logout"),
+            ("GET", "/api/users"),
+            ("POST", "/api/users"),
+            ("DELETE", "/api/users/1"),
+        ] {
+            let (status, _) = req_simple(rbac.clone(), method, uri, None, None).await;
+            assert_ne!(status, StatusCode::NOT_FOUND, "rbac {method} {uri} 必须注册");
+        }
+
+        for auth in [
+            WebUiAuth::Off,
+            WebUiAuth::Token(Arc::new(TokenAuth::new(TOKEN).unwrap())),
+        ] {
+            let app = app_with(auth.clone());
+            for (method, uri) in [
+                ("POST", "/api/auth/login"),
+                ("POST", "/api/auth/logout"),
+                ("GET", "/api/users"),
+                ("POST", "/api/users"),
+                ("DELETE", "/api/users/1"),
+            ] {
+                let (status, _) = req_simple(app.clone(), method, uri, None, None).await;
+                assert_eq!(
+                    status,
+                    StatusCode::NOT_FOUND,
+                    "{:?} {method} {uri} 必须 404",
+                    auth.mode()
+                );
+            }
+        }
+    }
+
+    // ── token 模式 ────────────────────────────────────────────────────────
+
+    /// token：Bearer 按 root 身份服务（全部权限）；错 token 401；未带凭据
+    /// 401；`me` 报 mode=token、role=root、username=null。
+    #[tokio::test]
+    async fn token_bearer_is_root_and_wrong_token_is_401() {
+        let (app, _token) = token_app();
+
+        let (status, body, _) = req(
+            app.clone(),
+            "GET",
+            "/api/summary",
+            None,
+            None,
+            Some(&format!("Bearer {TOKEN}")),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+
+        // root 权限：用户管理面未注册（404），但 agents 写面穿过角色执法。
+        let (status, body) = req_simple(
+            app.clone(),
+            "POST",
+            "/api/agents",
+            None,
+            Some(r#"{"id":"probe"}"#.into()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "无凭据必须 401: {body}");
+
+        // 错 token（含共享前缀）一律 401。
+        for wrong in ["wrong-token", &TOKEN[..TOKEN.len() - 1]] {
+            let (status, _, _) = req(
+                app.clone(),
+                "GET",
+                "/api/summary",
+                None,
+                None,
+                Some(&format!("Bearer {wrong}")),
+                None,
+            )
+            .await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "错 token {wrong:?} 必须 401");
+        }
+
+        // me：未认证恒 200 报 token 模式；带 Bearer 报 root 身份。
+        let (status, body, _) = req(app.clone(), "GET", "/api/auth/me", None, None, None, None).await;
+        assert_eq!(status, StatusCode::OK);
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["mode"], "token");
+        assert_eq!(v["authenticated"], false);
+
+        let (status, body, _) = req(
+            app,
+            "GET",
+            "/api/auth/me",
+            None,
+            None,
+            Some(&format!("Bearer {TOKEN}")),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["authenticated"], true);
+        assert_eq!(v["role"], "root");
+        assert!(v["username"].is_null(), "token 模式没有用户名: {body}");
+    }
+
+    /// `GET /?token=<token>` 一次性换 cookie：此后凭 cookie 通行，不再需要
+    /// `?token=`；响应带 `Referrer-Policy: no-referrer`；错 token 401。
+    #[tokio::test]
+    async fn token_query_exchange_mints_a_cookie_that_then_authorizes() {
+        let (app, _token) = token_app();
+
+        let (status, _, headers) = req(
+            app.clone(),
+            "GET",
+            &format!("/?token={TOKEN}"),
+            None,
+            None,
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "SPA 入口照常服务");
+        let set_cookie = headers
+            .get("set-cookie")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+            .to_string();
+        assert!(set_cookie.starts_with("sebas_webui_session="), "{set_cookie}");
+        assert!(set_cookie.contains("HttpOnly"), "{set_cookie}");
+        assert!(!set_cookie.contains(TOKEN), "cookie 不得回写 token: {set_cookie}");
+        assert_eq!(
+            headers
+                .get(axum::http::header::REFERRER_POLICY)
+                .and_then(|v| v.to_str().ok()),
+            Some("no-referrer")
+        );
+        let cookie = set_cookie.split(';').next().unwrap().trim().to_string();
+
+        // 换得 cookie 后：API 与 /ws 都凭 cookie 通行（不带 ?token=）。
+        let (status, body) = req_simple(app.clone(), "GET", "/api/summary", Some(&cookie), None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let (status, _, _) = req(app.clone(), "GET", "/ws", Some(&cookie), None, None, None).await;
+        assert_ne!(status, StatusCode::UNAUTHORIZED, "带 cookie 的 /ws 不得被鉴权拒");
+
+        // 错 token 的 `/?token=` → 401（常量时间比较在 TokenAuth::verify）。
+        let (status, _, _) = req(
+            app.clone(),
+            "GET",
+            "/?token=nope",
+            None,
+            None,
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+        // 不带 token 的普通 SPA 访问照常 200（豁免面不受鉴权门约束）。
+        let (status, _) = req_simple(app, "GET", "/", None, None).await;
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    /// `/ws` 升级：token 模式认 `?token=`；未认证的升级在 socket 建立前被拒
+    /// （401 形状）；rbac 模式只认 cookie。
+    #[tokio::test]
+    async fn ws_upgrade_refused_before_socket_and_accepts_query_token() {
+        // token：?token= 放行，无凭据 401，错 token 401。
+        let (app, _token) = token_app();
+        let (status, _, _) = req(
+            app.clone(),
+            "GET",
+            &format!("/ws?token={TOKEN}"),
+            None,
+            None,
+            None,
+            None,
+        )
+        .await;
+        assert_ne!(status, StatusCode::UNAUTHORIZED, "正确 ?token= 不得被鉴权拒");
+        assert_ne!(status, StatusCode::FORBIDDEN, "同源护栏之外不得拦");
+
+        let (status, _, _) = req(app.clone(), "GET", "/ws", None, None, None, None).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "未认证升级必须 401");
+        let (status, _, _) = req(app, "GET", "/ws?token=nope", None, None, None, None).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "错 ?token= 必须 401");
+
+        // rbac：?token= 不是合法呈递，只认 cookie。
+        let (rbac, _dir) = auth_on_app();
+        let (status, _, _) = req(
+            rbac.clone(),
+            "GET",
+            &format!("/ws?token={TOKEN}"),
+            None,
+            None,
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let cookie = login_cookie(&rbac, "alice", "password8").await;
+        let (status, _, _) = req(rbac, "GET", "/ws", Some(&cookie), None, None, None).await;
+        assert_ne!(status, StatusCode::UNAUTHORIZED, "带会话的 /ws 不得被鉴权拒");
+    }
+
+    // ── 中央表（纯函数）──────────────────────────────────────────────────
+
+    /// RBAC 中央表逐行钉死（restore-webui-auth D7）。
+    #[test]
+    fn required_permission_table_matches_design() {
+        use crate::rbac::Permission;
+        // 用户管理面：全部方法 users.manage（含列表）。
+        for method in ["GET", "POST", "DELETE"] {
+            assert_eq!(
+                required_permission("/api/users", method),
+                Some(Permission::UsersManage)
+            );
+            assert_eq!(
+                required_permission("/api/users/7/role", method),
+                Some(Permission::UsersManage)
+            );
+        }
+        // provider 写面 settings.manage；probe 豁免；读面无词。
+        for method in ["POST", "PUT", "DELETE"] {
+            assert_eq!(
+                required_permission("/api/providers", method),
+                Some(Permission::SettingsManage)
+            );
+        }
+        assert_eq!(required_permission("/api/providers/anthropic/probe", "POST"), None);
+        assert_eq!(required_permission("/api/providers", "GET"), None);
+        assert_eq!(required_permission("/api/provider-presets", "GET"), None);
+        assert_eq!(required_permission("/api/provider-defaults", "GET"), None);
+        // skills / agents 写面 settings.manage，读面无词。
+        assert_eq!(
+            required_permission("/api/skills/sync", "POST"),
+            Some(Permission::SettingsManage)
+        );
+        assert_eq!(
+            required_permission("/api/skills/foo", "DELETE"),
+            Some(Permission::SettingsManage)
+        );
+        assert_eq!(required_permission("/api/skills", "GET"), None);
+        assert_eq!(
+            required_permission("/api/agents/install", "POST"),
+            Some(Permission::SettingsManage)
+        );
+        assert_eq!(required_permission("/api/agents/install", "GET"), None);
+        assert_eq!(required_permission("/api/agents", "GET"), None);
+        // 会话 / 项目 / 审批 / mkdir 写面 sessions.write，读面无词。
+        for uri in [
+            "/api/sessions",
+            "/api/sessions/web%00x/message",
+            "/api/projects",
+            "/api/projects/proj-1/tasks",
+            "/api/permissions/req-1/answer",
+            "/api/fs/mkdir",
+        ] {
+            assert_eq!(
+                required_permission(uri, "POST"),
+                Some(Permission::SessionsWrite),
+                "{uri}"
+            );
+            assert_eq!(required_permission(uri, "GET"), None, "{uri}");
+        }
+        assert_eq!(required_permission("/api/fs/browse-dirs", "GET"), None);
+        // 读面与 /ws：无权限词。
+        assert_eq!(required_permission("/api/summary", "GET"), None);
+        assert_eq!(required_permission("/ws", "GET"), None);
+        // 已退休面不收：任何方法都不挂词（落到 404）。
+        for uri in ["/api/admin/status", "/api/model-aliases"] {
+            assert_eq!(required_permission(uri, "GET"), None, "{uri}");
+            assert_eq!(required_permission(uri, "POST"), None, "{uri}");
+        }
     }
 }
 

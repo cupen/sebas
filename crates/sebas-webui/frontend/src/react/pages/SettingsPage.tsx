@@ -15,9 +15,11 @@ import {
 import {
   api,
   errorText,
+  ROLES,
   type About,
   type AgentKindInfo,
   type AgentLaunchPayload,
+  type AuthMode,
   type ConfigSeededProvider,
   type EnvVarEntry,
   type ProviderAdmin,
@@ -28,11 +30,13 @@ import {
   type SkillDetail,
   type SkillEntry,
   type SkillsSyncResponse,
+  type UserRecord,
 } from '../../api/client.js'
 import {
   canManageAgents,
   canManageProviders,
   canManageSkills,
+  canManageUsers,
 } from '../../views/role-visibility.js'
 import { renderMarkdown } from '../../components/markdown.js'
 import { stripFrontmatter } from '../../views/skill-frontmatter.js'
@@ -47,6 +51,7 @@ import styles from './settings.module.css'
 export type SettingsSectionId =
   | 'general'
   | 'appearance'
+  | 'users'
   | 'models'
   | 'agents'
   | 'skills'
@@ -56,12 +61,19 @@ export type SettingsSectionId =
 interface SectionDef {
   id: SettingsSectionId
   label: string
-  visible: (role: Role | null) => boolean
+  /** `mode` 缺省 = `off`（auth 未配置）：Users 分区只在 rbac 模式存在。 */
+  visible: (role: Role | null, mode: AuthMode) => boolean
 }
 
 export const SETTINGS_SECTIONS: readonly SectionDef[] = [
   { id: 'general', label: '通用', visible: () => true },
   { id: 'appearance', label: '外观', visible: () => true },
+  // 用户管理面只在 rbac 模式注册（off / token 下 `/api/users*` 是 404）。
+  {
+    id: 'users',
+    label: '用户',
+    visible: (role, mode) => mode === 'rbac' && canManageUsers(role),
+  },
   { id: 'models', label: '模型', visible: () => true },
   { id: 'agents', label: 'Agent', visible: () => true },
   { id: 'skills', label: '技能', visible: () => true },
@@ -69,14 +81,15 @@ export const SETTINGS_SECTIONS: readonly SectionDef[] = [
   { id: 'about', label: '关于', visible: () => true },
 ]
 
-export function visibleSections(role: Role | null): SectionDef[] {
-  return SETTINGS_SECTIONS.filter((section) => section.visible(role))
+export function visibleSections(role: Role | null, mode: AuthMode = 'off'): SectionDef[] {
+  return SETTINGS_SECTIONS.filter((section) => section.visible(role, mode))
 }
 
 /** Persisted section vocabulary ↔ this panel's ids. */
 const REMEMBERED_TO_SECTION: Record<string, SettingsSectionId> = {
   generic: 'general',
   appearance: 'appearance',
+  users: 'users',
   models: 'models',
   agents: 'agents',
   skills: 'skills',
@@ -100,6 +113,8 @@ function writeRememberedSection(section: SettingsSectionId): void {
 export interface SettingsPageProps {
   role: Role | null
   username: string | null
+  /** `/api/auth/me` 报告的模式；缺省 = `off`（无用户管理面）。 */
+  authMode?: AuthMode
 }
 
 /**
@@ -108,8 +123,8 @@ export interface SettingsPageProps {
  * this component only owns the section navigation and the section content so
  * the workbench underneath keeps its session and draft.
  */
-export function SettingsPage({ role, username }: SettingsPageProps) {
-  const sections = visibleSections(role)
+export function SettingsPage({ role, username, authMode = 'off' }: SettingsPageProps) {
+  const sections = visibleSections(role, authMode)
   const remembered = rememberedSection()
   const [active, setActive] = useState<SettingsSectionId>(
     remembered ?? sections[0]?.id ?? 'general',
@@ -119,6 +134,12 @@ export function SettingsPage({ role, username }: SettingsPageProps) {
   )
   const initialNavFocus = useRef<HTMLButtonElement | null>(null)
   const focusPending = useRef(true)
+
+  // A remembered section can be invisible for the current identity (a root
+  // who visited Users earlier, then a member — or an auth-less deployment —
+  // opens the same browser). Such a panel must not mount at all: mounting it
+  // would fire `GET /api/users` (404/403) from a section that is not offered.
+  const usersVisible = sections.some((section) => section.id === 'users')
 
   // Keyboard-first entry: the dialog itself is not a useful stop, so the
   // active section button takes focus once the window has mounted. Deferred a
@@ -167,6 +188,7 @@ export function SettingsPage({ role, username }: SettingsPageProps) {
       <div className={styles.content}>
         {visited.has('general') ? <Panel hidden={active !== 'general'}><GeneralPanel /></Panel> : null}
         {visited.has('appearance') ? <Panel hidden={active !== 'appearance'}><AppearancePanel /></Panel> : null}
+        {visited.has('users') && usersVisible ? <Panel hidden={active !== 'users'}><UsersPanel username={username} /></Panel> : null}
         {visited.has('models') ? <Panel hidden={active !== 'models'}><ModelsPanel role={role} /></Panel> : null}
         {visited.has('agents') ? <Panel hidden={active !== 'agents'}><AgentsPanel role={role} /></Panel> : null}
         {visited.has('skills') ? <Panel hidden={active !== 'skills'}><SkillsPanel role={role} /></Panel> : null}
@@ -284,6 +306,252 @@ function AppearancePanel() {
       <Typography.Paragraph type="secondary" className={styles.hint}>
         当前解析为{resolved === 'light' ? '浅色' : '深色'}。
       </Typography.Paragraph>
+    </>
+  )
+}
+
+// ─── Users ──────────────────────────────────────────────────────────────────
+
+/** Minimum password length enforced client-side before any POST (server 400 too). */
+export const MIN_PASSWORD_LENGTH = 8
+export const WEAK_PASSWORD_TEXT = '密码至少需要 8 个字符'
+/** Self-lock guard copy: a row acting on itself is disabled AND explains why. */
+export const SELF_LOCK_TITLE = '不能对自己行执行该操作（自锁防护）'
+
+/**
+ * Users 分区（rbac 模式 + root 专用）。服务端是最终防线：越权 403、用户名
+ * 占用 409、短密码 400、最后启用的 root 与自我行的改角色/停用/删除 400。
+ * 自我行的危险控件在此就地禁用（自锁防护），改密不属危险操作。
+ */
+export function UsersPanel({
+  username,
+  load = api.usersList,
+  mutate = {
+    create: api.usersCreate,
+    role: api.usersSetRole,
+    enabled: api.usersSetEnabled,
+    password: api.usersSetPassword,
+    remove: api.usersDelete,
+  },
+}: {
+  username: string | null
+  load?: () => Promise<{ users: UserRecord[] }>
+  mutate?: {
+    create: (username: string, password: string, role: Role) => Promise<unknown>
+    role: (id: number, role: Role) => Promise<unknown>
+    enabled: (id: number, enabled: boolean) => Promise<unknown>
+    password: (id: number, password: string) => Promise<unknown>
+    remove: (id: number) => Promise<unknown>
+  }
+}) {
+  const [users, setUsers] = useState<UserRecord[] | null>(null)
+  const [error, setError] = useState<string | null>(null)
+  const [action, setAction] = useState<{ ok: boolean; text: string } | null>(null)
+  const [createOpen, setCreateOpen] = useState(false)
+  const [form, setForm] = useState({ username: '', password: '', role: 'member' as Role })
+  const [createError, setCreateError] = useState<string | null>(null)
+  const [reset, setReset] = useState<UserRecord | null>(null)
+  const [password, setPassword] = useState('')
+  const [remove, setRemove] = useState<UserRecord | null>(null)
+  const [busy, setBusy] = useState(false)
+
+  async function reload(): Promise<void> {
+    try {
+      const response = await load()
+      setUsers(response.users)
+      setError(null)
+    } catch (failure) {
+      setError(errorText(failure))
+    }
+  }
+  useEffect(() => {
+    void reload()
+    // reload 依赖 load 这一注入点；`load` 的身份稳定时不会重复拉取。
+  }, [load])
+
+  async function act(text: string, run: () => Promise<unknown>): Promise<void> {
+    setBusy(true)
+    setAction(null)
+    try {
+      await run()
+      setAction({ ok: true, text })
+      await reload()
+    } catch (failure) {
+      setAction({ ok: false, text: errorText(failure) })
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  function openCreate(): void {
+    setCreateError(null)
+    setCreateOpen(true)
+  }
+
+  /**
+   * Client-side gate: a too-short password never reaches the API. The server
+   * still validates (defense in depth), but firing a request the operator can
+   * only fix from a 400 wastes a round trip — and the dialog stays open.
+   */
+  function submitCreate(): void {
+    const name = form.username.trim()
+    if (form.password.length < MIN_PASSWORD_LENGTH) {
+      // One message, in place: the dialog stays open and no request leaves.
+      // The settings-level action slot carries it too (the dialog is portaled
+      // away from the region, so the operator sees it wherever they look).
+      setCreateError(WEAK_PASSWORD_TEXT)
+      setAction({ ok: false, text: WEAK_PASSWORD_TEXT })
+      return
+    }
+    setCreateError(null)
+    void act('用户已创建', async () => {
+      await mutate.create(name, form.password, form.role)
+      setCreateOpen(false)
+      setForm({ username: '', password: '', role: 'member' })
+    })
+  }
+
+  return (
+    <>
+      <SectionHead title="用户" hint="仅 root 可见；服务端 403 仍是最终防线。" />
+      <Space>
+        <Button onClick={openCreate}>新建用户</Button>
+      </Space>
+      {error !== null ? <LoadError message={error} /> : null}
+      {action !== null ? (
+        <Alert type={action.ok ? 'success' : 'error'} showIcon title={action.text} />
+      ) : null}
+      {users === null && error === null ? <Spin /> : null}
+      {users?.length === 0 ? <Empty description="还没有用户" /> : null}
+      {users?.map((user) => {
+        const self = username !== null && user.username === username
+        return (
+          <div key={user.id} className={styles.row}>
+            <div>
+              <strong>{user.username}</strong>{' '}
+              <Tag>{user.role}</Tag>
+              <span className={styles.meta}>
+                {user.enabled ? '已启用' : '已禁用'} · 创建于{' '}
+                {new Date(user.created_at_unix * 1000).toLocaleDateString('zh-CN')}
+              </span>
+            </div>
+            <Space wrap>
+              <Select
+                size="small"
+                aria-label={`${user.username} 的角色`}
+                value={user.role}
+                disabled={busy || self}
+                title={self ? SELF_LOCK_TITLE : undefined}
+                options={ROLES.map((role) => ({ value: role, label: role }))}
+                onChange={(role) =>
+                  void act(`${user.username} 角色更新`, () => mutate.role(user.id, role))
+                }
+              />
+              <Button
+                size="small"
+                disabled={busy || self}
+                title={self ? SELF_LOCK_TITLE : undefined}
+                onClick={() =>
+                  void act(user.enabled ? '已停用用户' : '已启用用户', () =>
+                    mutate.enabled(user.id, !user.enabled),
+                  )
+                }
+              >
+                {user.enabled ? '停用' : '启用'}
+              </Button>
+              <Button size="small" disabled={busy} onClick={() => setReset(user)}>
+                重置密码
+              </Button>
+              <Button
+                size="small"
+                danger
+                disabled={busy || self}
+                title={self ? SELF_LOCK_TITLE : undefined}
+                onClick={() => setRemove(user)}
+              >
+                删除
+              </Button>
+            </Space>
+          </div>
+        )
+      })}
+
+      <Modal
+        open={createOpen}
+        title="新建用户"
+        okText="创建"
+        cancelText="取消"
+        confirmLoading={busy}
+        onCancel={() => setCreateOpen(false)}
+        onOk={submitCreate}
+      >
+        <Space orientation="vertical" className={styles.form}>
+          <Input
+            aria-label="新用户名"
+            placeholder="用户名"
+            value={form.username}
+            onChange={(event) => setForm({ ...form, username: event.target.value })}
+          />
+          <Input.Password
+            aria-label="新用户密码"
+            placeholder="密码（至少 8 个字符）"
+            value={form.password}
+            onChange={(event) => {
+              setForm({ ...form, password: event.target.value })
+              setCreateError(null)
+            }}
+          />
+          {createError !== null ? <Alert type="error" showIcon title={createError} /> : null}
+          <Select
+            aria-label="新用户角色"
+            value={form.role}
+            options={ROLES.map((role) => ({ value: role, label: role }))}
+            onChange={(role) => setForm({ ...form, role })}
+          />
+        </Space>
+      </Modal>
+
+      <Modal
+        open={remove !== null}
+        title="删除用户"
+        okText="删除"
+        okButtonProps={{ danger: true }}
+        cancelText="取消"
+        confirmLoading={busy}
+        onCancel={() => setRemove(null)}
+        onOk={() =>
+          void act('已删除用户', async () => {
+            if (remove !== null) await mutate.remove(remove.id)
+            setRemove(null)
+          })
+        }
+      >
+        <Typography.Paragraph>
+          删除用户「{remove?.username ?? ''}」后其凭据立即失效，且不可恢复。确定删除？
+        </Typography.Paragraph>
+      </Modal>
+
+      <Modal
+        open={reset !== null}
+        title={`重置密码：${reset?.username ?? ''}`}
+        okText="保存"
+        cancelText="取消"
+        confirmLoading={busy}
+        onCancel={() => setReset(null)}
+        onOk={() =>
+          void act('密码已重置', async () => {
+            if (reset !== null) await mutate.password(reset.id, password)
+            setReset(null)
+            setPassword('')
+          })
+        }
+      >
+        <Input.Password
+          aria-label="新密码"
+          value={password}
+          onChange={(event) => setPassword(event.target.value)}
+        />
+      </Modal>
     </>
   )
 }

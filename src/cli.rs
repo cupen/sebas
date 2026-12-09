@@ -21,6 +21,13 @@ pub struct Cli {
     #[arg(long)]
     pub port: Option<u16>,
 
+    /// 显式放行非 loopback 绑定（restore-webui-auth D6）。等价于配置键
+    /// `[service.webui] allow_non_loopback_bind = true`：未配置 auth 时，非
+    /// loopback host 需要本旗标（或该键）才允许绑定。绑定闸本身在
+    /// `sebas::run` 里执法，这里只是把旗标落到解析后的配置上。
+    #[arg(long)]
+    pub allow_non_loopback_bind: bool,
+
     #[command(subcommand)]
     pub cmd: Option<Cmd>,
 }
@@ -80,14 +87,18 @@ pub enum Cmd {
     /// git URL / npx skills add 三形态分派）；sync 把仓投影到 configured
     /// backends（claude/codex），无落点的 backend 如实报告 no placement。
     Skills(SkillsArgs),
+    /// WebUI 账户管理组命令（add / passwd / list；语义按动词拆分，见
+    /// openspec/specs/auth-cli/spec.md）。用户库路径取 `SEBAS_WEBUI_AUTH_DB`
+    /// env（缺省 ~/.sebas/auth.db），与运行中 webui 同源；不读 config.toml。
+    Auth(AuthArgs),
 
     // ── 已移出二期的子命令（隐藏拒绝桩，lean-workbench-phase1 D2/2.2）──────
     //
     // 不补全、不解析参数（`RemovedArgs` 尾随全收），处理函数只打印一行指引
     // 后 `exit(1)`。名字与规格逐字对应：supervisor/control（run, ctl,
     // control, status, services, update, service）、独立进程（core, webui,
-    // router, im）、远程节点（node-link）、账户管理（auth）、聊天通道工具
-    // （feishu, record, replay）。
+    // router, im）、远程节点（node-link）、聊天通道工具（feishu, record,
+    // replay）。账户管理 `auth` 已随 restore-webui-auth 4.2 回到真实子命令。
     #[command(name = "run", hide = true, disable_help_flag = true)]
     Run(RemovedArgs),
     #[command(name = "ctl", hide = true, disable_help_flag = true)]
@@ -112,8 +123,6 @@ pub enum Cmd {
     Im(RemovedArgs),
     #[command(name = "node-link", hide = true, disable_help_flag = true)]
     NodeLink(RemovedArgs),
-    #[command(name = "auth", hide = true, disable_help_flag = true)]
-    Auth(RemovedArgs),
     #[command(name = "feishu", hide = true, disable_help_flag = true)]
     Feishu(RemovedArgs),
     #[command(name = "record", hide = true, disable_help_flag = true)]
@@ -131,6 +140,7 @@ impl Cmd {
             Cmd::FakeProvider(_) => "fake-provider",
             Cmd::AgentKinds(_) => "agent-kinds",
             Cmd::Skills(_) => "skills",
+            Cmd::Auth(_) => "auth",
             Cmd::Run(_) => "run",
             Cmd::Ctl(_) => "ctl",
             Cmd::Control(_) => "control",
@@ -143,7 +153,6 @@ impl Cmd {
             Cmd::Router(_) => "router",
             Cmd::Im(_) => "im",
             Cmd::NodeLink(_) => "node-link",
-            Cmd::Auth(_) => "auth",
             Cmd::Feishu(_) => "feishu",
             Cmd::Record(_) => "record",
             Cmd::Replay(_) => "replay",
@@ -197,6 +206,53 @@ pub enum SkillsCmd {
     /// 上次投影过、这次仓里已无的条目随删；名外条目是私产，不碰）。
     /// 无落点约定的 backend 如实报告 no placement。
     Sync,
+}
+
+/// `sebas auth` 的参数（restore-webui-auth 4.1；子命令语义见 auth-cli spec，
+/// 核心在 src/auth_cmd.rs）。无 `-c`：用户库路径 env-only。
+#[derive(Parser)]
+pub struct AuthArgs {
+    #[command(subcommand)]
+    pub cmd: AuthCmd,
+}
+
+/// `sebas auth` 子命令：add / passwd / list，语义按动词拆分——`add` 只建户、
+/// `passwd` 只改密，无 create-or-update 一体形态（auth-cli spec「auth 组命令
+/// 形态」）。
+#[derive(Subcommand)]
+pub enum AuthCmd {
+    /// 建户：同名（大小写不敏感）已存在则报错并提示用 `auth passwd`。
+    /// 缺省角色：库零用户 → root，否则 member（`--role` 显式覆盖）。
+    Add {
+        /// 账户用户名（位置参数）。
+        username: String,
+        /// 角色（root/admin/member/viewer），显式给出时覆盖缺省规则。
+        #[arg(long)]
+        role: Option<String>,
+        /// 新密码（明文；<8 字符仅告警不拦截——测试环境统一 admin/admin）。
+        /// 优先用 --password-stdin，避免密码进入 shell history。
+        #[arg(long)]
+        password: Option<String>,
+        /// 从 stdin 读一行作为密码
+        /// （`printf '%s' 'pw' | sebas auth add <name> --password-stdin`）。
+        #[arg(long, conflicts_with = "password")]
+        password_stdin: bool,
+    },
+    /// 改密（新盐新哈希）：用户不存在则报错并提示用 `auth add`。不携带
+    /// `--role`——角色调整归 WebUI root 管理面。
+    Passwd {
+        /// 账户用户名（位置参数）。
+        username: String,
+        /// 新密码（明文；<8 字符仅告警不拦截）。优先用 --password-stdin。
+        #[arg(long)]
+        password: Option<String>,
+        /// 从 stdin 读一行作为密码
+        /// （`printf '%s' 'pw' | sebas auth passwd <name> --password-stdin`）。
+        #[arg(long, conflicts_with = "password")]
+        password_stdin: bool,
+    },
+    /// 只读列出用户库账户：id / 用户名 / 角色 / 启用 / 时间戳（不含哈希）。
+    List,
 }
 
 /// `sebas fake-provider` — 本地 Anthropic 线协议假上游（fake-provider-upstream）。
@@ -328,7 +384,7 @@ mod tests {
         assert_eq!(resolve_config(&cli.config), "./config.toml");
     }
 
-    /// 保留子命令照常解析（fake-provider / agent-kinds / skills）。
+    /// 保留子命令照常解析（fake-provider / agent-kinds / skills / auth）。
     #[test]
     fn retained_subcommands_still_parse() {
         let cli = Cli::try_parse_from([
@@ -365,11 +421,138 @@ mod tests {
         assert!(matches!(args.cmd, SkillsCmd::List));
     }
 
-    /// 16 个已删子命令全部解析为隐藏桩（`cli_name` 逐字点名），且尾随参数
+    /// `--allow-non-loopback-bind` 解析（restore-webui-auth 4.2/D6）：缺省
+    /// false；给出后为 true，且不吞掉子命令。
+    #[test]
+    fn allow_non_loopback_bind_flag_parses() {
+        let cli = Cli::try_parse_from(["sebas"]).expect("bare `sebas` must parse");
+        assert!(!cli.allow_non_loopback_bind, "缺省不得放行非 loopback 绑定");
+
+        let cli = Cli::try_parse_from(["sebas", "--allow-non-loopback-bind"])
+            .expect("`sebas --allow-non-loopback-bind` must parse");
+        assert!(cli.allow_non_loopback_bind);
+        assert!(cli.cmd.is_none(), "旗标不得带出子命令");
+
+        let cli = Cli::try_parse_from([
+            "sebas",
+            "--allow-non-loopback-bind",
+            "--host",
+            "0.0.0.0",
+            "auth",
+            "list",
+        ])
+        .expect("旗标必须能与子命令共存");
+        assert!(cli.allow_non_loopback_bind);
+        assert!(matches!(cli.cmd, Some(Cmd::Auth(_))));
+    }
+
+    /// `auth` 组三动词各自可出（restore-webui-auth 4.1；auth-cli spec
+    /// 「auth 组命令形态」），用户名是位置参数。
+    #[test]
+    fn auth_group_parses_all_three_verbs() {
+        let cli = Cli::try_parse_from([
+            "sebas",
+            "auth",
+            "add",
+            "alice",
+            "--role",
+            "viewer",
+            "--password",
+            "pw",
+        ])
+        .expect("`sebas auth add` must parse");
+        let Some(Cmd::Auth(args)) = cli.cmd else {
+            panic!("expected Auth subcommand");
+        };
+        let AuthCmd::Add {
+            username,
+            role,
+            password,
+            password_stdin,
+        } = args.cmd
+        else {
+            panic!("expected Add subcommand");
+        };
+        assert_eq!(username, "alice");
+        assert_eq!(role.as_deref(), Some("viewer"));
+        assert_eq!(password.as_deref(), Some("pw"));
+        assert!(!password_stdin);
+
+        let cli = Cli::try_parse_from(["sebas", "auth", "passwd", "alice", "--password-stdin"])
+            .expect("`sebas auth passwd` must parse");
+        let Some(Cmd::Auth(args)) = cli.cmd else {
+            panic!("expected Auth subcommand");
+        };
+        let AuthCmd::Passwd {
+            username,
+            password,
+            password_stdin,
+        } = args.cmd
+        else {
+            panic!("expected Passwd subcommand");
+        };
+        assert_eq!(username, "alice");
+        assert!(password.is_none());
+        assert!(password_stdin);
+
+        let cli =
+            Cli::try_parse_from(["sebas", "auth", "list"]).expect("`sebas auth list` must parse");
+        assert!(matches!(cli.cmd, Some(Cmd::Auth(a)) if matches!(a.cmd, AuthCmd::List)));
+
+        // 用户名位置参数必填：缺了就是 clap 解析错误。
+        assert!(Cli::try_parse_from(["sebas", "auth", "add"]).is_err());
+        assert!(Cli::try_parse_from(["sebas", "auth", "passwd"]).is_err());
+        // `auth` 已是真实子命令：不再吞尾随参数（隐藏桩退役）。
+        assert!(Cli::try_parse_from(["sebas", "auth", "bogus"]).is_err());
+    }
+
+    /// auth-cli spec「来源互斥报错」：clap 层即拒绝（参数错误非零退出）。
+    #[test]
+    fn auth_password_sources_conflict_at_parse_level() {
+        assert!(
+            Cli::try_parse_from([
+                "sebas",
+                "auth",
+                "add",
+                "alice",
+                "--password",
+                "pw",
+                "--password-stdin"
+            ])
+            .is_err(),
+            "--password 与 --password-stdin 必须互斥"
+        );
+        assert!(
+            Cli::try_parse_from([
+                "sebas",
+                "auth",
+                "passwd",
+                "alice",
+                "--password",
+                "pw",
+                "--password-stdin"
+            ])
+            .is_err(),
+            "passwd 上同样互斥"
+        );
+    }
+
+    /// auth-cli spec「passwd 拒绝 --role」：参数层即拒（角色调整归 WebUI
+    /// root 管理面）。
+    #[test]
+    fn auth_passwd_rejects_role_at_parse_level() {
+        assert!(
+            Cli::try_parse_from(["sebas", "auth", "passwd", "alice", "--role", "admin"]).is_err(),
+            "passwd 不得接受 --role"
+        );
+    }
+
+    /// 15 个已删子命令全部解析为隐藏桩（`cli_name` 逐字点名），且尾随参数
     /// （含 `--flag`）被 `RemovedArgs` 全收——不会落到 clap 的 unknown-argument。
+    /// `auth` 已随 restore-webui-auth 4.2 回到真实子命令，不再是桩。
     #[test]
     fn removed_subcommands_parse_as_hidden_stubs() {
-        const REMOVED: [&str; 16] = [
+        const REMOVED: [&str; 15] = [
             "run",
             "ctl",
             "control",
@@ -382,7 +565,6 @@ mod tests {
             "router",
             "im",
             "node-link",
-            "auth",
             "feishu",
             "record",
             "replay",

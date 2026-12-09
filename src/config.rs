@@ -414,10 +414,12 @@ pub struct ServiceConfig {
 
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 pub struct ServiceWebUiConfig {
-    /// 保留键（历史兼容）：单进程阶段 webui 恒随进程启动，本键不再控制
-    /// 生命周期；保留解析以免旧配置报错。
-    #[serde(default = "default_webui_enabled")]
-    pub enabled: bool,
+    /// auth 模式串（restore-webui-auth D2）：缺省 / `""` = 不开 auth（行为与
+    /// 关闭登录完全一致）；`"rbac"` = 多账户多角色 + 密码；`"token"` = 单
+    /// token、视为 root。布尔值与未知词由 [`rejected_config_keys`] 在
+    /// `Config::parse` 里解析即拒（错误文案点名本键与合法取值）。
+    #[serde(default)]
+    pub auth: Option<String>,
     /// Bind address. Phase 2.3 tightens non-loopback security.
     #[serde(default = "default_webui_host")]
     pub host: String,
@@ -436,6 +438,11 @@ pub struct ServiceWebUiConfig {
     /// 与本开关无关。
     #[serde(default = "default_task_center_enabled")]
     pub task_center_enabled: bool,
+    /// 非 loopback 绑定的显式放行（restore-webui-auth D6）：未配置 auth 时，
+    /// 非 loopback host 需要本键（或 `--allow-non-loopback-bind`）才允许绑定；
+    /// auth 已配置时本键不需要。默认 false。
+    #[serde(default)]
+    pub allow_non_loopback_bind: bool,
     // 兼容性（add-workspace-root）：未标 `deny_unknown_fields`，旧键
     // `allowed_roots` 出现在配置里被静默忽略、解析不报错——白名单机制已由
     // 单一 workspace root 接管（顶层 `[workspace] root` / `SEBAS_WORKSPACE_ROOT`）。
@@ -444,11 +451,12 @@ pub struct ServiceWebUiConfig {
 impl Default for ServiceWebUiConfig {
     fn default() -> Self {
         Self {
-            enabled: default_webui_enabled(),
+            auth: None,
             host: default_webui_host(),
             port: default_webui_port(),
             archive_retention_days: default_archive_retention_days(),
             task_center_enabled: default_task_center_enabled(),
+            allow_non_loopback_bind: false,
         }
     }
 }
@@ -505,10 +513,6 @@ pub(crate) fn warn_if_workspace_root_is_system_dir(root: &std::path::Path) {
     }
 }
 
-fn default_webui_enabled() -> bool {
-    true
-}
-
 fn default_webui_host() -> String {
     "127.0.0.1".into()
 }
@@ -521,13 +525,16 @@ fn default_webui_port() -> u16 {
 /// single-process-workbench「Retired configuration is tolerated」）。
 ///
 /// router 网关、watchdog、飞书、节点链路、独立 core 会话通道（通道路径与
-/// 握手密钥）、webui 登录——这些能力整体搬到二期，配置里残留的段/键不再
-/// 被产品消费。本 change 的收尾阶段会把这些字段从 typed 结构里删除；在那
-/// 之前，本扫描是「写了但没人读」的唯一可见性来源：命中即由
-/// [`warn_retired_config_keys`] 打**一条**警告点名全部被忽略的键。
+/// 握手密钥）——这些能力整体搬到二期，配置里残留的段/键不再被产品消费。
+/// 本 change 的收尾阶段会把这些字段从 typed 结构里删除；在那之前，本扫描是
+/// 「写了但没人读」的唯一可见性来源：命中即由 [`warn_retired_config_keys`]
+/// 打**一条**警告点名全部被忽略的键。
 ///
 /// 解析本身不受影响（旧配置必须照常启动是规格要求）。保留段照旧走
 /// `deny_unknown_fields`——本扫描只处理**退休键**，不替保留段兜底打错的键。
+/// `[service.webui] auth` 已随 restore-webui-auth 回到现行键（模式串），
+/// 不再是退休键；`[service.webui] enabled` 则转为解析即拒
+/// （见 [`rejected_config_keys`]）。
 fn retired_config_keys(raw: &str) -> Vec<String> {
     let Ok(value) = raw.parse::<toml::Table>() else {
         return Vec::new(); // 语法错误由主 parse 报错，这里不抢戏
@@ -564,17 +571,74 @@ fn retired_config_keys(raw: &str) -> Vec<String> {
                 }
             }
         }
-        // `[service.webui] auth` 退休（本阶段无登录）。
-        if let Some(webui) = service.get("webui").and_then(|v| v.as_table())
-            && webui.contains_key("auth")
-        {
-            hits.push("service.webui.auth".to_string());
-        }
     }
 
     hits.sort();
     hits.dedup();
     hits
+}
+
+/// `[service.webui] auth` 的合法模式串（restore-webui-auth D2）：`""` 与缺省
+/// 同义（不开 auth），其余两态各自是一种认人方式。
+const WEBUI_AUTH_MODES: [&str; 3] = ["", "rbac", "token"];
+
+/// 解析即拒的键（restore-webui-auth D3）：`[service.webui] enabled`（已删除）
+/// 与非模式串的 `[service.webui] auth`（布尔开关或未知词）。
+///
+/// 为什么按名字定点拒绝而不是 `deny_unknown_fields`：`[service.webui]`
+/// `allowed_roots` 等历史键的静默容忍必须原样保留（见
+/// [`ServiceWebUiConfig`]），未知键一律报错会把它们一起打碎。
+///
+/// 与 [`retired_config_keys`] 同源扫描：TOML 语法错误不在这里抢戏（主
+/// parse 报错），只判定在场键的取值形状。返回的每一项是一条完整拒绝文案
+/// （点名键 + 合法取值），[`Config::parse`] 命中即 `SebasError::Config`，
+/// 进程在绑定任何端口之前非零退出。
+fn rejected_config_keys(raw: &str) -> Vec<String> {
+    let Ok(value) = raw.parse::<toml::Table>() else {
+        return Vec::new(); // 语法错误由主 parse 报错，这里不抢戏
+    };
+    let Some(webui) = value
+        .get("service")
+        .and_then(|v| v.as_table())
+        .and_then(|service| service.get("webui"))
+        .and_then(|v| v.as_table())
+    else {
+        return Vec::new();
+    };
+
+    let mut rejects: Vec<String> = Vec::new();
+
+    // `enabled` 已删除（WebUI 恒随进程启动），任何取值都拒。
+    if webui.contains_key("enabled") {
+        rejects.push(
+            "[service.webui] enabled 已删除且没有合法取值：WebUI 恒随进程启动、不受配置开关控制——请整行删掉该键"
+                .to_string(),
+        );
+    }
+
+    // `auth` 只认模式串：布尔开关（`auth = true/false`）与未知词解析即拒。
+    if let Some(auth) = webui.get("auth") {
+        let legal = WEBUI_AUTH_MODES
+            .iter()
+            .map(|m| format!("\"{m}\""))
+            .collect::<Vec<_>>()
+            .join(" / ");
+        match auth.as_str() {
+            Some(mode) if WEBUI_AUTH_MODES.contains(&mode) => {}
+            Some(other) => rejects.push(format!(
+                "[service.webui] auth = \"{other}\" 不是合法模式：合法取值是 {legal}\
+                 （\"\" 与缺省同义 = 不开 auth；\"rbac\" = 多账户多角色 + 密码；\
+                 \"token\" = 单 token、视为 root）"
+            )),
+            None => rejects.push(format!(
+                "[service.webui] auth 必须是模式串（合法取值 {legal}），收到 {} 取值 {auth}：\
+                 布尔 auth 开关已删除，请改写成模式串或整行删掉（缺省 = 不开 auth）",
+                auth.type_str()
+            )),
+        }
+    }
+
+    rejects
 }
 
 fn warn_retired_config_keys(raw: &str) {
@@ -598,6 +662,15 @@ impl Config {
     /// defaults (CLI flags are applied by the caller before/after this).
     pub fn parse(s: &str) -> Result<Self> {
         warn_retired_config_keys(s);
+        // 解析即拒（restore-webui-auth D3）：删除的 `enabled` 与非模式串
+        // `auth` 在 typed 反序列化之前就报错，进程在绑定任何端口之前退出。
+        let rejected = rejected_config_keys(s);
+        if !rejected.is_empty() {
+            return Err(SebasError::Config(format!(
+                "config 含解析即拒的键：{}",
+                rejected.join("；")
+            )));
+        }
         let mut cfg: Config =
             toml::from_str(s).map_err(|e| SebasError::Config(format!("toml parse: {e}")))?;
         cfg.apply_env_overrides();
@@ -879,15 +952,20 @@ mod tests {
 
     #[test]
     fn webui_retained_keys_parse_with_defaults() {
-        // 单进程阶段只保留 `[service.webui]` 的键：默认开、回环、9797。
+        // 单进程阶段只保留 `[service.webui]` 的键：回环、9797；auth 缺省 =
+        // 不开 auth（restore-webui-auth D2：`None` / `""` 同义）。
         let cfg = Config::parse("").expect("空配置应可解析（退休段全部可容忍）");
-        assert!(cfg.service.webui.enabled, "webui 应默认启用");
         assert_eq!(cfg.service.webui.host, "127.0.0.1");
         assert_eq!(cfg.service.webui.port, 9797);
+        assert!(
+            cfg.service.webui.auth.is_none(),
+            "auth 缺省 = 不开 auth（None）"
+        );
         assert!(
             cfg.workspace.root.is_none(),
             "workspace root 缺省 = None（装配点回退 cwd 并告警）"
         );
+        assert!(rejected_config_keys("").is_empty(), "空配置零拒绝");
     }
 
     #[test]
@@ -896,6 +974,8 @@ mod tests {
         // configuration is tolerated」：带**全部**退休段/键的配置必须照常
         // 解析（旧配置可加载），且退休扫描把每个被忽略的键点名（一条警告
         // 的键集合）；保留键仍按原语义生效。
+        // `[service.webui] auth` 已随 restore-webui-auth 回到现行键（模式
+        // 串），因此不在退休清单里，也不出现在本配置的拒绝清单里。
         let raw = r#"
 [router]
 listen = "127.0.0.1:8787"
@@ -920,7 +1000,7 @@ secret_file = "/tmp/core.secret"
 enabled = true
 
 [service.webui]
-auth = false
+auth = "rbac"
 port = 9877
 
 [media]
@@ -951,17 +1031,26 @@ retention_days = 7
             "service.core.channel_path",
             "service.core.secret_file",
             "node_link",
-            "service.webui.auth",
         ] {
             assert!(
                 hits.iter().any(|h| h == expected),
                 "warning must name {expected}: {hits:?}"
             );
         }
+        assert!(
+            !hits.iter().any(|h| h == "service.webui.auth"),
+            "auth 是现行模式串键，不得再被点名退休: {hits:?}"
+        );
+        assert!(
+            rejected_config_keys(raw).is_empty(),
+            "合法模式串 auth 不得被拒: {:?}",
+            rejected_config_keys(raw)
+        );
 
         // 保留键照常生效。
         assert_eq!(cfg.service.webui.host, "127.0.0.1");
         assert_eq!(cfg.service.webui.port, 9877);
+        assert_eq!(cfg.service.webui.auth.as_deref(), Some("rbac"));
         assert_eq!(cfg.media.download_dir, "/tmp/downloads");
         assert_eq!(cfg.workspace.root.as_deref(), Some("/tmp/work"));
         assert_eq!(cfg.skills.dir.as_deref(), Some("/tmp/skills"));
@@ -971,11 +1060,13 @@ retention_days = 7
 
     #[test]
     fn clean_config_has_no_retired_keys() {
-        // 保留段/键零误报：退休扫描只点名退休能力，不把现行键当退休。
+        // 保留段/键零误报：退休扫描只点名退休能力，不把现行键当退休；拒绝
+        // 扫描同理不误伤现行 auth 模式串。
         let raw = r#"
 [service.webui]
 host = "127.0.0.1"
 port = 9797
+auth = "token"
 
 [media]
 download_dir = "/tmp/downloads"
@@ -996,6 +1087,11 @@ retention_days = 30
             retired_config_keys(raw).is_empty(),
             "retained keys must not be flagged: {:?}",
             retired_config_keys(raw)
+        );
+        assert!(
+            rejected_config_keys(raw).is_empty(),
+            "retained keys must not be rejected: {:?}",
+            rejected_config_keys(raw)
         );
     }
 
@@ -1037,16 +1133,21 @@ root = "~/projects"
     fn legacy_allowed_roots_key_is_ignored() {
         // add-workspace-root：白名单机制退役。旧配置带 `allowed_roots` 键
         // 必须静默忽略（解析不报错），范围约束改由 workspace root 接管。
-        let cfg = Config::parse(
-            r#"
+        // restore-webui-auth D3：本键的容忍是「按名字定点拒绝」而非
+        // `deny_unknown_fields` 的理由——拒绝扫描不得误伤它。
+        let raw = r#"
 [service.webui]
 allowed_roots = ["~/work", "/srv/projects"]
-"#,
-        )
-        .expect("含 allowed_roots 旧键的配置必须照常解析");
+"#;
+        let cfg = Config::parse(raw).expect("含 allowed_roots 旧键的配置必须照常解析");
         assert!(
             cfg.workspace.root.is_none(),
             "旧键不得被解读为 workspace root"
+        );
+        assert!(
+            rejected_config_keys(raw).is_empty(),
+            "历史容忍键不得被拒绝扫描误伤: {:?}",
+            rejected_config_keys(raw)
         );
     }
 
@@ -1095,56 +1196,101 @@ allowed_roots = ["~/work", "/srv/projects"]
     }
 
     #[test]
-    fn watchdog_webui_explicit_disabled_wins() {
-        let raw = r#"
-[service.webui]
-enabled = false
-"#;
-        let cfg = Config::parse(raw).expect("显式关闭应可解析");
-        assert!(!cfg.service.webui.enabled, "显式 false 应优先于默认值");
+    fn service_webui_enabled_key_is_rejected() {
+        // restore-webui-auth D3：`[service.webui] enabled` 已删除，任何取值
+        // 都解析即拒（`SebasError::Config`），错误点名键与「没有合法取值」。
+        for value in ["false", "true", "\"yes\"", "1"] {
+            let raw = format!("[service.webui]\nenabled = {value}\n");
+            let err = Config::parse(&raw).expect_err("enabled 必须解析即拒");
+            assert!(
+                matches!(err, SebasError::Config(_)),
+                "拒绝必须是 SebasError::Config: {err:?}"
+            );
+            let msg = err.to_string();
+            assert!(msg.contains("service.webui"), "错误必须点名段: {msg}");
+            assert!(msg.contains("enabled"), "错误必须点名键: {msg}");
+            assert!(
+                msg.contains("没有合法取值"),
+                "错误必须说明合法取值集合为空: {msg}"
+            );
+        }
+        assert_eq!(
+            rejected_config_keys("[service.webui]\nenabled = true\n").len(),
+            1,
+            "拒绝扫描恰好一条"
+        );
     }
 
     #[test]
-    fn watchdog_webui_default_enabled() {
-        // 无 watchdog.webui 段 → 默认启用
-        let raw = r#"
-[feishu]
-app_id = "a"
-app_secret = "b"
-"#;
-        let cfg = Config::parse(raw).expect("config parses");
-        assert!(cfg.service.webui.enabled, "默认 webui 应启用");
-        assert_eq!(cfg.service.webui.host, "127.0.0.1");
-        assert_eq!(cfg.service.webui.port, 9797);
+    fn webui_auth_boolean_is_rejected() {
+        // restore-webui-auth D2：布尔 `auth` 开关已删除，解析即拒，错误点名
+        // `auth` 与三个合法模式串。
+        for value in ["false", "true"] {
+            let raw = format!("[service.webui]\nauth = {value}\n");
+            let err = Config::parse(&raw).expect_err("布尔 auth 必须解析即拒");
+            assert!(
+                matches!(err, SebasError::Config(_)),
+                "拒绝必须是 SebasError::Config: {err:?}"
+            );
+            let msg = err.to_string();
+            assert!(msg.contains("auth"), "错误必须点名键: {msg}");
+            assert!(msg.contains("boolean"), "错误必须点名收到的类型: {msg}");
+            for mode in ["\"\"", "\"rbac\"", "\"token\""] {
+                assert!(msg.contains(mode), "错误必须点名合法取值 {mode}: {msg}");
+            }
+        }
     }
 
     #[test]
-    fn watchdog_webui_explicit_disabled() {
-        let raw = r#"
-[feishu]
-app_id = "a"
-app_secret = "b"
-
-[service.webui]
-enabled = false
-"#;
-        let cfg = Config::parse(raw).expect("config parses");
-        assert!(!cfg.service.webui.enabled, "显式 false 应关闭");
+    fn webui_auth_unknown_mode_is_rejected() {
+        // 未知词同样解析即拒（`"off"` 不是合法词：与缺省/`""` 语义重复）。
+        let err = Config::parse("[service.webui]\nauth = \"basic\"\n")
+            .expect_err("未知 auth 模式必须解析即拒");
+        assert!(
+            matches!(err, SebasError::Config(_)),
+            "拒绝必须是 SebasError::Config: {err:?}"
+        );
+        let msg = err.to_string();
+        assert!(msg.contains("auth"), "错误必须点名键: {msg}");
+        assert!(msg.contains("basic"), "错误必须点名收到的值: {msg}");
+        for mode in ["\"\"", "\"rbac\"", "\"token\""] {
+            assert!(msg.contains(mode), "错误必须点名合法取值 {mode}: {msg}");
+        }
     }
 
     #[test]
-    fn watchdog_webui_custom_port() {
-        let raw = r#"
-[feishu]
-app_id = "a"
-app_secret = "b"
+    fn webui_auth_modes_parse() {
+        // 缺省 / `""` / `"rbac"` / `"token"` 四态都能解析；保留键（port）照常
+        // 生效，auth 按字面量保存（判定由装配点按模式串分支）。
+        let cfg = Config::parse("").expect("缺省 auth 应可解析");
+        assert_eq!(cfg.service.webui.auth, None);
 
-[service.webui]
-port = 9798
-"#;
-        let cfg = Config::parse(raw).expect("config parses");
-        assert!(cfg.service.webui.enabled, "未显式 disabled 应启用");
-        assert_eq!(cfg.service.webui.port, 9798);
+        for mode in ["", "rbac", "token"] {
+            let raw = format!("[service.webui]\nauth = \"{mode}\"\nport = 9798\n");
+            let cfg = Config::parse(&raw).expect("合法 auth 模式应可解析");
+            assert_eq!(
+                cfg.service.webui.auth.as_deref(),
+                Some(mode),
+                "auth 按字面量保存"
+            );
+            assert_eq!(cfg.service.webui.port, 9798, "保留键照常生效");
+            assert!(
+                rejected_config_keys(&raw).is_empty(),
+                "合法模式不得进拒绝清单: {mode}"
+            );
+        }
+    }
+
+    #[test]
+    fn webui_allow_non_loopback_bind_parses() {
+        // 非 loopback 放行键：缺省 false，显式 true 可解析，且不进拒绝清单。
+        let cfg = Config::parse("").expect("缺省应可解析");
+        assert!(!cfg.service.webui.allow_non_loopback_bind);
+
+        let raw = "[service.webui]\nallow_non_loopback_bind = true\n";
+        let cfg = Config::parse(raw).expect("allow_non_loopback_bind 应可解析");
+        assert!(cfg.service.webui.allow_non_loopback_bind);
+        assert!(rejected_config_keys(raw).is_empty());
     }
 
     /// 未知 driver 标签仍在解析期被拒（driver 是封闭集）。

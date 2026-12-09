@@ -258,9 +258,12 @@ def _emit_report(c, suite, channel, **kwargs):
 #: configs suffix their config stem (collect-json.ts owns the naming).
 _WEBUI_SHARDS = (
     "webui-results.json",
+    "webui-results-auth.json",
     "webui-results-dead-core.json",
     "webui-results-native.json",
     "webui-results-react.json",
+    "webui-results-react-auth.json",
+    "webui-results-token.json",
 )
 
 
@@ -590,7 +593,12 @@ def _testsuite_webui_preflight(c):
         raise SystemExit(1)
 
 
-@task(help={"case": "Run a single webui journey (spec file stem, or dead-core / native / react)"})
+@task(
+    help={
+        "case": "Run a single webui journey (spec file stem, or dead-core / native / react / "
+        "auth / react-auth / token)"
+    }
+)
 def testsuite_webui(c, case=None):
     """Build + run the browser-level webui suite (testsuite-webui, Playwright, sandboxed)."""
     _cleanup_stale_sandboxes()
@@ -642,8 +650,9 @@ def testsuite_webui(c, case=None):
         os.makedirs(_REPORT_DIR, exist_ok=True)
         started = time.time()
         if case:
-            # --case dead-core / native / react select the dedicated assembly;
-            # anything else filters the main suite by spec stem.
+            # --case dead-core / native / react / auth / react-auth / token
+            # select the dedicated assembly; anything else filters the main
+            # suite by spec stem.
             if case == "dead-core":
                 cmd = f"pnpm --dir {suite_dir} exec playwright test --config playwright.dead-core.config.ts"
             elif case == "native":
@@ -651,10 +660,23 @@ def testsuite_webui(c, case=None):
             elif case == "react":
                 # React 生产入口 `/` 上的工作台与响应式旅程。
                 cmd = f"pnpm --dir {suite_dir} exec playwright test --config playwright.react.config.ts"
+            elif case == "auth":
+                # rbac 形态（端口 9898 + 沙箱内预置 root）：登录/登出、Users
+                # 管理闭环、viewer 只读口径与 /ws 鉴权闸。
+                cmd = f"pnpm --dir {suite_dir} exec playwright test --config playwright.auth.config.ts"
+            elif case == "react-auth":
+                # 同一 React 入口上的 rbac 形态（端口 9892）。
+                cmd = f"pnpm --dir {suite_dir} exec playwright test --config playwright.react-auth.config.ts"
+            elif case == "token":
+                # token 形态（端口 9891，直连工作台进程——`/?token=` 的 cookie
+                # 换发发生在服务端根路径上，Vite 会把 `/` 截走）。
+                cmd = f"pnpm --dir {suite_dir} exec playwright test --config playwright.token.config.ts"
             else:
                 cmd = f"pnpm --dir {suite_dir} exec playwright test {case}"
         else:
-            # 默认链：主套件 → 死亡形态 → native 场景模型 → React。
+            # 默认链：主套件 → 死亡形态 → native 场景模型 → React。鉴权三形态
+            # （auth / react-auth / token）各自需要专属沙箱与预置账号，**不**进
+            # 默认链——用 `--case auth|react-auth|token` 单独跑。
             cmd = (
                 f"pnpm --dir {suite_dir} exec playwright test"
                 f" && pnpm --dir {suite_dir} exec playwright test --config playwright.dead-core.config.ts"
@@ -688,10 +710,12 @@ def testsuite_webui(c, case=None):
 #
 # Product shape (lean-workbench-phase1): ONE `sebas -c config --host … --port …`
 # process carries the web UI, the session engine and the agent children. There
-# is no router, no watchdog, no auth and no second process to supervise. The
-# same assembly backs `invoke testsuite-webui-sandbox` (human, foreground) and
-# `invoke testsuite-webui-server` (blocking server process for Playwright's
-# webServer.command). Contract with
+# is no router, no watchdog and no second process to supervise; `[service.webui]
+# auth` is the one optional gate (restore-webui-auth): absent/`""` = off,
+# `"rbac"` = users + roles + password, `"token"` = one env token treated as
+# root. The same assembly backs `invoke testsuite-webui-sandbox` (human,
+# foreground) and `invoke testsuite-webui-server` (blocking server process for
+# Playwright's webServer.command). Contract with
 # tests/testsuite-webui/tests/reporters/keep-on-fail.ts (authoritative keep/clean
 # owner): the TESTSUITE_SCENE_FILE pointer + the `.tests-failed` marker.
 # ---------------------------------------------------------------------------
@@ -700,6 +724,17 @@ _TESTSUITE_PORT = 9899
 _TESTSUITE_HUMAN_PORT = 9879
 # native（场景模型）姿态的专属端口：与默认沙箱（无 provider）隔离。
 _TESTSUITE_NATIVE_PORT = 9894
+# 鉴权形态的专属端口（restore-webui-auth）：与默认沙箱（off）及其他装配隔离。
+_TESTSUITE_AUTH_RBAC_PORT = 9898
+_TESTSUITE_AUTH_TOKEN_PORT = 9891
+# `[service.webui] auth` 的三态词表（缺省/空串 = off，不写这个键）。
+_AUTH_MODES = ("rbac", "token")
+# rbac 沙箱预置的账号：`sebas auth add` 的首个用户 → root（用户面仅 root 可达）。
+# 口令只进沙箱内 auth.db（PBKDF2 盐+哈希），不落操作员任何目录。
+_TESTSUITE_AUTH_USER = "admin"
+_TESTSUITE_AUTH_PASSWORD = "admin12345"
+# token 沙箱的令牌：只进沙箱进程环境，绝不继承操作员 shell 里的同名变量。
+_TESTSUITE_TOKEN = "sebas-testsuite-token"
 # 九个场景 + bare `test`：composer 模型菜单里可切的目标（顺序即菜单序）。
 _NATIVE_SCENARIO_MODELS = (
     "test",
@@ -740,7 +775,7 @@ def _cfg_path(path):
     return path.replace("\\", "/")
 
 
-def _sandbox_env(work):
+def _sandbox_env(work, auth_mode=None, auth_db=None, token=None):
     """Full env isolation: **one home variable** pins every sebas-owned
     location (unify-sebas-home) — the layered databases, registries, config
     default, media cache, usage ledger and pi bridge all derive from
@@ -748,7 +783,13 @@ def _sandbox_env(work):
     (skills sync targets / pi global dir). `SEBAS_WORKSPACE_ROOT` wins over
     `[workspace] root` and keeps a stray host variable from moving the sandbox
     boundary. Inherited native-kernel env is dropped so the default sandbox
-    honestly has no provider; the native assembly re-adds its own."""
+    honestly has no provider; the native assembly re-adds its own.
+
+    Auth (restore-webui-auth): the operator's own `SEBAS_WEBUI_*` variables are
+    ALWAYS dropped — an off-mode sandbox must not inherit a token or a user
+    store path, and an auth-mode sandbox must never read/write the operator's
+    `~/.sebas/auth.db`. `rbac` pins `SEBAS_WEBUI_AUTH_DB` into the throwaway
+    dir, `token` pins the sandbox token."""
     env = dict(os.environ)
     env.update(
         {
@@ -775,19 +816,30 @@ def _sandbox_env(work):
         "SEBAS_AGENT_MODELS",
         "SEBAS_AGENT_PROVIDER_BASE_URL",
         "SEBAS_AGENT_PROVIDER_API_KEY",
+        # restore-webui-auth：用户库路径 / env 引导 / 令牌一律不继承——沙箱
+        # 缺省（off）必须真的无门禁，鉴权沙箱只用自己钉的值。
+        "SEBAS_WEBUI_AUTH_DB",
+        "SEBAS_WEBUI_USER",
+        "SEBAS_WEBUI_PASSWORD",
+        "SEBAS_WEBUI_TOKEN",
     ):
         env.pop(name, None)
+    if auth_mode == "rbac":
+        env["SEBAS_WEBUI_AUTH_DB"] = auth_db or os.path.join(work, "auth.db")
+    elif auth_mode == "token":
+        env["SEBAS_WEBUI_TOKEN"] = token or _TESTSUITE_TOKEN
     return env
 
 
-def _write_sandbox_config(work, port, fake_acp_bin=None):
+def _write_sandbox_config(work, port, fake_acp_bin=None, auth_mode=None):
     """config.toml：单进程工作台形态（lean-workbench-phase1）。
 
     只写仍被消费的键：`[acp.agents.*]`（种子源）、`[media]`、`[workspace]`、
-    `[skills]`、`[service.webui] host/port`（--host/--port 旗标优先）。
-    `[feishu]` / `[service.core]` / `[router]` / `auth` 已退休——写进去只会
-    换来一条启动告警。内置内核装配的 provider 不走 config 种子（种子只进
-    `config_providers`，内置内核的可达性读 settings.db），由
+    `[skills]`、`[service.webui] host/port`（--host/--port 旗标优先）与
+    `[service.webui] auth`（restore-webui-auth 的三态模式串；缺省 = off，
+    **不写这个键**）。`[feishu]` / `[service.core]` / `[router]` 已退休——
+    写进去只会换来一条启动告警。内置内核装配的 provider 不走 config 种子
+    （种子只进 `config_providers`，内置内核的可达性读 settings.db），由
     [`_register_native_provider`]
     在启动后经 BFF 写入状态库。
 
@@ -809,6 +861,12 @@ def _write_sandbox_config(work, port, fake_acp_bin=None):
 driver = "acp"
 command = ["{fake_acp}", "--journal", "{cfg}/fakeacp-journal.jsonl", "--model-options", "bad-model,ok-model", "--reject-model", "bad-model"]
 """
+    # restore-webui-auth：`auth` 是模式串（off / rbac / token），不是布尔；off
+    # 时**不写这个键**（缺省即 off）。非模式值会在解析期被拒绝。
+    if auth_mode not in _AUTH_MODES:
+        auth_toml = ""
+    else:
+        auth_toml = f'\nauth = "{auth_mode}"'
     text = f"""# `--default-reply "hello world"`：桩缺省回复是 `echo:<session_id>`，浏览器
 # 旅程按固定正文断言（会话流、未读徽标、行名……），固定回复让文本稳定。
 # 触发词脚本（stream / perm / parallel / table / flood …）不受影响。
@@ -859,7 +917,7 @@ dir = "{cfg}/agents-skills"
 
 [service.webui]
 host = "127.0.0.1"
-port = {port}
+port = {port}{auth_toml}
 """
     with open(os.path.join(work, "config.toml"), "w") as f:
         f.write(text)
@@ -950,14 +1008,63 @@ def _terminate_process(proc):
             pass
 
 
-def _run_webui_sandbox(port, keep, reuse, human, native=False):
+def _resolve_auth_mode(auth):
+    """`--auth` flag OR `TESTSUITE_AUTH` env → one of ``""`` / ``rbac`` / ``token``.
+
+    `""` = off (no `auth` key in config.toml). Anything outside the vocabulary
+    is refused here instead of being written into config.toml, where the parser
+    would reject it at startup."""
+    mode = (auth or os.environ.get("TESTSUITE_AUTH", "")).strip().lower()
+    if mode in ("", "off", "0", "false"):
+        return ""
+    if mode in _AUTH_MODES:
+        return mode
+    print(
+        f"error: unknown auth mode {mode!r} — use one of {_AUTH_MODES} (or omit for off)",
+        flush=True,
+    )
+    raise SystemExit(1)
+
+
+def _provision_rbac_user(sebas_bin, work, env):
+    """Seed the sandbox-local auth.db with the root test account.
+
+    `sebas auth add <name>` makes the FIRST user root (the only role that may
+    touch the users surface); there is no first-run setup page any more — the
+    workbench refuses to start with a zero-user store, so this must run BEFORE
+    the process comes up. The store path is pinned to `<scene>/auth.db` through
+    `SEBAS_WEBUI_AUTH_DB`, so the operator's real `~/.sebas/auth.db` is never
+    read or written."""
+    user = os.environ.get("TESTSUITE_AUTH_USER", _TESTSUITE_AUTH_USER)
+    password = os.environ.get("TESTSUITE_AUTH_PASSWORD", _TESTSUITE_AUTH_PASSWORD)
+    result = subprocess.run(
+        [sebas_bin, "auth", "add", user, "--password-stdin"],
+        input=(password + "\n").encode(),
+        env=env,
+        cwd=work,
+        capture_output=True,
+    )
+    if result.returncode != 0:
+        print("error: provisioning the rbac test account failed", flush=True)
+        print((result.stderr or b"").decode(errors="replace"), flush=True)
+        raise SystemExit(1)
+    return user
+
+
+def _run_webui_sandbox(port, keep, reuse, human, native=False, auth_mode=""):
     """Assemble a throwaway single-process workbench and block until signalled.
 
     Contract kept for the Playwright side: the scene dir is published through
     TESTSUITE_SCENE_FILE; `<scene>/pids.json` carries `core` (the one workbench
     pid the freeze/kill journeys drive) and, in the native assembly,
     `fake_provider`. Teardown SIGTERMs both and then applies keep-or-clean
-    (the reporter owns the authoritative `.tests-failed` marker)."""
+    (the reporter owns the authoritative `.tests-failed` marker).
+
+    `auth_mode` (restore-webui-auth): `""` = no gate, `"rbac"` = the sandbox
+    gets `[service.webui] auth = "rbac"` plus a seeded root account in
+    `<scene>/auth.db`, `"token"` = `auth = "token"` plus a pinned
+    `SEBAS_WEBUI_TOKEN`. Every auth-bearing variable is dropped from the
+    inherited environment first — the operator's own store/token never leaks in."""
     sebas_bin = os.path.abspath(_sandbox_bin("sebas"))
     fake_acp_bin = _sandbox_bin("fake-acp-agent")
     _cleanup_stale_sandboxes()
@@ -1003,7 +1110,13 @@ def _run_webui_sandbox(port, keep, reuse, human, native=False):
     with open(scene_file, "w") as f:
         f.write(work)
 
-    env = _sandbox_env(work)
+    env = _sandbox_env(
+        work,
+        auth_mode=auth_mode,
+        auth_db=os.path.join(work, "auth.db"),
+        token=os.environ.get("TESTSUITE_TOKEN", _TESTSUITE_TOKEN),
+    )
+    auth_user = None
     log = None
     fake_log = None
     fake_proc = None
@@ -1037,7 +1150,14 @@ def _run_webui_sandbox(port, keep, reuse, human, native=False):
             with open(os.path.join(work, "defaults.json"), "w") as f:
                 json.dump({"provider": "sebasup"}, f)
 
-        _write_sandbox_config(work, port, fake_acp_bin=fake_acp_bin)
+        _write_sandbox_config(
+            work, port, fake_acp_bin=fake_acp_bin, auth_mode=auth_mode
+        )
+
+        # rbac：进程拉起**之前**建户——零用户库下 `auth = "rbac"` 会拒绝启动
+        # （没有首启设置页可兜底）。token 模式无用户库，什么都不用预置。
+        if auth_mode == "rbac":
+            auth_user = _provision_rbac_user(sebas_bin, work, env)
 
         log_path = os.path.join(work, "core.log")
         log = open(log_path, "w")
@@ -1086,10 +1206,27 @@ def _run_webui_sandbox(port, keep, reuse, human, native=False):
             if native
             else "默认（native 未配置 provider，如实不可达）"
         )
-        print(f"[testsuite] sandbox ready on port {port} (dir: {work}; {posture})", flush=True)
+        if auth_mode == "rbac":
+            auth_posture = f"auth=rbac（root {auth_user} / {_TESTSUITE_AUTH_PASSWORD}）"
+        elif auth_mode == "token":
+            auth_posture = f"auth=token（SEBAS_WEBUI_TOKEN={env['SEBAS_WEBUI_TOKEN']}）"
+        else:
+            auth_posture = "auth=off（免登录）"
+        print(
+            f"[testsuite] sandbox ready on port {port} "
+            f"(dir: {work}; {posture}; {auth_posture})",
+            flush=True,
+        )
         if human:
+            if auth_mode == "token":
+                login_hint = f"登录：http://127.0.0.1:{port}/?token={env['SEBAS_WEBUI_TOKEN']}"
+            elif auth_mode == "rbac":
+                login_hint = f"登录：{auth_user} / {_TESTSUITE_AUTH_PASSWORD}"
+            else:
+                login_hint = "免登录"
             print(
-                f"### 工作台沙箱就绪：http://127.0.0.1:{port}/  （单进程，免登录；{posture}）",
+                f"### 工作台沙箱就绪：http://127.0.0.1:{port}/  （单进程；{posture}；"
+                f"{auth_posture}；{login_hint}）",
                 flush=True,
             )
             print(f"### 日志与状态均在 {work}（core.log）；Ctrl-C 退出并清理", flush=True)
@@ -1133,25 +1270,37 @@ def _run_webui_sandbox(port, keep, reuse, human, native=False):
 
 @task(
     help={
-        "port": "workbench port (default: 9879, or 9894 with --native)",
+        "port": "workbench port (default: 9898 with --auth rbac, 9891 with --auth token, "
+        "9894 with --native, else 9879)",
         "keep": "keep the sandbox dir on exit",
         "native": "inject the native scenario-model posture (local fake-provider + "
         "test/* models); also honored via TESTSUITE_NATIVE=1",
+        "auth": "webui auth posture: rbac / token (omit = off); also honored via TESTSUITE_AUTH",
     }
 )
-def testsuite_webui_sandbox(c, port=None, keep=False, native=False):
+def testsuite_webui_sandbox(c, port=None, keep=False, native=False, auth=None):
     """Run a throwaway single-process workbench for GUI testing (foreground, Ctrl-C to stop).
 
     `--native`（或 TESTSUITE_NATIVE=1）透传场景模型姿态：harness 另起
     `sebas fake-provider`，启动后经 BFF `POST /api/providers` 把假上游写进状态
     库（内置内核的可达性只看状态库注册表），GUI 会话可直接发消息跑内置
     `sebas` 内核。端口沿用
-    testsuite_webui_server 的派生规则：显式 --port 优先；native 姿态缺省 9894
-    （与默认沙箱隔离）。"""
+    testsuite_webui_server 的派生规则：显式 --port 优先；auth 姿态缺省 9898
+    （rbac）/ 9891（token）；native 姿态缺省 9894（与默认沙箱隔离）。
+
+    `--auth`（或 TESTSUITE_AUTH=rbac|token）：rbac 钉 `SEBAS_WEBUI_AUTH_DB` 到
+    沙箱目录并先经 `sebas auth add` 建 root 账号（零用户库下工作台拒绝启动，
+    没有首启设置页可兜底）；token 钉 `SEBAS_WEBUI_TOKEN`（可用 TESTSUITE_TOKEN
+    覆盖）。两种姿态都不碰操作员真实的 `~/.sebas/auth.db`。"""
     # `--native` 旗标与 TESTSUITE_NATIVE 环境变量等价（旗标 OR env）。
     native = bool(native) or os.environ.get("TESTSUITE_NATIVE", "0") == "1"
+    auth_mode = _resolve_auth_mode(auth)
     if port:
         derived_port = int(port)
+    elif auth_mode == "rbac":
+        derived_port = _TESTSUITE_AUTH_RBAC_PORT
+    elif auth_mode == "token":
+        derived_port = _TESTSUITE_AUTH_TOKEN_PORT
     elif native:
         derived_port = _TESTSUITE_NATIVE_PORT
     else:
@@ -1163,6 +1312,7 @@ def testsuite_webui_sandbox(c, port=None, keep=False, native=False):
             reuse=bool(os.environ.get("TESTSUITE_REUSE")),
             human=True,
             native=native,
+            auth_mode=auth_mode,
         )
     finally:
         _cleanup_stale_sandboxes()
@@ -1170,23 +1320,37 @@ def testsuite_webui_sandbox(c, port=None, keep=False, native=False):
 
 @task(
     help={
-        "port": "sandbox port (default: TESTSUITE_PORT, else 9894 with --native/ TESTSUITE_NATIVE, else 9899)",
+        "port": "sandbox port (default: TESTSUITE_PORT, else 9898 with --auth rbac, "
+        "9891 with --auth token, 9894 with --native/ TESTSUITE_NATIVE, else 9899)",
         "native": "native scenario-model posture (local fake-provider + test/* models)",
+        "auth": "webui auth posture: rbac / token (omit = off); also honored via TESTSUITE_AUTH",
     }
 )
-def testsuite_webui_server(c, port=None, native=False):
+def testsuite_webui_server(c, port=None, native=False, auth=None):
     """Blocking sandbox server for Playwright's webServer command.
 
     One single-process workbench per assembly: main 9899, native 9894, react
-    9893, dead-core 9895 — each Playwright config pins its port through
-    TESTSUITE_PORT. The native posture additionally spawns `sebas
-    fake-provider` and injects the scenario-model list; the default sandbox
-    stays provider-less so the native body is honestly unavailable."""
+    9893, dead-core 9895, auth 9898, react-auth 9892, token 9891 — each
+    Playwright config pins its port through TESTSUITE_PORT. The native posture
+    additionally spawns `sebas fake-provider` and injects the scenario-model
+    list; the default sandbox stays provider-less so the native body is honestly
+    unavailable.
+
+    The auth posture (`--auth` / TESTSUITE_AUTH) selects the `[service.webui]
+    auth` mode written into the throwaway config: `rbac` pins
+    `SEBAS_WEBUI_AUTH_DB` into the scene dir and seeds a root account with
+    `sebas auth add` before the process comes up; `token` pins
+    `SEBAS_WEBUI_TOKEN` (TESTSUITE_TOKEN overrides the default value)."""
     native_on = bool(native) or os.environ.get("TESTSUITE_NATIVE", "0") == "1"
+    auth_mode = _resolve_auth_mode(auth)
     if port is not None:
         resolved_port = int(port)
     elif os.environ.get("TESTSUITE_PORT"):
         resolved_port = int(os.environ["TESTSUITE_PORT"])
+    elif auth_mode == "rbac":
+        resolved_port = _TESTSUITE_AUTH_RBAC_PORT
+    elif auth_mode == "token":
+        resolved_port = _TESTSUITE_AUTH_TOKEN_PORT
     elif native_on:
         resolved_port = _TESTSUITE_NATIVE_PORT
     else:
@@ -1198,6 +1362,7 @@ def testsuite_webui_server(c, port=None, native=False):
             reuse=os.environ.get("TESTSUITE_REUSE", "0") == "1",
             human=os.environ.get("TESTSUITE_HUMAN", "0") == "1",
             native=native_on,
+            auth_mode=auth_mode,
         )
     finally:
         _cleanup_stale_sandboxes()

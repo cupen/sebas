@@ -1,11 +1,10 @@
 # 二期能力草稿（Drafts）
 
-这些能力属于二期产品，已由 `lean-workbench-phase1` 整体移出当期范围，暂以草稿形式原样保存，**不参与** CLI 的 `openspec validate` 校验。当前产品是单进程工作台（无 router / watchdog / nodes / 登录 / 飞书）。需要恢复某个能力时，把对应目录从 `openspec/drafts/specs/` 移回 `openspec/specs/`，并用一个 change 写出增量（ADDED / MODIFIED）后再合入主规格，不要把草稿直接当成现行规格。
+这些能力属于二期产品，已由 `lean-workbench-phase1` 整体移出当期范围，暂以草稿形式原样保存，**不参与** CLI 的 `openspec validate` 校验。当前产品是单进程工作台（无 router / watchdog / nodes / 飞书；登录面已由 change `restore-webui-auth` 恢复）。需要恢复某个能力时，把对应目录从 `openspec/drafts/specs/` 移回 `openspec/specs/`，并用一个 change 写出增量（ADDED / MODIFIED）后再合入主规格，不要把草稿直接当成现行规格。
 
 | 能力 | 规格路径 |
 |---|---|
 | agent-bench | `openspec/drafts/specs/agent-bench/spec.md` |
-| auth-cli | `openspec/drafts/specs/auth-cli/spec.md` |
 | claude-env-cover | `openspec/drafts/specs/claude-env-cover/spec.md` |
 | deployment | `openspec/drafts/specs/deployment/spec.md` |
 | execution-node | `openspec/drafts/specs/execution-node/spec.md` |
@@ -23,6 +22,5 @@
 | router-metrics | `openspec/drafts/specs/router-metrics/spec.md` |
 | router-model-aliases | `openspec/drafts/specs/router-model-aliases/spec.md` |
 | watchdog | `openspec/drafts/specs/watchdog/spec.md` |
-| webui-user-management | `openspec/drafts/specs/webui-user-management/spec.md` |
 | core-session-channel | `openspec/drafts/specs/core-session-channel/spec.md` |
 | ipc-protocol-home | `openspec/drafts/specs/ipc-protocol-home/spec.md` |

@@ -3889,13 +3889,18 @@ mod sandbox_and_state_dir {
             "services.json",
             "nodes.json",
             "usage.db",
-            "auth.db",
         ] {
             assert!(
                 !sb.path.join(retired).exists(),
                 "phase-two file {retired} must never be created by the single-process workbench"
             );
         }
+        // auth.db 只在 `[service.webui] auth = "rbac"` 时由 webui crate 建；本用例
+        // 不配 auth，因此它仍不得出现。
+        assert!(
+            !sb.path.join("auth.db").exists(),
+            "auth.db must not be created while no auth mode is configured"
+        );
 
         // 6) 机械断言：状态不逃出钉住的 home。
         let files = state_dir_walk(&sb.path);
@@ -9610,6 +9615,14 @@ mod builtin_sebas_agent {
 // /tmp 的一次性目录（`sebas-task-center-e2e-*`），并把 core/webui 的
 // `SEBAS_WORKSPACE_ROOT` 一并指过去；`SEBAS_HOME`/`HOME` 仍由沙箱钉住，
 // bd 的全局状态（`~/.beads`、`~/.config/bd`、`~/.dolt`）不出沙箱。
+//
+// restore-webui-auth 6.2：本模块的旅程跑在 **auth 未配置**（`off`）形态，
+// 断言「无调用者身份 ⇒ 看板不做身份裁决」：claim / close 照常成功、`bd`
+// 的 actor 回落沙箱钉的 `BEADS_ACTOR`、`/api/auth/me` 如实报 `off`、rbac
+// 专用面 `/api/users` 不注册。rbac 形态的 actor 与评审闸由 fixture 级用例
+// 钉住（`crates/sebas-webui/tests/task_center_api_test.rs` 的 6 条 rbac 契约，
+// 已在默认门禁内）；进程级 rbac 旅程仍缺——它需要沙箱写 `auth = "rbac"` 并
+// 走 `sebas auth add` 引导 + 登录 helper。
 // ═══════════════════════════════════════════════════════════════════════════
 mod task_center {
     use super::*;
@@ -9715,6 +9728,27 @@ mod task_center {
         ];
         let _core = sb.spawn_core_extra(&extra);
         support::wait_reachable(&cli, &sb).await;
+
+        // 0) auth 未配置：任务中心旅程跑在「无调用者身份」形态——`/api/auth/me`
+        //    恒 200 且如实报 `off` / 未认证 / 无用户名与角色；rbac 专用面
+        //    `/api/users` 不注册（404，而不是被登录门拦成 401）。看板的
+        //    claim / close 因此不做任何身份裁决（下面 5 / 10 步照常成功）。
+        let (status, me) = get_json_status(&cli, &format!("{}/api/auth/me", sb.webui_url()))
+            .await
+            .expect("auth me");
+        assert_eq!(status, 200, "auth/me 恒 200: {me}");
+        assert_eq!(me["mode"], "off", "沙箱未配 auth: {me}");
+        assert_eq!(me["authenticated"], false, "{me}");
+        assert!(me["username"].is_null(), "off 模式无用户名: {me}");
+        assert!(me["role"].is_null(), "off 模式无角色: {me}");
+        let users_status = cli
+            .get(format!("{}/api/users", sb.webui_url()))
+            .send()
+            .await
+            .expect("GET /api/users")
+            .status()
+            .as_u16();
+        assert_eq!(users_status, 404, "off 模式不注册 /api/users");
 
         // 1) 项目注册（workspace root 内的新目录）。
         let (status, project) = post_json(

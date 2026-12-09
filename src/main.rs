@@ -15,13 +15,14 @@ async fn main() -> anyhow::Result<()> {
         config,
         host,
         port,
+        allow_non_loopback_bind,
         cmd,
     } = Cli::parse();
 
     match cmd {
         // ── 单进程入口（lean-workbench-phase1 D1/2.1）─────────────────────
         // 不带子命令 = 单进程工作台（原 `core --webui` 的进程内形态）。
-        None => run_workbench(config, host, port).await,
+        None => run_workbench(config, host, port, allow_non_loopback_bind).await,
 
         // ── 保留子命令 ───────────────────────────────────────────────────
         Some(Cmd::FakeProvider(args)) => {
@@ -66,10 +67,43 @@ async fn main() -> anyhow::Result<()> {
             }
             Ok(())
         }
+        Some(Cmd::Auth(args)) => {
+            // 一次性管理命令（非服务）：失败按普通错误退出 1。**不读
+            // config.toml**（用户库路径 env-only：`SEBAS_WEBUI_AUTH_DB`），
+            // 不要求运行中实例，不碰任何 provider 凭据。
+            let cmd = match args.cmd {
+                cli::AuthCmd::Add {
+                    username,
+                    role,
+                    password,
+                    password_stdin,
+                } => sebas::auth_cmd::AuthCmd::Add {
+                    username,
+                    role,
+                    password,
+                    password_stdin,
+                },
+                cli::AuthCmd::Passwd {
+                    username,
+                    password,
+                    password_stdin,
+                } => sebas::auth_cmd::AuthCmd::Passwd {
+                    username,
+                    password,
+                    password_stdin,
+                },
+                cli::AuthCmd::List => sebas::auth_cmd::AuthCmd::List,
+            };
+            if let Err(e) = sebas::auth_cmd::run(sebas::auth_cmd::AuthArgs { cmd }) {
+                eprintln!("error: {e:?}");
+                std::process::exit(1);
+            }
+            Ok(())
+        }
 
         // ── 已移出二期的子命令：隐藏拒绝桩（D2/2.2）────────────────────
-        // 保留子命令已在上面匹配；兜底只会拿到 16 个桩之一，打印一行指引后
-        // 非零退出，不启动任何东西。
+        // 保留子命令已在上面匹配；兜底只会拿到 15 个桩之一（`auth` 已回到
+        // 真实子命令），打印一行指引后非零退出，不启动任何东西。
         Some(other) => removed_subcommand(other.cli_name()),
     }
 }
@@ -84,19 +118,27 @@ async fn run_workbench(
     config: Option<String>,
     host: Option<String>,
     port: Option<u16>,
+    allow_non_loopback_bind: bool,
 ) -> anyhow::Result<()> {
     // unify-sebas-home D3：`-c` 缺席在消费点解析为 `<SEBAS_HOME>/config.toml`。
     let config_path = cli::resolve_config(&config);
     // 配置文件不可读/缺失 = env-only bootstrap（cli-service「Env-only
     // bootstrap for core」）：空 TOML 走默认值，凭据仍可经 env 覆盖。
     let raw = std::fs::read_to_string(&config_path).unwrap_or_default();
-    let cfg = match sebas::config::Config::parse(&raw) {
+    let mut cfg = match sebas::config::Config::parse(&raw) {
         Ok(cfg) => cfg,
         Err(e) => {
             eprintln!("error: {e:?}");
             std::process::exit(1);
         }
     };
+
+    // `--allow-non-loopback-bind`（restore-webui-auth D6）：旗标等价于配置键
+    // `[service.webui] allow_non_loopback_bind = true`——解析完配置后落到
+    // 配置上，绑定闸（`sebas::run`）按同一个键执法。
+    if allow_non_loopback_bind {
+        cfg.service.webui.allow_non_loopback_bind = true;
+    }
 
     // bind 地址：显式 `--host/--port` > `[service.webui] host/port` > 缺省。
     let (bind_host, bind_port) =

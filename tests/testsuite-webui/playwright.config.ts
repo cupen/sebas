@@ -24,6 +24,20 @@ export default defineConfig({
   // - playwright.react.config.ts（端口 9893）另跑 React 入口旅程（react-*.spec
   //   在主配置也可直接回归）。
   testIgnore: [
+    // 鉴权形态（restore-webui-auth）各自的装配：
+    // - auth.spec.ts / users-admin.spec.ts / qa-round14-rbac.spec.ts /
+    //   qa-round7-ws-auth.spec.ts 归 playwright.auth.config.ts（端口 9898 +
+    //   TESTSUITE_AUTH=rbac + 沙箱内预置 root）——主沙箱是 off 形态，零用户，
+    //   登录必 401；
+    // - react-auth.spec.ts 归 playwright.react-auth.config.ts（端口 9892）；
+    // - token.spec.ts 归 playwright.token.config.ts（端口 9891 +
+    //   TESTSUITE_AUTH=token，且必须直连工作台进程才能换发 `/?token=` cookie）。
+    /(^|\/)auth\.spec\.ts$/,
+    /users-admin\.spec\.ts$/,
+    /qa-round14-rbac\.spec\.ts$/,
+    /qa-round7-ws-auth\.spec\.ts$/,
+    /react-auth\.spec\.ts$/,
+    /(^|\/)token\.spec\.ts$/,
     /singleprocess-dead-core\.spec\.ts/,
     /test-model-scenarios\.spec\.ts/,
     // qa-round8-native 与 test-model-scenarios 同名单（fix-webui-qa-round8

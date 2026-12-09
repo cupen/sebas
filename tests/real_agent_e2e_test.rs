@@ -213,9 +213,8 @@ download_dir = "{downloads}"
 [service.core]
 channel_path = "core-channel.sock"
 
-# The bare core owns the webui via --webui-port (spawn form below).
-[service.webui]
-enabled = false
+# `[service.webui] enabled` 已随 restore-webui-auth 删除（解析即拒）；WebUI
+# 恒随进程启动，端口由下方 spawn 形态的 `--webui-port` 决定。
 
 # Router validate requires >=1 provider with a base_url; never dialed here
 # (ACP sessions bypass the router entirely). Custom (non-preset) name:

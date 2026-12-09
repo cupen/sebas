@@ -13,6 +13,9 @@
     "playwright.config.ts",
     "playwright.native.config.ts",
     "playwright.react.config.ts",
-    "playwright.dead-core.config.ts"
+    "playwright.dead-core.config.ts",
+    "playwright.auth.config.ts",
+    "playwright.react-auth.config.ts",
+    "playwright.token.config.ts"
   ]
 }

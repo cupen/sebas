@@ -267,6 +267,10 @@ pub struct RouterInfo {
     pub listen: Option<String>,
     pub provider_count: usize,
     pub debug: bool,
+    /// 是否配置了鉴权（restore-webui-auth D2/D4）：`[service.webui] auth` 为
+    /// `"rbac"` 或 `"token"` 时为 true，缺省/`""` 为 false。装配方按真实模式
+    /// 写入——前端判模式走 `GET /api/auth/me`（恒 200 且区分三态），本字段
+    /// 只回答「有没有开鉴权」。
     pub has_auth: bool,
     /// Provider names and their base URLs.
     pub providers: Vec<ProviderInfo>,
