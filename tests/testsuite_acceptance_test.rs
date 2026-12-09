@@ -18,10 +18,7 @@ const TURN: Duration = Duration::from_secs(60);
 
 const STARTUP: Duration = Duration::from_secs(30);
 
-/// 沙箱注入 provider 的 key（fake-provider journal 里看到的认证真值）。
-const PI_ACCEPTANCE_KEY: &str = "sk-pi-acceptance-injected";
-
-/// `sebas fake-provider` 的 `test/full` 场景在工具环闭合后的确定性终文本。
+/// `test/full` 场景在工具环闭合后的确定性终文本。
 ///
 /// 该文本是 `crates/sebas-provider/src/test_provider.rs` 的私有常量
 /// `TOOL_FINAL_TEXT`（test 模型走场景表应答，不是 fake 上游的内置
@@ -695,8 +692,9 @@ mod model_and_provider {
     }
 
     /// Built-in `sebas` slot journey（own-sebas-agent 6.x）：`agent: "sebas"`
-    /// 的会话跑**进程内**内核（无子进程、无安装），provider 经 BFF 登记、
-    /// 密钥只在内存注入，上游是 `sebas fake-provider`。
+    /// 的会话跑**进程内**内核（无子进程、无安装），provider 经 BFF 登记；
+    /// 本旅程的上游是**进程内 fake provider**（`protocol = "fake"`）——零假上游
+    /// 子进程、零端口、零凭据。
     /// 断言：会话落 native 派发形 key、工具环收敛到 `test/full` 场景的确定性
     /// 终文本、模型面来自 provider 注册表（默认取模型面首个）。
     #[cfg(unix)]
@@ -710,20 +708,17 @@ mod model_and_provider {
         // 内核默认模型取注册表模型面的第一个）。
         std::fs::write(sb.path.join("defaults.json"), r#"{"provider": "sebasup"}"#)
             .expect("write defaults.json");
-        let fake = sb.spawn_fake_provider(None).await;
 
         let _core = sb.start().await;
 
-        // 经 BFF 登记 anthropic provider：端点指 fake 上游、密钥进 core 状态库
-        // （内核侧经内存凭据注入，不落盘、不进 argv、不进子进程 env）。
+        // 经 BFF 登记**进程内 fake** provider：无端点、无凭据，模型面声明场景
+        // 模型（内核默认取模型面首个 = `test/full`）。
         let (status, body) = post_json(
             &cli,
             &format!("{}/api/providers", sb.webui_url()),
             serde_json::json!({
                 "name": "sebasup",
-                "protocol": "anthropic",
-                "base_url_anthropic": fake.base_url,
-                "api_key": PI_ACCEPTANCE_KEY,
+                "protocol": "fake",
                 "models": ["test/full", "test/text"],
             }),
         )
@@ -786,8 +781,6 @@ mod model_and_provider {
             Some("test/full"),
             "the registry's first model is the session default: {detail}"
         );
-
-        let _ = &fake;
     }
 }
 

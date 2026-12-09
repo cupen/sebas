@@ -216,6 +216,35 @@ fn write_sebas_scenario(sb: &Sandbox, name: &str, responses: serde_json::Value) 
     path
 }
 
+/// 组装「内置 sebas 槽位 → **进程内** fake provider」栈：只有单进程工作台，
+/// **零假上游子进程、零端口、零凭据**。回合形状与
+/// [`spawn_sebas_fake_provider_stack`] 的内置规则一致（未知模型 id：带 tools
+/// 无 tool_result → tool_use；有 tool_result → 终文本），场景模型（`test/*`）
+/// 同样可用——差别只在传输：请求不出网。
+async fn spawn_sebas_fake_stack(sub: &str) -> (Sandbox, tokio::process::Child) {
+    let sb = Sandbox::new("testsuite_e2e", sub);
+    let (core, _dashboard_port) = sb.spawn_core_inprocess_webui(&[]);
+    wait_reachable(&http_client(), &sb).await;
+    register_sebas_fake_provider(&http_client(), &sb).await;
+    (sb, core)
+}
+
+/// BFF 建**进程内 fake** provider（`protocol = "fake"`）：无端点、无凭据。
+///
+/// 与 [`register_sebas_provider`] 同理**故意不登记模型面**：默认模型落
+/// `fake-provider`（非场景 id），进程内 fake 因此走内置工具环规则，既有旅程
+/// 的形状不变。
+async fn register_sebas_fake_provider(cli: &reqwest::Client, sb: &Sandbox) {
+    let (status, body) = post_json(
+        cli,
+        &format!("{}/api/providers", sb.webui_url()),
+        serde_json::json!({ "name": "sebasup", "protocol": "fake" }),
+    )
+    .await
+    .expect("create in-process fake provider via BFF");
+    assert_eq!(status, 201, "fake provider create: {body}");
+}
+
 /// 连 `/ws` 并等核心通道订阅上线（`session.resync` 即信号；4s 未到说明订阅
 /// 已在前置检查期间上线，与既有 claude drip 用例同款容忍）。
 async fn ws_subscribe(sb: &Sandbox) -> WsStream {
@@ -5100,7 +5129,7 @@ mod streaming_and_transcript {
 
     /// fix-webui-streaming-liveness 6.2（embed-pi-agent-runtime 6.3 迁移）：
     /// 内置 `sebas` 槽位会话的正文经 webui WS 增量送达，且在相位帧 done **之前**
-    /// 就已有 turn.append 正文帧（不是收尾一次性整块）。fake 上游保持单帧
+    /// 就已有 turn.append 正文帧（不是收尾一次性整块）。进程内 fake 保持单帧
     /// delta 形状，故本旅程只钉「先正文后收尾」的次序与转录对账；多帧/时间
     /// 间隔的字节级滴流能力随 fake-pi 桩退役（见 verification/REPORT.md）。
     #[cfg(unix)]
@@ -5109,7 +5138,7 @@ mod streaming_and_transcript {
     async fn native_turn_streams_deltas_to_the_webui() {
         use sebas_provider::fake_provider::FINAL_TEXT;
 
-        let (sb, _fake, _core) = spawn_sebas_fake_provider_stack("native-drip", None).await;
+        let (sb, _core) = spawn_sebas_fake_stack("native-drip").await;
         let cli = http_client();
         let mut ws = ws_subscribe(&sb).await;
 
@@ -6162,7 +6191,7 @@ mod streaming_and_transcript {
     async fn native_tool_and_final_blocks_reach_the_transcript() {
         use sebas_provider::fake_provider::FINAL_TEXT;
 
-        let (sb, _fake, _core) = spawn_sebas_fake_provider_stack("test-model-thinking", None).await;
+        let (sb, _core) = spawn_sebas_fake_stack("test-model-thinking").await;
         let cli = http_client();
         let mut ws = ws_subscribe(&sb).await;
         let project_id = scene_project_id(&cli, &sb).await;
@@ -6211,7 +6240,7 @@ mod streaming_and_transcript {
     #[tokio::test]
     #[ignore = "process-level e2e; run with -- --ignored or invoke testsuite-e2e"]
     async fn native_empty_upstream_answer_surfaces_the_zero_output_notice() {
-        let (sb, _fake, _core) = spawn_sebas_fake_provider_stack("test-model-empty", None).await;
+        let (sb, _core) = spawn_sebas_fake_stack("test-model-empty").await;
         let cli = http_client();
         let mut ws = ws_subscribe(&sb).await;
         let project_id = scene_project_id(&cli, &sb).await;
@@ -6610,8 +6639,7 @@ mod streaming_and_transcript {
     #[tokio::test]
     #[ignore = "process-level e2e; run with -- --ignored or invoke testsuite-e2e"]
     async fn native_session_lifecycle_advances_working_done_on_the_operator_surface() {
-        let (sb, _fake, _core) =
-            spawn_sebas_fake_provider_stack("test-model-native-lifecycle", None).await;
+        let (sb, _core) = spawn_sebas_fake_stack("test-model-native-lifecycle").await;
         let cli = http_client();
         let mut ws = ws_subscribe(&sb).await;
         let project_id = scene_project_id(&cli, &sb).await;
@@ -6712,15 +6740,14 @@ mod streaming_and_transcript {
     /// 由 session.created/首个 working 帧武装，第 2+ 回合若缺武装帧，客户端记录的
     /// 占用停在 false，收尾帧不再构成迁移 → 非聚焦会话的完成通知漏发。
     ///
-    /// 内置 `sebas` 槽位在工作台进程内运行，上游为 fake-provider 内置规则。
+    /// 内置 `sebas` 槽位在工作台进程内运行，上游为进程内 fake provider 的内置规则。
     /// 断言意图保持：每回合都能观察到 working（turn_engaged=true）→ done
     /// （turn_engaged=false）的迁移。
     #[cfg(unix)]
     #[tokio::test]
     #[ignore = "process-level e2e; run with -- --ignored or invoke testsuite-e2e"]
     async fn native_turn_start_reannounces_turn_engaged_for_subsequent_turns() {
-        let (sb, _fake, _core) =
-            spawn_sebas_fake_provider_stack("test-model-native-rearm", None).await;
+        let (sb, _core) = spawn_sebas_fake_stack("test-model-native-rearm").await;
         let cli = http_client();
         let mut ws = ws_subscribe(&sb).await;
         let project_id = scene_project_id(&cli, &sb).await;
@@ -7088,8 +7115,7 @@ mod scenario_projection {
     #[tokio::test]
     #[ignore = "process-level e2e; run with -- --ignored or invoke testsuite-e2e"]
     async fn error_scenario_projects_an_error_entry() {
-        let (sb, _fake, _core) =
-            spawn_sebas_fake_provider_stack("test-model-error-projection", None).await;
+        let (sb, _core) = spawn_sebas_fake_stack("test-model-error-projection").await;
         let cli = http_client();
         let mut ws = ws_subscribe(&sb).await;
         let project_id = scene_project_id(&cli, &sb).await;
@@ -9597,6 +9623,171 @@ mod builtin_sebas_agent {
             !cause.contains("SEBAS_AGENT_PROVIDER_API_KEY")
                 && !cause.contains("SEBAS_AGENT_ROUTER_URL"),
             "the cause must not name the retired kernel env vars: {row}"
+        );
+    }
+
+    /// `/api/summary` 里内置 `sebas` 执行体的可用性。
+    async fn sebas_body_ok(cli: &reqwest::Client, sb: &Sandbox) -> bool {
+        let (status, summary) = get_json_status(cli, &format!("{}/api/summary", sb.webui_url()))
+            .await
+            .expect("summary");
+        assert_eq!(status, 200, "summary: {summary}");
+        summary["execution_bodies"]
+            .as_array()
+            .and_then(|bodies| {
+                bodies
+                    .iter()
+                    .find(|b| b["name"].as_str() == Some("sebas"))
+                    .map(|b| b["ok"].as_bool().unwrap_or(false))
+            })
+            .unwrap_or_else(|| panic!("no sebas execution body: {summary}"))
+    }
+
+    /// 进程内 fake provider（`protocol = "fake"`）：**零子进程、零端口、零凭据**
+    /// 也能让内置 `sebas` 槽位可达并跑完一整回合——沙箱里自始至终只有工作台
+    /// 一个进程。断言可达性翻转、探测面的场景清单、场景模型应答与本地用量
+    /// 入账（全链路的每一段都被触达）。
+    #[cfg(unix)]
+    #[tokio::test]
+    #[ignore = "process-level e2e; run with -- --ignored or invoke testsuite-e2e"]
+    async fn fake_provider_row_needs_no_process_and_completes_a_turn() {
+        let sb = Sandbox::new("testsuite_e2e", "fake-provider-inprocess");
+        let cli = http_client();
+        let (_core, _dashboard_port) = sb.spawn_core_inprocess_webui(&[]);
+        wait_reachable(&cli, &sb).await;
+
+        assert!(
+            !sebas_body_ok(&cli, &sb).await,
+            "空注册表下 sebas 槽位不可达"
+        );
+
+        register_sebas_fake_provider(&cli, &sb).await;
+        assert!(
+            sebas_body_ok(&cli, &sb).await,
+            "登记 fake provider 后立即可达（无需重启）"
+        );
+
+        // 探测面：fake 行没有上游端点，探测直接给场景模型清单（零网络）。
+        let probe = cli
+            .post(format!("{}/api/providers/sebasup/probe", sb.webui_url()))
+            .send()
+            .await
+            .expect("probe fake provider");
+        assert_eq!(
+            probe.status().as_u16(),
+            200,
+            "fake 探测不得因无 base URL 被拒"
+        );
+        let probe: serde_json::Value = probe.json().await.expect("probe json");
+        let probed: Vec<&str> = probe["models"]
+            .as_array()
+            .map(|m| m.iter().filter_map(|v| v.as_str()).collect())
+            .unwrap_or_default();
+        assert!(
+            probed.contains(&"test/text") && probed.contains(&"test/error"),
+            "探测面给的是场景模型清单: {probed:?}"
+        );
+
+        // 整回合：场景模型的确定性应答经内核落到转录。
+        let project_id = scene_project_id(&cli, &sb).await;
+        let mut ws = ws_subscribe(&sb).await;
+        let key =
+            sebas_create_session(&cli, &sb, &project_id, "hello fake", Some("test/text")).await;
+        let trace = drive_sebas_turn(&mut ws, &key, Duration::from_secs(60)).await;
+        let joined = trace.joined();
+        assert!(
+            joined.contains("I'm test provider") && joined.contains("hello fake"),
+            "场景模型的回显应答必须落到转录: {joined}"
+        );
+
+        // 用量面：内核回合如实入本地账本（不经 router）。
+        let ledger = sb.path.join("usage_local.db");
+        let hint = sb.path.clone();
+        let rows = wait_for(
+            "the fake turn to reach the local usage ledger",
+            Duration::from_secs(20),
+            &hint,
+            {
+                let ledger = ledger.clone();
+                move || {
+                    let ledger = ledger.clone();
+                    Box::pin(async move {
+                        let rows = read_local_usage_rows(&ledger);
+                        (!rows.is_empty()).then_some(rows)
+                    })
+                }
+            },
+        )
+        .await;
+        let last = rows.last().expect("row");
+        assert_eq!(last.model.as_deref(), Some("test/text"), "{rows:?}");
+        assert_eq!(last.status, 200, "成功回合入账: {rows:?}");
+
+        // 结构性证据：从未起过任何 fake 上游子进程（无日志、无 journal）。
+        assert!(
+            !sb.path.join("fake-provider.log").exists()
+                && !sb.path.join("fake-provider-journal.jsonl").exists(),
+            "进程内 fake 不得拉起假上游子进程"
+        );
+    }
+
+    /// model 级激活：HTTP provider 行（端点指向**无人监听**的端口）上把模型名
+    /// 写成 `fake/text` → 回合进程内应答。真拨号必然失败，回合成功即证明没有
+    /// 出网；同一行上的普通模型仍如实拨号（此处必然失败）。
+    #[cfg(unix)]
+    #[tokio::test]
+    #[ignore = "process-level e2e; run with -- --ignored or invoke testsuite-e2e"]
+    async fn fake_model_prefix_answers_without_dialing_the_endpoint() {
+        let sb = Sandbox::new("testsuite_e2e", "fake-model-prefix");
+        let cli = http_client();
+        let (_core, _dashboard_port) = sb.spawn_core_inprocess_webui(&[]);
+        wait_reachable(&cli, &sb).await;
+
+        // 端点指向一个刚释放的端口——没有任何进程在听。
+        let dead = support::free_port();
+        let (status, body) = post_json(
+            &cli,
+            &format!("{}/api/providers", sb.webui_url()),
+            serde_json::json!({
+                "name": "deadup",
+                "protocol": "anthropic",
+                "base_url_anthropic": format!("http://127.0.0.1:{dead}"),
+                "api_key": "sk-dead-endpoint",
+            }),
+        )
+        .await
+        .expect("create dead-endpoint provider");
+        assert_eq!(status, 201, "provider create: {body}");
+
+        let project_id = scene_project_id(&cli, &sb).await;
+        let mut ws = ws_subscribe(&sb).await;
+
+        // `fake/text` → 进程内应答（端点不可达也成功）。
+        let fake_key =
+            sebas_create_session(&cli, &sb, &project_id, "hello fake", Some("fake/text")).await;
+        let trace = drive_sebas_turn(&mut ws, &fake_key, Duration::from_secs(60)).await;
+        assert!(
+            trace.joined().contains("I'm test provider"),
+            "fake/* 模型必须进程内应答: {}",
+            trace.joined()
+        );
+
+        // 普通模型 → 照常出网，端点无人监听，如实失败。
+        let dial_key =
+            sebas_create_session(&cli, &sb, &project_id, "dial me", Some("real-model")).await;
+        let _ = drive_sebas_turn(&mut ws, &dial_key, Duration::from_secs(60)).await;
+        let detail: serde_json::Value = cli
+            .get(format!("{}/api/sessions/{dial_key}", sb.webui_url()))
+            .send()
+            .await
+            .expect("session detail")
+            .json()
+            .await
+            .expect("detail json");
+        assert_eq!(
+            detail["status_slug"].as_str(),
+            Some("failed"),
+            "普通模型必须真的去拨号并如实失败: {detail}"
         );
     }
 }

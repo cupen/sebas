@@ -965,6 +965,35 @@ def _register_native_provider(port, base_url):
         return False
 
 
+def _register_fake_provider(port):
+    """把**进程内 fake** provider 登记进状态库（BFF POST /api/providers）。
+
+    `protocol = "fake"`：无端点、无凭据、不起任何上游子进程——内置 `sebas`
+    内核直接由进程内场景表应答（`fake-provider-inprocess`）。模型面与默认
+    模型同 native 装配（九个场景 + bare `test`，默认 `test/text`），因此
+    composer 的模型菜单与 native 装配一致，只是传输换成了内存帧。"""
+    body = json.dumps(
+        {
+            "name": "sebasup",
+            "protocol": "fake",
+            "models": list(_NATIVE_SCENARIO_MODELS),
+            "default_model": "test/text",
+        }
+    ).encode()
+    req = urllib.request.Request(
+        f"http://127.0.0.1:{port}/api/providers",
+        data=body,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=5) as r:
+            return r.status == 201
+    except Exception as e:
+        print(f"error: POST /api/providers (fake) failed: {e}", flush=True)
+        return False
+
+
 def _wait_fake_provider_base_url(log_path, proc, timeout=15.0):
     """解析 `fake-provider listening addr=…` → `http://<addr>`；先死/超时 → None。"""
     deadline = time.time() + timeout
@@ -1051,7 +1080,7 @@ def _provision_rbac_user(sebas_bin, work, env):
     return user
 
 
-def _run_webui_sandbox(port, keep, reuse, human, native=False, auth_mode=""):
+def _run_webui_sandbox(port, keep, reuse, human, native=False, auth_mode="", fake=False):
     """Assemble a throwaway single-process workbench and block until signalled.
 
     Contract kept for the Playwright side: the scene dir is published through
@@ -1059,6 +1088,11 @@ def _run_webui_sandbox(port, keep, reuse, human, native=False, auth_mode=""):
     pid the freeze/kill journeys drive) and, in the native assembly,
     `fake_provider`. Teardown SIGTERMs both and then applies keep-or-clean
     (the reporter owns the authoritative `.tests-failed` marker).
+
+    `fake` (fake-provider-inprocess): register a `protocol = "fake"` provider
+    instead of spawning `sebas fake-provider` — zero extra process, zero port,
+    zero credential; the builtin kernel answers from the in-process scenario
+    table. It wins over `native` when both are requested.
 
     `auth_mode` (restore-webui-auth): `""` = no gate, `"rbac"` = the sandbox
     gets `[service.webui] auth = "rbac"` plus a seeded root account in
@@ -1123,6 +1157,16 @@ def _run_webui_sandbox(port, keep, reuse, human, native=False, auth_mode=""):
     proc = None
     try:
         base_url = None
+        if fake and native:
+            print(
+                "[testsuite] --fake 与 --native 同时给出：以 fake 为准（不起 fake-provider 子进程）",
+                flush=True,
+            )
+            native = False
+        if fake:
+            # 进程内 fake：登记行在启动后才落库，defaults.json 只记默认选择。
+            with open(os.path.join(work, "defaults.json"), "w") as f:
+                json.dump({"provider": "sebasup"}, f)
         if native:
             # 场景模型的上游：本地假 upstream（真听 Anthropic /v1/messages）。
             fake_log_path = os.path.join(work, "fake-provider.log")
@@ -1200,9 +1244,16 @@ def _run_webui_sandbox(port, keep, reuse, human, native=False, auth_mode=""):
                 print("error: native provider registration failed; log:", flush=True)
                 print(_tail_lines(log_path), flush=True)
                 raise SystemExit(1)
+        if fake:
+            if not _register_fake_provider(port):
+                print("error: in-process fake provider registration failed; log:", flush=True)
+                print(_tail_lines(log_path), flush=True)
+                raise SystemExit(1)
 
         posture = (
-            "native 场景模型（fake-provider 上游）"
+            "进程内 fake provider（protocol=fake；零进程/零端口/零凭据）"
+            if fake
+            else "native 场景模型（fake-provider 上游）"
             if native
             else "默认（native 未配置 provider，如实不可达）"
         )
@@ -1275,10 +1326,12 @@ def _run_webui_sandbox(port, keep, reuse, human, native=False, auth_mode=""):
         "keep": "keep the sandbox dir on exit",
         "native": "inject the native scenario-model posture (local fake-provider + "
         "test/* models); also honored via TESTSUITE_NATIVE=1",
+        "fake": "register an in-process fake provider (protocol=fake; no upstream "
+        "process/port/credential); also honored via TESTSUITE_FAKE=1",
         "auth": "webui auth posture: rbac / token (omit = off); also honored via TESTSUITE_AUTH",
     }
 )
-def testsuite_webui_sandbox(c, port=None, keep=False, native=False, auth=None):
+def testsuite_webui_sandbox(c, port=None, keep=False, native=False, fake=False, auth=None):
     """Run a throwaway single-process workbench for GUI testing (foreground, Ctrl-C to stop).
 
     `--native`（或 TESTSUITE_NATIVE=1）透传场景模型姿态：harness 另起
@@ -1288,12 +1341,18 @@ def testsuite_webui_sandbox(c, port=None, keep=False, native=False, auth=None):
     testsuite_webui_server 的派生规则：显式 --port 优先；auth 姿态缺省 9898
     （rbac）/ 9891（token）；native 姿态缺省 9894（与默认沙箱隔离）。
 
+    `--fake`（或 TESTSUITE_FAKE=1）：同样让内置内核可达，但登记的是
+    **进程内** fake provider（`protocol = "fake"`）——不起假上游子进程、不占
+    端口、不需要哑 key，模型面与默认模型同 native 装配。两者同时给出时以
+    `--fake` 为准。
+
     `--auth`（或 TESTSUITE_AUTH=rbac|token）：rbac 钉 `SEBAS_WEBUI_AUTH_DB` 到
     沙箱目录并先经 `sebas auth add` 建 root 账号（零用户库下工作台拒绝启动，
     没有首启设置页可兜底）；token 钉 `SEBAS_WEBUI_TOKEN`（可用 TESTSUITE_TOKEN
     覆盖）。两种姿态都不碰操作员真实的 `~/.sebas/auth.db`。"""
-    # `--native` 旗标与 TESTSUITE_NATIVE 环境变量等价（旗标 OR env）。
+    # `--native` / `--fake` 旗标与对应环境变量等价（旗标 OR env）。
     native = bool(native) or os.environ.get("TESTSUITE_NATIVE", "0") == "1"
+    fake = bool(fake) or os.environ.get("TESTSUITE_FAKE", "0") == "1"
     auth_mode = _resolve_auth_mode(auth)
     if port:
         derived_port = int(port)
@@ -1301,7 +1360,7 @@ def testsuite_webui_sandbox(c, port=None, keep=False, native=False, auth=None):
         derived_port = _TESTSUITE_AUTH_RBAC_PORT
     elif auth_mode == "token":
         derived_port = _TESTSUITE_AUTH_TOKEN_PORT
-    elif native:
+    elif native and not fake:
         derived_port = _TESTSUITE_NATIVE_PORT
     else:
         derived_port = _TESTSUITE_HUMAN_PORT
@@ -1313,6 +1372,7 @@ def testsuite_webui_sandbox(c, port=None, keep=False, native=False, auth=None):
             human=True,
             native=native,
             auth_mode=auth_mode,
+            fake=fake,
         )
     finally:
         _cleanup_stale_sandboxes()
@@ -1323,18 +1383,21 @@ def testsuite_webui_sandbox(c, port=None, keep=False, native=False, auth=None):
         "port": "sandbox port (default: TESTSUITE_PORT, else 9898 with --auth rbac, "
         "9891 with --auth token, 9894 with --native/ TESTSUITE_NATIVE, else 9899)",
         "native": "native scenario-model posture (local fake-provider + test/* models)",
+        "fake": "in-process fake provider posture (protocol=fake; no upstream process)",
         "auth": "webui auth posture: rbac / token (omit = off); also honored via TESTSUITE_AUTH",
     }
 )
-def testsuite_webui_server(c, port=None, native=False, auth=None):
+def testsuite_webui_server(c, port=None, native=False, fake=False, auth=None):
     """Blocking sandbox server for Playwright's webServer command.
 
     One single-process workbench per assembly: main 9899, native 9894, react
     9893, dead-core 9895, auth 9898, react-auth 9892, token 9891 — each
     Playwright config pins its port through TESTSUITE_PORT. The native posture
     additionally spawns `sebas fake-provider` and injects the scenario-model
-    list; the default sandbox stays provider-less so the native body is honestly
-    unavailable.
+    list; the `--fake` posture injects the same model face through an
+    **in-process** fake provider (`protocol = "fake"`) with no upstream
+    process; the default sandbox stays provider-less so the native body is
+    honestly unavailable.
 
     The auth posture (`--auth` / TESTSUITE_AUTH) selects the `[service.webui]
     auth` mode written into the throwaway config: `rbac` pins
@@ -1342,6 +1405,7 @@ def testsuite_webui_server(c, port=None, native=False, auth=None):
     `sebas auth add` before the process comes up; `token` pins
     `SEBAS_WEBUI_TOKEN` (TESTSUITE_TOKEN overrides the default value)."""
     native_on = bool(native) or os.environ.get("TESTSUITE_NATIVE", "0") == "1"
+    fake_on = bool(fake) or os.environ.get("TESTSUITE_FAKE", "0") == "1"
     auth_mode = _resolve_auth_mode(auth)
     if port is not None:
         resolved_port = int(port)
@@ -1351,7 +1415,7 @@ def testsuite_webui_server(c, port=None, native=False, auth=None):
         resolved_port = _TESTSUITE_AUTH_RBAC_PORT
     elif auth_mode == "token":
         resolved_port = _TESTSUITE_AUTH_TOKEN_PORT
-    elif native_on:
+    elif native_on and not fake_on:
         resolved_port = _TESTSUITE_NATIVE_PORT
     else:
         resolved_port = _TESTSUITE_PORT
@@ -1363,6 +1427,7 @@ def testsuite_webui_server(c, port=None, native=False, auth=None):
             human=os.environ.get("TESTSUITE_HUMAN", "0") == "1",
             native=native_on,
             auth_mode=auth_mode,
+            fake=fake_on,
         )
     finally:
         _cleanup_stale_sandboxes()
