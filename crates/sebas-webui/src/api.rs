@@ -187,6 +187,12 @@ pub struct SessionDetailQuery {
     /// 的 Query 提取器直接 400 拒绝（不静默当全量）。
     #[serde(default)]
     pub entries_after: Option<u64>,
+    /// add-shell-cli：`focus=0` 抑制本次读的聚焦副作用（CLI 的只读
+    /// `sessions show` 恒带它，读详情不再搬动显示指针）。缺省保持既有
+    /// 聚焦行为；其余值 400 而不是静默忽略。未知查询键 serde 默认忽略，
+    /// 老客户端不带本参数时行为不变。
+    #[serde(default)]
+    pub focus: Option<String>,
 }
 
 /// GET /api/sessions/{key} — session detail with the rendered transcript.
@@ -200,6 +206,18 @@ pub async fn session_detail(
     let session_key = match decode_session_key(&key) {
         Some(k) => k,
         None => return api_error(StatusCode::BAD_REQUEST, "Invalid session key"),
+    };
+    // add-shell-cli：`focus` 参数先于任何状态变更裁决——非法值 400，且
+    // 与「拒绝不改指针」同一条不变量（下面的 set_focus 只在放行后调用）。
+    let should_focus = match query.focus.as_deref() {
+        None => true,
+        Some("0") => false,
+        Some(other) => {
+            return api_error(
+                StatusCode::BAD_REQUEST,
+                format!("Invalid focus value {other:?}: expected \"0\""),
+            );
+        }
     };
     // add-workspace-root 2.3：越界本机项目的会话拒绝查看（先于聚焦——拒绝
     // 不改变任何状态，包括 focus 指针）。
@@ -216,8 +234,11 @@ pub async fn session_detail(
         None => return api_error(StatusCode::NOT_FOUND, "Session not found"),
     };
 
-    // Reading the detail focuses this session in the dashboard.
-    state.backend.set_focus(Some(session_key.clone())).await;
+    // Reading the detail focuses this session in the dashboard, unless the
+    // caller opts out with `focus=0`（add-shell-cli D5：CLI 的只读读路径）。
+    if should_focus {
+        state.backend.set_focus(Some(session_key.clone())).await;
+    }
 
     // A known session with no readable transcript yet renders empty
     // rather than failing the view.
