@@ -74,7 +74,10 @@ test.describe('提交控件状态机', () => {
         intervals: [200],
       })
       .not.toBe('working')
-    await expect(workbench.submitControl).not.toHaveAttribute('data-state', 'stop', {
+    // 正向等「空输入 + 空闲」的可提交态（disabled）：`not.toHaveAttribute('stop')`
+    // 会被过渡态 `stopping` 满足，随后的 sendPrompt 就在 cancelling 期间按下
+    // Enter——messageForSubmit 返回 null，不发也不清空（偶发红 / 假绿）。
+    await expect(workbench.submitControl).toHaveAttribute('data-state', 'disabled', {
       timeout: 10_000,
     })
 

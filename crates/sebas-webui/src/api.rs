@@ -614,10 +614,11 @@ impl EnvVarKind {
 /// 策划清单的静态条目（design D1）：名字、人读解释、分类、未设置时的默认值
 /// 说明。清单迁自前端硬编码表（settings-modal.ts 的 ENV_VARS，描述文案原样
 /// 保留）；single-state-dir 起以 `SEBAS_STATE_DIR`（状态目录）替代退休的
-/// `SEBAS_STATE_DB`。未设置默认值与各读取点逐一核对
-/// （sebas-router config.rs、sebas-dispatch state_store.rs、acp claude
-/// driver、run.rs）。内部管道与测试专用变量（`SEBAS_IPC`、
+/// `SEBAS_STATE_DB`。未设置默认值与各读取点逐一核对（src/run.rs、
+/// src/config.rs）。内部管道与测试专用变量（`SEBAS_IPC`、
 /// `SEBAS_CORE_SOCKET` 等）不在表内，即整体不出现（design Non-Goals）。
+/// 表内只留在用的变量：router / feishu / hang-timeout 一族已随对应能力
+/// 退休（代码里不再读取），不再展示。
 struct EnvVarSpec {
     name: &'static str,
     what: &'static str,
@@ -627,18 +628,6 @@ struct EnvVarSpec {
 }
 
 const ENV_VAR_SPECS: &[EnvVarSpec] = &[
-    EnvVarSpec {
-        name: "SEBAS_ROUTER_CONFIG",
-        what: "Router config file path",
-        kind: EnvVarKind::Plain,
-        unset_default: Some("<SEBAS_HOME>/config.toml"),
-    },
-    EnvVarSpec {
-        name: "SEBAS_ROUTER_LISTEN",
-        what: "Router listen address override",
-        kind: EnvVarKind::Plain,
-        unset_default: Some("127.0.0.1:8787"),
-    },
     EnvVarSpec {
         name: "SEBAS_HOME",
         what: "Sebas home: every sebas-owned file location derives from it (per-file vars override)",
@@ -651,7 +640,19 @@ const ENV_VAR_SPECS: &[EnvVarSpec] = &[
         kind: EnvVarKind::Plain,
         unset_default: Some("~/.sebas"),
     },
-    // 凭据类（*_PASSWORD / *_SECRET）一律 set_unset：
+    EnvVarSpec {
+        name: "SEBAS_WORKSPACE_ROOT",
+        what: "Workspace root override: the single boundary for project register/list, sessions and browse-dirs",
+        kind: EnvVarKind::Plain,
+        unset_default: Some("[workspace] root（再缺省回退进程 cwd）"),
+    },
+    EnvVarSpec {
+        name: "SEBAS_LOG_LEVEL",
+        what: "Core log filter",
+        kind: EnvVarKind::Plain,
+        unset_default: Some("info"),
+    },
+    // 凭据类（*_PASSWORD / *_SECRET / *_TOKEN）一律 set_unset：
     // 值不出现在响应的任何字段（design D2）。
     EnvVarSpec {
         name: "SEBAS_WEBUI_PASSWORD",
@@ -660,32 +661,8 @@ const ENV_VAR_SPECS: &[EnvVarSpec] = &[
         unset_default: None,
     },
     EnvVarSpec {
-        name: "SEBAS_CONTROL_SECRET",
-        what: "Router control-plane secret",
-        kind: EnvVarKind::SetUnset,
-        unset_default: None,
-    },
-    EnvVarSpec {
-        name: "SEBAS_LOG_LEVEL",
-        what: "Core log filter",
-        kind: EnvVarKind::Plain,
-        unset_default: Some("info"),
-    },
-    EnvVarSpec {
-        name: "SEBAS_HANG_TIMEOUT_SECS",
-        what: "Agent driver hang timeout (seconds)",
-        kind: EnvVarKind::Plain,
-        unset_default: Some("300 (5 min)"),
-    },
-    EnvVarSpec {
-        name: "SEBAS_FEISHU_APP_ID",
-        what: "Feishu app id",
-        kind: EnvVarKind::Plain,
-        unset_default: Some("config file's feishu.app_id"),
-    },
-    EnvVarSpec {
-        name: "SEBAS_FEISHU_APP_SECRET",
-        what: "Feishu app secret",
+        name: "SEBAS_WEBUI_TOKEN",
+        what: "WebUI single-token credential (auth = \"token\"; served as root)",
         kind: EnvVarKind::SetUnset,
         unset_default: None,
     },
@@ -3291,17 +3268,20 @@ mod env_endpoint_tests {
     #[tokio::test]
     async fn plain_set_item_exposes_actual_value() {
         let _lock = crate::test_env::lock();
-        let _var = EnvVar::set("SEBAS_ROUTER_CONFIG", Some("/tmp/sebas-test-router.toml"));
+        let _var = EnvVar::set("SEBAS_WORKSPACE_ROOT", Some("/tmp/sebas-test-workspace"));
         let app = app();
         let (status, body) = get_env(&app).await;
         assert_eq!(status, StatusCode::OK);
-        let entry = item(&body, "SEBAS_ROUTER_CONFIG");
+        let entry = item(&body, "SEBAS_WORKSPACE_ROOT");
         assert_shape(entry);
         assert_eq!(entry["kind"], "plain");
-        assert_eq!(entry["value"], "/tmp/sebas-test-router.toml");
+        assert_eq!(entry["value"], "/tmp/sebas-test-workspace");
         assert_eq!(entry["set"], true);
         // 已设置时解释不带默认值标注。
-        assert_eq!(entry["what"], "Router config file path");
+        assert_eq!(
+            entry["what"],
+            "Workspace root override: the single boundary for project register/list, sessions and browse-dirs"
+        );
     }
 
     #[allow(clippy::await_holding_lock)] // 进程 env 临界区有意横跨 await
@@ -3336,17 +3316,12 @@ mod env_endpoint_tests {
     async fn set_unset_items_never_leak_values() {
         let _lock = crate::test_env::lock();
         let _password = EnvVar::set("SEBAS_WEBUI_PASSWORD", Some("pw-super-secret-1234"));
-        let _feishu = EnvVar::set("SEBAS_FEISHU_APP_SECRET", Some("fl-secret-6789"));
-        let _control = EnvVar::set("SEBAS_CONTROL_SECRET", Some("ctrl-secret-abcd"));
+        let _token = EnvVar::set("SEBAS_WEBUI_TOKEN", Some("tok-secret-6789"));
         let app = app();
         let (status, body) = get_env(&app).await;
         assert_eq!(status, StatusCode::OK);
 
-        for name in [
-            "SEBAS_WEBUI_PASSWORD",
-            "SEBAS_FEISHU_APP_SECRET",
-            "SEBAS_CONTROL_SECRET",
-        ] {
+        for name in ["SEBAS_WEBUI_PASSWORD", "SEBAS_WEBUI_TOKEN"] {
             let entry = item(&body, name);
             assert_shape(entry);
             assert_eq!(entry["kind"], "set_unset", "{name}");
@@ -3356,7 +3331,7 @@ mod env_endpoint_tests {
 
         // 遮蔽钉死：整个响应体的任何字段都不含明文。
         let raw = serde_json::to_string(&body).unwrap();
-        for literal in ["pw-super-secret-1234", "fl-secret-6789", "ctrl-secret-abcd"] {
+        for literal in ["pw-super-secret-1234", "tok-secret-6789"] {
             assert!(!raw.contains(literal), "response leaks secret: {raw}");
         }
     }
@@ -3393,21 +3368,19 @@ mod env_endpoint_tests {
         // 清单全量钉死（single-state-dir：SEBAS_STATE_DB 退休，
         // SEBAS_STATE_DIR 上位；retire-legacy-state-json 3.6：
         // SEBAS_ROUTER_PROVIDER_OVERLAY / SEBAS_STATE_FILE 也退休并从本清单
-        // 删除；unify-sebas-home：SEBAS_HOME 单一 home 变量上位入表）：
+        // 删除；unify-sebas-home：SEBAS_HOME 单一 home 变量上位入表；
+        // 本轮：router / feishu / hang-timeout 一族随能力退休出表，
+        // SEBAS_WORKSPACE_ROOT 与 SEBAS_WEBUI_TOKEN 入表）：
         // 增删条目须显式过这里。
         assert_eq!(
             names,
             [
-                "SEBAS_ROUTER_CONFIG",
-                "SEBAS_ROUTER_LISTEN",
                 "SEBAS_HOME",
                 "SEBAS_STATE_DIR",
-                "SEBAS_WEBUI_PASSWORD",
-                "SEBAS_CONTROL_SECRET",
+                "SEBAS_WORKSPACE_ROOT",
                 "SEBAS_LOG_LEVEL",
-                "SEBAS_HANG_TIMEOUT_SECS",
-                "SEBAS_FEISHU_APP_ID",
-                "SEBAS_FEISHU_APP_SECRET",
+                "SEBAS_WEBUI_PASSWORD",
+                "SEBAS_WEBUI_TOKEN",
             ],
             "策划清单被改动：须同步核对 spec delta 与描述文案"
         );

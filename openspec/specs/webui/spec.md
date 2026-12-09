@@ -790,8 +790,8 @@ mode 切换下拉（含创建对话框的 mode 下拉）SHALL 支持连续指针
 
 WebUI SHALL 提供只读端点 `GET /api/env`：读取**工作台进程自身**的环境变量，返回**策划过**的变量清单（每项含名字、人读解释、按分类的值展示）。策划清单之外的环境变量（内部管道、测试专用）SHALL NOT 出现在响应中。清单分类与展示语义：
 
-- **非敏感**（路径与开关，如 `SEBAS_HOME`、`SEBAS_WORKSPACE_ROOT`、`SEBAS_LOG_LEVEL`、`SEBAS_HANG_TIMEOUT_SECS`）：已设置显示实际值；未设置标注「未设置（用默认）」且解释里写明默认值。
-- **敏感**（凭据类，如 `SEBAS_AGENT_PROVIDER_API_KEY`）：SHALL 只显示「已设置 / 未设置」，**值本身 SHALL NOT 出现在响应里**（遮蔽在服务端完成）。
+- **非敏感**（路径与开关，如 `SEBAS_HOME`、`SEBAS_WORKSPACE_ROOT`、`SEBAS_LOG_LEVEL`）：已设置显示实际值；未设置标注「未设置（用默认）」且解释里写明默认值。
+- **敏感**（凭据类，如 `SEBAS_WEBUI_PASSWORD`、`SEBAS_WEBUI_TOKEN`）：SHALL 只显示「已设置 / 未设置」，**值本身 SHALL NOT 出现在响应里**（遮蔽在服务端完成）。
 
 前端 `Env Vars` 分区 SHALL 消费该端点渲染只读表；端点失败时分区 SHALL 如实呈现错误状态而非空白或编造数据。
 
@@ -802,7 +802,7 @@ WebUI SHALL 提供只读端点 `GET /api/env`：读取**工作台进程自身**�
 
 #### Scenario: 敏感值永不出现在响应
 
-- **WHEN** `SEBAS_AGENT_PROVIDER_API_KEY` 已设置且操作员请求 `GET /api/env`
+- **WHEN** `SEBAS_WEBUI_TOKEN` 已设置且操作员请求 `GET /api/env`
 - **THEN** 响应中该项只标「已设置」，任何字段都不含其值明文
 
 #### Scenario: 内部与测试变量不列

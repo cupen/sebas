@@ -44,6 +44,19 @@ describe('composer model', () => {
     expect(messageForSubmit(base)).toBeNull()
   })
 
+  it('never submits while a cancel is in flight', () => {
+    const base = {
+      text: 'hi',
+      sending: false,
+      cancelling: false,
+      turnEngaged: true,
+      statusSlug: 'working',
+    }
+    expect(messageForSubmit(base)).toBe('hi')
+    expect(submitState({ ...base, cancelling: true })).toBe('stopping')
+    expect(messageForSubmit({ ...base, cancelling: true })).toBeNull()
+  })
+
   it('completes a command with a trailing argument space', () => {
     expect(completeCommand(commands[0]!)).toBe('/goal ')
   })

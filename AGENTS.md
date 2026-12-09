@@ -291,7 +291,9 @@ individual agent's missing binary is still reported per row by `/api/agents`
   安装、二进制或 env 变量名）。**注册后无需重启**：provider 槽位是活的，
   下一条请求即可用。
 - **凭据只走内存**：解析出的 key 经 `ResolvedProvider::llm_client` 注入内核，
-  不落盘、不进子进程 env、不进 argv（产品里已没有需要 provider env 的子进程）。
+  不进子进程 env、不进 argv（产品里已没有需要 provider env 的子进程）。
+  已知限制：key 本身**明文**存在状态库 `settings.db`（库文件 0600、状态目录
+  0700，整库备份同样收紧）——加密落盘未做。
 - **权限四档**：`ask` 全问、`edit` 只放行文件改写、`allow` / `auto` 不问；非法
   档位 400 并点名合法词汇。
 

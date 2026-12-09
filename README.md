@@ -141,8 +141,11 @@ docker run -d --name sebas \
 Provider 真相只有状态库注册表：Settings → Models（或 BFF `POST /api/providers`）登记的
 provider 只有三个字段——**一个** `base_url`（Anthropic Messages 端点根）、可选 `api_key`
 与模型 id 列表 `models`（首条即默认模型），内置 `sebas` 内核的会话在创建时把密钥经内存
-注入内核（不落盘、不进子进程 env、不进 argv）。`config.toml` 的 `[provider.*]` 段只是
-表单种子。
+注入内核（不进子进程 env、不进 argv）。`config.toml` 的 `[provider.*]` 段只是表单种子。
+
+**已知限制（密钥落盘）**：provider 的 `api_key` 以**明文**存在状态库 `settings.db`——
+库文件收紧到 0600、状态目录 0700（破坏性迁移的整库备份同样收紧），但能读该文件的人
+就能拿到密钥，拷贝/备份整库即带走密钥。加密落盘尚未实现。
 
 ### 本地假上游（`sebas fake-provider`，测试与演示用）
 
