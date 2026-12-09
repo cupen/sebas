@@ -9928,6 +9928,123 @@ mod builtin_sebas_agent {
             "普通模型必须真的去拨号并如实失败: {detail}"
         );
     }
+
+    /// 内置 `sebas` 内核的会话级模型切换（进程级证据）：fake provider 行带
+    /// 两个场景模型 → 建会话跑一回合 → `POST /api/sessions/{key}/model` 切
+    /// 模型 → `current_model` 跟随、转录落 `model_change` 回执，且下一回合
+    /// 确实按新模型应答（`test/thinking` 带 thinking 块）。
+    #[cfg(unix)]
+    #[tokio::test]
+    #[ignore = "process-level e2e; run with -- --ignored or invoke testsuite-e2e"]
+    async fn builtin_kernel_model_switch_applies_and_leaves_a_receipt() {
+        let sb = Sandbox::new("testsuite_e2e", "sebas-model-switch");
+        let cli = http_client();
+        let (_core, _dashboard_port) = sb.spawn_core_inprocess_webui(&[]);
+        wait_reachable(&cli, &sb).await;
+
+        let (status, body) = post_json(
+            &cli,
+            &format!("{}/api/providers", sb.webui_url()),
+            serde_json::json!({
+                "name": "sebasup",
+                "base_url": "fake://",
+                "models": ["test/text", "test/thinking"],
+            }),
+        )
+        .await
+        .expect("create fake provider with a model surface");
+        assert_eq!(status, 201, "fake provider create: {body}");
+
+        let project_id = scene_project_id(&cli, &sb).await;
+        let key =
+            sebas_create_session(&cli, &sb, &project_id, "first turn", Some("test/text")).await;
+        let detail_url = format!("{}/api/sessions/{key}", sb.webui_url());
+        wait_turn_done(&cli, &sb, &detail_url).await;
+
+        // 切前：current_model 是创建时选定的模型。
+        let (_status, before) = get_json_status(&cli, &detail_url)
+            .await
+            .expect("snapshot before the switch");
+        assert_eq!(
+            before["current_model"].as_str(),
+            Some("test/text"),
+            "{before}"
+        );
+
+        // 切换：200；快照 current_model 跟随。
+        let (status, body) = post_json(
+            &cli,
+            &format!("{}/api/sessions/{key}/model", sb.webui_url()),
+            serde_json::json!({ "model_id": "test/thinking" }),
+        )
+        .await
+        .expect("switch model");
+        assert_eq!(status, 200, "model switch: {body}");
+        let after = wait_for(
+            "the switched model to reach the snapshot",
+            Duration::from_secs(15),
+            &sb.path.clone(),
+            {
+                let cli = cli.clone();
+                let url = detail_url.clone();
+                move || {
+                    let cli = cli.clone();
+                    let url = url.clone();
+                    Box::pin(async move {
+                        let v = cli
+                            .get(&url)
+                            .send()
+                            .await
+                            .ok()?
+                            .json::<serde_json::Value>()
+                            .await
+                            .ok()?;
+                        (v["current_model"].as_str() == Some("test/thinking")).then_some(v)
+                    })
+                }
+            },
+        )
+        .await;
+
+        // 回执：`model_change` 一等契约条目（from → to）。
+        let receipt = after["entries"]
+            .as_array()
+            .expect("entries")
+            .iter()
+            .find(|entry| entry["element_type"].as_str() == Some("model_change"))
+            .unwrap_or_else(|| panic!("model_change receipt must land: {after}"));
+        let payload: serde_json::Value =
+            serde_json::from_str(receipt["content"].as_str().expect("receipt content"))
+                .expect("receipt payload is JSON");
+        assert_eq!(payload["from"].as_str(), Some("test/text"), "{payload}");
+        assert_eq!(payload["to"].as_str(), Some("test/thinking"), "{payload}");
+
+        // 下一回合按新模型应答，且模型不回跳。
+        let (status, body) = post_json(
+            &cli,
+            &format!("{}/api/sessions/{key}/message", sb.webui_url()),
+            serde_json::json!({ "message": "second turn" }),
+        )
+        .await
+        .expect("follow-up");
+        assert_eq!(status, 200, "follow-up must be accepted: {body}");
+        wait_turn_done(&cli, &sb, &detail_url).await;
+        let (_status, settled) = get_json_status(&cli, &detail_url)
+            .await
+            .expect("snapshot after the follow-up");
+        let entries = settled["entries"].as_array().expect("entries");
+        assert!(
+            entries
+                .iter()
+                .any(|entry| entry["element_type"].as_str() == Some("thinking")),
+            "新模型的 thinking 块必须落到转录: {entries:?}"
+        );
+        assert_eq!(
+            settled["current_model"].as_str(),
+            Some("test/thinking"),
+            "切换后的模型不得回跳: {settled}"
+        );
+    }
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -9948,10 +10065,10 @@ mod builtin_sebas_agent {
 // restore-webui-auth 6.2：本模块的旅程跑在 **auth 未配置**（`off`）形态，
 // 断言「无调用者身份 ⇒ 看板不做身份裁决」：claim / close 照常成功、`bd`
 // 的 actor 回落沙箱钉的 `BEADS_ACTOR`、`/api/auth/me` 如实报 `off`、rbac
-// 专用面 `/api/users` 不注册。rbac 形态的 actor 与评审闸由 fixture 级用例
-// 钉住（`crates/sebas-webui/tests/task_center_api_test.rs` 的 6 条 rbac 契约，
-// 已在默认门禁内）；进程级 rbac 旅程仍缺——它需要沙箱写 `auth = "rbac"` 并
-// 走 `sebas auth add` 引导 + 登录 helper。
+// 专用面 `/api/users` 不注册。rbac 形态的 actor 与评审闸另有进程级旅程
+// [`task_center_rbac_journey`]（沙箱写 `auth = "rbac"` + env 引导 root +
+// 登录 cookie）以及 fixture 级用例（`crates/sebas-webui/tests/
+// task_center_api_test.rs` 的 6 条 rbac 契约，已在默认门禁内）。
 // ═══════════════════════════════════════════════════════════════════════════
 mod task_center {
     use super::*;
@@ -10359,6 +10476,264 @@ mod task_center {
                 .send(tokio_tungstenite::tungstenite::Message::Close(None))
                 .await;
         }
+    }
+
+    /// rbac 登录：换 `sebas_webui_session=…` cookie（取 Set-Cookie 首段）。
+    async fn rbac_login(
+        cli: &reqwest::Client,
+        base: &str,
+        username: &str,
+        password: &str,
+    ) -> String {
+        let resp = cli
+            .post(format!("{base}/api/auth/login"))
+            .json(&serde_json::json!({ "username": username, "password": password }))
+            .send()
+            .await
+            .unwrap_or_else(|e| panic!("login as {username}: {e}"));
+        assert_eq!(resp.status().as_u16(), 200, "login as {username}");
+        resp.headers()
+            .get("set-cookie")
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_else(|| panic!("login as {username} must set a session cookie"))
+            .split(';')
+            .next()
+            .unwrap()
+            .trim()
+            .to_string()
+    }
+
+    /// 带 cookie 的 GET / POST：返回（状态码，JSON 体；非 JSON 体记 Null）。
+    async fn request_authed(
+        cli: &reqwest::Client,
+        method: reqwest::Method,
+        url: &str,
+        cookie: Option<&str>,
+        body: Option<serde_json::Value>,
+    ) -> (u16, serde_json::Value) {
+        let mut request = cli.request(method, url);
+        if let Some(cookie) = cookie {
+            request = request.header("cookie", cookie);
+        }
+        if let Some(body) = body {
+            request = request.json(&body);
+        }
+        let resp = request
+            .send()
+            .await
+            .unwrap_or_else(|e| panic!("request {url}: {e}"));
+        let status = resp.status().as_u16();
+        let json = resp.json().await.unwrap_or(serde_json::Value::Null);
+        (status, json)
+    }
+
+    async fn get_authed(
+        cli: &reqwest::Client,
+        url: &str,
+        cookie: Option<&str>,
+    ) -> (u16, serde_json::Value) {
+        request_authed(cli, reqwest::Method::GET, url, cookie, None).await
+    }
+
+    async fn post_authed(
+        cli: &reqwest::Client,
+        url: &str,
+        cookie: &str,
+        body: serde_json::Value,
+    ) -> (u16, serde_json::Value) {
+        request_authed(cli, reqwest::Method::POST, url, Some(cookie), Some(body)).await
+    }
+
+    /// 进程级 rbac 旅程（restore-webui-auth 6.2 的进程层）：沙箱写
+    /// `auth = "rbac"`、root 经 env 引导、登录后带 cookie 走全链路——未登录
+    /// 401、`/api/auth/me` 如实报 rbac、member 管不了用户、claim 以会话用户名
+    /// 做 `bd --actor`、评审闸（agent 非 reviewer 403 且任务不变 / reviewer
+    /// 200 / 人类恒放行）、登出后 cookie 失效。
+    #[tokio::test]
+    #[ignore = "process-level e2e; run with -- --ignored or invoke testsuite-e2e"]
+    async fn task_center_rbac_journey() {
+        if !bd_available() {
+            panic!(
+                "任务中心 e2e 需要 bd >= 1.3.4：把 {} 指向可执行文件或加入 PATH",
+                sebas_webui::beads_client::BD_BIN_ENV
+            );
+        }
+        const PASSWORD: &str = "sandbox-password8";
+
+        let sb = Sandbox::new("testsuite_e2e", "task-center-rbac");
+        // spawn 前在 [service.webui] 段内追加 auth = "rbac"。
+        let config = std::fs::read_to_string(&sb.config_path).expect("read sandbox config");
+        let port_line = format!("port = {}", sb.webui_port);
+        let patched = config.replace(&port_line, &format!("{port_line}\nauth = \"rbac\""));
+        assert_ne!(patched, config, "[service.webui] 段应含 port 行");
+        std::fs::write(&sb.config_path, patched).expect("write sandbox config");
+
+        // 项目目录与 workspace root 落在仓库之外的 /tmp 一次性目录（bd 的
+        // 祖先 `.beads` 发现不得命中操作员真实库）。
+        let root = task_center_root();
+        let project_dir = root.path().join("task-project");
+        std::fs::create_dir_all(&project_dir).expect("mkdir task project");
+        let project_path = forward_slash(&project_dir);
+        let root_path = forward_slash(root.path());
+        let auth_db = forward_slash(&sb.path.join("auth.db"));
+
+        let cli = http_client();
+        // `BEADS_ACTOR` 故意钉成别的名字：rbac 下 claim 的 assignee 必须来自
+        // 会话用户名（`bd --actor <username>`），不是这个回落值。
+        let extra: Vec<(&str, &str)> = vec![
+            ("SEBAS_WORKSPACE_ROOT", &root_path),
+            ("SEBAS_WEBUI_AUTH_DB", &auth_db),
+            ("SEBAS_WEBUI_USER", "alice"),
+            ("SEBAS_WEBUI_PASSWORD", PASSWORD),
+            ("BEADS_ACTOR", "sandbox-fallback"),
+        ];
+        // rbac 下 `/api/summary` 要凭据，就绪只能等 `/health`（start_extra）。
+        let _core = sb.start_extra(&extra).await;
+        let base = sb.webui_url();
+
+        // 0) 未登录：API 401；`/api/auth/me` 恒 200 且如实报 rbac / 未认证。
+        let (status, _) = get_authed(&cli, &format!("{base}/api/projects"), None).await;
+        assert_eq!(status, 401, "rbac 下无凭据的 API 必须是 401");
+        let (status, me) = get_authed(&cli, &format!("{base}/api/auth/me"), None).await;
+        assert_eq!(status, 200, "auth/me 恒 200: {me}");
+        assert_eq!(me["mode"], "rbac", "{me}");
+        assert_eq!(me["authenticated"], false, "{me}");
+
+        // 1) root（env 引导的 alice）登录；建两个 member：claude（config 里的
+        //    agent kind）与 sebas（内置主体）；member 管不了用户。
+        let alice = rbac_login(&cli, &base, "alice", PASSWORD).await;
+        let (status, users) = get_authed(&cli, &format!("{base}/api/users"), Some(&alice)).await;
+        assert_eq!(status, 200, "root 列用户: {users}");
+        for username in ["claude", "sebas"] {
+            let (status, created) = post_authed(
+                &cli,
+                &format!("{base}/api/users"),
+                &alice,
+                serde_json::json!({
+                    "username": username,
+                    "password": PASSWORD,
+                    "role": "member",
+                }),
+            )
+            .await;
+            assert_eq!(status, 201, "create user {username}: {created}");
+        }
+        let claude = rbac_login(&cli, &base, "claude", PASSWORD).await;
+        let sebas = rbac_login(&cli, &base, "sebas", PASSWORD).await;
+        let (status, body) = get_authed(&cli, &format!("{base}/api/users"), Some(&claude)).await;
+        assert_eq!(status, 403, "member 不得管用户: {body}");
+
+        // 2) 项目注册 + 任务面板首访（惰性 `bd init` + 空列表）。
+        let (status, project) = post_authed(
+            &cli,
+            &format!("{base}/api/projects"),
+            &alice,
+            serde_json::json!({ "path": project_path }),
+        )
+        .await;
+        assert_eq!(status, 201, "register project: {project}");
+        let project_id = project["id"].as_str().expect("project id").to_string();
+        let tasks_url = format!("{base}/api/projects/{project_id}/tasks");
+        let (status, board) = get_authed(&cli, &tasks_url, Some(&alice)).await;
+        assert_eq!(status, 200, "first task panel visit: {board}");
+        assert_eq!(board["tasks"], serde_json::json!([]), "fresh board: {board}");
+        assert!(
+            project_dir.join(".beads").is_dir(),
+            "首次访问必须在项目目录内跑 bd init（.beads/ 的落点）"
+        );
+
+        // 3) 建任务（reviewer = claude）；alice 认领 → assignee 是会话用户名。
+        let (status, created) = post_authed(
+            &cli,
+            &tasks_url,
+            &alice,
+            serde_json::json!({
+                "title": "Ship the rbac task center",
+                "description": "进程级 rbac 旅程",
+                "reviewer": "claude",
+            }),
+        )
+        .await;
+        assert_eq!(status, 201, "create task: {created}");
+        let task_id = created["id"].as_str().expect("task id").to_string();
+        assert_eq!(created["metadata"]["reviewer"], "claude");
+        let (status, claimed) = post_authed(
+            &cli,
+            &format!("{tasks_url}/{task_id}/claim"),
+            &alice,
+            serde_json::json!({}),
+        )
+        .await;
+        assert_eq!(status, 200, "claim: {claimed}");
+        assert_eq!(claimed["status"], "in_progress");
+        assert_eq!(
+            claimed["assignee"], "alice",
+            "claim 必须以会话用户名做 bd actor: {claimed}"
+        );
+
+        // 4) 评审闸：agent 主体非 reviewer → 403，且任务不被改动。
+        let task_url = format!("{tasks_url}/{task_id}");
+        let (status, refused) = post_authed(
+            &cli,
+            &format!("{task_url}/close"),
+            &sebas,
+            serde_json::json!({ "reason": "reviewed" }),
+        )
+        .await;
+        assert_eq!(status, 403, "非 reviewer 的 agent 主体必须被拒: {refused}");
+        let (status, unchanged) = get_authed(&cli, &task_url, Some(&alice)).await;
+        assert_eq!(status, 200, "show after refused close: {unchanged}");
+        assert_ne!(
+            unchanged["status"], "closed",
+            "被拒的 close 不得改动任务: {unchanged}"
+        );
+
+        // 5) reviewer 本人 → 200 关闭。
+        let (status, closed) = post_authed(
+            &cli,
+            &format!("{task_url}/close"),
+            &claude,
+            serde_json::json!({ "reason": "reviewed" }),
+        )
+        .await;
+        assert_eq!(status, 200, "reviewer 关闭: {closed}");
+        assert_eq!(closed["status"], "closed");
+        assert_eq!(closed["close_reason"], "reviewed");
+
+        // 6) 人类恒放行：第二个任务同样点名 claude 评审，alice 直接关。
+        let (status, created_b) = post_authed(
+            &cli,
+            &tasks_url,
+            &alice,
+            serde_json::json!({
+                "title": "Closed by a human",
+                "reviewer": "claude",
+            }),
+        )
+        .await;
+        assert_eq!(status, 201, "create task B: {created_b}");
+        let task_b = created_b["id"].as_str().expect("task id").to_string();
+        let (status, closed_b) = post_authed(
+            &cli,
+            &format!("{tasks_url}/{task_b}/close"),
+            &alice,
+            serde_json::json!({ "reason": "cancelled" }),
+        )
+        .await;
+        assert_eq!(status, 200, "人类恒放行: {closed_b}");
+        assert_eq!(closed_b["status"], "closed");
+
+        // 7) 登出后旧 cookie 失效。
+        let (status, _) = post_authed(
+            &cli,
+            &format!("{base}/api/auth/logout"),
+            &alice,
+            serde_json::json!({}),
+        )
+        .await;
+        assert_eq!(status, 200, "logout");
+        let (status, _) = get_authed(&cli, &format!("{base}/api/projects"), Some(&alice)).await;
+        assert_eq!(status, 401, "登出后的 cookie 必须失效");
     }
 }
 

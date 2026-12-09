@@ -516,14 +516,15 @@ def testsuite_e2e(c, case=None):
         _cleanup_stale_sandboxes()
 
 
-@task(help={"case": "Run a single real-agent journey by name (cargo test filter: real_opencode / real_claude)"})
+@task(help={"case": "Run a single real-agent journey by name (cargo test filter)"})
 def testsuite_real_agents(c, case=None):
-    """Build the workspace and run the real-backend agent journeys (real_agent_e2e).
+    """Build the workspace and run the real ACP agent journey (real_agent_e2e).
 
-    Unlike testsuite-e2e these drive REAL agent CLIs (opencode acp, claude) and
-    cost real LLM tokens (10-120s per turn); backends that are missing or not
-    authenticated self-skip with a printed reason. Serialized
-    (--test-threads=1) to keep the one-scene-per-journey sandbox predictable.
+    Unlike testsuite-e2e this drives a REAL ACP agent CLI (default argv
+    ["opencode","acp"], override with SEBAS_REAL_AGENT_ARGV as a JSON array)
+    and costs real LLM tokens (10-120s per turn); a CLI that cannot be spawned
+    prints one 「未验证」 line and the journey returns. Serialized
+    (--test-threads=1) to keep the one-sandbox-per-journey setup predictable.
     """
     print("Building workspace (sebas + fakes) ...")
     result = c.run("cargo build", echo=True)
