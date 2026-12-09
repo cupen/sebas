@@ -61,6 +61,7 @@
 
 - [x] 12.1 `cargo test --workspace` 与前端 `pnpm test` 全绿（验证：两条命令退出码 0）
   - 另跑 `cargo clippy --workspace --all-targets -- -D warnings`（干净）与浏览器三套（`models` 9 / `settings` 8 / `qa-round3` 10 全绿）。
+  - 更正：集成前复核时 `models` 实为 8 passed / 1 failed——fake 提示行与抓取结果行都含「场景模型清单」，`getByText(/场景模型清单/)` 触发 strict mode violation；断言收紧为 `/场景模型清单（\d+ 个）/` 后 9 全绿（`test(webui): 收紧场景清单断言`）。
 - [x] 12.2 `invoke testsuite-e2e` 与 `invoke testsuite-acceptance` 中 provider 相关用例保持绿（验证：相关用例通过，无新增失败）
   - e2e 76 passed、acceptance 8 passed。首次全量 e2e 有一条偶发失败（`fake_model_prefix_answers_without_dialing_the_endpoint`：死端口上的普通模型拿到 `dormant` 而非 `failed`）；单用例重跑通过、全量重跑 76/76 绿，且本次改动不涉及会话状态与内核解析——判为并行下的端口 TOCTOU 偶发，非回归。
 
