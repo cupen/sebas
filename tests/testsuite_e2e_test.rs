@@ -210,7 +210,11 @@ async fn register_sebas_provider(cli: &reqwest::Client, sb: &Sandbox, base_url: 
 }
 
 /// 写一份 fake-provider 剧本（JSON 顶层数组）到沙箱，返回路径。
-fn write_sebas_scenario(sb: &Sandbox, name: &str, responses: serde_json::Value) -> std::path::PathBuf {
+fn write_sebas_scenario(
+    sb: &Sandbox,
+    name: &str,
+    responses: serde_json::Value,
+) -> std::path::PathBuf {
     let path = sb.path.join(name);
     std::fs::write(&path, responses.to_string()).expect("write fake-provider scenario");
     path
@@ -3913,12 +3917,7 @@ mod sandbox_and_state_dir {
             !sb.path.join("run").exists(),
             "single-process workbench must create no run/ socket dir"
         );
-        for retired in [
-            "core.secret",
-            "services.json",
-            "nodes.json",
-            "usage.db",
-        ] {
+        for retired in ["core.secret", "services.json", "nodes.json", "usage.db"] {
             assert!(
                 !sb.path.join(retired).exists(),
                 "phase-two file {retired} must never be created by the single-process workbench"
@@ -4612,7 +4611,8 @@ mod streaming_and_transcript {
             { "kind": "text", "text": "loop done" }
         ]);
         let (sb, _fake, _core) =
-            spawn_sebas_fake_provider_stack("perm-loop-session", Some(("perm.json", scenario))).await;
+            spawn_sebas_fake_provider_stack("perm-loop-session", Some(("perm.json", scenario)))
+                .await;
         let cli = http_client();
         let mut ws = ws_subscribe(&sb).await;
         let project_id = scene_project_id(&cli, &sb).await;
@@ -7121,7 +7121,8 @@ mod scenario_projection {
         let project_id = scene_project_id(&cli, &sb).await;
 
         let key =
-            sebas_create_session(&cli, &sb, &project_id, "explode please", Some("test/error")).await;
+            sebas_create_session(&cli, &sb, &project_id, "explode please", Some("test/error"))
+                .await;
         let _turn = drive_sebas_turn(&mut ws, &key, Duration::from_secs(45)).await;
 
         let entries = wait_entry_containing(&cli, &sb, &key, "HTTP 500").await;
@@ -9819,14 +9820,14 @@ mod task_center {
     use super::*;
 
     /// `bd` 可执行文件：`SEBAS_BD_BIN` 显式覆盖优先，否则 `PATH` 上的 `bd`。
-    fn bd_bin() -> std::path::PathBuf {
+    pub(super) fn bd_bin() -> std::path::PathBuf {
         std::env::var_os(sebas_webui::beads_client::BD_BIN_ENV)
             .map(std::path::PathBuf::from)
             .filter(|path| !path.as_os_str().is_empty())
             .unwrap_or_else(|| "bd".into())
     }
 
-    fn bd_available() -> bool {
+    pub(super) fn bd_available() -> bool {
         std::process::Command::new(bd_bin())
             .arg("--version")
             .stdout(std::process::Stdio::null())
@@ -9839,7 +9840,7 @@ mod task_center {
     /// 在 `/tmp` 下开一个一次性根目录（任务中心项目 + workspace root 的
     /// 共同祖先）。不用 `Sandbox` 自带的 `target/tests` 路径：那在仓库内，
     /// `bd init` 会向上撞到操作员的真实 `.beads`（见模块头）。
-    fn task_center_root() -> tempfile::TempDir {
+    pub(super) fn task_center_root() -> tempfile::TempDir {
         tempfile::Builder::new()
             .prefix("sebas-task-center-e2e-")
             .tempdir()
@@ -10221,5 +10222,981 @@ mod task_center {
                 .send(tokio_tungstenite::tungstenite::Message::Close(None))
                 .await;
         }
+    }
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// add-shell-cli 8.1：`sebas shell` 的进程级旅程
+//
+// `sebas shell` 是**客户端**：只打运行中工作台的 JSON API，绝不拉起/停止任何
+// 进程，也不在 HOME / SEBAS_HOME / 工作区写任何文件。每个用例都把工作台、
+// CLI 的 HOME 与所有落点钉进 `/tmp/sebas-shell-*` 一次性目录，端口取自
+// probed 空闲端口（≠ 9797），凭据为零：上游是进程内 `protocol = "fake"`
+// provider，ACP 侧是工作区构建的 `fake-acp-agent` 桩。
+// ═══════════════════════════════════════════════════════════════════════════
+
+/// `sebas shell` 子进程的一次运行结果。
+struct ShellCli {
+    code: Option<i32>,
+    stdout: String,
+    stderr: String,
+}
+
+impl ShellCli {
+    fn success(&self) -> bool {
+        self.code == Some(0)
+    }
+}
+
+/// 跑一次 `sebas shell --url <url> <args>`：env 清空后只钉一次性
+/// `HOME` / `SEBAS_HOME`（CLI 绝不读写操作员的真实 home）。
+async fn run_shell_cli(
+    url: &str,
+    cwd: &Path,
+    home: &Path,
+    args: &[&str],
+    extra_env: &[(&str, &str)],
+) -> ShellCli {
+    let mut cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_sebas"));
+    cmd.arg("shell")
+        .arg("--url")
+        .arg(url)
+        .args(args)
+        .current_dir(cwd)
+        .env_clear()
+        .env("HOME", home)
+        .env("SEBAS_HOME", home)
+        .env("NO_COLOR", "1");
+    for (key, value) in extra_env {
+        cmd.env(key, value);
+    }
+    let output = cmd
+        .output()
+        .await
+        .unwrap_or_else(|e| panic!("spawn sebas shell {args:?}: {e}"));
+    ShellCli {
+        code: output.status.code(),
+        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+    }
+}
+
+/// 把沙箱 config 里的所有落点（`[workspace] root` / `[skills] dir` /
+/// `[media] download_dir`，三者都以沙箱路径为前缀）整体改钉到 `/tmp` 一次性
+/// root 下，返回 `(sandbox_path, root_path)`。
+fn repin_sandbox_config(sb: &Sandbox, root: &Path) -> (String, String) {
+    let sandbox_path = forward_slash(&sb.path);
+    let root_path = forward_slash(root);
+    let config = std::fs::read_to_string(&sb.config_path)
+        .unwrap_or_else(|e| panic!("read sandbox config {}: {e}", sb.config_path.display()));
+    let patched = config.replace(&sandbox_path, &root_path);
+    assert_ne!(
+        patched, config,
+        "sandbox config must name its own paths (workspace/skills/media)"
+    );
+    std::fs::write(&sb.config_path, patched)
+        .unwrap_or_else(|e| panic!("write sandbox config {}: {e}", sb.config_path.display()));
+    (sandbox_path, root_path)
+}
+
+mod shell_cli {
+    use super::*;
+
+    /// `new` → 自动注册 → `message --wait` → `watch` → 双会话 `focus=0` →
+    /// fakeacp `perm` 审批 → 失败终态 → 不可达 / 用法错 → CLI 零落盘。
+    #[tokio::test]
+    #[ignore = "process-level e2e; run with -- --ignored or invoke testsuite-e2e"]
+    async fn shell_client_journey() {
+        let sb = Sandbox::new("testsuite_e2e", "shell-cli");
+        // 工作台状态、HOME、workspace/skills/media 全钉进 /tmp 一次性目录。
+        let root = tempfile::Builder::new()
+            .prefix("sebas-shell-")
+            .tempdir()
+            .expect("create /tmp shell sandbox");
+        let (_, root_path) = repin_sandbox_config(&sb, root.path());
+        for dir in ["downloads", "agents-skills"] {
+            std::fs::create_dir_all(root.path().join(dir)).expect("mkdir sandbox dir");
+        }
+        let project_dir = root.path().join("project");
+        std::fs::create_dir_all(&project_dir).expect("mkdir project");
+
+        // ACP 桩：`[acp.agents.fakeacp]`（沙箱缺省只装配 `claude`）。
+        let fake_acp = support::fake_acp_agent_bin();
+        assert!(
+            fake_acp.exists(),
+            "找不到 {}：先构建它——cargo build -p sebas-acp --bin fake-acp-agent",
+            fake_acp.display()
+        );
+        let config = std::fs::read_to_string(&sb.config_path).expect("read sandbox config");
+        assert!(
+            !config.contains("[acp.agents.fakeacp]"),
+            "fakeacp section appended twice"
+        );
+        std::fs::write(
+            &sb.config_path,
+            format!(
+                "{config}\n[acp.agents.fakeacp]\ndriver = \"acp\"\ncommand = [\"{}\"]\n",
+                forward_slash(&fake_acp)
+            ),
+        )
+        .expect("append fakeacp agent");
+
+        let _core = sb.spawn_core_extra(&[
+            ("SEBAS_HOME", root_path.as_str()),
+            ("HOME", root_path.as_str()),
+            ("SEBAS_WORKSPACE_ROOT", root_path.as_str()),
+        ]);
+        let cli = http_client();
+        wait_reachable(&cli, &sb).await;
+        assert_ne!(sb.webui_port, 9797, "sandbox must never bind 9797");
+
+        // 零真实凭据：进程内 fake provider（无端点、无 key）。
+        let (status, body) = post_json(
+            &cli,
+            &format!("{}/api/providers", sb.webui_url()),
+            serde_json::json!({ "name": "fake", "protocol": "fake" }),
+        )
+        .await
+        .expect("register fake provider");
+        assert_eq!(status, 201, "fake provider create: {body}");
+
+        // 1) `new`：cwd 未注册 → 自动注册；stdout 只有 bare reference。
+        let out = run_shell_cli(
+            &sb.webui_url(),
+            &project_dir,
+            root.path(),
+            &["new", "hi"],
+            &[],
+        )
+        .await;
+        assert_eq!(
+            out.code,
+            Some(0),
+            "new failed: stdout={} stderr={}",
+            out.stdout,
+            out.stderr
+        );
+        assert_eq!(
+            out.stdout.lines().count(),
+            1,
+            "stdout carries exactly the reference: {:?}",
+            out.stdout
+        );
+        let reference = out.stdout.trim().to_string();
+        assert!(!reference.is_empty(), "bare reference must be printed");
+        assert!(
+            out.stderr.contains("newly registered"),
+            "auto-registration is reported on stderr: {}",
+            out.stderr
+        );
+
+        // 请求体显式 `mode: "auto"` 的进程级证据：会话详情的 desired_mode。
+        let out = run_shell_cli(
+            &sb.webui_url(),
+            &project_dir,
+            root.path(),
+            &["sessions", "show", &reference, "--json"],
+            &[],
+        )
+        .await;
+        assert!(out.success(), "sessions show: {}", out.stderr);
+        let detail: serde_json::Value = serde_json::from_str(&out.stdout).expect("detail json");
+        assert_eq!(
+            detail["desired_mode"], "auto",
+            "the create request carries mode=auto: {detail}"
+        );
+
+        // 2) 首回合真跑完（watch 阻塞到 done，退出 0）。
+        let out = run_shell_cli(
+            &sb.webui_url(),
+            &project_dir,
+            root.path(),
+            &["watch", &reference, "--until", "done", "--timeout", "120"],
+            &[],
+        )
+        .await;
+        assert_eq!(
+            out.code,
+            Some(0),
+            "watch --until done: stdout={} stderr={}",
+            out.stdout,
+            out.stderr
+        );
+
+        // 3) `message --wait` 跑完真回合 → 退出 0，且打印增量 entries。
+        let out = run_shell_cli(
+            &sb.webui_url(),
+            &project_dir,
+            root.path(),
+            &[
+                "message",
+                &reference,
+                "second turn",
+                "--wait",
+                "--timeout",
+                "120",
+            ],
+            &[],
+        )
+        .await;
+        assert_eq!(
+            out.code,
+            Some(0),
+            "message --wait: stdout={} stderr={}",
+            out.stdout,
+            out.stderr
+        );
+        assert!(
+            !out.stdout.trim().is_empty(),
+            "the appended entries are printed on stdout"
+        );
+
+        // 4) 双会话 `sessions show` 恒带 focus=0：显示另一个会话后聚焦指针不动。
+        //    聚焦指针由 ACP 侧持有（内置 `sebas` 内核不跟踪 focus），所以这里
+        //    用两个 fakeacp 零轮占位——show 另一个之后 summary 的指针必须原样。
+        let out = run_shell_cli(
+            &sb.webui_url(),
+            &project_dir,
+            root.path(),
+            &["sessions", "create", "--agent", "fakeacp"],
+            &[],
+        )
+        .await;
+        assert!(out.success(), "first fakeacp placeholder: {}", out.stderr);
+        assert!(
+            out.stderr.contains("reused"),
+            "the registered ancestor is reused, not re-registered: {}",
+            out.stderr
+        );
+        let reference_a = out.stdout.trim().to_string();
+        let out = run_shell_cli(
+            &sb.webui_url(),
+            &project_dir,
+            root.path(),
+            &["sessions", "create", "--agent", "fakeacp"],
+            &[],
+        )
+        .await;
+        assert!(out.success(), "second fakeacp placeholder: {}", out.stderr);
+        let reference_b = out.stdout.trim().to_string();
+        let (status, summary) = get_json_status(&cli, &format!("{}/api/summary", sb.webui_url()))
+            .await
+            .expect("summary before show");
+        assert_eq!(status, 200);
+        let focused_before = summary["active_session_key"].clone();
+        assert!(
+            focused_before.is_string(),
+            "creating {reference_b} focuses it: {summary}"
+        );
+        let out = run_shell_cli(
+            &sb.webui_url(),
+            &project_dir,
+            root.path(),
+            &["sessions", "show", &reference_a],
+            &[],
+        )
+        .await;
+        assert!(out.success(), "show the other session: {}", out.stderr);
+        let (_, summary) = get_json_status(&cli, &format!("{}/api/summary", sb.webui_url()))
+            .await
+            .expect("summary after show");
+        assert_eq!(
+            summary["active_session_key"], focused_before,
+            "showing {reference_a} must not move the focus pointer away from {reference_b}: {summary}"
+        );
+
+        // 5) fakeacp `perm`：--wait 泊车 → 3（stderr 带 request_id/tool_name/args）
+        //    → approvals answer allow_once → 再等 → 0。复用第一个占位。
+        let acp_ref = reference_a;
+        let out = run_shell_cli(
+            &sb.webui_url(),
+            &project_dir,
+            root.path(),
+            &["message", &acp_ref, "perm", "--wait", "--timeout", "120"],
+            &[],
+        )
+        .await;
+        assert_eq!(
+            out.code,
+            Some(3),
+            "a parked approval exits 3: stdout={} stderr={}",
+            out.stdout,
+            out.stderr
+        );
+        assert!(
+            out.stderr.contains("tc-"),
+            "stderr names the request id: {}",
+            out.stderr
+        );
+        assert!(
+            out.stderr.contains("Bash"),
+            "stderr names the tool: {}",
+            out.stderr
+        );
+        assert!(
+            out.stderr.contains("rm -rf /"),
+            "stderr carries the tool arguments: {}",
+            out.stderr
+        );
+
+        let out = run_shell_cli(
+            &sb.webui_url(),
+            &project_dir,
+            root.path(),
+            &["approvals", "list", &acp_ref, "--json"],
+            &[],
+        )
+        .await;
+        assert!(out.success(), "approvals list: {}", out.stderr);
+        let approvals: serde_json::Value =
+            serde_json::from_str(&out.stdout).expect("approvals json");
+        let request_id = approvals["approvals"]
+            .as_array()
+            .and_then(|rows| rows.first())
+            .and_then(|row| row["request_id"].as_str())
+            .expect("a parked request id")
+            .to_string();
+        let out = run_shell_cli(
+            &sb.webui_url(),
+            &project_dir,
+            root.path(),
+            &["approvals", "answer", &request_id, "allow_once"],
+            &[],
+        )
+        .await;
+        assert!(out.success(), "approvals answer: {}", out.stderr);
+        assert!(
+            out.stdout.contains("delivered"),
+            "the answer is reported as delivered: {}",
+            out.stdout
+        );
+        let out = run_shell_cli(
+            &sb.webui_url(),
+            &project_dir,
+            root.path(),
+            &["watch", &acp_ref, "--until", "done", "--timeout", "120"],
+            &[],
+        )
+        .await;
+        assert_eq!(
+            out.code,
+            Some(0),
+            "the allowed turn settles to done: stdout={} stderr={}",
+            out.stdout,
+            out.stderr
+        );
+
+        // 6) 失败终态 → 1（`crash` 让 ACP 桩中途 exit(1)）。
+        let out = run_shell_cli(
+            &sb.webui_url(),
+            &project_dir,
+            root.path(),
+            &[
+                "new",
+                "crash",
+                "--agent",
+                "fakeacp",
+                "--wait",
+                "--timeout",
+                "120",
+            ],
+            &[],
+        )
+        .await;
+        assert_eq!(
+            out.code,
+            Some(1),
+            "a failed terminal phase exits 1: stdout={} stderr={}",
+            out.stdout,
+            out.stderr
+        );
+        assert!(!out.stderr.is_empty(), "the failure is reported on stderr");
+
+        // 7) 不可达地址 → 4（借一个已释放的端口；绝不碰 9797）。
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind dead port");
+        let dead = listener.local_addr().expect("dead addr");
+        drop(listener);
+        let out = run_shell_cli(
+            &format!("http://{dead}"),
+            &project_dir,
+            root.path(),
+            &["status"],
+            &[],
+        )
+        .await;
+        assert_eq!(
+            out.code,
+            Some(4),
+            "unreachable exits 4: stdout={} stderr={}",
+            out.stdout,
+            out.stderr
+        );
+        assert!(
+            out.stderr.contains(&dead.to_string()),
+            "stderr names the address: {}",
+            out.stderr
+        );
+
+        // 8) 用法错 → 2（组缺子命令；clap 直接拒绝，不发请求）。
+        let out = run_shell_cli(
+            &sb.webui_url(),
+            &project_dir,
+            root.path(),
+            &["sessions"],
+            &[],
+        )
+        .await;
+        assert_eq!(out.code, Some(2), "usage error exits 2: {}", out.stderr);
+
+        // 9) CLI 零落盘：全新的空 HOME/SEBAS_HOME 跑 status，目录仍为空。
+        let empty_home = tempfile::Builder::new()
+            .prefix("sebas-shell-empty-")
+            .tempdir()
+            .expect("create empty home");
+        let out = run_shell_cli(
+            &sb.webui_url(),
+            &project_dir,
+            empty_home.path(),
+            &["status"],
+            &[],
+        )
+        .await;
+        assert!(out.success(), "status from an empty home: {}", out.stderr);
+        let residue: Vec<_> = std::fs::read_dir(empty_home.path())
+            .expect("read empty home")
+            .collect();
+        assert!(
+            residue.is_empty(),
+            "sebas shell must write nothing under HOME/SEBAS_HOME: {residue:?}"
+        );
+    }
+}
+
+mod shell_cli_tasks {
+    use super::task_center::{bd_available, bd_bin, task_center_root};
+    use super::*;
+
+    /// 任务中心动词的进程级旅程：项目解析（隐式祖先 / 显式 id / 不自动注册）、
+    /// 全部十个动词、409 点名持有者。项目目录钉在 `/tmp/sebas-task-center-*`
+    /// （仓库之外——`bd init` 的祖先发现不得命中操作员真实 `.beads`）。
+    #[tokio::test]
+    #[ignore = "process-level e2e; run with -- --ignored or invoke testsuite-e2e"]
+    async fn shell_task_verbs_journey() {
+        if !bd_available() {
+            panic!(
+                "任务中心 e2e 需要 bd >= 1.3.4：把 {} 指向可执行文件或加入 PATH",
+                sebas_webui::beads_client::BD_BIN_ENV
+            );
+        }
+        let sb = Sandbox::new("testsuite_e2e", "shell-cli-tasks");
+        let root = task_center_root();
+        let project_dir = root.path().join("task-project");
+        std::fs::create_dir_all(&project_dir).expect("mkdir task project");
+        let project_path = forward_slash(&project_dir);
+        let root_path = forward_slash(root.path());
+
+        let _core = sb.spawn_core_extra(&[
+            ("SEBAS_WORKSPACE_ROOT", root_path.as_str()),
+            ("SEBAS_HOME", root_path.as_str()),
+            ("HOME", root_path.as_str()),
+            ("BEADS_ACTOR", "alice"),
+        ]);
+        let cli = http_client();
+        wait_reachable(&cli, &sb).await;
+
+        let (status, project) = post_json(
+            &cli,
+            &format!("{}/api/projects", sb.webui_url()),
+            serde_json::json!({ "path": project_path }),
+        )
+        .await
+        .expect("register task project");
+        assert_eq!(status, 201, "register project: {project}");
+        let project_id = project["id"].as_str().expect("project id").to_string();
+
+        // 项目解析：cwd = 项目目录 → 最近已注册祖先（stderr 一行 notice）。
+        let out = run_shell_cli(
+            &sb.webui_url(),
+            &project_dir,
+            root.path(),
+            &[
+                "tasks",
+                "create",
+                "--title",
+                "Ship the shell CLI",
+                "--description",
+                "process-level e2e",
+                "--reviewer",
+                "claude",
+                "--json",
+            ],
+            &[],
+        )
+        .await;
+        assert_eq!(out.code, Some(0), "tasks create: {}", out.stderr);
+        assert!(
+            out.stderr.contains("reused"),
+            "the nearest registered ancestor is reported on stderr: {}",
+            out.stderr
+        );
+        let created: serde_json::Value = serde_json::from_str(&out.stdout).expect("create json");
+        let task_id = created["id"].as_str().expect("task id").to_string();
+        assert_eq!(created["status"], "open");
+        assert_eq!(created["metadata"]["reviewer"], "claude");
+
+        // list / show（隐式项目解析）。
+        let out = run_shell_cli(
+            &sb.webui_url(),
+            &project_dir,
+            root.path(),
+            &["tasks", "list", "--json"],
+            &[],
+        )
+        .await;
+        assert!(out.success(), "tasks list: {}", out.stderr);
+        let board: serde_json::Value = serde_json::from_str(&out.stdout).expect("list json");
+        assert!(
+            board["tasks"]
+                .as_array()
+                .is_some_and(|rows| rows.iter().any(|row| row["id"] == task_id.as_str())),
+            "the created task is listed: {board}"
+        );
+        let out = run_shell_cli(
+            &sb.webui_url(),
+            &project_dir,
+            root.path(),
+            &["tasks", "show", &task_id, "--json"],
+            &[],
+        )
+        .await;
+        assert!(out.success(), "tasks show: {}", out.stderr);
+        let shown: serde_json::Value = serde_json::from_str(&out.stdout).expect("show json");
+        assert_eq!(shown["title"], "Ship the shell CLI");
+        assert_eq!(shown["description"], "process-level e2e");
+
+        // claim → release → assign → review。
+        let out = run_shell_cli(
+            &sb.webui_url(),
+            &project_dir,
+            root.path(),
+            &["tasks", "claim", &task_id, "--json"],
+            &[],
+        )
+        .await;
+        assert!(out.success(), "tasks claim: {}", out.stderr);
+        let claimed: serde_json::Value = serde_json::from_str(&out.stdout).expect("claim json");
+        assert_eq!(claimed["status"], "in_progress");
+        assert_eq!(claimed["assignee"], "alice");
+
+        let out = run_shell_cli(
+            &sb.webui_url(),
+            &project_dir,
+            root.path(),
+            &["tasks", "release", &task_id, "--json"],
+            &[],
+        )
+        .await;
+        assert!(out.success(), "tasks release: {}", out.stderr);
+        let released: serde_json::Value = serde_json::from_str(&out.stdout).expect("release json");
+        assert_eq!(released["status"], "open");
+
+        let out = run_shell_cli(
+            &sb.webui_url(),
+            &project_dir,
+            root.path(),
+            &["tasks", "assign", &task_id, "claude", "--json"],
+            &[],
+        )
+        .await;
+        assert!(out.success(), "tasks assign: {}", out.stderr);
+        let assigned: serde_json::Value = serde_json::from_str(&out.stdout).expect("assign json");
+        assert_eq!(assigned["assignee"], "claude");
+
+        let out = run_shell_cli(
+            &sb.webui_url(),
+            &project_dir,
+            root.path(),
+            &["tasks", "review", &task_id, "--json"],
+            &[],
+        )
+        .await;
+        assert!(out.success(), "tasks review: {}", out.stderr);
+        let reviewed: serde_json::Value = serde_json::from_str(&out.stdout).expect("review json");
+        assert!(
+            reviewed["labels"]
+                .as_array()
+                .is_some_and(|labels| labels.iter().any(|label| label == "in-review")),
+            "review adds the in-review label: {reviewed}"
+        );
+
+        // comment / close / refresh（close 用显式 --project <id>）。
+        let out = run_shell_cli(
+            &sb.webui_url(),
+            &project_dir,
+            root.path(),
+            &["tasks", "comment", &task_id, "looks good", "--json"],
+            &[],
+        )
+        .await;
+        assert!(out.success(), "tasks comment: {}", out.stderr);
+        let comment: serde_json::Value = serde_json::from_str(&out.stdout).expect("comment json");
+        assert_eq!(comment["text"], "looks good");
+        assert_eq!(comment["author"], "alice");
+
+        let out = run_shell_cli(
+            &sb.webui_url(),
+            &project_dir,
+            root.path(),
+            &[
+                "tasks",
+                "--project",
+                &project_id,
+                "close",
+                &task_id,
+                "--reason",
+                "reviewed",
+                "--json",
+            ],
+            &[],
+        )
+        .await;
+        assert!(out.success(), "tasks close: {}", out.stderr);
+        let closed: serde_json::Value = serde_json::from_str(&out.stdout).expect("close json");
+        assert_eq!(closed["status"], "closed");
+        assert_eq!(closed["close_reason"], "reviewed");
+
+        let out = run_shell_cli(
+            &sb.webui_url(),
+            &project_dir,
+            root.path(),
+            &["tasks", "refresh", "--json"],
+            &[],
+        )
+        .await;
+        assert!(out.success(), "tasks refresh: {}", out.stderr);
+        let refreshed: serde_json::Value = serde_json::from_str(&out.stdout).expect("refresh json");
+        assert!(
+            refreshed["tasks"].as_array().is_some_and(|rows| rows
+                .iter()
+                .any(|row| { row["id"] == task_id.as_str() && row["status"] == "closed" })),
+            "refresh reloads the closed board: {refreshed}"
+        );
+        assert!(refreshed["last_seq"].is_number(), "{refreshed}");
+
+        // 409：他人（bob）认领后 CLI claim → 1，stderr 点名持有者。
+        let out = run_shell_cli(
+            &sb.webui_url(),
+            &project_dir,
+            root.path(),
+            &["tasks", "create", "--title", "Conflicted task", "--json"],
+            &[],
+        )
+        .await;
+        assert!(out.success(), "second create: {}", out.stderr);
+        let second: serde_json::Value = serde_json::from_str(&out.stdout).expect("second create");
+        let second_id = second["id"].as_str().expect("second task id").to_string();
+        let claim_as_bob = tokio::process::Command::new(bd_bin())
+            .arg("-C")
+            .arg(&project_dir)
+            .arg("--json")
+            .arg("--no-color")
+            .arg("--actor")
+            .arg("bob")
+            .args(["update", &second_id, "--claim"])
+            .output()
+            .await
+            .expect("bd claim as bob");
+        assert!(
+            claim_as_bob.status.success(),
+            "bd claim as bob: {}{}",
+            String::from_utf8_lossy(&claim_as_bob.stdout),
+            String::from_utf8_lossy(&claim_as_bob.stderr)
+        );
+        let out = run_shell_cli(
+            &sb.webui_url(),
+            &project_dir,
+            root.path(),
+            &["tasks", "claim", &second_id],
+            &[],
+        )
+        .await;
+        assert_eq!(
+            out.code,
+            Some(1),
+            "a lost claim race exits 1: stdout={} stderr={}",
+            out.stdout,
+            out.stderr
+        );
+        assert!(
+            out.stderr.contains("bob"),
+            "the server names the holder: {}",
+            out.stderr
+        );
+
+        // 不自动注册：项目外的 cwd 解析不到已注册祖先 → 2，注册表不变。
+        let elsewhere = tempfile::Builder::new()
+            .prefix("sebas-shell-elsewhere-")
+            .tempdir()
+            .expect("create elsewhere dir");
+        let out = run_shell_cli(
+            &sb.webui_url(),
+            elsewhere.path(),
+            root.path(),
+            &["tasks", "list"],
+            &[],
+        )
+        .await;
+        assert_eq!(
+            out.code,
+            Some(2),
+            "an unregistered cwd exits 2: stdout={} stderr={}",
+            out.stdout,
+            out.stderr
+        );
+        let (status, projects) = get_json_status(&cli, &format!("{}/api/projects", sb.webui_url()))
+            .await
+            .expect("projects after failed resolution");
+        assert_eq!(status, 200);
+        assert_eq!(
+            projects["projects"].as_array().map(Vec::len),
+            Some(1),
+            "tasks verbs never auto-register a project: {projects}"
+        );
+    }
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// add-shell-cli 8.1（review 补口）：`sebas shell` 的**鉴权**进程级旅程
+//
+// 两种模式各起一个一次性工作台：`token`（`[service.webui] auth = "token"` +
+// `SEBAS_WEBUI_TOKEN`）与 `rbac`（`auth = "rbac"` + `SEBAS_WEBUI_AUTH_DB` +
+// `SEBAS_WEBUI_USER` / `SEBAS_WEBUI_PASSWORD` 引导建 root）。工作台状态、
+// HOME、auth.db、workspace/skills/media 全部钉进 `/tmp/sebas-shell-auth-*`，
+// 端口取 probed 空闲端口（≠ 9797），凭据全是沙箱字面量——零真实凭据、不需要
+// `bd`。登录限速是 5 次 / 30s（按来源 IP，成功登录即清零），所以每个用例最多
+// 两次登录尝试，且成功的那次先跑。
+// ═══════════════════════════════════════════════════════════════════════════
+
+mod shell_cli_auth {
+    use super::*;
+
+    const TOKEN: &str = "sandbox-shell-token";
+    const RBAC_USER: &str = "operator";
+    const RBAC_PASSWORD: &str = "sandbox-shell-password";
+
+    /// 鉴权沙箱：落点根在 `/tmp/sebas-shell-auth-*`，配置里的 workspace /
+    /// skills / media 一并改钉过去，并往 `[service.webui]` 追加 auth 模式。
+    fn auth_sandbox(sub: &str, auth_mode: &str) -> (Sandbox, tempfile::TempDir) {
+        let sb = Sandbox::new("testsuite_e2e", sub);
+        let root = tempfile::Builder::new()
+            .prefix("sebas-shell-auth-")
+            .tempdir_in("/tmp")
+            .expect("create /tmp auth sandbox");
+        repin_sandbox_config(&sb, root.path());
+        for dir in ["downloads", "agents-skills", "work"] {
+            std::fs::create_dir_all(root.path().join(dir)).expect("mkdir sandbox dir");
+        }
+        let config = std::fs::read_to_string(&sb.config_path).expect("read sandbox config");
+        assert!(
+            config.contains("[service.webui]"),
+            "config must still carry [service.webui]: {config}"
+        );
+        // `[service.webui]` 是模板的最后一节，直接追加键即落在该表内。
+        std::fs::write(
+            &sb.config_path,
+            format!("{config}\nauth = \"{auth_mode}\"\ntask_center_enabled = false\n"),
+        )
+        .expect("append auth mode");
+        (sb, root)
+    }
+
+    /// 鉴权沙箱的就绪探针：`/health` 免鉴权（`/api/summary` 在鉴权模式下
+    /// 无凭据恒 401，`wait_reachable` 用不了）。
+    async fn wait_health(cli: &reqwest::Client, sb: &Sandbox) {
+        let url = format!("{}/health", sb.webui_url());
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            if let Ok(resp) = cli.get(&url).send().await
+                && let Ok(body) = resp.text().await
+                && body.trim() == "ok"
+            {
+                return;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "workbench never served /health within 30s; log at {}",
+                sb.core_log.display()
+            );
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    }
+
+    /// token 模式：带 `SEBAS_WEBUI_TOKEN` 成功；不带 → 5 且 stderr 点名模式与 env。
+    #[tokio::test]
+    #[ignore = "process-level e2e; run with -- --ignored or invoke testsuite-e2e"]
+    async fn shell_token_auth_journey() {
+        let (sb, root) = auth_sandbox("shell-cli-auth-token", "token");
+        let root_path = forward_slash(root.path());
+        let _core = sb.spawn_core_extra(&[
+            ("SEBAS_HOME", root_path.as_str()),
+            ("HOME", root_path.as_str()),
+            ("SEBAS_WORKSPACE_ROOT", root_path.as_str()),
+            ("SEBAS_WEBUI_TOKEN", TOKEN),
+        ]);
+        let cli = http_client();
+        wait_health(&cli, &sb).await;
+        assert_ne!(sb.webui_port, 9797, "sandbox must never bind 9797");
+
+        // 1) 带 token：Bearer 生效，动词成功。
+        let out = run_shell_cli(
+            &sb.webui_url(),
+            root.path(),
+            root.path(),
+            &["status"],
+            &[("SEBAS_WEBUI_TOKEN", TOKEN)],
+        )
+        .await;
+        assert_eq!(
+            out.code,
+            Some(0),
+            "token 模式带凭据必须成功: stdout={} stderr={}",
+            out.stdout,
+            out.stderr
+        );
+
+        // 2) `whoami --json`：逐字透传服务端身份面（mode=token、已认证）。
+        let out = run_shell_cli(
+            &sb.webui_url(),
+            root.path(),
+            root.path(),
+            &["whoami", "--json"],
+            &[("SEBAS_WEBUI_TOKEN", TOKEN)],
+        )
+        .await;
+        assert!(out.success(), "whoami: {}", out.stderr);
+        let me: serde_json::Value = serde_json::from_str(&out.stdout).expect("whoami json");
+        assert_eq!(me["mode"], "token", "{me}");
+        assert_eq!(me["authenticated"], true, "{me}");
+
+        // 3) 不带凭据：401 → 退出 5，stderr 点名模式与所需 env，stdout 无数据。
+        let out = run_shell_cli(&sb.webui_url(), root.path(), root.path(), &["status"], &[]).await;
+        assert_eq!(
+            out.code,
+            Some(5),
+            "无凭据必须退出 5: stdout={} stderr={}",
+            out.stdout,
+            out.stderr
+        );
+        assert!(
+            out.stderr.contains("token"),
+            "stderr 点名鉴权模式: {}",
+            out.stderr
+        );
+        assert!(
+            out.stderr.contains("SEBAS_WEBUI_TOKEN"),
+            "stderr 点名所需 env: {}",
+            out.stderr
+        );
+        assert!(
+            out.stdout.is_empty(),
+            "鉴权失败不得往 stdout 写数据: {:?}",
+            out.stdout
+        );
+    }
+
+    /// rbac 模式：正确凭据登录一次即成功；口令错 / 无凭据 → 5。
+    #[tokio::test]
+    #[ignore = "process-level e2e; run with -- --ignored or invoke testsuite-e2e"]
+    async fn shell_rbac_auth_journey() {
+        let (sb, root) = auth_sandbox("shell-cli-auth-rbac", "rbac");
+        let root_path = forward_slash(root.path());
+        let auth_db = forward_slash(&root.path().join("auth.db"));
+        let _core = sb.spawn_core_extra(&[
+            ("SEBAS_HOME", root_path.as_str()),
+            ("HOME", root_path.as_str()),
+            ("SEBAS_WORKSPACE_ROOT", root_path.as_str()),
+            ("SEBAS_WEBUI_AUTH_DB", auth_db.as_str()),
+            ("SEBAS_WEBUI_USER", RBAC_USER),
+            ("SEBAS_WEBUI_PASSWORD", RBAC_PASSWORD),
+        ]);
+        let cli = http_client();
+        wait_health(&cli, &sb).await;
+        assert_ne!(sb.webui_port, 9797, "sandbox must never bind 9797");
+        assert!(
+            root.path().join("auth.db").exists(),
+            "rbac 用户库必须落在沙箱根内: {}",
+            auth_db
+        );
+
+        // 1) 正确凭据：每进程登录一次，cookie 只在内存，动词成功。
+        let out = run_shell_cli(
+            &sb.webui_url(),
+            root.path(),
+            root.path(),
+            &["whoami", "--json"],
+            &[
+                ("SEBAS_SHELL_USER", RBAC_USER),
+                ("SEBAS_SHELL_PASSWORD", RBAC_PASSWORD),
+            ],
+        )
+        .await;
+        assert_eq!(
+            out.code,
+            Some(0),
+            "rbac 正确凭据必须成功: stdout={} stderr={}",
+            out.stdout,
+            out.stderr
+        );
+        let me: serde_json::Value = serde_json::from_str(&out.stdout).expect("whoami json");
+        assert_eq!(me["mode"], "rbac", "{me}");
+        assert_eq!(me["authenticated"], true, "{me}");
+        assert_eq!(me["username"], RBAC_USER, "{me}");
+
+        // 2) 口令错：登录 401 → 退出 5，stderr 点名模式与所需 env
+        //    （上一条成功登录已清零限速，这里只消耗 1 次，远低于 5 次 / 30s）。
+        let out = run_shell_cli(
+            &sb.webui_url(),
+            root.path(),
+            root.path(),
+            &["status"],
+            &[
+                ("SEBAS_SHELL_USER", RBAC_USER),
+                ("SEBAS_SHELL_PASSWORD", "wrong-password"),
+            ],
+        )
+        .await;
+        assert_eq!(
+            out.code,
+            Some(5),
+            "口令错必须退出 5: stdout={} stderr={}",
+            out.stdout,
+            out.stderr
+        );
+        assert!(out.stderr.contains("rbac"), "stderr 点名模式: {}", out.stderr);
+        assert!(
+            out.stderr.contains("SEBAS_SHELL_USER"),
+            "stderr 点名所需 env: {}",
+            out.stderr
+        );
+        assert!(
+            out.stdout.is_empty(),
+            "鉴权失败不得往 stdout 写数据: {:?}",
+            out.stdout
+        );
+
+        // 3) 无凭据：不发登录请求（不消耗限速），API 401 → 退出 5。
+        let out = run_shell_cli(&sb.webui_url(), root.path(), root.path(), &["status"], &[]).await;
+        assert_eq!(
+            out.code,
+            Some(5),
+            "rbac 无凭据必须退出 5: stdout={} stderr={}",
+            out.stdout,
+            out.stderr
+        );
+        assert!(
+            out.stderr.contains("SEBAS_SHELL_PASSWORD"),
+            "stderr 点名所需 env: {}",
+            out.stderr
+        );
     }
 }
