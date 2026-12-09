@@ -8,6 +8,7 @@ boundary that keeps the runtime reusable by any component without first dependin
 on the persistence runtime.
 
 ## Requirements
+
 ### Requirement: Single-threaded actor execution
 
 The shared actor runtime SHALL execute each actor on its own named thread, owning its state exclusively, and SHALL process one command at a time. A command SHALL be a value of the actor's single command type and SHALL produce a typed reply. The mailbox SHALL be bounded: a caller awaiting a reply SHALL wait for capacity rather than growing the queue without limit. Actor startup SHALL complete a readiness handshake before the owner returns, so an initialization failure is reported to the caller instead of surfacing as later send failures. A panicking handler SHALL terminate the actor thread and close its mailbox; in-flight replies SHALL fail, and subsequent sends SHALL report a closed mailbox. Supervision and restart are outside this runtime.
