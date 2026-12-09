@@ -445,7 +445,11 @@ pub fn delete_provider_and_clear_default(id: &str) -> anyhow::Result<PersistedSt
 /// 字段 = 非法 payload，mutation 以 typed rejection 拒绝（不静默吞错）。
 /// `name` 是卡片表单写入的展示名；其余与 router `ProviderConfig` /
 /// `/provider` 表单字段一一对应。
-const PROVIDER_ITEM_KNOWN_FIELDS: &[&str] = &[
+///
+/// （revamp-provider-editor 1.1）公开只读：BFF 的 PUT merge 需要同一份清单
+/// 才能把「未知字段」原样透传回域层校验（单一定义，避免 merge 与写入校验
+/// 各自维护一份而漂移）。
+pub const PROVIDER_ITEM_KNOWN_FIELDS: &[&str] = &[
     "name",
     "preset",
     "base_url_anthropic",
