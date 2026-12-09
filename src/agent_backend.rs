@@ -3129,6 +3129,7 @@ mod tests {
             api_key: "sk-ds".into(),
             default_model: "ds-chat".into(),
             available_models: vec!["ds-chat".into(), "ds-reasoner".into()],
+            fake: false,
         }));
 
         assert_eq!(assembly.unavailable_cause(), None);
@@ -3179,6 +3180,7 @@ mod tests {
             api_key: "sk-ds".into(),
             default_model: "ds-chat".into(),
             available_models: vec!["ds-chat".into()],
+            fake: false,
         }));
         let key = backend
             .open_session(String::new(), None, None, SessionMode::Ask, None)

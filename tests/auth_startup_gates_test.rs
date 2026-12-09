@@ -152,10 +152,10 @@ impl Workbench {
                     self.stderr()
                 );
             }
-            if let Some((status, _body)) = http_get(host, port, "/health", &[]) {
-                if status == 200 {
-                    return;
-                }
+            if let Some((status, _body)) = http_get(host, port, "/health", &[])
+                && status == 200
+            {
+                return;
             }
             if Instant::now() >= deadline {
                 let _ = self.child.kill();
@@ -269,7 +269,7 @@ fn rbac_with_zero_users_refuses_startup_and_names_both_bootstrap_paths() {
         &sb,
         host,
         port,
-        &mut sb.command()
+        sb.command()
             .args(["--host", "127.0.0.1", "--port", &port.to_string()]),
     );
     assert!(
@@ -296,7 +296,7 @@ fn token_mode_without_env_token_refuses_startup_and_names_the_variable() {
         &sb,
         host,
         port,
-        &mut sb.command()
+        sb.command()
             .args(["--host", "127.0.0.1", "--port", &port.to_string()]),
     );
     assert!(
@@ -316,7 +316,7 @@ fn token_mode_with_empty_env_token_refuses_startup() {
         &sb,
         host,
         port,
-        &mut sb.command()
+        sb.command()
             .env("SEBAS_WEBUI_TOKEN", "   ")
             .args(["--host", "127.0.0.1", "--port", &port.to_string()]),
     );
@@ -339,7 +339,7 @@ fn non_loopback_bind_without_auth_or_opt_in_refuses_startup() {
         &sb,
         host,
         port,
-        &mut sb.command()
+        sb.command()
             .args(["--host", &host.to_string(), "--port", &port.to_string()]),
     );
     assert!(
@@ -366,7 +366,7 @@ fn non_loopback_bind_allowed_by_config_key_serves_and_warns() {
     sb.write_config(port, "allow_non_loopback_bind = true\n");
 
     let mut wb = Workbench::spawn(
-        &mut sb.command()
+        sb.command()
             .args(["--host", &host.to_string(), "--port", &port.to_string()]),
         sb.path(),
     );
@@ -392,7 +392,7 @@ fn non_loopback_bind_allowed_by_cli_flag_serves_and_warns() {
     sb.write_config(port, "");
 
     let mut wb = Workbench::spawn(
-        &mut sb.command().args([
+        sb.command().args([
             "--allow-non-loopback-bind",
             "--host",
             &host.to_string(),
@@ -419,7 +419,7 @@ fn non_loopback_bind_allowed_by_configured_token_auth() {
     sb.write_config(port, "auth = \"token\"\n");
 
     let mut wb = Workbench::spawn(
-        &mut sb.command()
+        sb.command()
             .env("SEBAS_WEBUI_TOKEN", "sandbox-token-value")
             .args(["--host", &host.to_string(), "--port", &port.to_string()]),
         sb.path(),
@@ -463,7 +463,7 @@ fn rbac_env_bootstrap_creates_root_and_serves_on_loopback() {
     sb.write_config(port, "auth = \"rbac\"\n");
 
     let mut wb = Workbench::spawn(
-        &mut sb.command()
+        sb.command()
             .env("SEBAS_WEBUI_USER", "operator")
             .env("SEBAS_WEBUI_PASSWORD", "sandbox-password")
             .args(["--host", "127.0.0.1", "--port", &port.to_string()]),

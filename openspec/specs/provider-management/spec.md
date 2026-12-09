@@ -85,6 +85,11 @@ parameters SHALL be resolved from the local static table by id, and an unknown i
 SHALL fall back to the documented default and be labelled unknown rather than guessed
 from its name. Any error message SHALL be sanitized of key material.
 
+A provider row that declares itself an in-process fake provider (`protocol = "fake"`) has no
+upstream to query: its probe SHALL answer with the scenario-model catalogue (`test`,
+`test/text`, `test/long`, `test/thinking`, `test/tool-use`, `test/tools-parallel`,
+`test/full`, `test/empty`, `test/error`) and SHALL NOT issue any request or require a key.
+
 For the workbench settings surface, the probe entry SHALL live inside the provider
 editor and its result SHALL replace the editor's in-memory model list wholesale
 (deduplicated by id; existing entries whose ids survive the fetch keep their manually
@@ -131,7 +136,7 @@ code-table data unchanged.
 
 #### Scenario: probe without usable base URL
 
-- **WHEN** a provider defines no base URL in any slot
+- **WHEN** a provider that is not an in-process fake provider defines no base URL in any slot
 - **THEN** the editor renders no probe entry for it
 
 #### Scenario: upstream parameters are not invented
@@ -145,6 +150,12 @@ code-table data unchanged.
 - **WHEN** the probe succeeds or fails
 - **THEN** neither the result presentation nor the error text contains the
   provider's key or the `api_key_env` value
+
+#### Scenario: fake provider probe answers from the scenario catalogue
+
+- **WHEN** the operator probes a provider row with `protocol = "fake"`
+- **THEN** the result lists the scenario models and no upstream request is made
+- **AND** the row needs neither a base URL nor a key to be probed
 
 ### Requirement: Preset data follows the code table
 

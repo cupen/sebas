@@ -19,6 +19,7 @@ invoke testsuite-webui --case auth       # rbac 装配（端口 9898 + Vite 5286
 invoke testsuite-webui --case react-auth # React 入口 + rbac（9892 + Vite 5289）
 invoke testsuite-webui --case token      # token 模式（9891，后端直出、无 Vite）
 invoke testsuite-webui-sandbox          # 人工 GUI 沙箱（端口 9879，前台）
+invoke testsuite-webui-sandbox --fake   # 同上 + 进程内 fake provider（内置内核可达，无假上游进程）
 ```
 
 直接跑（仓库根）：

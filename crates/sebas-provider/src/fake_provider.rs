@@ -7,9 +7,9 @@
 //!
 //! 三个能力面：
 //!
-//! - **场景模型**（`test` / `test/<scenario>`）：按模型名选确定性剧本，零上游
-//!   调用；未知 `test/<x>` 回落 bare `test` 的 echo（fake-provider-upstream
-//!   spec「Scenario models are served by the fake upstream」）。
+//! - **场景模型**（`test` / `test/<scenario>` / `fake` / `fake/<scenario>`）：按
+//!   模型名选确定性剧本，零上游调用；未知段回落 bare `test` 的 echo
+//!   （fake-provider-upstream spec「Scenario models are served by the fake upstream」）。
 //! - **内置确定性规则**（无剧本、非 test 模型）：请求带非空 `tools` 且消息历史
 //!   无 `tool_result` → 首个（优先只读/命令类）tool 的 `tool_use` 块，
 //!   `stop_reason=tool_use`；已含 `tool_result` → 终文本（`end_turn`）；无
@@ -232,6 +232,21 @@ pub fn builtin_response(body: Option<&Value>) -> (Vec<Value>, String) {
     }
 }
 
+/// 内置规则 → 一条完整的 Anthropic message。HTTP 假上游（[`Engine::respond`]）
+/// 与进程内 fake（[`crate::inprocess`]）共用这一份形状与文案。
+pub fn builtin_message(model: &str, body: Option<&Value>) -> AnthropicMessage {
+    let (content, stop_reason) = builtin_response(body);
+    AnthropicMessage {
+        id: "msg_fake_builtin".into(),
+        model: model.to_string(),
+        content,
+        stop_reason,
+        usage: default_usage(),
+        // fake 上游保持单帧 delta 的历史形状（不分块）。
+        chunk_size: None,
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 引擎：scenario 消费 → 内置回落 + journal
 // ---------------------------------------------------------------------------
@@ -332,7 +347,7 @@ impl Engine {
             .as_ref()
             .and_then(|v| v.get("model"))
             .and_then(Value::as_str)
-            && (model == "test" || model.starts_with("test/"))
+            && crate::test_provider::is_scenario_model(model)
         {
             let bytes = axum::body::Bytes::copy_from_slice(raw_body);
             let scenario = crate::test_provider::scenario_from_model(model);
@@ -353,16 +368,8 @@ impl Engine {
         match entry {
             Some(entry) => self.render_scenario(entry, parsed.as_ref(), stream),
             None => {
-                let (content, stop_reason) = builtin_response(parsed.as_ref());
-                let message = AnthropicMessage {
-                    id: "msg_fake_builtin".into(),
-                    model: request_model(parsed.as_ref()).unwrap_or_else(|| "fake-model".into()),
-                    content,
-                    stop_reason,
-                    usage: default_usage(),
-                    // fake 上游保持单帧 delta 的历史形状（不分块）。
-                    chunk_size: None,
-                };
+                let model = request_model(parsed.as_ref()).unwrap_or_else(|| "fake-model".into());
+                let message = builtin_message(&model, parsed.as_ref());
                 if stream {
                     NextResponse::Sse {
                         body: message.sse(),

@@ -174,6 +174,11 @@ dead-core 9895); all of it lives in tasks.py.
    guard against a mis-pinned home. Default bind is `127.0.0.1:9797`; always
    pass `--port` in a sandbox.
 
+   `sebas run` is the same entry point in subcommand form (one process, no
+   supervisor): `sebas run -c <path> --host … --port …` is equivalent, and the
+   flags are accepted on either side of `run` (the one after `run` wins). The
+   other former subcommands (`core`, `webui`, `router`, `ctl`, …) stay refused.
+
 3. Verify over HTTP on the sandbox port (`/health`, `/api/summary`,
    `/api/sessions`, `POST /api/sessions` + `/{key}/message`), and/or open
    `http://127.0.0.1:<sandbox-port>/` — `cargo build` bakes the current
@@ -226,10 +231,27 @@ can read `ok: true` even with an empty agent catalogue (known 偏差，bd
   `--journal <path>` 逐行 NDJSON 记 method/path/headers/body，透传断言（key
   注入、hop-by-hop 不泄漏）全部离线读它完成。**journal 明文记 header——只应
   指向 dummy key 的 fake 上游，绝不可把生产凭据指过去。**
+- **进程内 fake provider（零进程 / 零端口 / 零凭据）**：不需要 journal 或
+  `--scenario` 剧本时用它代替上面的假上游——应答形状逐字同源（同一张场景表 +
+  同一套内置工具环规则），只是传输换成内存帧，解析仍走真实 SSE 链。两种激活面：
+  - provider 级：`POST /api/providers` 登记 `{"name":"fake","protocol":"fake"}`
+    ——**无 `base_url`、无 `api_key`** 即可解析，内置内核立即可达（无需重启）。
+    `models` 可选：声明则按模型面走场景模型；不声明则默认模型落非场景 id
+    `fake-provider` → 内置工具环规则（与既有「故意不登记模型面」的 e2e 形状一致）。
+  - model 级：任意 provider 上把模型名写成 `fake` / `fake/<scenario>`，该回合走
+    进程内 fake（`test/*` **不**拦截——真实 provider 上仍照常出网并如实失败）。
+  - 探测面：fake 行没有上游，`POST /api/providers/{name}/probe` 直接回九个场景
+    模型清单，零网络。fake 行不产 auto-title（标题路径需要 HTTP 端点）。
+  - 人工沙箱：`invoke testsuite-webui-sandbox --fake`（或 `TESTSUITE_FAKE=1`）起
+    一个内置内核可达、只有工作台一个进程的验收沙箱（与 `--native` 同时给出时以
+    `--fake` 为准）。
+  - 边界：Settings → Models 表单没有 protocol 输入框（UI 建不出 fake 行，走 BFF
+    或 `--fake`）；`config.toml` 的 `[provider.*]` 只是表单种子、不喂内核。
 
 场景模型（`test/<scenario>`）住在 `sebas-provider`：请求体的 `model` 决定应答
 形状，未知场景回落到 bare `test` 的 echo，零凭据、零外呼、形状确定——
-**工作台行为类验收默认用它**（native 浏览器装配见 `playwright.native.config.ts`
+**工作台行为类验收默认用它**（载体是上面的进程内 fake 或 `sebas fake-provider`
+独立上游；native 浏览器装配见 `playwright.native.config.ts`
 + `TESTSUITE_NATIVE=1`；进程级 journey 在 `tests/testsuite_e2e_test.rs`）：
 
 | 模型 | 用途 | 确定性形状 |
@@ -247,7 +269,8 @@ can read `ok: true` even with an empty agent catalogue (known 偏差，bd
 **内置 `sebas` 内核的沙箱要点**（own-sebas-agent 4b）：
 
 - **可达性只看 provider 注册表**（`settings.db` providers）：至少一个 provider
-  能解析出 endpoint + key 即可达；空注册表 → `/api/summary` 的 `sebas` body
+  能解析出 endpoint + key（或声明 `protocol = "fake"` 的进程内 fake——见上）即可达；
+  空注册表 → `/api/summary` 的 `sebas` body
   `ok: false`、`POST /api/sessions` 409，cause 指向 Settings → Models（不提
   安装、二进制或 env 变量名）。**注册后无需重启**：provider 槽位是活的，
   下一条请求即可用。
