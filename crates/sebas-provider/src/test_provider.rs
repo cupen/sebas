@@ -22,6 +22,9 @@
 //! | `test/full` | thinking + 正文 + tool_use 混排 | 块序/呈现区分 |
 //! | `test/empty` | 零 content 块完成回合 | 零输出通知 |
 //! | `test/error` | Anthropic 错误体（HTTP 5xx api_error） | 失败呈现/诚实降级 |
+//!
+//! `fake/<scenario>` 与 `fake` 是**同一张表**的第二个前缀（进程内 fake 的显式
+//! 激活名，见 [`crate::inprocess`]），语义逐字相同。
 
 use std::time::Duration;
 
@@ -127,11 +130,44 @@ pub fn scenario_from_name(name: &str) -> Scenario {
 }
 
 /// 请求 body 的 `model` 字段 → 场景。
+///
+/// `test/<scenario>` 与 `fake/<scenario>` 是**同一张场景表**的两个前缀：后者
+/// 是进程内 fake（[`crate::inprocess`]）的显式激活名，语义逐字相同。bare
+/// `test` / `fake` 与未知段一律回落 [`Scenario::Echo`]。
 pub fn scenario_from_model(model: &str) -> Scenario {
-    match model.strip_prefix("test/") {
+    let name = model
+        .strip_prefix("test/")
+        .or_else(|| model.strip_prefix("fake/"));
+    match name {
         Some(rest) => scenario_from_name(rest),
         None => Scenario::Echo,
     }
+}
+
+/// 模型 id 是否由场景表应答（`test` / `test/*` / `fake` / `fake/*`）。
+pub fn is_scenario_model(model: &str) -> bool {
+    model == "test"
+        || model == "fake"
+        || model.starts_with("test/")
+        || model.starts_with("fake/")
+}
+
+/// 场景模型清单（探测面与模型目录展示用；顺序同 [`Scenario`] 声明序）。
+pub fn scenario_model_ids() -> Vec<String> {
+    [
+        Scenario::Echo,
+        Scenario::Text,
+        Scenario::Long,
+        Scenario::Thinking,
+        Scenario::ToolUse,
+        Scenario::ToolsParallel,
+        Scenario::Full,
+        Scenario::Empty,
+        Scenario::Error,
+    ]
+    .iter()
+    .map(|scenario| scenario.name().to_string())
+    .collect()
 }
 
 /// 请求 body → 场景（`model` 缺失/非 JSON → [`Scenario::Echo`]）。
@@ -461,6 +497,15 @@ fn tool_final_text(body: Option<&Value>) -> &'static str {
     }
 }
 
+/// `test/error` 的 Anthropic 错误体（HTTP 5xx + `api_error`）。进程内 fake
+/// （[`crate::inprocess`]）注入失败时用**同一份**正文。
+pub fn anthropic_error_body() -> Value {
+    serde_json::json!({
+        "type": "error",
+        "error": {"type": "api_error", "message": ERROR_MESSAGE},
+    })
+}
+
 /// `test/error`：Anthropic 错误体（HTTP 5xx + `api_error`）。
 fn error_response(proto: WireProtocol) -> Response {
     let status = Scenario::Error.status();
@@ -475,10 +520,7 @@ fn error_response(proto: WireProtocol) -> Response {
             }
         })
     } else {
-        serde_json::json!({
-            "type": "error",
-            "error": {"type": "api_error", "message": ERROR_MESSAGE},
-        })
+        anthropic_error_body()
     };
     Response::builder()
         .status(status)

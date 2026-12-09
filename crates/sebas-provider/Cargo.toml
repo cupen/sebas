@@ -17,6 +17,9 @@ tokio = { version = "1.40", features = ["full"] }
 axum = "0.8"
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "stream"] }
 futures-util = "0.3"
+# 进程内 fake 的 SSE 帧字节流（与 `sebas-llm` 的 `consume_sse` 同一类型）。
+bytes = "1"
+async-trait = "0.1"
 
 [dev-dependencies]
 tempfile = "3"

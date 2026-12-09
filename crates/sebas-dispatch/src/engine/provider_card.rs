@@ -360,21 +360,26 @@ async fn handle_probe(
         return refresh_card(handle, key, _message_id).await;
     };
 
-    // 结果卡的 URL 注脚（展示用；抓取动作本身由 core 抓取实现承载）。解析
-    // 失败即无可用 base url——不发上游请求，直接错误卡（spec：typed
+    // 结果卡的 URL 注脚（展示用；抓取动作本身由 core 抓取实现承载）。进程内
+    // fake 没有上游端点——注脚如实写「进程内 fake（零网络）」，不发任何请求。
+    // 解析失败即无可用 base url——不发上游请求，直接错误卡（spec：typed
     // rejection naming that reason）。
-    let probe_url = match crate::state_store::provider_fetch_target(&item) {
-        Ok((url, _key)) => url,
-        Err(reason) => {
-            let card = build_probe_error_card(name, &reason);
-            return Out::SendCard {
-                key: key.clone(),
-                card,
-                msg_id: None,
-                perm_request_id: None,
-                perm_meta: None,
-                root_id: handle.reply_target(key).await,
-            };
+    let probe_url = if crate::state_store::is_fake_provider_item(&item) {
+        "进程内 fake（零网络）".to_string()
+    } else {
+        match crate::state_store::provider_fetch_target(&item) {
+            Ok((url, _key)) => url,
+            Err(reason) => {
+                let card = build_probe_error_card(name, &reason);
+                return Out::SendCard {
+                    key: key.clone(),
+                    card,
+                    msg_id: None,
+                    perm_request_id: None,
+                    perm_meta: None,
+                    root_id: handle.reply_target(key).await,
+                };
+            }
         }
     };
 
@@ -839,6 +844,10 @@ pub(crate) fn effective_field(item: &Item, field: &str) -> Option<String> {
 /// （`sebas_provider::probe::fetch_models`：5s 超时、`data[].id`、错误净化）。
 /// 成功返回 model id 列表，失败给单行净化原因。
 pub async fn fetch_models_for_item(item: &Item) -> Result<Vec<String>, String> {
+    // 进程内 fake：没有上游可抓，探测面给场景模型清单（零网络）。
+    if crate::state_store::is_fake_provider_item(item) {
+        return Ok(sebas_provider::inprocess::scenario_model_ids());
+    }
     let (url, key) = crate::state_store::provider_fetch_target(item)?;
     sebas_provider::probe::fetch_models(&sebas_provider::probe::fetch_client(), &url, key.as_deref())
         .await
@@ -981,6 +990,19 @@ mod tests {
             Value::String(format!("{name}-model")),
         );
         m
+    }
+
+    /// 进程内 fake 行：表单的「获取模型列表」入口零网络返回场景清单（无端点、
+    /// 无凭据也不拒绝）。
+    #[tokio::test]
+    async fn fake_item_fetch_returns_the_scenario_catalogue_without_network() {
+        let mut m = Map::new();
+        m.insert("name".into(), Value::String("fake".into()));
+        m.insert("protocol".into(), Value::String("fake".into()));
+        let models = fetch_models_for_item(&m).await.expect("fake probe");
+        assert_eq!(models.len(), 9);
+        assert!(models.contains(&"test/text".to_string()));
+        assert!(models.contains(&"test/error".to_string()));
     }
 
     /// openspec/specs/provider-management/spec.md：所有走 FileStore / state_store 的测试需要

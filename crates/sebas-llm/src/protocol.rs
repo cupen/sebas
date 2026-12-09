@@ -57,7 +57,10 @@ pub(crate) fn completion_http(timeout: Duration) -> reqwest::Client {
 }
 
 /// 非 2xx 响应 → 具名类别（错误正文只截断带上游文案）。
-pub(crate) fn status_error(status: reqwest::StatusCode, body: String) -> LlmError {
+///
+/// `pub`：进程内 fake 上游（`sebas-provider`）注入错误时必须走**同一套**分类
+/// 与文案，否则 HTTP 假上游与进程内假上游的失败呈现会漂移。
+pub fn status_error(status: reqwest::StatusCode, body: String) -> LlmError {
     let kind = match status.as_u16() {
         401 | 403 => LlmErrorKind::Authentication,
         429 => LlmErrorKind::RateLimited,

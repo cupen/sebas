@@ -76,22 +76,28 @@ impl AnthropicMessagesClient {
     }
 
     pub(crate) fn request_body(&self, req: &LlmRequest) -> serde_json::Value {
-        serde_json::json!({
-            "model": req.model,
-            "max_tokens": req.max_tokens,
-            "stream": true,
-            "system": req.system,
-            "messages": req.messages.iter().map(|m: &Message| serde_json::json!({
-                "role": m.role,
-                "content": strip_thinking(&m.content),
-            })).collect::<Vec<_>>(),
-            "tools": req.tools.iter().map(|t| serde_json::json!({
-                "name": t.name,
-                "description": t.description,
-                "input_schema": t.parameters,
-            })).collect::<Vec<_>>(),
-        })
+        request_body(req)
     }
+}
+
+/// Anthropic Messages 流式请求体：形状的**唯一**事实源（`stream: true`）。
+/// 进程内 fake 上游据同一形状判定工具环规则与回显文本，避免两处各写一份。
+pub fn request_body(req: &LlmRequest) -> serde_json::Value {
+    serde_json::json!({
+        "model": req.model,
+        "max_tokens": req.max_tokens,
+        "stream": true,
+        "system": req.system,
+        "messages": req.messages.iter().map(|m: &Message| serde_json::json!({
+            "role": m.role,
+            "content": strip_thinking(&m.content),
+        })).collect::<Vec<_>>(),
+        "tools": req.tools.iter().map(|t| serde_json::json!({
+            "name": t.name,
+            "description": t.description,
+            "input_schema": t.parameters,
+        })).collect::<Vec<_>>(),
+    })
 }
 
 #[async_trait]

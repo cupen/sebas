@@ -619,6 +619,14 @@ pub async fn providers_mutation(
 /// 密钥解析优先级：条目明文 `api_key` → 条目 `api_key_env` → preset 代码表
 /// `api_key_env`（preset 派生条目不落盘 env 名时跟随代码）。两者皆无 →
 /// `None`：跳过 Authorization 头（与旧卡片探测同一姿态）。
+/// 条目是否声明进程内 fake（`protocol = "fake"`）：无端点、无凭据、零网络，
+/// 探测面与抓取面都必须走场景清单而不是 HTTP。
+pub fn is_fake_provider_item(item: &Item) -> bool {
+    item.get("protocol")
+        .and_then(Value::as_str)
+        .is_some_and(sebas_provider::inprocess::is_fake_protocol)
+}
+
 pub fn provider_fetch_target(item: &Item) -> Result<(String, Option<String>), String> {
     let slots = (
         crate::engine::provider_card::effective_field(item, "base_url_openai_chat"),
@@ -680,6 +688,11 @@ pub async fn providers_fetch_models(
         .providers
         .get(name)
         .ok_or_else(|| format!("fetch_models: provider '{name}' 不存在（store 无此条目）"))?;
+    // 进程内 fake（`protocol = "fake"`）没有上游可抓：探测面直接给场景模型
+    // 清单，零网络、零凭据——否则它会因「未配置任何 base URL」被拒。
+    if is_fake_provider_item(item) {
+        return Ok(sebas_provider::inprocess::scenario_model_ids());
+    }
     let (url, key) =
         provider_fetch_target(item).map_err(|e| format!("fetch_models: provider '{name}' {e}"))?;
     sebas_provider::probe::fetch_models(&sebas_provider::probe::fetch_client(), &url, key.as_deref())
@@ -1212,6 +1225,25 @@ mod tests {
         item.insert("base_url_openai_chat".into(), Value::String("  ".into()));
         item.insert("base_url_anthropic".into(), Value::String("".into()));
         assert!(provider_fetch_target(&item).is_err());
+    }
+
+    /// 进程内 fake（`protocol = "fake"`）：无端点却**不是**探测拒绝——它由
+    /// 场景清单应答，抓取面据此走零网络分支。
+    #[test]
+    fn fake_provider_item_is_recognized_and_has_no_fetch_target() {
+        let mut item = Map::new();
+        item.insert("name".into(), Value::String("fake".into()));
+        item.insert("protocol".into(), Value::String("fake".into()));
+        assert!(is_fake_provider_item(&item));
+        assert!(
+            provider_fetch_target(&item).is_err(),
+            "fake 行没有上游端点——抓取面必须走场景清单分支，而不是硬去解析 URL"
+        );
+
+        let mut http = Map::new();
+        http.insert("protocol".into(), Value::String("anthropic".into()));
+        assert!(!is_fake_provider_item(&http));
+        assert!(!is_fake_provider_item(&Map::new()));
     }
 
     /// redesign-provider-models-settings 1.1 验收：遗留字符串 models 列表

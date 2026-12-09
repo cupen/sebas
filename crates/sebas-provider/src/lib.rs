@@ -27,6 +27,8 @@ pub use sebas_llm::wire as anthropic_wire;
 pub mod config;
 /// `sebas fake-provider`：本地 Anthropic 线协议假上游（fake-provider-upstream）。
 pub mod fake_provider;
+/// 进程内 fake provider 客户端：零进程、零端口、零凭据（fake-provider-inprocess）。
+pub mod inprocess;
 pub mod models;
 pub mod probe;
 /// 上游 provider 的 API 协议面（原 `sebas-router::proto` 的 `WireProtocol`）。
