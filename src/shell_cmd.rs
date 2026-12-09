@@ -176,7 +176,7 @@ pub enum ShellCmd {
     },
     /// 用量时序聚合：`GET /api/usage/timeseries`。
     Usage,
-    /// Provider 只读视图（list/presets/defaults/probe）。
+    /// Provider 只读视图（list/defaults/probe）。
     Providers {
         #[command(subcommand)]
         cmd: ProvidersCmd,
@@ -466,8 +466,6 @@ pub enum ArchiveCmd {
 pub enum ProvidersCmd {
     /// provider 列表（不含任何密钥值）。
     List,
-    /// 内置 preset 表。
-    Presets,
     /// 默认 provider / model 预选。
     Defaults,
     /// 抓取一个 provider 的上游 model 列表（只读，不落库）。
@@ -2688,48 +2686,30 @@ async fn providers(client: &mut Client, cmd: ProvidersCmd, json: bool) -> Result
                 let mut lines = Vec::new();
                 if let Some(rows) = value["providers"].as_array() {
                     for row in rows {
-                        lines.push(format!(
-                            "{}\tprotocol={}\tdefault_model={}\tmodels={}",
+                        let mut line = format!(
+                            "{}\t{}\tkey={}\tmodels={}\tusable={}",
                             text_or(row, "name", "-"),
-                            text_or(row, "protocol", "-"),
-                            text_or(row, "default_model", "-"),
-                            row["models"].as_array().map(Vec::len).unwrap_or(0)
-                        ));
+                            text_or(row, "base_url", "-"),
+                            row["api_key_configured"].as_bool().unwrap_or(false),
+                            row["models"].as_array().map(Vec::len).unwrap_or(0),
+                            row["usable"].as_bool().unwrap_or(false)
+                        );
+                        if let Some(reason) = row["reason"].as_str() {
+                            line.push_str(&format!("\treason={reason}"));
+                        }
+                        lines.push(line);
                     }
                 }
                 if let Some(rows) = value["config_providers"].as_array() {
                     for row in rows {
                         lines.push(format!(
-                            "{}\tsource=config\tdefault_model={}",
+                            "{}\t{}\tsource=config",
                             text_or(row, "name", "-"),
-                            text_or(row, "default_model", "-")
+                            text_or(row, "base_url", "-")
                         ));
                     }
                 }
                 lines.join("\n")
-            })
-        }
-        ProvidersCmd::Presets => {
-            let reply = client
-                .send(Method::GET, "/api/provider-presets", None)
-                .await?;
-            emit(reply, json, |value| {
-                value["presets"]
-                    .as_array()
-                    .map(|rows| {
-                        rows.iter()
-                            .map(|row| {
-                                format!(
-                                    "{}\tprotocol={}\tapi_key_env={}",
-                                    text_or(row, "name", "-"),
-                                    text_or(row, "protocol", "-"),
-                                    text_or(row, "api_key_env", "-")
-                                )
-                            })
-                            .collect::<Vec<_>>()
-                            .join("\n")
-                    })
-                    .unwrap_or_default()
             })
         }
         ProvidersCmd::Defaults => {

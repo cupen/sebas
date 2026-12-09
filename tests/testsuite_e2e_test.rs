@@ -10900,7 +10900,7 @@ mod shell_cli {
         let (status, body) = post_json(
             &cli,
             &format!("{}/api/providers", sb.webui_url()),
-            serde_json::json!({ "name": "fake", "protocol": "fake" }),
+            serde_json::json!({ "name": "fake", "base_url": "fake://" }),
         )
         .await
         .expect("register fake provider");
