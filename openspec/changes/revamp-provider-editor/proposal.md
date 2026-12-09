@@ -6,10 +6,10 @@
 
 ## What Changes
 
-- 表单重做：单表单 + preset 联动；选 preset 即隐藏 Base URL 与模型目录（新建与编辑都不可编辑）；Anthropic 槽为主、OpenAI 两槽收进「高级」；API Key 密码框（明文入库、不回显、空提交保留）；默认模型下拉 + 可自定义；模型条目列表（id + vision/audio/video + 增删）。
+- 表单重做：单表单 + preset 联动；provider 只填**一个** Base URL（存为 `base_url_anthropic`，即内置内核唯一可用面；另两个 OpenAI 槽不再是用户输入，存量值靠 merge 保全）；选 preset 即隐藏 Base URL 与模型目录（新建与编辑都不可编辑）；API Key 密码框（明文入库、不回显、空提交保留）；模型列表是**动态表单**（每条一行：id + vision/audio/video + 增删）；默认模型下拉 + 可自定义；模型区带「从 URL 抓取模型」按钮——只有部分厂家提供该接口，失败如实报、草稿不动。
 - 内核可用性如实提示：表单顶部与列表每行给「内置内核可用 / 不可用（原因）」徽标。
-- 新建即可验证：新增不落库的草稿探测路由，新建态也能从上游抓模型；抓取整体替换草稿、保存才落库。
-- 校验放宽为「只拦名称必填 / 重名，其余一律警告」，不再因三个 URL 全空拒绝提交。
+- 新建即可验证：新增不落库的草稿探测路由（body 带该 URL + 凭据），新建态也能从该 URL 抓模型；抓取整体替换草稿、保存才落库。
+- 校验放宽为「只拦名称必填 / 重名，其余一律警告」，不再因 URL 为空拒绝提交。
 - 修数据丢失：`PUT /api/providers/{name}` 改 merge 语义——缺省字段保留旧值，显式 `null` / 空串清除；`api_key` 空串或缺省一律保留。前端只发实际编辑的字段。
 - UI 可建 `protocol = "fake"` 行（测试用开关），受门控：debug 构建或 `SEBAS_WEBUI_ALLOW_FAKE_PROVIDER=1` 才渲染，发布版隐藏。
 - **BREAKING**：`PUT /api/providers/{name}` 由整体替换改为 merge；依赖「省略字段即清空」的调用方须显式传空。
@@ -22,7 +22,7 @@
 
 ### Modified Capabilities
 
-- `provider-management`: 表单字段集与校验放宽、preset 行不可编辑 URL / 模型目录、编辑保全未暴露字段（merge）、草稿探测、内核可用性提示。
+- `provider-management`: 表单字段集（单 URL、动态模型表单）与校验放宽、preset 行不可编辑 URL / 模型目录、编辑保全未暴露字段（merge）、草稿探测、内核可用性提示。
 - `webui`: `Provider management page` 与 `Fetch models from the provider's official base URL` 按新表单重写；`HTTP route surface and agent catalog` 增加草稿探测路由。
 - `fake-provider-upstream`: UI 建 fake 行的构建 / 环境门控。
 

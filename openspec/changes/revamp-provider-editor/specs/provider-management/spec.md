@@ -7,22 +7,24 @@
 The provider editor SHALL be a single form whose field set follows the preset
 selection. With a preset selected it SHALL capture the instance name
 (defaulting to the preset name), the API key as a secret input, and the
-default model, and SHALL NOT offer base URL slots, a models catalog, or a
+default model, and SHALL NOT offer a base URL input, a models catalog, or a
 protocol input: preset-derived providers resolve base URLs and the model
 catalog from the code table. Without a preset it SHALL capture the instance
-name, the API key as a secret input, the default model, the model entries, the
-three base URL slots (`base_url_anthropic`, `base_url_openai_chat`,
-`base_url_openai_responses`), and `api_key_env`, and SHALL NOT offer a
-protocol input. A form submit with an id matching an existing provider updates
-it; with an unknown id inserts it; without an id a new provider is created.
-Deleting a provider SHALL record a tombstone and clear the default selection
-if it pointed at the deleted provider.
+name, the API key as a secret input, one base URL, the model entries, the
+default model, and `api_key_env`; that base URL SHALL be stored as
+`base_url_anthropic`. `base_url_openai_chat` and `base_url_openai_responses`
+SHALL NOT be user inputs, and a save SHALL leave their stored values
+unchanged. The editor SHALL NOT offer a protocol input. A form submit with an
+id matching an existing provider updates it; with an unknown id inserts it;
+without an id a new provider is created. Deleting a provider SHALL record a
+tombstone and clear the default selection if it pointed at the deleted
+provider.
 
 #### Scenario: preset form has no URL inputs
 
 - **WHEN** the user opens the create-from-preset form for preset `glm`
 - **THEN** the form offers name, preset, API key, and default model inputs
-  only; neither the base URL slots nor the models catalog is rendered
+  only; neither a base URL input nor the models catalog is rendered
 
 #### Scenario: preset defaults normalizer
 
@@ -35,9 +37,16 @@ if it pointed at the deleted provider.
 #### Scenario: custom form captures three slots
 
 - **WHEN** the user opens the custom-provider form
-- **THEN** it offers all three base URL slots plus `api_key_env`, and a submit
-  that leaves all three slots empty is accepted with a warning rather than
-  rejected
+- **THEN** it offers a single base URL input plus `api_key_env`, that URL is
+  stored as `base_url_anthropic`, and a submit that leaves the URL empty is
+  accepted with a warning rather than rejected
+
+#### Scenario: openai slots are not user inputs
+
+- **WHEN** the user saves a custom provider that stores `base_url_openai_chat`
+  or `base_url_openai_responses`
+- **THEN** those slots keep their stored values and the editor offers no input
+  for them
 
 #### Scenario: delete clears default
 
@@ -72,11 +81,13 @@ editor and its result SHALL replace the editor's in-memory model list wholesale
 assigned capability tags); the replacement is persisted only when the operator saves
 the editor, and cancelling the editor discards the fetched list. The probe SHALL
 also be available while creating a provider that is not yet stored, dialing the
-editor's unsaved endpoint and credential inputs. A preset-derived provider's editor
-exposes no model list, so its probe SHALL act as a connectivity check that reports
-the upstream model count and modifies no list. The fetch itself writes no provider
-field and, for preset-derived providers, leaves the preset's code-table data
-unchanged.
+editor's unsaved base URL and credential inputs. The editor's single base URL is the
+Anthropic endpoint, so the fetch dials `{base_url}/v1/models`; a vendor that serves no
+such endpoint SHALL be reported as a fetch failure that leaves the draft untouched. A
+preset-derived provider's editor exposes no model list, so its probe SHALL act as a
+connectivity check that reports the upstream model count and modifies no list. The
+fetch itself writes no provider field and, for preset-derived providers, leaves the
+preset's code-table data unchanged.
 
 #### Scenario: single-URL probe choice
 
@@ -320,10 +331,10 @@ the missing piece and SHALL NOT block saving.
 ### Requirement: Editor validation blocks only on a missing or duplicate name
 
 The provider editor SHALL reject a submit only when the instance name is missing or
-already used by another stored provider. Every other condition — no base URL in any
-slot, a base URL that is not an http or https URL, no credential, a default model absent
-from the model entries, a duplicate model id — SHALL be reported as a warning that does
-not prevent saving.
+already used by another stored provider. Every other condition — no base URL, a base
+URL that is not an http or https URL, no credential, a default model absent from the
+model entries, a duplicate model id — SHALL be reported as a warning that does not
+prevent saving.
 
 #### Scenario: missing name is rejected
 
@@ -335,9 +346,9 @@ not prevent saving.
 - **WHEN** the operator submits an instance name already used by another stored provider
 - **THEN** the submit is rejected and the page shows the duplicate-name error
 
-#### Scenario: empty url slots save with a warning
+#### Scenario: empty base URL saves with a warning
 
-- **WHEN** the operator submits a custom provider with all three base URL slots empty
+- **WHEN** the operator submits a custom provider with the base URL left empty
 - **THEN** the provider is saved and the editor reports the missing endpoint as a warning
 
 #### Scenario: malformed url saves with a warning

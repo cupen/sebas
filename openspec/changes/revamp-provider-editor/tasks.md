@@ -7,7 +7,7 @@
 
 ## 2. 后端：草稿探测路由
 
-- [ ] 2.1 新增 `POST /api/providers/probe-draft`：body 带三个 base_url 槽 + `api_key` / `api_key_env` / `protocol`，复用 `sebas_provider::probe::{resolve_fetch_url, fetch_models, fetch_client}`，不落库、不经 `state_mutate`，响应只含 `{models}`，失败回净化原因；注册进 `router_mutations`（POST-only + loopback origin）并在权限表按只读 probe 豁免（验证：`cargo test -p sebas-webui` 覆盖不落库、405、403、错误净化四态）
+- [ ] 2.1 新增 `POST /api/providers/probe-draft`：body 带单 `base_url` + `api_key` / `api_key_env` / `protocol`，按 `base_url_anthropic` 复用 `sebas_provider::probe::{resolve_fetch_url, fetch_models, fetch_client}`（解析出 `{base_url}/v1/models`），不落库、不经 `state_mutate`，响应只含 `{models}`，失败回净化原因；注册进 `router_mutations`（POST-only + loopback origin）并在权限表按只读 probe 豁免（验证：`cargo test -p sebas-webui` 覆盖不落库、405、403、错误净化四态）
 - [ ] 2.2 草稿探测的两个边界：`protocol = "fake"` 回 `sebas_provider::inprocess::scenario_model_ids()` 且零网络；body 无 key 时上游请求不带 auth header（验证：对应单测通过）
 
 ## 3. 后端：fake 门标志下发
@@ -16,7 +16,7 @@
 
 ## 4. 前端：表单骨架与字段集联动
 
-- [ ] 4.1 重构 `ModelsPanel` 编辑器为单表单 + preset 联动：选 preset 只渲染 名称 / API Key / 默认模型（Base URL 与模型目录不渲染）；不选 preset 渲染 名称 / API Key / 默认模型 / 模型条目 / Anthropic 槽，OpenAI 两槽与 `api_key_env` 收进默认折叠的高级区；不暴露 `protocol` 与 `model_map`（验证：`SettingsPage.test.tsx` 新增用例断言两种模式下的可见字段集）
+- [ ] 4.1 重构 `ModelsPanel` 编辑器为单表单 + preset 联动：选 preset 只渲染 名称 / API Key / 默认模型（Base URL 与模型目录不渲染）；不选 preset 渲染 名称 / API Key / **一个** Base URL（存为 `base_url_anthropic`，标注是 Anthropic Messages 端点）/ 模型动态表单 / 默认模型，高级区只留 `api_key_env`；不暴露 `protocol`、`model_map` 与两个 OpenAI 槽（验证：`SettingsPage.test.tsx` 新增用例断言两种模式下的可见字段集，以及保存载荷只带实际编辑字段）
 - [ ] 4.2 默认模型控件：选项 = 草稿模型条目（preset 行用代码表条目）+ 自定义输入，留空表示首条（验证：vitest 覆盖下拉选项、自定义值、留空三态）
 - [ ] 4.3 preset 行保存只发实际编辑的字段，隐藏字段不靠前端回填（保全由 1.1 的 merge 承担）（验证：vitest 断言 preset 行保存载荷不含 URL 与 models）
 
@@ -25,9 +25,9 @@
 - [ ] 5.1 API Key 密码框（可切显、编辑态不回显、空提交不带 `api_key`、「清除已保存的 key」发 `api_key: null`）（验证：vitest 覆盖不回显、空提交保留、显式清除三态）
 - [ ] 5.2 高级区 `api_key_env` 输入：折叠时不提交，展开后随载荷提交（验证：vitest 覆盖折叠与展开两种提交载荷）
 
-## 6. 前端：模型条目列表
+## 6. 前端：模型动态表单
 
-- [ ] 6.1 条目行（id + `vision` / `audio` / `video` 开关 + 删除）与添加输入（回车添加、逗号/换行批量、重复 id 与空值就地报错）（验证：vitest 覆盖增删、标签勾选、批量添加、重复报错）
+- [ ] 6.1 模型区动态表单：条目行（id + `vision` / `audio` / `video` 开关 + 删除）与添加输入（回车添加、逗号/换行批量、重复 id 与空值就地报错），可增删任意条（验证：vitest 覆盖增删、标签勾选、批量添加、重复报错）
 - [ ] 6.2 抓取结果渲染为条目行：按 id 去重、id 幸存的条目保留手动标签（验证：vitest 覆盖去重与标签保留）
 
 ## 7. 前端：内核可用性
@@ -37,7 +37,7 @@
 
 ## 8. 前端：探测与抓取
 
-- [ ] 8.1 `api/client.ts` 加 `probeDraft`；编辑器抓取按钮在编辑态走 `POST /api/providers/{name}/probe`、新建态走草稿探测；无可用 Base URL 时不渲染；失败不动草稿并呈现净化原因（验证：vitest 覆盖新建态抓取、无 URL 隐藏、失败保留草稿）
+- [ ] 8.1 `api/client.ts` 加 `probeDraft`；模型区标题旁「从 URL 抓取模型」按钮：编辑态走 `POST /api/providers/{name}/probe`、新建态走草稿探测，目标 `{base_url}/v1/models`；无可用 Base URL 时不渲染；失败不动草稿并呈现净化原因（不把失败呈现成空列表）（验证：vitest 覆盖新建态抓取、无 URL 隐藏、失败保留草稿）
 - [ ] 8.2 preset 行抓取只报上游模型数量，不改任何列表（验证：vitest 断言 preset 行抓取后无条目变化、只出现数量提示）
 
 ## 9. 前端：fake 开关与文档
@@ -47,12 +47,12 @@
 
 ## 10. 前端：校验与警告
 
-- [ ] 10.1 只拦名称必填与重名；其余（三槽全空、URL 非 http(s)、缺凭据、默认模型不在列表、重复 id）一律警告且可保存（验证：vitest 覆盖「只警告仍保存」与「名称缺失/重名被拒」）
+- [ ] 10.1 只拦名称必填与重名；其余（URL 为空、URL 非 http(s)、缺凭据、默认模型不在列表、重复 id）一律警告且可保存（验证：vitest 覆盖「只警告仍保存」与「名称缺失/重名被拒」）
 - [ ] 10.2 长错误文本完整可读（沿用 `Probe errors stay legible`）（验证：vitest 断言错误块不被单行裁切）
 
 ## 11. 集成：浏览器旅程
 
-- [ ] 11.1 改写 `tests/testsuite-webui/tests/models.spec.ts`：条目列表替代逗号 textarea、preset 行无模型输入、按钮与标签文案、新建态抓取（验证：该 spec 全绿）
+- [ ] 11.1 改写 `tests/testsuite-webui/tests/models.spec.ts`：动态表单替代逗号 textarea、preset 行无模型输入、单 URL 输入（存量 `base_url_openai_chat` 种子行仍可经 store 探测抓取）、按钮与标签文案、新建态抓取（验证：该 spec 全绿）
 - [ ] 11.2 改写 `tests/testsuite-webui/tests/settings.spec.ts` 中 provider 相关断言（验证：该 spec 全绿）
 
 ## 12. 集成：回归

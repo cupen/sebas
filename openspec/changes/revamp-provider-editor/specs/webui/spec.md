@@ -17,18 +17,22 @@ here.
 The editor SHALL be one form whose field set follows the preset selection.
 With a preset selected it SHALL offer the instance name (defaulting to the
 preset name), the API key, and the default model only; it SHALL NOT render
-the base URL slots, the model entries, or a protocol input. Without a preset
-it SHALL offer the instance name, the API key, the default model, the model
-entries, the Anthropic base URL slot, and — behind an Advanced disclosure
-collapsed by default — the two OpenAI base URL slots and `api_key_env`. The
-model rename map SHALL NOT be a user input, and a save SHALL leave it as
-stored. The editor SHALL NOT offer a protocol input.
+a base URL input, the model entries, or a protocol input. Without a preset
+it SHALL offer the instance name, the API key, one base URL input, the model
+entries, the default model, and — behind an Advanced disclosure collapsed by
+default — `api_key_env`. That single base URL SHALL be the Anthropic Messages
+endpoint the built-in kernel dials, and it SHALL be stored as
+`base_url_anthropic`; the two OpenAI base URL slots SHALL NOT be user inputs,
+and a save SHALL leave their stored values unchanged. The model rename map
+SHALL NOT be a user input, and a save SHALL leave it as stored. The editor
+SHALL NOT offer a protocol input.
 
-The model list SHALL be a list of entries the operator may add to and remove
-from freely, each entry carrying an id and its capability tags (`text`
-implicit, with `vision`, `audio`, and `video` selectable). The list SHALL be
-editable for custom providers; a preset-derived provider's editor SHALL NOT
-offer it.
+The model list SHALL be a dynamic form: one row per entry the operator may
+add to and remove from freely, each entry carrying an id and its capability
+tags (`text` implicit, with `vision`, `audio`, and `video` selectable). The
+list SHALL be editable for custom providers; a preset-derived provider's
+editor SHALL NOT offer it. The Models block SHALL carry the fetch action that
+reads the model list from the editor's base URL.
 
 The default model control SHALL offer the editor's current model entries (the
 preset's code-table entries for a preset-derived provider) plus a free-text
@@ -65,9 +69,9 @@ rejected only for a missing or duplicate instance name.
 
 #### Scenario: custom provider full editing
 
-- **WHEN** the user creates a custom provider filling the Anthropic base URL
-- **THEN** the create succeeds and the edit form exposes all three slots —
-  the two OpenAI slots under the Advanced disclosure — for later adjustment
+- **WHEN** the user creates a custom provider filling the single base URL
+- **THEN** the create succeeds and the edit form exposes that same single base
+  URL input for later adjustment
 
 #### Scenario: probe from the page
 
@@ -95,9 +99,14 @@ rejected only for a missing or duplicate instance name.
 #### Scenario: advanced section collapsed by default
 
 - **WHEN** the provider editor opens in either mode
-- **THEN** the two OpenAI base URL slots and `api_key_env` are behind a
-  collapsed disclosure, and none of them is submitted as a user-entered value
-  unless the operator opens it
+- **THEN** `api_key_env` is behind a collapsed disclosure and is not submitted
+  as a user-entered value unless the operator opens it
+
+#### Scenario: openai slots are preserved and not offered
+
+- **WHEN** the user saves a custom provider that stores OpenAI base URL slots
+- **THEN** those slots keep their stored values and the editor offers no input
+  for them
 
 #### Scenario: multiple model entries with capability tags
 
@@ -149,16 +158,18 @@ rejected only for a missing or duplicate instance name.
 The WebUI provider surface SHALL offer a fetch action that retrieves the model ids the
 provider's official base URL currently serves. The action SHALL live inside the
 provider editor, next to the Models block heading — the provider row SHALL NOT carry
-a fetch button. It SHALL be available in the editor for custom providers, while creating
-as well as while editing, and for preset-derived providers as a connectivity check; it
-SHALL be hidden when the provider has no usable base URL. Fetching
-SHALL persist nothing by itself: the returned ids replace the editor's in-memory model
+a fetch button. It SHALL read the model list from the editor's single base URL
+(`{base_url}/v1/models`), be available while creating as well as while editing, and
+be offered for preset-derived providers as a connectivity check; it
+SHALL be hidden when the provider has no usable base URL. Only some vendors serve that
+endpoint, so a fetch failure SHALL leave the editor's model list untouched and report
+the sanitized reason; a failure SHALL NOT be presented as an empty successful list.
+Fetching SHALL persist nothing by itself: the returned ids replace the editor's in-memory model
 list wholesale (deduplicated by id; an existing entry whose id also appears in the
 fetched list keeps its manually assigned capability tags), and the replacement reaches
 the stored provider only through the editor's normal save. For a preset-derived
 provider, whose editor exposes no model list, the fetch SHALL report the upstream model
-count and SHALL NOT modify any list. A failed fetch SHALL leave the editor's model list untouched and report the sanitized reason; a failure SHALL NOT
-be presented as an empty successful list.
+count and SHALL NOT modify any list.
 
 #### Scenario: fetch lists the official model ids
 
@@ -173,6 +184,12 @@ be presented as an empty successful list.
   base URL serves model ids `m1`, `m2`
 - **THEN** the editor's model list is replaced by `m1`, `m2`, and the provider's
   stored data is unchanged until the operator saves the editor
+
+#### Scenario: fetch dials the editor base URL
+
+- **WHEN** the operator runs fetch on a custom provider whose base URL is `https://x`
+- **THEN** the workbench issues a single GET to `https://x/v1/models` carrying the
+  provider's resolved key
 
 #### Scenario: fetch before the provider is stored
 
