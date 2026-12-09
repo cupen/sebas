@@ -179,6 +179,20 @@ dead-core 9895); all of it lives in tasks.py.
    flags are accepted on either side of `run` (the one after `run` wins). The
    other former subcommands (`core`, `webui`, `router`, `ctl`, …) stay refused.
 
+   `sebas shell` is a **client** of that running workbench, never a second boot
+   form: it drives only the HTTP JSON API (verbs: `status` / `about` / `env` /
+   `whoami` / `new` / `message` / `watch` / `approvals` / `projects` / `fs` /
+   `sessions` / `archive` / `usage` / `providers` / `agents` / `skills` /
+   `tasks`), and **never** starts, stops or supervises a workbench, opens a
+   state database, or writes a file. Address discovery is four levels:
+   `--url` > `SEBAS_SHELL_URL` > `-c` config `[service.webui] host/port` >
+   `127.0.0.1:9797` (the host must be an IP literal or `localhost`). Auth
+   follows the workbench mode: `SEBAS_WEBUI_TOKEN` for `token`, or
+   `SEBAS_SHELL_USER` / `SEBAS_SHELL_PASSWORD` (or `--user` +
+   `--password-stdin`, password never in argv) for `rbac` — one login per
+   process. Exit codes: 0 success / 1 rejected-or-failed / 2 usage / 3 parked
+   on an approval / 4 unreachable / 5 auth / 6 wait timeout.
+
 3. Verify over HTTP on the sandbox port (`/health`, `/api/summary`,
    `/api/sessions`, `POST /api/sessions` + `/{key}/message`), and/or open
    `http://127.0.0.1:<sandbox-port>/` — `cargo build` bakes the current
