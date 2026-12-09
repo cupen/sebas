@@ -243,9 +243,14 @@ When a session is created, the agent SHALL be resolved in this order: an explici
 - **WHEN** `sebas shell sessions create "…" --project <id>` runs without `--mode` or `--agent`
 - **THEN** the same mode and agent defaults apply as for `new`
 
+#### Scenario: Waiting on a placeholder is a usage error
+
+- **WHEN** `sessions create --wait` runs without a prompt
+- **THEN** the CLI exits 2; a zero-turn placeholder has no first turn to wait for
+
 ### Requirement: Sending a message is fire-and-forget unless waiting
 
-`sebas shell message <session> <text>` SHALL return as soon as the workbench accepts the submission and SHALL NOT report the turn's outcome. With `--wait` the client SHALL poll the session detail with an incremental cursor until the turn is no longer engaged and no approval is pending, print the transcript entries appended since the message, and map the terminal phase to the exit code.
+`sebas shell message <session> <text>` SHALL return as soon as the workbench accepts the submission and SHALL NOT report the turn's outcome. With `--wait` the client SHALL poll the session detail with an incremental cursor until the turn is no longer engaged, no submission is queued, and no approval is pending; it SHALL print every entry appended since the message — including the first entry of an empty transcript — and map the terminal phase to the exit code.
 
 #### Scenario: Fire-and-forget returns on acceptance
 
@@ -256,6 +261,16 @@ When a session is created, the agent SHALL be resolved in this order: an explici
 
 - **WHEN** `--wait` is given and the turn reaches the done phase
 - **THEN** the transcript entries appended since the message are printed and the process exits 0
+
+#### Scenario: A queued message keeps the wait open
+
+- **WHEN** `--wait` is given and the session still holds queued submissions that have not started
+- **THEN** the client keeps polling; it does not report the turn as settled while the message is queued
+
+#### Scenario: The first entry of an empty transcript is printed
+
+- **WHEN** `--wait` runs on a session whose transcript was empty before the message
+- **THEN** the submitted message itself, the entry at position 0, is among the printed entries
 
 #### Scenario: A failed turn exits 1
 
@@ -274,7 +289,7 @@ When a session is created, the agent SHALL be resolved in this order: an explici
 
 ### Requirement: Watching a session streams NDJSON frames
 
-`sebas shell watch <session>` SHALL poll the session detail and its approvals and write one JSON object per line to stdout for each new transcript entry, each phase change, and each approval that appears or disappears. With `--until done` it SHALL block until the session reaches that phase; it SHALL stop when the session reaches a terminal phase or no longer exists.
+`sebas shell watch <session>` SHALL poll the session detail and its approvals and write one JSON object per line to stdout for each new transcript entry, each phase change, and each approval that appears or disappears. With `--until done` it SHALL block until the session reaches that phase. It SHALL stop when the session reaches a terminal phase — exit 0 for `done`, exit 1 for `failed` or `dormant` — or no longer exists (exit 0).
 
 #### Scenario: Frames are one JSON object per line
 
@@ -290,6 +305,11 @@ When a session is created, the agent SHALL be resolved in this order: an explici
 
 - **WHEN** the watched session is closed while it is being watched
 - **THEN** the process stops and exits 0
+
+#### Scenario: A failed terminal phase exits 1
+
+- **WHEN** a watched session reaches the failed phase
+- **THEN** the process stops and exits 1
 
 ### Requirement: Reads never move the focused-session pointer
 

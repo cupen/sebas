@@ -72,6 +72,8 @@
 
 `--project <id|path>` > 当前目录的最近已注册祖先（仅 loopback 目标）> 自动注册当前目录**本身**（不是 git root）。服务端闸（workspace root、系统目录、存在、是目录）的 400 原样透出。`--no-register` 退出自动注册；非 loopback 目标必须显式 `--project <id>`（远端工作台上本地 cwd 无意义）。注册与复用都在 stderr 打一行（项目名 + 路径 + 是否新注册）。
 
+显式 `--project <path>` 未注册时同样走注册（`--no-register` 下退出 2）；非 loopback 目标只接受**已注册的 id**，给路径退出 2（远端工作台上的路径与本机 cwd 无关）。任务动词（`tasks *`）**不做自动注册**——一次任务查询不该写项目注册表：只认 `--project` 或最近已注册祖先，都不中则退出 2。
+
 备选：注册 git root——否决（需求是「当前目录就是 project」）；静默注册——否决（写状态库要有可见性）。
 
 ### D12 agent 默认链
