@@ -245,8 +245,14 @@ can read `ok: true` even with an empty agent catalogue (known 偏差，bd
   - 人工沙箱：`invoke testsuite-webui-sandbox --fake`（或 `TESTSUITE_FAKE=1`）起
     一个内置内核可达、只有工作台一个进程的验收沙箱（与 `--native` 同时给出时以
     `--fake` 为准）。
-  - 边界：Settings → Models 表单没有 protocol 输入框（UI 建不出 fake 行，走 BFF
-    或 `--fake`）；`config.toml` 的 `[provider.*]` 只是表单种子、不喂内核。
+  - 边界：Settings → Models 编辑器**仍不暴露 protocol 输入**，但 fake 行有独立入口——
+    「测试用：进程内 fake provider」开关**按门渲染**（revamp-provider-editor 3.1/9.1）：
+    `GET /api/provider-presets` 下发 `fake_entry_enabled`（debug 构建恒真，或工作台进程
+    环境 `SEBAS_WEBUI_ALLOW_FAKE_PROVIDER=1`），前端仅在为真时渲染该开关；开关开启时
+    URL / 凭据 / 模型条目区隐藏，保存只写 `protocol = "fake"`（无 URL、无 key），抓取
+    按钮回场景模型清单。门**只作用于 UI**：后端 store 仍接受任何客户端写入的 fake 行，
+    内核照常解析（release 构建经 BFF 建 fake 行照旧可用）。`config.toml` 的
+    `[provider.*]` 只是表单种子、不喂内核。
 
 场景模型（`test/<scenario>`）住在 `sebas-provider`：请求体的 `model` 决定应答
 形状，未知场景回落到 bare `test` 的 echo，零凭据、零外呼、形状确定——

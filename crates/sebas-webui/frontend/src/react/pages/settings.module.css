@@ -144,6 +144,55 @@
   width: 100%;
 }
 
+/* 模型动态表单（revamp-provider-editor 6.1）：每条一行，底部一行添加输入。 */
+.modelField {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  width: 100%;
+}
+
+/* 模型区（8.1）：标题 + 唯一的抓取入口并排，条目表单在下一行。 */
+.modelsBlock {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  width: 100%;
+}
+
+.modelsHead {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+/* 校验警告（10.1）：逐条铺开、可断行；不是错误面，不带 role=alert。 */
+.warnings {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  width: 100%;
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+
+.modelRow {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+
+.modelTag {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--sebas-muted, #8c8c8c);
+  font-size: 12px;
+  white-space: nowrap;
+}
+
 .facts {
   display: grid;
   grid-template-columns: max-content 1fr;

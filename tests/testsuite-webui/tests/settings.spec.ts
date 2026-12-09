@@ -10,7 +10,8 @@
  * （敏感项只显示是否已设置，不泄漏值）。Models 段承载 provider 管理
  * （/api/providers* 由 core 状态库提供）：沙箱里 store 真实可写，
  * create/edit/delete 持久化（S5a/S5b）。最小 preset 新建只要 preset + key
- * （实例名默认取 preset 名）；自定义新建要 name + 一个 base URL + protocol。
+ * （实例名默认取 preset 名）；自定义新建要 name + 一个 base URL（存为
+ * `base_url_anthropic`，revamp-provider-editor 起只有一个 URL 输入）。
  * 抓取入口住在 provider 编辑器内（models.spec.ts 覆盖）；S5b 钉无 base URL
  * 的诚实无入口形态（不再有 router 代理面）。
  */
@@ -215,7 +216,7 @@ test.describe('设置面', () => {
       // URL); dialog closes, list refreshes.
       const probeName = `spec-create-${Date.now()}`
       await editor.getByLabel('provider 名称').fill(probeName)
-      await editor.getByLabel('OpenAI base URL').fill('http://127.0.0.1:9/v1')
+      await editor.getByLabel('Base URL').fill('http://127.0.0.1:9/v1')
       await editor.getByRole('button', { name: cjk('创建') }).click()
       await expect(editor).toBeHidden({ timeout: 10_000 })
       await expect
@@ -240,8 +241,15 @@ test.describe('设置面', () => {
       await expect(editDialog).toBeHidden({ timeout: 10_000 })
       await expect(probeRow()).toBeVisible({ timeout: 10_000 })
 
-      // Preset create: selecting a built-in preset seeds name/base URLs/key env
-      // from the code table; saving persists the provider under that name.
+      // Preset create: selecting a built-in preset seeds the instance name
+      // from the code table (no URL / model inputs are rendered); saving
+      // persists the provider under that name. Re-run hygiene: the editor
+      // rejects a duplicate instance name against the list it has loaded, so
+      // drop a leftover row first AND reload the panel so the check sees it.
+      await page.request.delete('/api/providers/anthropic')
+      await page.reload()
+      await settings.openViaSidebar()
+      await settings.openSection('模型')
       await settings.panel.getByRole('button', { name: '新建 provider' }).click()
       const presetEditor = page.getByRole('dialog', { name: '新建 provider' })
       await pickSelectOption(
@@ -250,6 +258,9 @@ test.describe('设置面', () => {
         'anthropic',
       )
       await expect(presetEditor.getByLabel('provider 名称')).toHaveValue('anthropic')
+      // preset 行不渲染 Base URL 与模型条目输入。
+      await expect(presetEditor.getByLabel('Base URL')).toHaveCount(0)
+      await expect(presetEditor.getByLabel('添加模型')).toHaveCount(0)
       await presetEditor.getByRole('button', { name: cjk('创建') }).click()
       await expect(presetEditor).toBeHidden({ timeout: 10_000 })
       const presetResp = await page.request.get('/api/providers')
@@ -312,7 +323,7 @@ test.describe('设置面', () => {
       const urllessEditor = page.getByRole('dialog', { name: /编辑 provider：/ })
       await expect(urllessEditor.getByRole('button', { name: cjk('保存') })).toBeVisible()
       await expect(
-        urllessEditor.getByRole('button', { name: '抓取模型列表' }),
+        urllessEditor.getByRole('button', { name: '从 URL 抓取模型' }),
       ).toHaveCount(0)
       await urllessEditor.getByRole('button', { name: cjk('取消') }).click()
       await expect(urllessEditor).toBeHidden({ timeout: 10_000 })

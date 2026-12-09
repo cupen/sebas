@@ -648,7 +648,8 @@ test.describe('fix-webui-qa-round3 review 补层', () => {
       await expect(row).toBeVisible({ timeout: 10_000 })
       await row.getByRole('button', { name: /编\s*辑/ }).click()
       const editor = page.getByRole('dialog', { name: `编辑 provider：${providerName}` })
-      const probe = editor.getByRole('button', { name: '抓取模型列表' })
+      // revamp-provider-editor 8.1：入口在模型区标题旁，文案是「从 URL 抓取模型」。
+      const probe = editor.getByRole('button', { name: '从 URL 抓取模型' })
       await expect(probe).toBeVisible({ timeout: 10_000 })
       await probe.click()
 
