@@ -91,6 +91,11 @@ pub enum Cmd {
     /// openspec/specs/auth-cli/spec.md）。用户库路径取 `SEBAS_WEBUI_AUTH_DB`
     /// env（缺省 ~/.sebas/auth.db），与运行中 webui 同源；不读 config.toml。
     Auth(AuthArgs),
+    /// 运行中工作台的 CLI 控制面板（add-shell-cli，shell-cli spec）：纯
+    /// HTTP 客户端动词组，零进程生命周期、零状态库、零落盘。参数类型定义
+    /// 在 lib 的 `sebas::shell_cmd`，这里只做枚举接线。
+    #[command(name = "shell")]
+    Shell(sebas::shell_cmd::ShellArgs),
 
     // ── 已移出二期的子命令（隐藏拒绝桩，lean-workbench-phase1 D2/2.2）──────
     //
@@ -141,6 +146,7 @@ impl Cmd {
             Cmd::AgentKinds(_) => "agent-kinds",
             Cmd::Skills(_) => "skills",
             Cmd::Auth(_) => "auth",
+            Cmd::Shell(_) => "shell",
             Cmd::Run(_) => "run",
             Cmd::Ctl(_) => "ctl",
             Cmd::Control(_) => "control",

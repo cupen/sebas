@@ -196,3 +196,67 @@ fn retained_agent_kinds_list_still_works() {
         String::from_utf8_lossy(&out.stderr)
     );
 }
+
+/// `shell` 是保留子命令（add-shell-cli 2.1 / cli-service「Subcommand tree」）：
+/// 它有自己的动词面、**不是**拒绝桩。断言全部走不触网的形态（`--help` 与
+/// clap 用法错误）——绝不在这里拨 9797 的操作员实例。
+#[test]
+fn shell_is_a_retained_subcommand_not_a_refused_stub() {
+    // `shell --help` 出真实动词组（拒绝桩 `disable_help_flag` 不会出）。
+    let out = sebas()
+        .args(["shell", "--help"])
+        .output()
+        .expect("spawn sebas shell --help");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success(),
+        "`sebas shell --help` must succeed: stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    for verb in ["status", "sessions", "projects", "providers"] {
+        assert!(stdout.contains(verb), "help must list `{verb}`: {stdout}");
+    }
+    assert!(
+        !stdout.contains("unavailable"),
+        "`shell` 不得打印拒绝桩指引: {stdout}"
+    );
+
+    // 组缺子命令 = clap 用法错误（退出 2），不是拒绝桩的退出 1。
+    let out = sebas()
+        .args(["shell", "sessions"])
+        .output()
+        .expect("spawn sebas shell sessions");
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "`shell sessions` must be a usage error; stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // 未覆盖的面是 unknown subcommand（退出 2），不发请求。
+    let out = sebas()
+        .args(["shell", "users", "list"])
+        .output()
+        .expect("spawn sebas shell users list");
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "`shell users list` must be unknown; stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// 15 个退休桩不因 `shell` 的加入而移位（`shell` 是保留子命令，不在桩清单）。
+#[test]
+fn shell_addition_leaves_the_retired_stub_list_intact() {
+    assert!(
+        !REMOVED.contains(&"shell"),
+        "shell 是保留子命令，不得混入退休桩清单"
+    );
+    // 顶层 `status` 仍是桩（本组自己的 `shell status` 不复活它）。
+    let out = sebas().arg("status").output().expect("spawn sebas status");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "stderr={stderr}");
+    assert!(stderr.contains("sebas status"), "{stderr}");
+    assert!(stderr.contains("unavailable"), "{stderr}");
+}
