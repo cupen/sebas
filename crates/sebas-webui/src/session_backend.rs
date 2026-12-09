@@ -753,24 +753,11 @@ impl SessionBackend for InProcessBackend {
                 key: key.reference.clone(),
             });
         };
-        // 期望值先记在映射上（快照立即反映操作者意图）；effective 由
-        // `ModeChanged` 事件落定（engine 的 apply_event 处理）。
-        // （3.2，D5b）desired 非空：切换必须给出控制面词之一。
-        // 前端来的拼写按线语义解读（未知词保留原样，交给节点边界以
-        // `UnsupportedMode` 如实拒绝——不在这里静默降级成 ask）。
-        self.router
-            .map
-            .set_desired_mode(&key, sebas_domain::session::SessionMode::from_wire(&mode))
-            .await;
-        self.router
-            .emit(sebas_dispatch::Out::SendAcp {
-                session_id: sid.clone(),
-                cmd: sebas_acp::DriverCommand::SetMode {
-                    session_id: sid,
-                    mode,
-                },
-            })
-            .await;
+        // 引擎入口（sebas-da14）：记在途切换 → 期望值落映射（快照立即反映操作者
+        // 意图）→ 发射 SetMode；effective 由 `ModeChanged` 落定，失败写回执并回滚
+        // desired。前端来的拼写按线语义解读（未知词保留原样，交给执行体边界如实
+        // 拒绝——不在这里静默降级成 ask）。
+        self.router.begin_mode_switch(&key, &sid, &mode).await;
         Ok(())
     }
 

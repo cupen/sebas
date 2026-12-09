@@ -3048,6 +3048,136 @@ mod mode_and_model {
         );
     }
 
+    /// （sebas-san / sebas-da14）通用 ACP agent 的会话模式——stub 广告
+    /// `--mode-options ask,edit`：
+    /// 1. 切到已广告的 `edit`：请求真的到达 wire（journal 的 `session/set_mode`）、
+    ///    快照 desired 落位、转录出现成功回执（`permission_mode_result` ok=true）；
+    /// 2. 切到**未广告**的 `auto`：不碰 wire（无 `session/set_mode` 行）、转录
+    ///    出现失败回执（`ok=false` + driver 如实原因点名它广告的 id）、desired
+    ///    回滚到切换前的 `edit`（下拉复位，意图与执行体事实不再静默分叉）。
+    #[tokio::test]
+    #[ignore = "process-level e2e; run with -- --ignored or invoke testsuite-e2e"]
+    async fn acp_mode_switch_applies_advertised_mode_and_reports_refusal() {
+        let sb = Sandbox::new("testsuite_e2e", "acp-mode-switch");
+        let journal = sb.path.join("fake-acp-agent-journal.jsonl");
+        sb.append_acp_args(&[
+            "--mode-options",
+            "ask,edit",
+            "--journal",
+            &support::forward_slash(&journal),
+        ]);
+        let cli = http_client();
+        let _core = sb.spawn_core();
+        wait_reachable(&cli, &sb).await;
+
+        async fn wait_desired(cli: &reqwest::Client, sb: &Sandbox, url: &str, want: &str) {
+            wait_for(
+                "snapshot desired_mode",
+                Duration::from_secs(10),
+                &sb.path.clone(),
+                {
+                    let cli = cli.clone();
+                    let url = url.to_string();
+                    let want = want.to_string();
+                    move || {
+                        let cli = cli.clone();
+                        let url = url.clone();
+                        let want = want.clone();
+                        Box::pin(async move {
+                            let v = cli
+                                .get(&url)
+                                .send()
+                                .await
+                                .ok()?
+                                .json::<serde_json::Value>()
+                                .await
+                                .ok()?;
+                            (v["desired_mode"].as_str() == Some(want.as_str())).then_some(())
+                        })
+                    }
+                },
+            )
+            .await;
+        }
+
+        let project_id = scene_project_id(&cli, &sb).await;
+        let (status, body) = post_json(
+            &cli,
+            &format!("{}/api/sessions", sb.webui_url()),
+            serde_json::json!({ "project_id": project_id, "prompt": "hello", "agent": "claude" }),
+        )
+        .await
+        .expect("create session");
+        assert_eq!(status, 201, "create session: {body}");
+        let key = body["key"].as_str().expect("key").to_string();
+        let detail_url = format!("{}/api/sessions/{key}", sb.webui_url());
+        wait_turn_done(&cli, &sb, &detail_url).await;
+
+        // 1) 已广告的 mode：wire 上真的发了 session/set_mode。
+        let (status, body) = post_json(
+            &cli,
+            &format!("{}/api/sessions/{key}/mode", sb.webui_url()),
+            serde_json::json!({ "mode": "edit" }),
+        )
+        .await
+        .expect("switch mode");
+        assert_eq!(status, 200, "mode switch: {body}");
+        wait_for(
+            "session/set_mode to reach the stub (journal)",
+            Duration::from_secs(25),
+            &sb.path.clone(),
+            {
+                let journal = journal.clone();
+                move || {
+                    let journal = journal.clone();
+                    Box::pin(async move {
+                        read_jsonl(&journal)
+                            .iter()
+                            .any(|l| {
+                                l["method"].as_str() == Some("session/set_mode")
+                                    && l["mode_id"].as_str() == Some("edit")
+                            })
+                            .then_some(())
+                    })
+                }
+            },
+        )
+        .await;
+        let entries = wait_entry_containing(&cli, &sb, &key, "权限模式已切换").await;
+        assert!(
+            entries.iter().any(|(t, c)| t == "permission_mode_result"
+                && c.contains("\"ok\":true")
+                && c.contains("\"mode\":\"edit\"")),
+            "成功切换必须写 ok=true 回执: {entries:?}"
+        );
+        wait_desired(&cli, &sb, &detail_url, "edit").await;
+
+        // 2) 未广告的 mode：如实拒绝——零 wire 请求 + 失败回执 + desired 回滚。
+        let (status, body) = post_json(
+            &cli,
+            &format!("{}/api/sessions/{key}/mode", sb.webui_url()),
+            serde_json::json!({ "mode": "auto" }),
+        )
+        .await
+        .expect("switch to an unadvertised mode");
+        assert_eq!(status, 200, "控制面接受合法词（拒绝来自执行体）: {body}");
+        let entries = wait_entry_containing(&cli, &sb, &key, "模式未变").await;
+        assert!(
+            entries.iter().any(|(t, c)| t == "permission_mode_result"
+                && c.contains("\"ok\":false")
+                && c.contains("\"mode\":\"auto\"")
+                && c.contains("ask, edit")),
+            "失败必须写回执并点名 agent 广告的 id: {entries:?}"
+        );
+        let lines = read_jsonl(&journal);
+        assert!(
+            !lines.iter().any(|l| l["method"].as_str() == Some("session/set_mode")
+                && l["mode_id"].as_str() == Some("auto")),
+            "未广告的 mode 不得上 wire: {lines:?}"
+        );
+        wait_desired(&cli, &sb, &detail_url, "edit").await;
+    }
+
     /// session-slash-commands 5.2：命令广告与透传的进程级旅程（own-sebas-agent
     /// 5.2 改指通用 ACP 方言）。
     ///

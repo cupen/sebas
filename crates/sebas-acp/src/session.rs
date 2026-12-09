@@ -62,6 +62,17 @@ pub struct AcpModelInfo {
     pub options: Vec<String>,
 }
 
+/// 会话的模式选择面：agent 在 `session/new` / `session/load` 响应里广告的
+/// `modes`（当前 mode id + 可选 mode id 列表），不是硬编码列表。`None` 表示
+/// agent 未广告任何会话模式（sebas 的控制面词汇无处落地，如实拒绝切换）。
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+pub struct AcpModeInfo {
+    /// 当前生效的 mode id（agent 的 `currentModeId`）。
+    pub current: String,
+    /// agent 广告的 mode id 列表（保序）。
+    pub options: Vec<String>,
+}
+
 /// 一条 agent 自广告的斜杠命令（session-slash-commands D1）。`name` 是提交时
 /// 的命令词（`/name`），`description` 是面板说明，`hint` 是参数提示
 /// （claude 的 `argumentHint` / ACP 的 `UnstructuredCommandInput.hint`）。

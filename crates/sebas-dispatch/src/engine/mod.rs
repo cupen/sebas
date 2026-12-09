@@ -350,6 +350,13 @@ pub struct DispatchHandle {
     /// 拒（模型未变标记错误）时取走标记、不落成功回执（spec「rejected switch
     /// SHALL NOT produce a success receipt」）。纯内存、随事件消费。
     pending_model_switches: Arc<RwLock<HashMap<String, String>>>,
+    /// （sebas-da14）**操作者在途权限模式切换**（routing session_id → 请求词 +
+    /// 切换前的 desired）：[`Self::begin_mode_switch`] /
+    /// [`Self::register_pending_mode_switch`] 登记，`ModeChanged` 或带「模式
+    /// 未变」标记的 Error 到达时取走——失败写 `permission_mode_result(ok:false)`
+    /// 并把 desired 回滚到切换前的值，操作者意图与执行体事实不再静默分叉。
+    /// 纯内存、随事件消费。
+    pending_mode_switches: Arc<RwLock<HashMap<String, PendingModeSwitch>>>,
     /// 会话面 checkpoint 指纹登记（fix-webui-qa-round9 1.2，
     /// session-transcript-durability）：session_id → 上次成功写入的快照
     /// 内容指纹。逻辑在 [`checkpoint`]（子模块可访问私有字段）。
@@ -387,6 +394,14 @@ pub struct DispatchHandle {
     /// → 200/499/500），供会话终结缺口判定「最后一轮是否正常完成」。纯内存、
     /// 随会话终结清除（防复用 id 继承 stale 事实）。
     last_turn_status: Arc<RwLock<HashMap<String, u16>>>,
+}
+
+/// （sebas-da14）一次在途的操作者权限模式切换：请求的控制面词 + 切换前的
+/// desired（失败时的回滚目标）。
+#[derive(Debug, Clone)]
+pub struct PendingModeSwitch {
+    pub mode: String,
+    pub previous: SessionMode,
 }
 
 /// （agent-task-center 5.2）会话终态联动上下文：引擎已完成全部裁决条件，
@@ -446,6 +461,7 @@ impl Clone for DispatchHandle {
             stall: self.stall.clone(),
             cancelled_turns: self.cancelled_turns.clone(),
             pending_model_switches: self.pending_model_switches.clone(),
+            pending_mode_switches: self.pending_mode_switches.clone(),
             checkpoints: self.checkpoints.clone(),
             usage_survivors: self.usage_survivors.clone(),
             turn_usage: self.turn_usage.clone(),
@@ -529,6 +545,7 @@ impl DispatchHandle {
                 stall: stall::StallRegistry::default(),
                 cancelled_turns: Arc::new(RwLock::new(HashMap::new())),
                 pending_model_switches: Arc::new(RwLock::new(HashMap::new())),
+                pending_mode_switches: Arc::new(RwLock::new(HashMap::new())),
                 checkpoints: checkpoint::CheckpointRegistry::default(),
                 usage_survivors: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
                 turn_usage: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
@@ -1217,6 +1234,7 @@ impl DispatchHandle {
             .is_some();
         // ③ 死亡会话的随行状态清空。
         let _ = self.auto_mode_switches.take(session_id).await;
+        let _ = self.pending_mode_switches.write().await.remove(session_id);
         self.msgid.drop(session_id).await;
         self.stall.drop_session(session_id).await;
         // ④ 退役对外可见。
@@ -1381,6 +1399,69 @@ impl DispatchHandle {
         &self.auto_mode_switches
     }
 
+    /// （sebas-da14）登记一次操作者发起的权限模式切换：请求词 + 切换前的
+    /// desired（失败时的回滚目标）。创建期 mode 由 `session_boot` 在会话建立后
+    /// 调用；中途切换走 [`Self::begin_mode_switch`]。
+    pub async fn register_pending_mode_switch(
+        &self,
+        session_id: &str,
+        mode: &str,
+        previous: SessionMode,
+    ) {
+        self.pending_mode_switches.write().await.insert(
+            session_id.to_string(),
+            PendingModeSwitch {
+                mode: mode.to_string(),
+                previous,
+            },
+        );
+    }
+
+    /// 操作者中途切 mode 的唯一入口：记在途切换 → 期望值落映射（快照立即反映
+    /// 意图）→ 发射 `SetMode`。成败由 driver 事件回执（`ModeChanged` / 带「模式
+    /// 未变」标记的 Error），失败时回滚 desired 并写失败回执。
+    pub async fn begin_mode_switch(&self, key: &ChannelKey, session_id: &str, mode: &str) {
+        let previous = self
+            .map
+            .get(key)
+            .await
+            .map(|m| m.desired_mode.clone())
+            .unwrap_or_default();
+        self.register_pending_mode_switch(session_id, mode, previous)
+            .await;
+        self.map
+            .set_desired_mode(key, SessionMode::from_wire(mode))
+            .await;
+        self.emit(Out::SendAcp {
+            session_id: session_id.to_string(),
+            cmd: DriverCommand::SetMode {
+                session_id: session_id.to_string(),
+                mode: mode.to_string(),
+            },
+        })
+        .await;
+    }
+
+    /// `SetMode` 指令投递失败（会话已不在驱动表里，没有事件会再来）：按失败
+    /// 回执处理——取走在途切换、写 `permission_mode_result(ok:false)`、回滚
+    /// desired。
+    pub async fn report_mode_switch_delivery_failed(
+        &self,
+        session_id: &str,
+        mode: &str,
+        cause: &str,
+    ) {
+        let previous = self
+            .pending_mode_switches
+            .write()
+            .await
+            .remove(session_id)
+            .map(|p| p.previous)
+            .unwrap_or_default();
+        self.report_mode_switch_failed(session_id, mode, previous, cause)
+            .await;
+    }
+
     /// Look up the root card message_id for a session (used by `UpdateCard`).
     pub async fn root_msg_id(&self, session_id: &str) -> Option<String> {
         self.msgid.get(session_id).await
@@ -1482,6 +1563,10 @@ impl DispatchHandle {
         // 空串 = 操作者显式切换、无权限请求关联）。失败路径不写成功条目
         // （MODE_UNCHANGED_MARKER 错误由 report_auto_mode_switch_failed /
         // typed 错误面承载）。
+        if let DriverEvent::ModeChanged { .. } = event {
+            // 操作者显式切换成功：在途标记取走（成功回执是下面那条契约条目）。
+            let _ = self.pending_mode_switches.write().await.remove(session_id);
+        }
         if let DriverEvent::ModeChanged { mode, .. } = event
             && let Some(key) = self.map.lookup_key_by_session(session_id).await
         {
@@ -1527,16 +1612,29 @@ impl DispatchHandle {
         // 带驱动「模式未变」标记）→ 放行不回滚、失败如实上报：写 turn 流
         // 事件契约条目（im 等 detached 前端翻出失败态）+ 就地翻卡（卡归
         // 本进程跟踪时）。
+        // （sebas-da14）没有在飞的自动切换时，这是**操作者显式切换**被拒：
+        // 写失败回执并把 desired 回滚到切换前的值，不再静默吞掉。
         if let DriverEvent::Error {
             terminal: false,
             message,
             ..
         } = event
             && message.contains(MODE_UNCHANGED_MARKER)
-            && let Some(sw) = self.auto_mode_switches.take(session_id).await
         {
-            self.report_auto_mode_switch_failed(session_id, &sw, message)
+            if let Some(sw) = self.auto_mode_switches.take(session_id).await {
+                self.report_auto_mode_switch_failed(session_id, &sw, message)
+                    .await;
+            } else if let Some(pending) =
+                self.pending_mode_switches.write().await.remove(session_id)
+            {
+                self.report_mode_switch_failed(
+                    session_id,
+                    &pending.mode,
+                    pending.previous,
+                    message,
+                )
                 .await;
+            }
         }
         // （fix-webui-qa-round12 4.1，design D4）SetModel 被执行体拒绝（非终态
         // Error，带驱动「模型未变」标记）→ 取走在途操作者切换标记：拒绝不产
@@ -1869,6 +1967,37 @@ impl DispatchHandle {
                 card: crate::cards_ui::resolved_permission_card_titled(&label, "orange"),
             })
             .await;
+        }
+    }
+
+    /// 操作者显式 mode 切换失败（sebas-da14，spec「失败显示非致命错误且保持原
+    /// 显示」）：① 写 turn 流事件契约条目（`permission_mode_result` ok=false，
+    /// detail = driver 原因）；② 把 desired 回滚到切换前的值并发布 Updated——
+    /// 下拉复位到切换前的档位，意图与执行体事实不再分叉。
+    async fn report_mode_switch_failed(
+        &self,
+        session_id: &str,
+        mode: &str,
+        previous: SessionMode,
+        cause: &str,
+    ) {
+        tracing::warn!(
+            %session_id,
+            mode,
+            %cause,
+            "operator mode switch failed; desired mode rolled back"
+        );
+        let payload = serde_json::json!({
+            "request_id": "",
+            "ok": false,
+            "mode": mode,
+            "detail": cause,
+        });
+        self.transcript_push(session_id, TurnEntry::permission_mode_result(0, payload))
+            .await;
+        if let Some(key) = self.map.lookup_key_by_session(session_id).await {
+            self.map.set_desired_mode(&key, previous).await;
+            self.publish_updated(&key).await;
         }
     }
 
@@ -2837,6 +2966,7 @@ impl DispatchHandle {
         // （防 recycled session_id 继承陈旧记录）。
         if let Some(sid) = &session_id_opt {
             let _ = self.auto_mode_switches.take(sid).await;
+            let _ = self.pending_mode_switches.write().await.remove(sid);
         }
         self.reply_targets.clear(&key).await;
 

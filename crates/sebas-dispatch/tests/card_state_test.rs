@@ -1155,3 +1155,96 @@ async fn webui_compact_flips_card_state_so_followup_enqueues() {
     }
     assert_no_more(&mut out_rx).await;
 }
+
+#[tokio::test]
+async fn operator_mode_switch_failure_writes_receipt_and_rolls_back_desired() {
+    // sebas-da14：操作者中途切 mode 被执行体如实拒绝 → 转录写失败回执
+    // （permission_mode_result ok=false）+ desired 回滚到切换前的档位，
+    // 意图与执行体事实不再静默分叉。
+    use sebas_acp::session::{DriverCommand, DriverEvent};
+    use sebas_channels::ChannelKey;
+    use sebas_dispatch::engine::{DispatchHandle, Out};
+    use sebas_dispatch::state::{Mapping, SessionMap};
+    use sebas_domain::session::SessionMode;
+    use std::time::Duration;
+
+    let map = SessionMap::new();
+    let key = ChannelKey::feishu("oc_mode", None);
+    map.insert(key.clone(), Mapping::active("s1")).await.unwrap();
+    let (router, mut out_rx) = DispatchHandle::new(map.clone());
+
+    router.begin_mode_switch(&key, "s1", "edit").await;
+
+    let out = tokio::time::timeout(Duration::from_millis(200), out_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    match out {
+        Out::SendAcp {
+            session_id,
+            cmd: DriverCommand::SetMode { mode, .. },
+        } => {
+            assert_eq!(session_id, "s1");
+            assert_eq!(mode, "edit");
+        }
+        other => panic!("expected SetMode, got {other:?}"),
+    }
+    assert_eq!(
+        map.get(&key).await.map(|m| m.desired_mode),
+        Some(SessionMode::Edit),
+        "意图先落映射（快照立即反映）"
+    );
+
+    // 执行体如实拒绝（该 mode 不在它广告的集合里）。
+    router
+        .apply_event_to_out(
+            "s1".into(),
+            &DriverEvent::Error {
+                session_id: "s1".into(),
+                message:
+                    "set mode \"edit\" 不在该 agent 广告的会话模式内（可用：ask），模式未变".into(),
+                terminal: false,
+            },
+        )
+        .await;
+
+    let turns = router.session_turns(&key, 0).await.unwrap();
+    let entry = turns
+        .iter()
+        .find(|e| e.element_type == "permission_mode_result".into())
+        .expect("失败必须写事件契约条目");
+    let payload: serde_json::Value = serde_json::from_str(entry.content.as_str()).unwrap();
+    assert_eq!(payload["ok"], false);
+    assert_eq!(payload["mode"], "edit");
+    assert!(
+        payload["detail"].as_str().unwrap().contains("ask"),
+        "detail 保留 driver 的如实原因: {payload}"
+    );
+    assert_eq!(
+        map.get(&key).await.map(|m| m.desired_mode),
+        Some(SessionMode::Ask),
+        "失败回滚到切换前的档位（下拉复位）"
+    );
+
+    // 重复的游离失败事件不得写第二条回执（在途记录已消费）。
+    router
+        .apply_event_to_out(
+            "s1".into(),
+            &DriverEvent::Error {
+                session_id: "s1".into(),
+                message:
+                    "set mode \"edit\" 不在该 agent 广告的会话模式内（可用：ask），模式未变".into(),
+                terminal: false,
+            },
+        )
+        .await;
+    let turns_after = router.session_turns(&key, 0).await.unwrap();
+    assert_eq!(
+        turns_after
+            .iter()
+            .filter(|e| e.element_type == "permission_mode_result".into())
+            .count(),
+        1,
+        "重复失败事件不写第二条契约条目"
+    );
+}

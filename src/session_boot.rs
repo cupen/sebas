@@ -13,6 +13,7 @@ use sebas_acp::manager::SessionManager;
 use sebas_acp::session::{DriverCommand, DriverEvent};
 use sebas_channels::ChannelKey;
 use sebas_dispatch::engine::DispatchHandle;
+use sebas_domain::vocabulary::SessionMode;
 use std::sync::Arc;
 use std::time::Duration;
 use tracing::{debug, warn};
@@ -30,6 +31,10 @@ use tracing::{debug, warn};
 /// 会话建立后、首 prompt 前经 `SetModel` 应用（失败报非致命错误、会话仍
 /// 可对话）；`None` = 用 agent 默认模型。
 ///
+/// `mode`（sebas-san / sebas-da14）：创建时请求的权限模式。`Some` 时在会话
+/// 建立后、首 prompt 前经 `SetMode` 应用并登记在途切换——driver 的
+/// `ModeChanged` / 「模式未变」错误由引擎消费成回执（失败回滚 desired）。
+///
 /// 返回 `(session_id, pending, rx, model_info)`：`model_info` 是 spawn
 /// outcome 携带的模型选择面（agent 的 configOptions），调用方把它写入
 /// session 映射供快照暴露。
@@ -43,6 +48,7 @@ pub async fn acp_spawn_and_activate(
     command: Vec<String>,
     work_dir: Option<String>,
     model: Option<String>,
+    mode: Option<String>,
 ) -> anyhow::Result<(
     String,
     Vec<String>,
@@ -74,6 +80,25 @@ pub async fn acp_spawn_and_activate(
             error = %e,
             "create-with-model failed (non-fatal; session uses its default model)"
         );
+    }
+    // create-with-mode：会话建立后、首 prompt 前应用请求的权限模式（与 model
+    // 同序）。先登记在途切换——驱动随后发的 ModeChanged / 「模式未变」错误由
+    // 引擎消费成回执；投递失败不 abort 会话（会话沿用 agent 自己的模式）。
+    if let Some(mode) = mode.as_deref() {
+        router
+            .register_pending_mode_switch(&session_id, mode, SessionMode::Ask)
+            .await;
+        if let Err(e) = mgr.set_mode(&session_id, mode).await {
+            tracing::warn!(
+                %session_id,
+                mode,
+                error = %e,
+                "create-with-mode delivery failed (non-fatal; session keeps its own mode)"
+            );
+            router
+                .report_mode_switch_delivery_failed(&session_id, mode, &format!("{e}"))
+                .await;
+        }
     }
     // 空 prompt = 激活语义（workbench-live-conversation-flow 3.1）：只建
     // 会话与握手、不跑首轮。通用 ACP driver 的 session/new（含模型广告）

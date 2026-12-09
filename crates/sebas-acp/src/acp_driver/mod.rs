@@ -9,7 +9,7 @@
 mod codec;
 
 use crate::agent_driver::{AgentDriver, DriverConfig, DriverError, DriverHandle};
-use crate::session::{DriverCommand, DriverEvent, AcpModelInfo, Decision};
+use crate::session::{DriverCommand, DriverEvent, AcpModelInfo, AcpModeInfo, Decision};
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::schema::v1::{
     CancelNotification, ClientCapabilities, ClientSessionCapabilities,
@@ -17,8 +17,9 @@ use agent_client_protocol::schema::v1::{
     PermissionOptionKind, PromptRequest, RequestPermissionOutcome, RequestPermissionRequest,
     RequestPermissionResponse, SelectedPermissionOutcome, SessionConfigKind,
     SessionConfigOption, SessionConfigOptionCategory, SessionConfigSelect,
-    SessionConfigSelectOptions, SessionConfigValueId, SessionNotification,
-    SetSessionConfigOptionRequest, SetSessionConfigOptionResponse, TextContent,
+    SessionConfigSelectOptions, SessionConfigValueId, SessionModeId, SessionModeState,
+    SessionNotification, SetSessionConfigOptionRequest, SetSessionConfigOptionResponse,
+    SetSessionModeRequest, SetSessionModeResponse, TextContent,
 };
 use agent_client_protocol::{AcpAgent, AcpAgentConfig, Agent, Client, ConnectionTo};
 use std::collections::HashMap;
@@ -229,6 +230,10 @@ impl AgentDriver for AcpDriver {
                             // / `session/load` 的响应解析，随握手信号一并上抛。
                             // `None` = agent 未暴露模型选项。
                             let mut session_model: Option<AcpModelInfo> = None;
+                            // agent 在同一响应里广告的会话模式面（`modes`）；
+                            // `None` = agent 不支持会话模式，sebas 的控制面词无处
+                            // 落地（SetMode 如实拒绝）。
+                            let mut session_modes: Option<AcpModeInfo> = None;
                             // The agent's real ACP session id to report back
                             // so the caller can persist the routing-id ↔
                             // session-id mapping. `session/load` (and the
@@ -270,6 +275,7 @@ impl AgentDriver for AcpDriver {
                                         session_model = extract_model_info(
                                             resp.config_options.as_deref(),
                                         );
+                                        session_modes = extract_mode_info(resp.modes.as_ref());
                                         Some(load_target)
                                     }
                                     Err(e) => {
@@ -314,6 +320,7 @@ impl AgentDriver for AcpDriver {
                                     session_model = extract_model_info(
                                         resp.config_options.as_deref(),
                                     );
+                                    session_modes = extract_mode_info(resp.modes.as_ref());
                                     resp.session_id.to_string()
                                 }
                             };
@@ -452,25 +459,68 @@ impl AgentDriver for AcpDriver {
                                     }
                                 }
                                 Some(DriverCommand::SetMode { mode, .. }) => {
-                                    // （add-agent-mode-selection）通用 ACP 协议
-                                    // 没有 permission-mode 词汇（codec 明确不
-                                    // 收 agent 的 mode updates），如实报不支持
-                                    // ——非终态 Error，mode 不变、会话存活。
-                                    tracing::debug!(
-                                        kind = %kind_slug,
-                                        session_id = %routing_id,
-                                        mode = %mode,
-                                        "ACP agent cannot enforce session mode",
-                                    );
-                                    let _ = connect_evt_tx
-                                        .send(DriverEvent::Error {
-                                            session_id: final_routing.clone(),
-                                            message: format!(
-                                                "set mode {mode:?} 需要支持权限模式的执行体；当前 ACP agent 不支持，模式未变"
-                                            ),
-                                            terminal: false,
-                                        })
-                                        .await;
+                                    // （add-agent-mode-selection）通用 ACP 协议有
+                                    // `session/set_mode`：agent 在 session/new 或
+                                    // session/load 响应里广告自己的 mode id 集合。
+                                    // 本轮只做精确 id 匹配——控制面词（ask/edit/
+                                    // allow/auto）恰好等于某个广告 id 才发请求；否则
+                                    // 如实拒绝并点名它广告的 id，不猜语义。
+                                    match set_mode(
+                                        &cx,
+                                        acp_session_id.clone(),
+                                        &mode,
+                                        session_modes.as_ref(),
+                                    )
+                                    .await
+                                    {
+                                        Ok(new_current) => {
+                                            if let Some(info) = session_modes.as_mut() {
+                                                info.current = new_current.clone();
+                                            }
+                                            let _ = connect_evt_tx
+                                                .send(DriverEvent::ModeChanged {
+                                                    session_id: final_routing.clone(),
+                                                    mode: new_current,
+                                                })
+                                                .await;
+                                        }
+                                        Err(ModeSetError::Unsupported { advertised }) => {
+                                            tracing::debug!(
+                                                kind = %kind_slug,
+                                                session_id = %routing_id,
+                                                mode = %mode,
+                                                ?advertised,
+                                                "ACP agent does not offer this session mode",
+                                            );
+                                            let _ = connect_evt_tx
+                                                .send(DriverEvent::Error {
+                                                    session_id: final_routing.clone(),
+                                                    message: unsupported_mode_message(
+                                                        &mode, &advertised,
+                                                    ),
+                                                    terminal: false,
+                                                })
+                                                .await;
+                                        }
+                                        Err(ModeSetError::Rejected(e)) => {
+                                            tracing::warn!(
+                                                kind = %kind_slug,
+                                                session_id = %routing_id,
+                                                mode = %mode,
+                                                error = %e,
+                                                "ACP session/set_mode rejected",
+                                            );
+                                            let _ = connect_evt_tx
+                                                .send(DriverEvent::Error {
+                                                    session_id: final_routing.clone(),
+                                                    message: format!(
+                                                        "set mode {mode:?} 被 agent 拒绝（{e}），模式未变"
+                                                    ),
+                                                    terminal: false,
+                                                })
+                                                .await;
+                                        }
+                                    }
                                 }
                                 Some(DriverCommand::Cancel { .. }) => {
                                     let _ = cx
@@ -615,6 +665,72 @@ async fn set_model(
         .or(known_current)
         .ok_or_else(|| anyhow::anyhow!("无法确定设置后的模型 id"))?;
     Ok(new_current)
+}
+
+/// 从会话建立响应（`session/new` / `session/load`）的 `modes` 提取模式选择面：
+/// 当前 mode id + agent 广告的 id 列表。无 `modes` → `None`（agent 不支持会话
+/// 模式，sebas 的控制面词汇无处落地）。
+fn extract_mode_info(modes: Option<&SessionModeState>) -> Option<AcpModeInfo> {
+    let state = modes?;
+    Some(AcpModeInfo {
+        current: state.current_mode_id.0.to_string(),
+        options: state
+            .available_modes
+            .iter()
+            .map(|m| m.id.0.to_string())
+            .collect(),
+    })
+}
+
+/// `session/set_mode` 失败的两类原因：agent 没有这个 mode（如实拒绝），或 agent
+/// 拒绝了请求。两者都让 mode 保持不变。
+enum ModeSetError {
+    Unsupported { advertised: Vec<String> },
+    Rejected(String),
+}
+
+/// 「模式未变」拒绝文案。必须保留 `模式未变` 字样：dispatch 引擎按该标记把非终态
+/// Error 归类为 mode 切换失败并写失败回执。
+fn unsupported_mode_message(mode: &str, advertised: &[String]) -> String {
+    if advertised.is_empty() {
+        format!(
+            "set mode {mode:?} 需要支持权限模式的执行体；当前 ACP agent 未广告任何会话模式，模式未变"
+        )
+    } else {
+        format!(
+            "set mode {mode:?} 不在该 agent 广告的会话模式内（可用：{}），模式未变",
+            advertised.join(", ")
+        )
+    }
+}
+
+/// 发标准 `session/set_mode`。只在请求词精确命中 agent 广告的 mode id 时才发请求
+/// （不猜语义）；成功返回新的 current mode id（= 请求词）。
+async fn set_mode(
+    cx: &ConnectionTo<Agent>,
+    acp_session_id: String,
+    mode: &str,
+    known: Option<&AcpModeInfo>,
+) -> Result<String, ModeSetError> {
+    let Some(info) = known else {
+        return Err(ModeSetError::Unsupported {
+            advertised: Vec::new(),
+        });
+    };
+    if !info.options.iter().any(|id| id == mode) {
+        return Err(ModeSetError::Unsupported {
+            advertised: info.options.clone(),
+        });
+    }
+    let _resp: SetSessionModeResponse = cx
+        .send_request(SetSessionModeRequest::new(
+            acp_session_id,
+            SessionModeId::new(mode),
+        ))
+        .block_task()
+        .await
+        .map_err(|e| ModeSetError::Rejected(format!("{e:#}")))?;
+    Ok(mode.to_string())
 }
 
 /// Map a sebas [`Decision`] onto an ACP permission response by selecting the

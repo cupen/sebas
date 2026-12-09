@@ -456,6 +456,21 @@ impl SessionManager {
         self.send(session_id, cmd).await
     }
 
+    /// Issue `DriverCommand::SetMode` for a live session（走命令通道，driver 发
+    /// 标准 `session/set_mode`）。agent 未广告该 mode 时 driver 如实拒绝（mode
+    /// 不变、会话存活），成败经事件流回执（`ModeChanged` / 「模式未变」Error）。
+    pub async fn set_mode(
+        &self,
+        session_id: &str,
+        mode: impl Into<String>,
+    ) -> anyhow::Result<()> {
+        let cmd = DriverCommand::SetMode {
+            session_id: session_id.to_string(),
+            mode: mode.into(),
+        };
+        self.send(session_id, cmd).await
+    }
+
     pub async fn event_rx(&self, session_id: &str) -> Option<Arc<Mutex<mpsc::Receiver<DriverEvent>>>> {
         self.inner
             .lock()

@@ -90,7 +90,19 @@ pub(crate) async fn dispatch_out_without_feishu(
             crate::auto_title::spawn_auto_title(router.clone(), key, prompt);
             Ok(())
         }
-        Out::SendAcp { session_id, cmd } => Ok(mgr.send(&session_id, cmd).await?),
+        Out::SendAcp { session_id, cmd } => {
+            if let Err(e) = mgr.send(&session_id, cmd.clone()).await {
+                // SetMode 投递失败不会有 driver 事件回执：按失败回执处理
+                // （sebas-da14），否则操作者意图与执行体事实静默分叉。
+                if let sebas_acp::session::DriverCommand::SetMode { mode, .. } = &cmd {
+                    router
+                        .report_mode_switch_delivery_failed(&session_id, mode, &format!("{e}"))
+                        .await;
+                }
+                return Err(e);
+            }
+            Ok(())
+        }
         other => {
             debug!(
                 ?other,
@@ -130,10 +142,9 @@ async fn handle_web_spawn(
     // store 行（或 re-registration）把驱动实例 upsert 进注册表——所有 ACP
     // 执行体统一走通用 ACP 驱动。
     crate::agent_store::ensure_registered(mgr, &kind, &agent).await;
-    // 控制面 mode 不进入 argv：`--permission-mode` 只有已停放的 claude CLI
-    // 认识；opencode / 自定义 ACP 执行体按 ACP 协议自管权限（请求照常接受、
-    // 不声称生效）。
-    let _ = mode;
+    // 控制面 mode 不进入 argv（`--permission-mode` 只有已停放的 claude CLI
+    // 认识）；改为会话建立后经 ACP `session/set_mode` 应用——agent 未广告该
+    // mode 时如实拒绝并写失败回执（sebas-san / sebas-da14）。
     let command = agent.command();
     let (session_id, pending, rx, _model_info) = match acp_spawn_and_activate(
         mgr,
@@ -144,6 +155,7 @@ async fn handle_web_spawn(
         command,
         project_dir.or_else(|| agent.work_dir()),
         model,
+        mode,
     )
     .await
     {
