@@ -1993,7 +1993,8 @@ six-tool set (bash / read / write / edit / glob / grep), project memory injectio
 policy gate with its approval requests, model switching, and cancellation and budget
 semantics. The slot's availability SHALL be stated from its only precondition — a
 provider in the workbench's provider registry that resolves to an endpoint and a
-credential — not from any external binary or routing layer.
+credential, or declares itself an in-process fake provider (which needs neither) — not
+from any external binary or routing layer.
 
 Sessions created before this slot existed (`agent-*` keys) SHALL keep their recorded
 history readable through the existing read paths and SHALL NOT be treated as a
@@ -2025,6 +2026,12 @@ fabricating a session.
 
 - **WHEN** a rebuild from archive is requested for a session the kernel cannot rebuild
 - **THEN** the workbench answers with a typed rejection naming the cause and no session is fabricated
+
+#### Scenario: fake provider row satisfies the precondition
+
+- **WHEN** the registry holds a provider row with `protocol = "fake"` and no endpoint or key
+- **THEN** the slot is available and a session turn completes from the in-process fake
+- **AND** no child process is spawned and no outbound request is made
 
 ### Requirement: Gated call approval on the sebas kernel
 
