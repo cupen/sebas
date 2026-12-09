@@ -63,6 +63,21 @@ impl ProviderEntry {
 /// 校验单个 provider 条目。未知字段 / 类型错误 / 语义不合法 → `Err`
 /// （文案含 provider 名与字段名）。
 pub fn validate_provider_item(name: &str, item: &Map<String, Value>) -> Result<ProviderEntry> {
+    validate_item(name, item, true)
+}
+
+/// 草稿探测（未落库行）的校验：与 [`validate_provider_item`] 同一套规则，但
+/// **不要求 `models`**——草稿探测的目的正是拿到模型面。未知字段照旧点名拒绝
+/// （`protocol` / `api_key_env` 一类退休键在这里同样被拒）。
+pub fn validate_draft_item(item: &Map<String, Value>) -> Result<ProviderEntry> {
+    validate_item("草稿行", item, false)
+}
+
+fn validate_item(
+    name: &str,
+    item: &Map<String, Value>,
+    require_models: bool,
+) -> Result<ProviderEntry> {
     for key in item.keys() {
         if !KNOWN_FIELDS.contains(&key.as_str()) {
             return Err(ConfigError(format!(
@@ -138,7 +153,7 @@ pub fn validate_provider_item(name: &str, item: &Map<String, Value>) -> Result<P
             )));
         }
     };
-    if !fake && models.is_empty() {
+    if require_models && !fake && models.is_empty() {
         return Err(ConfigError(format!(
             "provider '{name}' 至少需要一个模型 id（models）——内核按列表发请求，空列表无法服务"
         )));
@@ -350,5 +365,36 @@ api_key_env = "ANTHROPIC_API_KEY"
         assert!(err.to_string().contains("未知字段"), "{err}");
 
         assert!(parse_provider_seeds("").expect("no provider section").is_empty());
+    }
+
+    #[test]
+    fn draft_items_share_the_rules_but_need_no_models() {
+        let e = validate_draft_item(&item(json!({"base_url": " https://x/ "})))
+            .expect("a draft has no model surface yet");
+        assert_eq!(e.base_url, "https://x/");
+        assert!(e.models.is_empty());
+        assert_eq!(e.api_key, None);
+
+        let e = validate_draft_item(&item(json!({"base_url": "https://x", "api_key": "sk-x"})))
+            .expect("key is optional but allowed");
+        assert_eq!(e.api_key.as_deref(), Some("sk-x"));
+
+        for bad in [
+            json!({}),
+            json!({"base_url": ""}),
+            json!({"base_url": "ftp://x"}),
+            json!({"base_url": "https://x", "protocol": "anthropic"}),
+            json!({"base_url": "https://x", "api_key_env": "K"}),
+            json!({"base_url": "fake://", "api_key": "sk-x"}),
+            json!({"base_url": 7}),
+        ] {
+            let err = validate_draft_item(&item(bad.clone())).expect_err("draft must be rejected");
+            assert!(
+                err.to_string().contains("base_url")
+                    || err.to_string().contains("api_key")
+                    || err.to_string().contains("未知字段"),
+                "{bad}: {err}"
+            );
+        }
     }
 }

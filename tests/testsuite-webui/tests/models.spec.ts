@@ -180,7 +180,7 @@ test.describe('模型管理覆盖', () => {
         .locator('xpath=../..')
       await expect(row).toBeVisible({ timeout: 10_000 })
       // The provider row carries no fetch button (the entry lives in the editor).
-      await expect(row.getByRole('button', { name: '抓取模型列表' })).toHaveCount(0)
+      await expect(row.getByRole('button', { name: '从 URL 抓取模型' })).toHaveCount(0)
 
       // The model face is editable through the editor's comma-separated list.
       await row.getByRole('button', { name: /编\s*辑/ }).click()
@@ -270,9 +270,9 @@ test.describe('模型管理覆盖', () => {
         await row.getByRole('button', { name: /编\s*辑/ }).click()
         let editor = page.getByRole('dialog', { name: /编辑 provider：fetchable/ })
         await expect(
-          editor.getByRole('button', { name: '抓取模型列表' }),
+          editor.getByRole('button', { name: '从 URL 抓取模型' }),
         ).toBeVisible({ timeout: 10_000 })
-        await editor.getByRole('button', { name: '抓取模型列表' }).click()
+        await editor.getByRole('button', { name: '从 URL 抓取模型' }).click()
 
         // The draft now lists the upstream ids in order.
         await expect(editor.getByLabel('模型列表')).toHaveValue('fetch-m-1, fetch-m-2', {
@@ -291,9 +291,9 @@ test.describe('模型管理覆盖', () => {
         await row.getByRole('button', { name: /编\s*辑/ }).click()
         editor = page.getByRole('dialog', { name: /编辑 provider：fetchable/ })
         await expect(
-          editor.getByRole('button', { name: '抓取模型列表' }),
+          editor.getByRole('button', { name: '从 URL 抓取模型' }),
         ).toBeVisible({ timeout: 10_000 })
-        await editor.getByRole('button', { name: '抓取模型列表' }).click()
+        await editor.getByRole('button', { name: '从 URL 抓取模型' }).click()
         // fetch-m-1 只在抓取完成后出现在草稿里（存量模型面只有 fetch-m-2）——
         // 以它为同步锚点。
         await expect(editor.getByLabel('模型列表')).toHaveValue(
@@ -306,6 +306,85 @@ test.describe('模型管理覆盖', () => {
           'fetch-m-1',
           'fetch-m-2',
         ])
+      } finally {
+        await new Promise<void>((resolve) => upstream.close(() => resolve()))
+      }
+
+      expect(collector.clean()).toEqual([])
+    })
+
+    test('the create editor fetches from the unsaved base URL and writes nothing', async ({
+      page,
+    }) => {
+      const settings = new SettingsModal(page)
+
+      // Node-local fake upstream (never a real provider host), same discipline
+      // as the editor-fetch journey above.
+      const upstreamModels = ['draft-m-1', 'draft-m-2']
+      const upstream = http.createServer((_req, res) => {
+        res.setHeader('content-type', 'application/json')
+        res.end(
+          JSON.stringify({
+            object: 'list',
+            data: upstreamModels.map((id) => ({ id, object: 'model' })),
+          }),
+        )
+      })
+      await new Promise<void>((resolve) => upstream.listen(0, '127.0.0.1', resolve))
+      const port = (upstream.address() as AddressInfo).port
+
+      try {
+        await resetState(page.request)
+        // Re-run safety: the provider lives in the SHARED core store.
+        await page.request.delete('/api/providers/draft-seam')
+        await page.goto('/')
+        await settings.openViaSidebar()
+        await settings.openSection('模型')
+
+        await settings.panel.getByRole('button', { name: '新建 provider' }).click()
+        const editor = page.getByRole('dialog', { name: '新建 provider' })
+        // No usable base URL yet → no fetch entry.
+        await expect(editor.getByRole('button', { name: '从 URL 抓取模型' })).toHaveCount(0)
+        await editor.getByLabel('provider 名称').fill('draft-seam')
+        await editor.getByLabel('Base URL').fill(`http://127.0.0.1:${port}`)
+
+        // The create editor offers the same entry — the draft probe route dials
+        // the UNSAVED base URL.
+        await editor.getByRole('button', { name: '从 URL 抓取模型' }).click()
+        await expect(editor.getByLabel('模型列表')).toHaveValue('draft-m-1, draft-m-2', {
+          timeout: 10_000,
+        })
+
+        // Nothing is persisted before the save.
+        const before = await page.request.get('/api/providers')
+        const beforeBody = (await before.json()) as { providers?: Array<{ name: string }> }
+        expect(beforeBody.providers?.some((p) => p.name === 'draft-seam')).toBe(false)
+
+        // Cancelling discards the fetched list; saving lands it.
+        await editor.getByRole('button', { name: cjk('取消') }).click()
+        await expect(editor).toBeHidden({ timeout: 10_000 })
+
+        await settings.panel.getByRole('button', { name: '新建 provider' }).click()
+        const reopened = page.getByRole('dialog', { name: '新建 provider' })
+        await reopened.getByLabel('provider 名称').fill('draft-seam')
+        await reopened.getByLabel('Base URL').fill(`http://127.0.0.1:${port}`)
+        await reopened.getByRole('button', { name: '从 URL 抓取模型' }).click()
+        await expect(reopened.getByLabel('模型列表')).toHaveValue('draft-m-1, draft-m-2', {
+          timeout: 10_000,
+        })
+        await reopened.getByRole('button', { name: cjk('创建') }).click()
+        await expect(reopened).toBeHidden({ timeout: 10_000 })
+
+        const after = await page.request.get('/api/providers')
+        const afterBody = (await after.json()) as {
+          providers?: Array<{ name: string; models: string[] }>
+        }
+        expect(afterBody.providers?.find((p) => p.name === 'draft-seam')?.models).toEqual(
+          upstreamModels,
+        )
+
+        await page.request.delete('/api/providers/draft-seam')
+        await settings.close()
       } finally {
         await new Promise<void>((resolve) => upstream.close(() => resolve()))
       }
@@ -359,7 +438,7 @@ test.describe('模型管理覆盖', () => {
         await expect(row).toBeVisible({ timeout: 10_000 })
         await row.getByRole('button', { name: /编\s*辑/ }).click()
         const editor = page.getByRole('dialog', { name: /编辑 provider：dialog-seam/ })
-        await editor.getByRole('button', { name: '抓取模型列表' }).click()
+        await editor.getByRole('button', { name: '从 URL 抓取模型' }).click()
         await expect(editor.getByLabel('模型列表')).toHaveValue('dlg-m-1, dlg-m-2', {
           timeout: 10_000,
         })

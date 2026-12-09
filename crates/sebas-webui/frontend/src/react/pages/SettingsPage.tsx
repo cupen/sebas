@@ -579,6 +579,16 @@ function modelIds(text: string): string[] {
     .filter(Boolean)
 }
 
+/** 抓取结果 → 草稿文本：去空、去重，保持抓取顺序（首条即默认模型）。 */
+function fetchedModelText(models: readonly string[]): string {
+  const ids: string[] = []
+  for (const model of models) {
+    const id = model.trim()
+    if (id !== '' && !ids.includes(id)) ids.push(id)
+  }
+  return modelText(ids)
+}
+
 /** Provider list, editor and config-seeded read-only rows. */
 export function ModelsPanel({
   role,
@@ -588,6 +598,7 @@ export function ModelsPanel({
   update = api.providerUpdate,
   remove = api.providerDelete,
   fetchModels = api.fetchProviderModels,
+  probeDraft = api.probeDraft,
   setDefault = api.providerDefaultsSet,
   clearDefault = api.providerDefaultsClear,
 }: {
@@ -601,6 +612,7 @@ export function ModelsPanel({
   update?: (name: string, payload: ProviderPayload) => Promise<unknown>
   remove?: (name: string) => Promise<unknown>
   fetchModels?: (name: string) => Promise<{ models: string[] }>
+  probeDraft?: (draft: { base_url: string; api_key?: string }) => Promise<{ models: string[] }>
   setDefault?: (payload: { provider: string; model?: string }) => Promise<unknown>
   clearDefault?: () => Promise<unknown>
 }) {
@@ -614,6 +626,8 @@ export function ModelsPanel({
   const [action, setAction] = useState<{ ok: boolean; text: string } | null>(null)
   const [form, setForm] = useState<ProviderForm | null>(null)
   const [formError, setFormError] = useState<string | null>(null)
+  const [fetchNote, setFetchNote] = useState<string | null>(null)
+  const [fetching, setFetching] = useState(false)
   const [busy, setBusy] = useState(false)
   const writable = canManageProviders(role)
 
@@ -646,11 +660,13 @@ export function ModelsPanel({
 
   function openCreate(): void {
     setFormError(null)
+    setFetchNote(null)
     setForm(emptyProviderForm())
   }
 
   function openEdit(provider: ProviderAdmin): void {
     setFormError(null)
+    setFetchNote(null)
     setForm({
       mode: 'edit',
       name: provider.name,
@@ -713,17 +729,38 @@ export function ModelsPanel({
     }
   }
 
-  async function probeModels(): Promise<void> {
-    if (form === null || form.name.trim() === '') return
-    setBusy(true)
+  /**
+   * 从 URL 抓取模型：编辑态走 store 探测（按行名，打库里已存的端点与 key），
+   * 新建态走草稿探测（打表单里的端点，只带明文 key——草稿路由不解析环境
+   * 变量）。成功整单替换草稿（去重、保持抓取顺序，保存才落库）；失败不动
+   * 草稿、如实呈现净化原因（绝不把失败呈现成空列表）。
+   */
+  async function fetchFromUrl(): Promise<void> {
+    if (form === null || fetching) return
+    const baseUrl = form.baseUrl.trim()
+    if (baseUrl === '') return
+    setFetching(true)
     setFormError(null)
+    setFetchNote(null)
     try {
-      const response = await fetchModels(form.name.trim())
-      setForm((current) => (current ? { ...current, models: response.models.join(', ') } : current))
+      const key = form.apiKey.trim()
+      const models =
+        form.mode === 'edit'
+          ? (await fetchModels(form.name)).models
+          : (
+              await probeDraft({
+                base_url: baseUrl,
+                ...(key !== '' ? { api_key: key } : {}),
+              })
+            ).models
+      const text = fetchedModelText(models)
+      setForm((current) => (current ? { ...current, models: text } : current))
+      setFetchNote(`已从 URL 抓取 ${modelIds(text).length} 个模型（保存后才写入）`)
     } catch (failure) {
+      // 草稿原样不动；原因已由后端净化（状态码/类别，绝无 key 材料）。
       setFormError(errorText(failure))
     } finally {
-      setBusy(false)
+      setFetching(false)
     }
   }
 
@@ -845,18 +882,26 @@ export function ModelsPanel({
               value={form.apiKey}
               onChange={(event) => setForm({ ...form, apiKey: event.target.value })}
             />
-            <Input.TextArea
-              aria-label="模型列表"
-              placeholder="模型 id，逗号分隔（首条是默认模型）"
-              rows={3}
-              value={form.models}
-              onChange={(event) => setForm({ ...form, models: event.target.value })}
-            />
-            {form.mode === 'edit' && form.baseUrl.trim() !== '' ? (
-              <Button loading={busy} onClick={() => void probeModels()}>
-                抓取模型列表
-              </Button>
-            ) : null}
+            <div className={styles.modelsBlock}>
+              <div className={styles.modelsHead}>
+                <Typography.Text strong>模型</Typography.Text>
+                {form.baseUrl.trim() !== '' ? (
+                  <Button size="small" loading={fetching} onClick={() => void fetchFromUrl()}>
+                    从 URL 抓取模型
+                  </Button>
+                ) : null}
+              </div>
+              <Input.TextArea
+                aria-label="模型列表"
+                placeholder="模型 id，逗号分隔（首条是默认模型）"
+                rows={3}
+                value={form.models}
+                onChange={(event) => setForm({ ...form, models: event.target.value })}
+              />
+              {fetchNote !== null ? (
+                <Typography.Text type="secondary">{fetchNote}</Typography.Text>
+              ) : null}
+            </div>
             {formError !== null ? (
               <Alert className={styles.probeError} type="error" showIcon title={formError} />
             ) : null}

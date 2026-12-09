@@ -509,12 +509,168 @@ async fn provider_probe_unreachable_core_answers_503() {
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
 }
 
+/// 本地 mock 上游：记下整条请求，按固定状态行 + body 应答（绝不外联）。
+fn spawn_models_mock(
+    status_line: &'static str,
+    body: &'static str,
+) -> (String, Arc<Mutex<Vec<String>>>) {
+    let seen: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_clone = seen.clone();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    std::thread::spawn(move || {
+        use std::io::{Read, Write};
+        for stream in listener.incoming().flatten() {
+            let mut s = stream;
+            let mut buf = [0u8; 4096];
+            let _ = s.read(&mut buf);
+            seen_clone
+                .lock()
+                .unwrap()
+                .push(String::from_utf8_lossy(&buf).to_string());
+            let resp = format!(
+                "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = s.write_all(resp.as_bytes());
+        }
+    });
+    (format!("http://{addr}"), seen)
+}
+
+/// 草稿探测（probe-draft）：**未落库**行也能抓模型——打 `{base_url}/v1/models`、
+/// 带 `x-api-key`，不写状态库（快照逐字节一致、不产生 provider 行）、响应无
+/// 密钥材料。
+#[tokio::test]
+async fn provider_probe_draft_fetches_models_without_persisting() {
+    let _g = reset_store().await;
+    let (mock, seen) = spawn_models_mock(
+        "200 OK",
+        r#"{"object":"list","data":[{"id":"draft-m1"},{"id":"draft-m2"}]}"#,
+    );
+    let (app, mem) = app_with_core_store().await;
+    let before = serde_json::to_string(&mem.state.lock().unwrap().clone()).unwrap();
+
+    let (status, body) = json_request(
+        &app,
+        "POST",
+        "/api/providers/probe-draft",
+        Some(
+            serde_json::json!({"base_url": mock, "api_key": "sk-draft-secret-9"}).to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(
+        v["models"],
+        serde_json::json!(["draft-m1", "draft-m2"]),
+        "fetch returns the upstream ids: {body}"
+    );
+    assert!(
+        !body.contains("sk-draft-secret-9"),
+        "no key in response: {body}"
+    );
+    let last = seen.lock().unwrap().last().cloned().unwrap_or_default();
+    assert!(
+        last.starts_with("GET /v1/models"),
+        "draft probe 打 {mock}/v1/models: {last}"
+    );
+    assert!(
+        last.to_ascii_lowercase().contains("x-api-key: sk-draft-secret-9"),
+        "upstream call authenticated: {last}"
+    );
+    let after = serde_json::to_string(&mem.state.lock().unwrap().clone()).unwrap();
+    assert_eq!(before, after, "draft probe must persist nothing");
+
+    let (status, body) = json_request(&app, "GET", "/api/providers", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(
+        v["providers"].as_array().unwrap().len(),
+        0,
+        "草稿探测不得产生 provider 行: {body}"
+    );
+}
+
+/// 草稿探测：上游失败 → 502 + 脱敏原因（无 key、无上游 body）。
+#[tokio::test]
+async fn provider_probe_draft_upstream_failure_answers_sanitized_502() {
+    let _g = reset_store().await;
+    let (mock, _seen) = spawn_models_mock(
+        "500 Internal Server Error",
+        r#"{"error":"sk-draft-secret-9 leaked upstream body"}"#,
+    );
+    let (app, _mem) = app_with_core_store().await;
+    let (status, body) = json_request(
+        &app,
+        "POST",
+        "/api/providers/probe-draft",
+        Some(
+            serde_json::json!({"base_url": mock, "api_key": "sk-draft-secret-9"}).to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
+    assert!(body.contains("HTTP 500"), "{body}");
+    assert!(!body.contains("sk-draft-secret-9"), "no key in error: {body}");
+    assert!(
+        !body.contains("leaked upstream body"),
+        "no upstream body in error: {body}"
+    );
+}
+
+/// 草稿探测：非法草稿 → 400（点名原因，不发上游请求）；`fake://` 短路回场景
+/// 模型清单（零网络）。
+#[tokio::test]
+async fn provider_probe_draft_rejects_invalid_drafts_and_short_circuits_fake() {
+    let _g = reset_store().await;
+    let (app, _mem) = app_with_core_store().await;
+    for (payload, needle) in [
+        (r#"{}"#, "base_url"),
+        (r#"{"base_url":"ftp://x"}"#, "base_url"),
+        (r#"{"base_url":"https://x","protocol":"anthropic"}"#, "protocol"),
+        (r#"{"base_url":"fake://","api_key":"sk-x"}"#, "api_key"),
+        (r#"[{"base_url":"https://x"}]"#, "JSON 对象"),
+    ] {
+        let (status, body) = json_request(
+            &app,
+            "POST",
+            "/api/providers/probe-draft",
+            Some(payload.into()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{payload}: {body}");
+        assert!(body.contains(needle), "{payload}: {body}");
+    }
+
+    let (status, body) = json_request(
+        &app,
+        "POST",
+        "/api/providers/probe-draft",
+        Some(r#"{"base_url":"fake://"}"#.into()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(
+        v["models"],
+        serde_json::json!(sebas_provider::inprocess::scenario_model_ids()),
+        "{body}"
+    );
+}
+
 /// 既有守卫不变：mutation 子 router 的 POST-only（GET → 405）+ 非 loopback
 /// origin → 403。
 #[tokio::test]
 async fn mutation_routes_guarded() {
     let (app, _mem) = app_with_core_store().await;
-    for uri in ["/api/providers/alpha", "/api/agents/x"] {
+    for uri in [
+        "/api/providers/alpha",
+        "/api/agents/x",
+        "/api/providers/probe-draft",
+    ] {
         let resp = app
             .clone()
             .oneshot(Request::builder().header("host", "127.0.0.1:9797").uri(uri).body(Body::empty()).unwrap())
@@ -538,6 +694,21 @@ async fn mutation_routes_guarded() {
                 .uri("/api/providers")
                 .header("origin", "http://evil.example")
                 .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    // 草稿探测同属 mutation 面：非 loopback origin 同样 403。
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder().header("host", "127.0.0.1:9797")
+                .method("POST")
+                .uri("/api/providers/probe-draft")
+                .header("origin", "http://evil.example")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"base_url":"fake://"}"#))
                 .unwrap(),
         )
         .await

@@ -1399,6 +1399,14 @@ export const api = {
     post<{ provider: string; models: string[] }>(
       `/api/providers/${encodeURIComponent(name)}/probe`,
     ),
+  /**
+   * 草稿行（**未落库**）抓模型：新建表单里先填端点与 key 就能拿到模型面，
+   * 不必先猜一个 id 存进去再改。同一套校验与同一套请求头，**不写状态库**；
+   * `fake://` 短路回场景模型清单。失败抛 ApiError，message 是净化后的原因
+   * （状态码/类别，绝无密钥材料）。
+   */
+  probeDraft: (draft: { base_url: string; api_key?: string }) =>
+    post<{ models: string[] }>('/api/providers/probe-draft', draft),
 
   // Project registry (Workbench left rail).
   projects,

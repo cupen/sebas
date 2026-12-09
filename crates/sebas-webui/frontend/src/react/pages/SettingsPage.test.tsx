@@ -1,6 +1,6 @@
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { api, type About, type AgentKindInfo, type ProviderAdmin, type UserRecord } from '../../api/client.js'
+import { api, ApiError, type About, type AgentKindInfo, type ProviderAdmin, type UserRecord } from '../../api/client.js'
 import {
   AboutPanel,
   AgentsPanel,
@@ -105,6 +105,7 @@ describe('ModelsPanel', () => {
   it('edits an existing provider, probes its model list and keeps the stored key', async () => {
     const update = vi.fn(async () => ({}))
     const probe = vi.fn(async () => ({ models: ['m9', 'm8'] }))
+    const probeDraft = vi.fn(async () => ({ models: ['never'] }))
     render(
       <ModelsPanel
         role="admin"
@@ -112,12 +113,14 @@ describe('ModelsPanel', () => {
         loadDefaults={async () => ({ default_provider: 'openrouter', default_model: 'm1' })}
         update={update}
         fetchModels={probe}
+        probeDraft={probeDraft}
       />,
     )
     expect(await screen.findByText(/默认：openrouter \/ m1/)).toBeTruthy()
     fireEvent.click(screen.getByRole('button', { name: /编\s*辑/ }))
-    fireEvent.click(screen.getByRole('button', { name: '抓取模型列表' }))
+    fireEvent.click(screen.getByRole('button', { name: '从 URL 抓取模型' }))
     await waitFor(() => expect(probe).toHaveBeenCalledWith('openrouter'))
+    expect(probeDraft).not.toHaveBeenCalled()
     await waitFor(() =>
       expect((screen.getByLabelText('模型列表') as HTMLTextAreaElement).value).toBe('m9, m8'),
     )
@@ -130,6 +133,102 @@ describe('ModelsPanel', () => {
         models: ['m9', 'm8'],
       }),
     )
+  })
+
+  it('fetches from the draft base URL while creating and replaces the draft wholesale', async () => {
+    const create = vi.fn(async () => ({}))
+    const probeDraft = vi.fn(async () => ({ models: ['m2', 'm1', 'm2', ' '] }))
+    render(
+      <ModelsPanel
+        role="admin"
+        load={async () => ({ providers: [] })}
+        loadDefaults={noDefaults}
+        create={create}
+        probeDraft={probeDraft}
+      />,
+    )
+    fireEvent.click(await screen.findByRole('button', { name: '新建 provider' }))
+    fireEvent.change(screen.getByLabelText('provider 名称'), { target: { value: 'p1' } })
+    fireEvent.change(screen.getByLabelText('Base URL'), { target: { value: 'https://p1.test' } })
+    fireEvent.change(screen.getByLabelText('模型列表'), { target: { value: 'typed-m' } })
+
+    fireEvent.click(screen.getByRole('button', { name: '从 URL 抓取模型' }))
+    await waitFor(() => expect(probeDraft).toHaveBeenCalledWith({ base_url: 'https://p1.test' }))
+    // 草稿被整单替换：去重、保持抓取顺序；抓取本身不落库。
+    await waitFor(() =>
+      expect((screen.getByLabelText('模型列表') as HTMLTextAreaElement).value).toBe('m2, m1'),
+    )
+    expect(screen.getByText('已从 URL 抓取 2 个模型（保存后才写入）')).toBeTruthy()
+
+    fireEvent.click(screen.getByRole('button', { name: /创\s*建/ }))
+    await waitFor(() =>
+      expect(create).toHaveBeenCalledWith({
+        name: 'p1',
+        base_url: 'https://p1.test',
+        api_key: '',
+        models: ['m2', 'm1'],
+      }),
+    )
+  })
+
+  it('sends only base_url and the typed key on a create-mode draft fetch', async () => {
+    const probeDraft = vi.fn(async (_draft: { base_url: string; api_key?: string }) => ({
+      models: ['m1'],
+    }))
+    render(
+      <ModelsPanel
+        role="admin"
+        load={async () => ({ providers: [] })}
+        loadDefaults={noDefaults}
+        probeDraft={probeDraft}
+      />,
+    )
+    fireEvent.click(await screen.findByRole('button', { name: '新建 provider' }))
+    fireEvent.change(screen.getByLabelText('Base URL'), { target: { value: 'https://p1.test' } })
+    fireEvent.change(screen.getByLabelText('API Key'), { target: { value: 'sk-typed' } })
+    fireEvent.click(screen.getByRole('button', { name: '从 URL 抓取模型' }))
+    await waitFor(() =>
+      expect(probeDraft).toHaveBeenCalledWith({ base_url: 'https://p1.test', api_key: 'sk-typed' }),
+    )
+    expect(Object.keys(probeDraft.mock.calls[0]![0]).sort()).toEqual(['api_key', 'base_url'])
+  })
+
+  it('renders no fetch entry without a usable base URL', async () => {
+    render(
+      <ModelsPanel
+        role="admin"
+        load={async () => ({ providers: [] })}
+        loadDefaults={noDefaults}
+        probeDraft={vi.fn(async () => ({ models: [] }))}
+      />,
+    )
+    fireEvent.click(await screen.findByRole('button', { name: '新建 provider' }))
+    expect(screen.queryByRole('button', { name: '从 URL 抓取模型' })).toBeNull()
+    fireEvent.change(screen.getByLabelText('Base URL'), { target: { value: 'https://p1.test' } })
+    expect(screen.getByRole('button', { name: '从 URL 抓取模型' })).toBeTruthy()
+  })
+
+  it('leaves the draft untouched and reports the sanitized reason when the fetch fails', async () => {
+    const probeDraft = vi.fn(async () => {
+      throw new ApiError(502, 'HTTP 404')
+    })
+    render(
+      <ModelsPanel
+        role="admin"
+        load={async () => ({ providers: [] })}
+        loadDefaults={noDefaults}
+        probeDraft={probeDraft}
+      />,
+    )
+    fireEvent.click(await screen.findByRole('button', { name: '新建 provider' }))
+    fireEvent.change(screen.getByLabelText('Base URL'), { target: { value: 'https://p1.test' } })
+    fireEvent.change(screen.getByLabelText('模型列表'), { target: { value: 'typed-m' } })
+    fireEvent.click(screen.getByRole('button', { name: '从 URL 抓取模型' }))
+
+    const editor = screen.getByRole('dialog')
+    await waitFor(() => expect(within(editor).getByRole('alert').textContent).toContain('HTTP 404'))
+    // 失败绝不呈现成空列表：草稿原样保留。
+    expect((within(editor).getByLabelText('模型列表') as HTMLTextAreaElement).value).toBe('typed-m')
   })
 
   it('marks an unusable row with its reason and refuses to make it the default', async () => {

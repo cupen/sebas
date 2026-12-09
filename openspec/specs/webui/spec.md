@@ -614,12 +614,23 @@ preserved), and the replacement reaches the stored provider only through the edi
 normal save. A failed fetch SHALL leave the editor's model list untouched and report the
 sanitized reason; a failure SHALL NOT be presented as an empty successful list.
 
+The same entry SHALL be available in the editor's create mode, before any provider row
+exists: it dials the base URL typed into the editor (with the typed key when there is
+one) through the draft probe route, and its result follows the same rules — nothing is
+persisted, the draft is replaced wholesale, and cancelling discards it.
+
 #### Scenario: fetch lists the official model ids
 
 - **WHEN** the operator opens the provider editor and runs fetch on a provider whose
   base URL serves a model list
 - **THEN** the returned ids replace the editor's in-memory model list, and the
   provider's stored data is unchanged until the operator saves the editor
+
+#### Scenario: create mode fetches from the unsaved base URL
+
+- **WHEN** the operator fills a base URL in the create editor and runs fetch
+- **THEN** the ids served by that base URL replace the editor's draft model list, and no
+  provider row exists until the operator saves the editor
 
 #### Scenario: fetch lists the official model ids into the editor
 
@@ -1337,7 +1348,8 @@ archived session's snapshot), and `GET /ws` (WebSocket session
 stream). Project and session mutations are POST-only and carry the same
 posture as the existing session APIs. The provider management cluster under
 `/api/*` (`GET/POST /api/providers`, `PUT/DELETE /api/providers/{name}`,
-`POST /api/providers/{name}/probe`, `GET/PUT/DELETE /api/provider-defaults`)
+`POST /api/providers/{name}/probe`, `POST /api/providers/probe-draft`,
+`GET/PUT/DELETE /api/provider-defaults`)
 SHALL be
 fulfilled by the WebUI backend from the provider store in-process, never by
 proxying a separate gateway process; the agent management cluster SHALL

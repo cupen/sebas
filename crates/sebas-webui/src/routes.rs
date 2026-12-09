@@ -649,6 +649,48 @@ pub async fn provider_probe(
     }
 }
 
+/// POST /api/providers/probe-draft：草稿行（**未落库**）抓模型。
+///
+/// 新契约下真实端点行必须带 `models`，没有草稿探测就只能先猜一个 id 保存、
+/// 再抓、再改。body `{base_url, api_key?}`——校验走
+/// [`sebas_provider::config::validate_draft_item`]（与落库行同一套规则，只
+/// 免掉「至少一个模型」），抓取走 [`sebas_provider::probe`]（与已落库行的
+/// 探测同一个实现、同一套头）。**不写状态库、不经 `state_mutate`、不产生
+/// provider 行**；`fake://` 短路回场景模型清单（零网络）。上游失败回 502，
+/// 原因经 `probe::fetch_models` 脱敏（只含状态码/类别，无 key、无 body）。
+pub async fn provider_probe_draft(
+    axum::Json(body): axum::Json<serde_json::Value>,
+) -> axum::response::Response {
+    let Some(item) = body.as_object() else {
+        return bad_request("请求体必须是 JSON 对象 {base_url, api_key?}").into_response();
+    };
+    let entry = match sebas_provider::config::validate_draft_item(item) {
+        Ok(entry) => entry,
+        Err(error) => return bad_request(&error.to_string()).into_response(),
+    };
+    if entry.is_fake() {
+        return axum::Json(serde_json::json!({
+            "models": sebas_provider::inprocess::scenario_model_ids(),
+        }))
+        .into_response();
+    }
+    let url = sebas_provider::probe::models_url(&entry.base_url);
+    match sebas_provider::probe::fetch_models(
+        &sebas_provider::probe::fetch_client(),
+        &url,
+        entry.api_key.as_deref(),
+    )
+    .await
+    {
+        Ok(models) => axum::Json(serde_json::json!({ "models": models })).into_response(),
+        Err(reason) => (
+            axum::http::StatusCode::BAD_GATEWAY,
+            axum::Json(serde_json::json!({"error": reason})),
+        )
+            .into_response(),
+    }
+}
+
 /// router mutation 守卫（Task 6.3，语义与 admin_mutation_guard 一致但
 /// 不依赖 AdminState）：POST-only（405）+ loopback origin 检查（403）。
 pub async fn provider_mutation_guard(

@@ -154,11 +154,46 @@ list wholesale (deduplicated, order preserved); the replacement is persisted
 only when the operator saves the editor, and cancelling the editor discards
 the fetched list. The fetch itself writes no provider field.
 
+The editor's create mode SHALL offer the same entry against an **unsaved**
+draft: `POST /api/providers/probe-draft` takes `{base_url, api_key?}`, is
+validated by the same field rules as a stored row except that no model list is
+required (the probe is what produces it), and dials `{base_url}/v1/models`
+exactly as the stored-row probe does — the typed key when there is one, no
+credential header when the key field is empty. It SHALL persist nothing and
+SHALL NOT create a provider row; a `fake://` draft answers from the
+scenario-model catalogue without a request. Unknown fields (including retired
+ones such as `protocol` and `api_key_env`) SHALL be rejected by name with 400,
+and an upstream failure SHALL be answered 502 with a sanitized cause while the
+editor keeps the ids the operator typed — a failure is never presented as an
+empty model list. Because the caller supplies both the endpoint and the key,
+the draft probe SHALL require the `settings.manage` permission, unlike the
+stored-row probe.
+
 #### Scenario: single URL probe
 
 - **WHEN** a provider has `base_url` set and the operator clicks probe
 - **THEN** only `{base_url}/v1/models` is queried; there is no fallback
   attempt against any other URL on failure
+
+#### Scenario: draft probe before the row exists
+
+- **WHEN** the operator fills `base_url` in the create editor and clicks probe
+- **THEN** `{base_url}/v1/models` is queried with the key typed into the
+  editor, and the editor draft lists the returned ids
+- **AND** no provider row exists afterwards; cancelling the editor discards
+  the fetched ids
+
+#### Scenario: draft probe failure keeps the draft
+
+- **WHEN** a draft probe is rejected (unknown field → 400) or the upstream
+  fails (→ 502)
+- **THEN** the editor keeps the model ids the operator typed and shows the
+  sanitized cause; the failure is not presented as an empty model list
+
+#### Scenario: draft probe is not a free dial
+
+- **WHEN** a signed-in member calls `POST /api/providers/probe-draft`
+- **THEN** the request is rejected 403 and no upstream request is made
 
 #### Scenario: catalog writeback
 
@@ -346,7 +381,7 @@ Spawning or resuming an ACP-backed session SHALL hand the child the agent's conf
 
 ### Requirement: Provider and alias mutations are role-gated
 
-Mutations on the provider surface — creating, editing, or deleting providers (including API key material), and writing the default selection — SHALL require the `settings.manage` permission (root and admin). Members and viewers SHALL be read-only: the server SHALL reject their mutations with 403 and persist nothing, and the WebUI SHALL hide or disable those controls. Reading the provider list and the default selection stays open to every signed-in role; `POST /api/providers/{name}/probe` is a read-only probe, ungated.
+Mutations on the provider surface — creating, editing, or deleting providers (including API key material), and writing the default selection — SHALL require the `settings.manage` permission (root and admin). Members and viewers SHALL be read-only: the server SHALL reject their mutations with 403 and persist nothing, and the WebUI SHALL hide or disable those controls. Reading the provider list and the default selection stays open to every signed-in role; `POST /api/providers/{name}/probe` is a read-only probe, ungated. `POST /api/providers/probe-draft` writes nothing but dials an endpoint and key chosen by the caller, so it carries the same `settings.manage` gate as the mutations.
 
 #### Scenario: Member cannot mutate a provider
 

@@ -262,6 +262,11 @@ individual agent's missing binary is still reported per row by `/api/agents`
     `--fake` 为准）。
   - 边界：Settings → Models 表单可以直接建 fake 行（Base URL 填 `fake://`、API Key
     留空）；`config.toml` 的 `[provider.*]` 只是表单种子、不喂内核。
+  - 抓取入口：模型区标题旁的「从 URL 抓取模型」——编辑态打已存行
+    （`POST /api/providers/{name}/probe`，不按角色执法），新建态打未落库草稿
+    （`POST /api/providers/probe-draft`，只带表单里的端点与明文 key，调用者自带
+    端点等于任意拨号，故挂 `settings.manage`）。两者都**不落库**，失败回净化原因
+    且不动草稿。
 
 场景模型（`test/<scenario>`）住在 `sebas-provider`：请求体的 `model` 决定应答
 形状，未知场景回落到 bare `test` 的 echo，零凭据、零外呼、形状确定——
