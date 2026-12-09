@@ -93,12 +93,14 @@ test.describe('fix-webui-qa-round3 review 补层', () => {
       await expect(allowOption).toBeVisible({ timeout: 10_000 })
       await allowOption.click()
 
-      // 选择真实送达：POST /api/sessions/{key}/mode → desired_mode=allow。
+      // 选择真实送达：POST /api/sessions/{key}/mode；桩不广告 mode → 驱动如实
+      // 拒绝，引擎写失败回执并把 desired 回滚到切换前的值（sebas-da14）。
+      await expect(page.getByTestId('mode-result-entry')).toBeVisible({ timeout: 15_000 })
       await expect
         .poll(async () => (await getSession(request, key)).detail?.desired_mode ?? null, {
           timeout: 10_000,
         })
-        .toBe('allow')
+        .toBe('ask')
 
       // 选择后列表收起，展开布尔与渲染面一致（false ↔ 选项不可见）。
       await expect(allowOption).toBeHidden()

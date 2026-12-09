@@ -6,12 +6,11 @@
  * - 创建对话框提供权限模式下拉，恰为 Ask/Edit/Allow/Auto 四词、无空值
  *   占位项（simplify-mode-menus），预选 ask；wire 值 ask|edit|allow|auto
  *   不变。模式解释走非内联通道：选项悬浮 title + 下拉 hint 行随选中项。
- * - 创建带 mode=allow 的会话后，会话头部的 mode 标签呈现 desired=allow
- *   （数据源：创建请求记入映射的 desired_mode）。
- * - composer 底沿的 mode 下拉切换 → POST /api/sessions/{key}/mode 送达 →
- *   快照 desired_mode 更新（effective 随执行体反馈落定；ACP 驱动对运行时
- *   SetMode 如实报「不支持」——非终态错误、模式不变，故测试只断言 desired
- *   即时更新，不把「命令送达」假装成「已生效」）。
+ * - 创建带 mode 的会话 / composer 底沿切换 → `session/set_mode` 送达；沙箱的
+ *   claude 档是通用 ACP 桩、不广告任何 mode，驱动如实拒绝 → 引擎写失败回执
+ *   （转录可见）并把 desired 回滚到切换前的值（创建期回滚到缺省 ask）。旅程
+ *   断言的是这份诚实契约：命令送达、失败可见、快照不声称已生效
+ *   （sebas-san / sebas-da14）。
  */
 import { expect, test } from '@playwright/test'
 import {
@@ -80,7 +79,7 @@ test.describe('agent mode 选择', () => {
     expect(collector.clean()).toEqual([])
   })
 
-  test('create with mode=allow surfaces the desired mode tag in the session head', async ({
+  test('create with mode=allow on an agent without modes rolls back and says so', async ({
     page,
     request,
   }) => {
@@ -88,10 +87,18 @@ test.describe('agent mode 选择', () => {
     const key = await createSession(request, { prompt: 'hello', mode: 'allow' })
     await waitStatus(request, key, ['done'])
 
+    // 沙箱的 claude 档是通用 ACP 桩，不广告任何 mode：创建期 SetMode 被如实
+    // 拒绝，引擎写失败回执并把 desired 回滚到缺省 ask（sebas-san / sebas-da14）。
+    await expect
+      .poll(async () => (await getSession(request, key)).detail?.desired_mode ?? null, {
+        timeout: 10_000,
+      })
+      .toBe('ask')
+
     await page.goto(`/sessions/${key}`)
     await expect(page.getByTestId('workbench-session')).toBeVisible()
     // React presents the desired mode on the composer's mode control (the
-    // session head carries status/model chips only): allow = 放行.
+    // session head carries status/model chips only) — 如实停在 Ask。
     const modeSelect = page
       .getByTestId('composer')
       .getByRole('combobox', { name: '权限模式' })
@@ -100,13 +107,21 @@ test.describe('agent mode 选择', () => {
     const modeContent = page
       .getByTestId('composer')
       .locator('.ant-select-content')
-      .filter({ hasText: 'Allow' })
-    await expect(modeContent).toContainText('Allow')
-    await expect(modeContent).toContainText('放行')
+      .filter({ hasText: 'Ask' })
+    await expect(modeContent).toContainText('Ask')
+    await expect(modeContent).toContainText('逐次询问')
+    // 失败有可见回执（不是裸 JSON、不是静默）。
+    const receipt = page.getByTestId('mode-result-entry')
+    await expect(receipt).toBeVisible({ timeout: 10_000 })
+    await expect(receipt).toContainText('权限模式切换失败')
+    await expect(receipt).toContainText('allow')
     expect(collector.clean()).toEqual([])
   })
 
-  test('composer mode switch delivers the new desired mode', async ({ page, request }) => {
+  test('composer mode switch refused by the agent leaves a receipt and rolls back', async ({
+    page,
+    request,
+  }) => {
     await resetState(request)
     const key = await createSession(request, { prompt: 'hello', mode: 'ask' })
     await waitStatus(request, key, ['done'])
@@ -117,22 +132,26 @@ test.describe('agent mode 选择', () => {
       .getByTestId('composer')
       .getByRole('combobox', { name: '权限模式' })
     await expect(composerSwitch).toBeVisible()
-    const switchedContent = page
-      .getByTestId('composer')
-      .locator('.ant-select-content')
-      .filter({ hasText: 'Allow' })
 
     await pickSelectOption(page, composerSwitch, 'Allow')
 
-    // 命令送达后快照 desired_mode 更新（effective 随执行体反馈另行落定）；
-    // composer 的展示同步翻到 allow。
+    // 命令送达 → 驱动如实拒绝 → 引擎写失败回执（转录可见）。
+    const receipt = page.getByTestId('mode-result-entry')
+    await expect(receipt).toBeVisible({ timeout: 15_000 })
+    await expect(receipt).toContainText('权限模式切换失败')
+    await expect(receipt).toContainText('allow')
+    // desired 回滚到切换前的值：快照不声称 Allow 生效。
     await expect
-      .poll(async () => {
-        const { detail } = await getSession(request, key)
-        return detail?.desired_mode ?? null
+      .poll(async () => (await getSession(request, key)).detail?.desired_mode ?? null, {
+        timeout: 10_000,
       })
-      .toBe('allow')
-    await expect(switchedContent).toBeVisible({ timeout: 10_000 })
+      .toBe('ask')
+    // 下拉随回滚后的 desired 复位。
+    const modeContent = page
+      .getByTestId('composer')
+      .locator('.ant-select-content')
+      .filter({ hasText: 'Ask' })
+    await expect(modeContent).toBeVisible({ timeout: 10_000 })
     expect(collector.clean()).toEqual([])
   })
 

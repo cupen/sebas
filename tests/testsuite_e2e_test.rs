@@ -2064,7 +2064,8 @@ mod channel_and_supervision {
         let mut core = sb.spawn_core();
         wait_reachable(&cli, &sb).await;
 
-        // 1) 建会话（desired mode = edit，ACP 桩完成一回合）。
+        // 1) 建会话（请求 mode = edit；桩不广告 mode，引擎如实回滚到 ask——见
+        //    下方断言；ACP 桩完成一回合）。
         let project_id = scene_project_id(&cli, &sb).await;
         let (status, resp) = post_json(
             &cli,
@@ -2120,6 +2121,39 @@ mod channel_and_supervision {
             .filter(|s| !s.is_empty())
             .expect("active session carries a routing id")
             .to_string();
+        // 创建期请求的 mode 经 `session/set_mode` 应用；桩不广告任何 mode → 驱动
+        // 如实拒绝，引擎写失败回执并把 desired 回滚到缺省 ask（不声称生效）。
+        // 轮询到回滚落地再取快照值：杀后库里的值必须等于杀前快照对外报告的值
+        // ——这才是「提交即持久」。
+        let settled = wait_for(
+            "the refused create-time mode switch to roll desired back to ask",
+            Duration::from_secs(15),
+            &hint,
+            {
+                let cli = cli.clone();
+                let url = detail_url.clone();
+                move || {
+                    let cli = cli.clone();
+                    let url = url.clone();
+                    Box::pin(async move {
+                        let v = cli
+                            .get(&url)
+                            .send()
+                            .await
+                            .ok()?
+                            .json::<serde_json::Value>()
+                            .await
+                            .ok()?;
+                        (v["desired_mode"].as_str()? == "ask").then_some(v)
+                    })
+                }
+            },
+        )
+        .await;
+        let desired_before = settled["desired_mode"]
+            .as_str()
+            .expect("detail reports desired mode")
+            .to_string();
 
         // 2) SIGKILL：非优雅退出，不经任何关停路径。
         core.kill().await.expect("SIGKILL core");
@@ -2142,7 +2176,7 @@ mod channel_and_supervision {
                 row.session_id, session_id_before,
                 "session identity durable"
             );
-            assert_eq!(row.desired_mode, "edit", "desired mode durable");
+            assert_eq!(row.desired_mode, desired_before, "desired mode durable");
         }
         assert!(
             !sb.path.join("sessions.json").exists(),
@@ -2187,7 +2221,7 @@ mod channel_and_supervision {
             .expect("detail json");
         assert_eq!(
             detail["desired_mode"].as_str(),
-            Some("edit"),
+            Some(desired_before.as_str()),
             "desired mode survives the unclean exit"
         );
         assert_eq!(

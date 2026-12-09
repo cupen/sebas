@@ -22,7 +22,7 @@
 
 ### Requirement: 沙箱全隔离
 
-每个用例 MUST 运行在一次性沙箱内：以 `sebas`（无子命令）单进程形态启动工作台（fake agent 桩按需装配；需要场景模型时另起 `sebas fake-provider` 独立上游），配置文件落在 scratch 目录（含 media download_dir、acp sessions_dir/work_dir、workspace root、skills dir、service.webui host/port），端口 SHALL 不同于 9797；环境变量 MUST 把 `SEBAS_HOME` 与 `HOME` 钉进沙箱目录，MUST NOT 注入 `SEBAS_CORE_SECRET` 等通道变量。套件 MUST NOT 读写操作员真实 `~/.sebas`、真实凭据或占用其端口。套件 SHALL 断言沙箱内不出现通道痕迹：无 `run/` socket、无 channel secret、无 service-state 与 node registry 文件。
+每个用例 MUST 运行在一次性沙箱内：以 `sebas`（无子命令）单进程形态启动工作台（fake agent 桩按需装配；需要场景模型时另起 `sebas fake-provider` 独立上游），配置文件落在 scratch 目录（含 media download_dir、acp agents 的 driver/command、workspace root、skills dir、service.webui host/port），端口 SHALL 不同于 9797；环境变量 MUST 把 `SEBAS_HOME` 与 `HOME` 钉进沙箱目录，MUST NOT 注入 `SEBAS_CORE_SECRET` 等通道变量。套件 MUST NOT 读写操作员真实 `~/.sebas`、真实凭据或占用其端口。套件 SHALL 断言沙箱内不出现通道痕迹：无 `run/` socket、无 channel secret、无 service-state 与 node registry 文件。
 
 #### Scenario: 与操作员实例完全隔离
 
