@@ -101,6 +101,35 @@ reference.
 - **THEN** the row shows `未配置` and resolves as anonymous access, without
   an error
 
+### Requirement: Stored rows report usability honestly
+
+The provider list SHALL report, per stored row, whether the built-in `sebas`
+kernel can resolve it under the three-field contract: `usable`, plus a `reason`
+when it cannot. A row that fails contract validation — a legacy field shape, a
+missing `base_url`, a real endpoint without a model id, a `fake://` row
+carrying key material — SHALL be listed as unusable with the validation reason
+named, never as usable and never as a failed request. The row SHALL still
+return its own model ids so the edit form can pre-fill them. Reporting SHALL
+NOT block saving: the mutation path validates on its own and rejects an invalid
+submission with a typed error.
+
+#### Scenario: legacy row is marked unusable
+
+- **WHEN** the store holds a provider row that carries retired fields instead
+  of `base_url`
+- **THEN** the list returns that row with `usable: false` and a `reason` naming
+  the offending field, and the request succeeds
+
+#### Scenario: unusable row cannot become the default
+
+- **WHEN** the operator views a row marked unusable
+- **THEN** the surface offers no way to make it the default provider
+
+#### Scenario: saving is not blocked by the report
+
+- **WHEN** the operator submits a valid provider while another row is unusable
+- **THEN** the submission is stored and the unusable row is unchanged
+
 ### Requirement: Model probing
 
 The probe-models action SHALL be available for any provider whose `base_url`
