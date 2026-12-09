@@ -90,7 +90,8 @@ editor and its result SHALL replace the editor's in-memory model list wholesale
 assigned capability tags); the replacement is persisted only when the operator saves
 the editor, and cancelling the editor discards the fetched list. The probe SHALL
 also be available while creating a provider that is not yet stored, dialing the
-editor's unsaved base URL and credential inputs. The editor's single base URL is the
+editor's unsaved base URL and its unsaved plain-text API key; the draft probe
+SHALL NOT resolve any environment variable named by the client. The editor's single base URL is the
 Anthropic endpoint, so the fetch dials `{base_url}/v1/models`; a vendor that serves no
 such endpoint SHALL be reported as a fetch failure that leaves the draft untouched. A
 preset-derived provider's editor exposes no model list, so its probe SHALL act as a
@@ -133,7 +134,7 @@ preset's code-table data unchanged.
 - **WHEN** the operator runs probe from the create editor for a provider that
   is not yet stored
 - **THEN** the workbench dials the editor's unsaved endpoint with the unsaved
-  credential and returns the model ids, and no provider field is written
+  API key and returns the model ids, and no provider field is written
 
 #### Scenario: draft probe without a credential
 
@@ -305,8 +306,11 @@ exactly the submitted fields.
 The provider editor and the provider list SHALL each report whether the built-in `sebas`
 kernel can resolve a provider: an Anthropic endpoint (its own or its preset's), a
 credential (a stored key or a resolvable `api_key_env`), and a protocol that is not pinned
-to openai. An in-process fake provider SHALL count as available. The report SHALL name
-the missing piece and SHALL NOT block saving.
+to openai. For a preset-derived draft the credential also counts when the workbench
+reports that preset's own environment variable as set. An in-process fake provider SHALL
+count as available. The report SHALL name the missing piece and SHALL NOT block saving.
+The editor's report reflects the stored row plus the inputs typed into the editor, so a
+pending clear of `api_key_env` takes effect on save.
 
 #### Scenario: missing endpoint is named
 
@@ -336,6 +340,12 @@ the missing piece and SHALL NOT block saving.
 
 - **WHEN** the operator saves a provider the report marks as unusable
 - **THEN** the save succeeds and the stored provider is unchanged by the report
+
+#### Scenario: preset-derived draft uses the preset's environment credential
+
+- **WHEN** the operator creates a provider from a preset whose environment
+  variable the workbench reports as set, without typing an API key
+- **THEN** the surface does not report a missing credential
 
 ### Requirement: Editor validation blocks only on a missing or duplicate name
 

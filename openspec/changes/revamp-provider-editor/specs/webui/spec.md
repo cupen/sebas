@@ -40,9 +40,10 @@ The default model control SHALL offer the editor's current model entries (the
 preset's code-table entries for a preset-derived provider) plus a free-text
 value; an empty value SHALL mean the first model entry.
 
-The editor and every provider row SHALL report whether the built-in `sebas`
-kernel can resolve that provider, naming the missing piece. This report SHALL
-NOT block saving.
+The editor and every store-backed provider row SHALL report whether the
+built-in `sebas` kernel can resolve that provider, naming the missing piece.
+A `config.toml` seed row is a read-only projection that carries no credential
+state, so it carries no such report. This report SHALL NOT block saving.
 
 The editor SHALL render a control that stores a provider with
 `protocol = "fake"` only while the workbench reports the fake entry as enabled
@@ -100,9 +101,10 @@ rejected only for a missing or duplicate instance name.
 
 #### Scenario: advanced section collapsed by default
 
-- **WHEN** the provider editor opens in either mode
+- **WHEN** the custom provider editor opens, in create or edit mode
 - **THEN** `api_key_env` is behind a collapsed disclosure and is not submitted
-  as a user-entered value unless the operator opens it
+  as a user-entered value unless the operator opens it, and a preset-derived
+  editor offers no `api_key_env` input at all
 
 #### Scenario: openai slots are preserved and not offered
 
@@ -167,9 +169,15 @@ The WebUI provider surface SHALL offer a fetch action that retrieves the model i
 provider's official base URL currently serves. The action SHALL live inside the
 provider editor, next to the Models block heading — the provider row SHALL NOT carry
 a fetch button. It SHALL read the model list from the editor's single base URL
-(`{base_url}/v1/models`), be available while creating as well as while editing, and
-be offered for preset-derived providers as a connectivity check; it
-SHALL be hidden when the provider has no usable base URL. Only some vendors serve that
+(`{base_url}/v1/models`) and be available while creating as well as while editing:
+while creating it dials the editor's unsaved base URL with the editor's unsaved
+plain-text API key, and in edit mode it dials the stored provider row (its stored
+slots and resolved key), so an unsaved URL edit applies to the fetch only after a
+save. It SHALL be offered for preset-derived providers as a connectivity check —
+while creating, only when the preset's code-table Anthropic URL exists. It
+SHALL be hidden when the provider has no usable base URL; an in-process fake row
+has no upstream but keeps the fetch entry, which answers from the scenario
+catalogue. Only some vendors serve that
 endpoint, so a fetch failure SHALL leave the editor's model list untouched and report
 the sanitized reason; a failure SHALL NOT be presented as an empty successful list.
 Fetching SHALL persist nothing by itself: the returned ids replace the editor's in-memory model
@@ -240,13 +248,29 @@ count and SHALL NOT modify any list.
 - **THEN** the editor's model list keeps its prior content and the surface shows the
   sanitized reason, not an empty list presented as success
 
+#### Scenario: edit-mode fetch dials the stored row
+
+- **WHEN** the operator edits a stored provider, changes its base URL without
+  saving, and runs fetch
+- **THEN** the workbench probes the stored row — its stored slots and resolved
+  key — and the edited URL applies to the fetch only after a save
+
+#### Scenario: fake row keeps its fetch entry
+
+- **WHEN** the editor's fake control is enabled, so the draft has no base URL
+- **THEN** the fetch entry stays available and answers from the scenario model
+  catalogue without any upstream request
+
 ## ADDED Requirements
 
 ### Requirement: Draft probe route
 
 The WebUI SHALL serve `POST /api/providers/probe-draft` from the workbench process: it
 probes an endpoint and credential supplied in the request body, returns the model ids,
-and persists nothing. The route SHALL be POST-only under the same origin check as the
+and persists nothing. The request body SHALL carry the endpoint, an optional
+plain-text key, and an optional protocol; the route SHALL authenticate only with that
+plain-text key and SHALL NOT resolve any environment variable named by the client.
+The route SHALL be POST-only under the same origin check as the
 other provider mutations, SHALL be ungated like `POST /api/providers/{name}/probe`,
 SHALL never echo key material, and SHALL report a sanitized reason on failure.
 
@@ -269,3 +293,10 @@ SHALL never echo key material, and SHALL report a sanitized reason on failure.
 
 - **WHEN** the request body carries no key
 - **THEN** the upstream request carries no authorization header
+
+#### Scenario: draft probe never resolves a client-named environment variable
+
+- **WHEN** a client posts a base URL together with an `api_key_env` name to the
+  draft probe route
+- **THEN** the upstream request carries no authorization header derived from that
+  name, and no value from the workbench process environment leaves the workbench

@@ -52,11 +52,11 @@
 
 ### D6 抓取：直接从该 URL 取，整体替换草稿、不可撤销
 
-模型区标题旁一个「从 URL 抓取模型」按钮，打 `{base_url}/v1/models`（单 URL、无 fallback，与既有探测规则一致）——**只有部分厂家提供该接口**，失败时草稿保持原样并如实报净化原因（不把失败呈现成空列表）。成功则整体替换草稿（去重、id 幸存者保留标签、保存才落库），不做撤销。preset 行没有模型区，抓取只报上游模型数量，不改任何列表。
+模型区标题旁一个「从 URL 抓取模型」按钮，打 `{base_url}/v1/models`（单 URL、无 fallback，与既有探测规则一致）——**只有部分厂家提供该接口**，失败时草稿保持原样并如实报净化原因（不把失败呈现成空列表）。成功则整体替换草稿（去重、id 幸存者保留标签、保存才落库），不做撤销。preset 行没有模型区，抓取只报上游模型数量，不改任何列表。编辑态抓取打的是**存量行**（store 探测，沿用既有槽位优先级），未保存的 URL 改动保存后才生效；新建态 preset 行只在代码表有 Anthropic 槽时提供入口；fake 行没有上游但保留入口，回场景模型清单。
 
 ### D7 草稿探测路由 `POST /api/providers/probe-draft`
 
-body：`{base_url, api_key?, api_key_env?, protocol?}`（单 URL）。实现直接复用 `sebas_provider::probe::{resolve_fetch_url, fetch_models, fetch_client}`（把 `base_url` 当 `base_url_anthropic` 传入，解析出 `{base_url}/v1/models`；不落库、不经 `state_mutate`）；`protocol = "fake"` 回 `sebas_provider::inprocess::scenario_model_ids()`（零网络）。响应只有 `{models: string[]}`，失败回净化原因。路由注册进 `router_mutations`（POST-only + loopback origin），权限表按只读 probe 豁免。备选「先保存再抓」被否：新建时仍无从验证。
+body：`{base_url, api_key?, protocol?}`（单 URL）。**绝不按客户端给的名字读进程环境变量**——凭据只取请求体明文 `api_key`，`api_key_env` 只参与保存（内核自己读工作台进程 env），草稿探测当它不存在。理由（3c review 实证）：这条路由免角色门，客户端点名的 env 名 + 客户端指定的 URL = 把工作台进程里的密钥外带的通道。实现直接复用 `sebas_provider::probe::{resolve_fetch_url, fetch_models, fetch_client}`（把 `base_url` 当 `base_url_anthropic` 传入，解析出 `{base_url}/v1/models`；不落库、不经 `state_mutate`）；`protocol = "fake"` 回 `sebas_provider::inprocess::scenario_model_ids()`（零网络）。响应只有 `{models: string[]}`，失败回净化原因。路由注册进 `router_mutations`（POST-only + loopback origin），权限表按只读 probe 豁免。备选「先保存再抓」被否：新建时仍无从验证。
 
 ### D8 `PUT /api/providers/{name}` 改 merge
 
@@ -64,11 +64,11 @@ body：`{base_url, api_key?, api_key_env?, protocol?}`（单 URL）。实现直�
 
 ### D9 内核可用性徽标（前端纯本地判定）
 
-一处纯函数，镜像 `resolve_provider_item` 的准入：Anthropic 端点（行/草稿的 `base_url_anthropic` 或 preset 代码表）+ 凭据（列表用后端 `api_key_configured`；草稿用「填了明文 key 或 env 名」）+ `protocol ≠ openai`；`fake` 视为可用。表单顶部与列表每行共用，报告不阻塞保存。后端仍是最终裁决（建会话时如实报错）。
+一处纯函数，镜像 `resolve_provider_item` 的准入：Anthropic 端点（行/草稿的 `base_url_anthropic` 或 preset 代码表）+ 凭据（列表用后端 `api_key_configured`；草稿用「填了明文 key 或 env 名」）+ `protocol ≠ openai`；`fake` 视为可用。表单顶部与列表每行共用，报告不阻塞保存。后端仍是最终裁决（建会话时如实报错）。preset 派生草稿的凭据面另看 `GET /api/provider-presets` 每条 preset 的 `api_key_env_set`（该 preset 代码表 env 名在本进程是否已设），否则会把内核实际能解析的 preset 误报成缺凭据。徽标只打在 store 行：config.toml 种子行是只读投影、没有凭据状态，报「缺凭据」是伪造事实。
 
 ### D10 fake 门控
 
-后端 `cfg!(debug_assertions) || env SEBAS_WEBUI_ALLOW_FAKE_PROVIDER=1` → 经 `GET /api/provider-presets` 响应追加 `fake_entry_enabled: bool`（Models 页已加载该端点，零额外请求）；前端仅在为真时渲染「测试用：进程内 fake provider」开关。开关开启时 URL / 凭据 / 模型区隐藏，保存只写 `protocol: "fake"`（+ 可选模型面），抓取按钮回场景模型清单。备选搭 `/api/about`：Models 面板不加载它，多一次请求。
+后端 `cfg!(debug_assertions) || env SEBAS_WEBUI_ALLOW_FAKE_PROVIDER=1` → 经 `GET /api/provider-presets` 响应追加 `fake_entry_enabled: bool`（Models 页已加载该端点，零额外请求）；前端仅在为真时渲染「测试用：进程内 fake provider」开关。开关开启时 URL / 凭据 / 模型区隐藏，保存只写 `protocol: "fake"`（+ 可选模型面），抓取按钮回场景模型清单。编辑态把存量行切到 fake 时，一并显式清空端点槽（含两个 OpenAI 槽）、`preset` 链接、key 与 `api_key_env`——merge 语义下不显式清就会留在存行里，违反「fake 行不带端点与凭据」。备选搭 `/api/about`：Models 面板不加载它，多一次请求。
 
 ### D11 校验只拦名称
 
@@ -87,7 +87,7 @@ vitest（字段集联动、key 不回显/空提交保留、条目增删与标签
 - **明文 key 落盘 `settings.db`** → 与写在 `config.toml` 同级风险；列表只显示已配/未配、编辑不回显、提供显式清除；文档写明。
 - **只填一个 URL = 只认 Anthropic Messages 端点** → OpenAI 兼容端点本来也服务不了内核（`protocol = "openai"` 直接 `NoEndpoint`），不是新限制；但存量行若只存了 OpenAI 槽，UI 无处可改（保全不动），只能在 API 层调整。
 - **抓取只有部分厂家支持** → `{base_url}/v1/models` 不存在时如实报失败、草稿不动；手动填模型是常态路径，不是降级。
-- **草稿探测让客户端驱动服务端拨号任意 URL（SSRF 面）且凭据经请求体** → 沿用既有 probe 姿态：loopback origin guard、只回 id 列表、错误净化、不落盘、不入日志；auth 模式下不要求 `settings.manage`（与既有 probe 一致，属已知取舍）。
+- **草稿探测让客户端驱动服务端拨号任意 URL（SSRF 面）且凭据经请求体** → 沿用既有 probe 姿态：loopback origin guard、只回 id 列表、错误净化、不落盘、不入日志；**不解析客户端点名的环境变量**（否则等于把进程里的密钥交给客户端指定的 URL）；auth 模式下不要求 `settings.manage`（与既有 probe 一致，属已知取舍）。
 - **前端可用性镜像与后端解析漂移** → 规则收进一个纯函数 + 四态单测；后端裁决为准。
 - **PUT 语义变更是 BREAKING** → 仓内调用方已核（均带全字段）；proposal 已标注；回滚只需改回 replace，不需要数据修复。
 - **preset 行存量 URL 副本**（旧 UI 写入）→ merge 会保留它们，preset 更新仍不生效；本次不清理，记为后续项。
