@@ -38,5 +38,6 @@
 - 默认 provider / model 的设置与清除（域层 op 已有、缺 HTTP 路由，另立项）。
 - 删除二次确认、config.toml 种子行可编辑或提升为 store 行、模型别名。
 - 内核协议扩展（仍只讲 Anthropic Messages）。
+- 同一 provider 暴露多种协议面（多个 Base URL 槽并存）：一个 provider 只支持一种，需要多种就建多个 provider 行，将来再扩展。
 - preset 行存量 URL 副本的一次性清理。
 - 后端拒绝 fake 行（门只作用于 UI）。

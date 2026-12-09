@@ -23,7 +23,9 @@ entries, the default model, and — behind an Advanced disclosure collapsed by
 default — `api_key_env`. That single base URL SHALL be the Anthropic Messages
 endpoint the built-in kernel dials, and it SHALL be stored as
 `base_url_anthropic`; the two OpenAI base URL slots SHALL NOT be user inputs,
-and a save SHALL leave their stored values unchanged. The model rename map
+and a save SHALL leave their stored values unchanged. The editor SHALL offer
+at most one base URL per provider: a second protocol surface requires a second
+provider row. The model rename map
 SHALL NOT be a user input, and a save SHALL leave it as stored. The editor
 SHALL NOT offer a protocol input.
 
@@ -133,6 +135,12 @@ rejected only for a missing or duplicate instance name.
 - **WHEN** the user saves a preset-derived provider after changing only its
   default model
 - **THEN** the provider's stored model list is unchanged
+
+#### Scenario: one base URL per provider
+
+- **WHEN** the operator opens the custom provider editor
+- **THEN** exactly one base URL input is rendered, and adding a second protocol
+  surface means creating a second provider row
 
 #### Scenario: kernel availability is reported
 

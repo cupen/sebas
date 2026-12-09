@@ -24,6 +24,7 @@
 
 - 默认 provider / model 的设置与清除（域层 op 已有、缺 HTTP 路由，另立项）。
 - 内核协议扩展；config.toml 种子行可编辑；模型别名；删除二次确认。
+- 同一 provider 多种协议面并存（一个 provider 只支持一种；需要多种就建多行，将来再扩展）。
 - preset 行存量 URL 副本的一次性清理。
 - 后端拒绝 fake 行（门只作用于 UI）。
 
@@ -72,6 +73,10 @@ body：`{base_url, api_key?, api_key_env?, protocol?}`（单 URL）。实现直�
 ### D11 校验只拦名称
 
 前端只拦名称必填与重名（重名由后端 409 兜底）；URL 为空、URL 非 http(s)、缺凭据、默认模型不在列表、重复 id 一律警告。原规范「三槽全空拒绝提交」已改写。
+
+### D13 一个 provider 只支持一种协议面
+
+编辑器只暴露一个 Base URL（Anthropic 槽），一行 provider 就是一条协议面；需要第二种协议面就建第二个 provider 行，多槽并存留作将来扩展。备选「单行多槽 + 协议下拉」被否：内核只讲 Anthropic，多槽只会制造「填了但用不上」的组合，而 UI 已经因此丢过字段。存量多槽行（旧 UI 或脚本建的）不做迁移、不清理：merge 保全其值，探测仍按既有优先级（openai_chat > responses > anthropic）工作，只是 UI 不再提供编辑入口。
 
 ### D12 测试策略
 

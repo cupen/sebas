@@ -14,7 +14,9 @@ name, the API key as a secret input, one base URL, the model entries, the
 default model, and `api_key_env`; that base URL SHALL be stored as
 `base_url_anthropic`. `base_url_openai_chat` and `base_url_openai_responses`
 SHALL NOT be user inputs, and a save SHALL leave their stored values
-unchanged. The editor SHALL NOT offer a protocol input. A form submit with an
+unchanged. A provider SHALL carry one protocol surface as far as the editor is
+concerned: a second surface requires a second provider row. The editor SHALL
+NOT offer a protocol input. A form submit with an
 id matching an existing provider updates it; with an unknown id inserts it;
 without an id a new provider is created. Deleting a provider SHALL record a
 tombstone and clear the default selection if it pointed at the deleted
@@ -47,6 +49,13 @@ provider.
   or `base_url_openai_responses`
 - **THEN** those slots keep their stored values and the editor offers no input
   for them
+
+#### Scenario: an editor-created provider carries one protocol surface
+
+- **WHEN** a provider is created through the editor
+- **THEN** the stored entry carries exactly one base URL slot —
+  `base_url_anthropic` — and no protocol pin; a second protocol surface
+  requires a second provider row
 
 #### Scenario: delete clears default
 
