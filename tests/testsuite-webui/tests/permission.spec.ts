@@ -87,13 +87,12 @@ test.describe('审批卡片旅程', () => {
       // 于是本旅程的诚实契约是：当前请求被放行（`perm done`），但同会话的
       // 下一次相同调用仍会泊车出卡。
       //
-      // 已知产品缺陷（记录不修，不在此钉死）：webui 路径的 allow-session
-      // 只经 session_backend::set_session_mode 发 SetMode，SetMode 的失败
-      // 事件没有被转成可见回执，快照 desired_mode 却说 auto（截图面 composer
-      // 显示「Auto · 自动执行」）——意图与执行体实际档位静默分叉。飞书卡面
-      // 路径（issue_auto_mode_switch + auto_mode_switches 登记）有失败上报，
-      // webui 路径没有。修复后本旅程的「再次出卡」断言会随之失效，届时按
-      // 新契约改写（或断言失败回执 + mode 未切）。
+      // 已修（sebas-da14）：webui 路径的 allow-session 现在有失败回执——驱动
+      // 拒绝后引擎写 `mode_result`（转录可见）并把 desired 回滚到切换前的值，
+      // 快照不再声称 auto 生效（composer 不再停在「Auto · 自动执行」）。
+      // 执行体仍不认 mode，故「同会话下一次相同调用再次泊车出卡」依旧成立，
+      // 本旅程钉的正是这一点；回执面由 mode.spec.ts 与 testsuite_e2e_test 的
+      // receipt 旅程承载。
       const { detail, cards } = await openAndTriggerPerm(page)
 
       // First call: allow for session（放行当前请求）。

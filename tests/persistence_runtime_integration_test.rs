@@ -25,17 +25,9 @@ static FIXTURE_TABLES: &[TableSchema] = &[
         name: "providers",
         create_table_ddl: "CREATE TABLE providers (
             id          TEXT PRIMARY KEY,
-            name        TEXT,
-            preset      TEXT,
-            base_url_anthropic        TEXT,
-            base_url_openai_chat      TEXT,
-            base_url_openai_responses TEXT,
+            base_url    TEXT,
             api_key     TEXT,
-            api_key_env TEXT,
-            default_model TEXT,
-            protocol    TEXT,
             models      TEXT,
-            model_map   TEXT,
             deleted     INTEGER NOT NULL DEFAULT 0,
             created_at  INTEGER NOT NULL,
             updated_at  INTEGER NOT NULL
@@ -79,11 +71,15 @@ fn synced_db(name: &str) -> (tempfile::TempDir, rusqlite::Connection) {
 }
 
 
-/// 类型化 providers 行夹具（single-state-dir 3.2 扁平化列形态）。
+/// 类型化 providers 行夹具（base_url / api_key / models 三字段形态）。
 fn typed_provider_row(id: &str) -> ProviderRow {
     let mut row = ProviderRow::from_item(
         id,
-        &serde_json::from_value(serde_json::json!({"preset": "anthropic"})).unwrap(),
+        &serde_json::from_value(serde_json::json!({
+            "base_url": "https://api.anthropic.com",
+            "models": ["claude-sonnet-4"],
+        }))
+        .unwrap(),
     );
     row.created_at = 1;
     row.updated_at = 1;

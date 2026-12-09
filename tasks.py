@@ -516,14 +516,15 @@ def testsuite_e2e(c, case=None):
         _cleanup_stale_sandboxes()
 
 
-@task(help={"case": "Run a single real-agent journey by name (cargo test filter: real_opencode / real_claude)"})
+@task(help={"case": "Run a single real-agent journey by name (cargo test filter)"})
 def testsuite_real_agents(c, case=None):
-    """Build the workspace and run the real-backend agent journeys (real_agent_e2e).
+    """Build the workspace and run the real ACP agent journey (real_agent_e2e).
 
-    Unlike testsuite-e2e these drive REAL agent CLIs (opencode acp, claude) and
-    cost real LLM tokens (10-120s per turn); backends that are missing or not
-    authenticated self-skip with a printed reason. Serialized
-    (--test-threads=1) to keep the one-scene-per-journey sandbox predictable.
+    Unlike testsuite-e2e this drives a REAL ACP agent CLI (default argv
+    ["opencode","acp"], override with SEBAS_REAL_AGENT_ARGV as a JSON array)
+    and costs real LLM tokens (10-120s per turn); a CLI that cannot be spawned
+    prints one 「未验证」 line and the journey returns. Serialized
+    (--test-threads=1) to keep the one-sandbox-per-journey setup predictable.
     """
     print("Building workspace (sebas + fakes) ...")
     result = c.run("cargo build", echo=True)
@@ -931,6 +932,11 @@ def _health_ok(url):
         return False
 
 
+def _native_model_face():
+    """模型面（首条 = 默认模型）：`test/text` 置首，其余保持场景表顺序。"""
+    return ["test/text"] + [m for m in _NATIVE_SCENARIO_MODELS if m != "test/text"]
+
+
 def _register_native_provider(port, base_url):
     """把 fake 上游登记进状态库（BFF POST /api/providers）。
 
@@ -938,17 +944,15 @@ def _register_native_provider(port, base_url):
     内置 `sebas` 内核的可达性/凭据/模型面只读状态库 provider 行——这正是
     e2e / 验收套件在启动后走 BFF 登记的原因。name 与 `defaults.json` 的
     `default_selection` 对齐（`sebasup`，与验收套件同一中性名）；`models`
-    就是会话菜单与切模型的目标集（内核只认这里的模型面），`default_model`
-    钉 `test/text`（既有旅程以它为「切换前的当前模型」）。返回 True = 201
+    就是会话菜单与切模型的目标集（内核只认这里的模型面），首条钉
+    `test/text`（既有旅程以它为「切换前的当前模型」）。返回 True = 201
     落库。"""
     body = json.dumps(
         {
             "name": "sebasup",
-            "protocol": "anthropic",
-            "base_url_anthropic": base_url,
+            "base_url": base_url,
             "api_key": "sk-fake-provider-dummy",
-            "models": list(_NATIVE_SCENARIO_MODELS),
-            "default_model": "test/text",
+            "models": _native_model_face(),
         }
     ).encode()
     req = urllib.request.Request(
@@ -968,16 +972,15 @@ def _register_native_provider(port, base_url):
 def _register_fake_provider(port):
     """把**进程内 fake** provider 登记进状态库（BFF POST /api/providers）。
 
-    `protocol = "fake"`：无端点、无凭据、不起任何上游子进程——内置 `sebas`
-    内核直接由进程内场景表应答（`fake-provider-inprocess`）。模型面与默认
-    模型同 native 装配（九个场景 + bare `test`，默认 `test/text`），因此
-    composer 的模型菜单与 native 装配一致，只是传输换成了内存帧。"""
+    `base_url = "fake://"`：无端点、无凭据、不起任何上游子进程——内置
+    `sebas` 内核直接由进程内场景表应答（`fake-provider-inprocess`）。模型面
+    与默认模型同 native 装配（九个场景 + bare `test`，默认 `test/text`），
+    因此 composer 的模型菜单与 native 装配一致，只是传输换成了内存帧。"""
     body = json.dumps(
         {
             "name": "sebasup",
-            "protocol": "fake",
-            "models": list(_NATIVE_SCENARIO_MODELS),
-            "default_model": "test/text",
+            "base_url": "fake://",
+            "models": _native_model_face(),
         }
     ).encode()
     req = urllib.request.Request(
@@ -1089,7 +1092,7 @@ def _run_webui_sandbox(port, keep, reuse, human, native=False, auth_mode="", fak
     `fake_provider`. Teardown SIGTERMs both and then applies keep-or-clean
     (the reporter owns the authoritative `.tests-failed` marker).
 
-    `fake` (fake-provider-inprocess): register a `protocol = "fake"` provider
+    `fake` (fake-provider-inprocess): register a `base_url = "fake://"` provider
     instead of spawning `sebas fake-provider` — zero extra process, zero port,
     zero credential; the builtin kernel answers from the in-process scenario
     table. It wins over `native` when both are requested.
@@ -1189,8 +1192,8 @@ def _run_webui_sandbox(port, keep, reuse, human, native=False, auth_mode="", fak
             # 场景模型的目录与默认模型随 provider 登记行一次给全（内核的
             # 模型面只来自注册表；SEBAS_AGENT_MODELS 随 embedded pi 退休）。
             # 首启经 legacy defaults.json 把 `sebasup` 定为默认 provider——
-            # 登记行在启动后才落库，导入只记选择；默认模型取注册表的
-            # `default_model`（test/text）。
+            # 登记行在启动后才落库，导入只记选择；默认模型取注册表模型面
+            # 首条（test/text）。
             with open(os.path.join(work, "defaults.json"), "w") as f:
                 json.dump({"provider": "sebasup"}, f)
 
@@ -1251,7 +1254,7 @@ def _run_webui_sandbox(port, keep, reuse, human, native=False, auth_mode="", fak
                 raise SystemExit(1)
 
         posture = (
-            "进程内 fake provider（protocol=fake；零进程/零端口/零凭据）"
+            "进程内 fake provider（base_url=fake://；零进程/零端口/零凭据）"
             if fake
             else "native 场景模型（fake-provider 上游）"
             if native
@@ -1326,7 +1329,7 @@ def _run_webui_sandbox(port, keep, reuse, human, native=False, auth_mode="", fak
         "keep": "keep the sandbox dir on exit",
         "native": "inject the native scenario-model posture (local fake-provider + "
         "test/* models); also honored via TESTSUITE_NATIVE=1",
-        "fake": "register an in-process fake provider (protocol=fake; no upstream "
+        "fake": "register an in-process fake provider (base_url=fake://; no upstream "
         "process/port/credential); also honored via TESTSUITE_FAKE=1",
         "auth": "webui auth posture: rbac / token (omit = off); also honored via TESTSUITE_AUTH",
     }
@@ -1342,7 +1345,7 @@ def testsuite_webui_sandbox(c, port=None, keep=False, native=False, fake=False, 
     （rbac）/ 9891（token）；native 姿态缺省 9894（与默认沙箱隔离）。
 
     `--fake`（或 TESTSUITE_FAKE=1）：同样让内置内核可达，但登记的是
-    **进程内** fake provider（`protocol = "fake"`）——不起假上游子进程、不占
+    **进程内** fake provider（`base_url = "fake://"`）——不起假上游子进程、不占
     端口、不需要哑 key，模型面与默认模型同 native 装配。两者同时给出时以
     `--fake` 为准。
 
@@ -1383,7 +1386,7 @@ def testsuite_webui_sandbox(c, port=None, keep=False, native=False, fake=False, 
         "port": "sandbox port (default: TESTSUITE_PORT, else 9898 with --auth rbac, "
         "9891 with --auth token, 9894 with --native/ TESTSUITE_NATIVE, else 9899)",
         "native": "native scenario-model posture (local fake-provider + test/* models)",
-        "fake": "in-process fake provider posture (protocol=fake; no upstream process)",
+        "fake": "in-process fake provider posture (base_url=fake://; no upstream process)",
         "auth": "webui auth posture: rbac / token (omit = off); also honored via TESTSUITE_AUTH",
     }
 )
@@ -1395,7 +1398,7 @@ def testsuite_webui_server(c, port=None, native=False, fake=False, auth=None):
     Playwright config pins its port through TESTSUITE_PORT. The native posture
     additionally spawns `sebas fake-provider` and injects the scenario-model
     list; the `--fake` posture injects the same model face through an
-    **in-process** fake provider (`protocol = "fake"`) with no upstream
+    **in-process** fake provider (`base_url = "fake://"`) with no upstream
     process; the default sandbox stays provider-less so the native body is
     honestly unavailable.
 
@@ -1454,11 +1457,11 @@ def testsuite_webui_server(c, port=None, native=False, fake=False, auth=None):
 #
 # Credential forms (checked in this order, first match wins) — both end up as
 #   ONE provider row in the throwaway registry:
-#   A. ANTHROPIC_AUTH_TOKEN (or ANTHROPIC_API_KEY) in the environment,
-#      optionally with ANTHROPIC_BASE_URL (default https://api.anthropic.com).
+#   A. ANTHROPIC_AUTH_TOKEN (or ANTHROPIC_API_KEY) in the environment, plus
+#      ANTHROPIC_MODEL (required — a real row needs a model face), optionally
+#      with ANTHROPIC_BASE_URL (default https://api.anthropic.com).
 #   B. SEBAS_SMOKE_PROVIDER_JSON — path to a dedicated JSON file
-#      ({"base_url_anthropic": "...", "api_key": "...", optional
-#      "default_model" / "models"}; "api_key_env": "VAR" also accepted).
+#      ({"base_url": "...", "api_key": "...", "models": ["..."]}).
 #      Pointing it at the operator's real ~/.sebas/* is refused (spec red
 #      line: never read the running instance's credentials).
 #   The key lands in the throwaway `settings.db` (deleted with the dir) — it
@@ -1476,31 +1479,31 @@ def _smoke_provider():
 
     Returns (provider, None, None) or (None, reason, guidance-ish) — the
     caller refuses with a nonzero exit BEFORE any process is started."""
-    def _row(kind, base, key, item=None):
-        row = {
-            "name": "smoke",
-            "protocol": "anthropic",
-            "base_url_anthropic": base,
-            "api_key": key,
+    def _row(kind, base, key, models):
+        return {
+            "kind": kind,
+            "base_url": base,
+            "row": {"name": "smoke", "base_url": base, "api_key": key, "models": models},
+            "model": models[0],
         }
-        item = item or {}
-        model = (item.get("default_model") or "").strip()
-        if model:
-            row["default_model"] = model
-        raw_models = item.get("models")
-        models = (
-            [m.strip() for m in raw_models if isinstance(m, str) and m.strip()]
-            if isinstance(raw_models, list)
-            else []
-        )
-        if models:
-            row["models"] = models
-        return {"kind": kind, "base_url": base, "row": row, "model": model or (models[0] if models else "")}
+
+    def _models(raw):
+        if not isinstance(raw, list):
+            return []
+        return [m.strip() for m in raw if isinstance(m, str) and m.strip()]
 
     token = os.environ.get("ANTHROPIC_AUTH_TOKEN") or os.environ.get("ANTHROPIC_API_KEY") or ""
     if token.strip():
         base = os.environ.get("ANTHROPIC_BASE_URL", "").strip() or _SMOKE_DEFAULT_ANTHROPIC_BASE
-        return _row("env", base, token.strip()), None, None
+        model = os.environ.get("ANTHROPIC_MODEL", "").strip()
+        if not model:
+            return (
+                None,
+                "ANTHROPIC_MODEL 未设置",
+                "provider 行必须带模型面（首条即默认模型）：export ANTHROPIC_MODEL=<model-id>，"
+                "或改用 B 形态在 JSON 里给 models。",
+            )
+        return _row("env", base, token.strip(), [model]), None, None
 
     path = os.environ.get("SEBAS_SMOKE_PROVIDER_JSON", "")
     if path.strip():
@@ -1515,7 +1518,7 @@ def _smoke_provider():
                 None,
                 f"SEBAS_SMOKE_PROVIDER_JSON 指向 {p}（真实 ~/.sebas 之下）",
                 "红线：冒烟入口不得读取运行实例的凭据。请另备一份专用 JSON（内容如 "
-                '{"base_url_anthropic": "https://…", "api_key": "sk-…"}），放在 ~/.sebas 之外。',
+                '{"base_url": "https://…", "api_key": "sk-…", "models": ["…"]}），放在 ~/.sebas 之外。',
             )
         try:
             with open(p, encoding="utf-8") as f:
@@ -1523,32 +1526,37 @@ def _smoke_provider():
         except (OSError, ValueError) as e:
             return None, f"SEBAS_SMOKE_PROVIDER_JSON ({p}) 无法读取或解析: {e}", "请检查文件路径与 JSON 格式。"
         if not isinstance(item, dict):
-            return None, f"SEBAS_SMOKE_PROVIDER_JSON ({p}) 顶层必须是 JSON 对象", "provider 条目形态：{\"base_url_anthropic\": …, \"api_key\": …}。"
+            return None, f"SEBAS_SMOKE_PROVIDER_JSON ({p}) 顶层必须是 JSON 对象", 'provider 条目形态：{"base_url": …, "api_key": …, "models": […]}。'
         key = (item.get("api_key") or "").strip()
         if not key:
-            key_env = (item.get("api_key_env") or "").strip()
-            key = os.environ.get(key_env, "").strip() if key_env else ""
-            if not key:
-                return (
-                    None,
-                    f"provider JSON 既无 api_key，api_key_env={key_env or '(缺省)'} 在环境中也无值",
-                    'JSON 形态：{"base_url_anthropic": "https://…", "api_key": "sk-…"} 或 {"api_key_env": "变量名"}。',
-                )
-        base = (item.get("base_url_anthropic") or "").strip()
+            return (
+                None,
+                "provider JSON 缺 api_key",
+                'JSON 形态：{"base_url": "https://…", "api_key": "sk-…", "models": ["…"]}；'
+                "凭据只走明文字段（provider 条目没有 env 引用字段）。",
+            )
+        base = (item.get("base_url") or "").strip()
         if not base:
             return (
                 None,
-                "provider JSON 缺 base_url_anthropic",
-                "冒烟走 anthropic 协议直连，需要 {\"base_url_anthropic\": …}；openai 槽位不支持。",
+                "provider JSON 缺 base_url",
+                "provider 条目只有一个 base_url（Anthropic Messages 端点根）。",
             )
-        return _row("json", base, key, item), None, None
+        models = _models(item.get("models"))
+        if not models:
+            return (
+                None,
+                "provider JSON 缺 models",
+                '真实端点行必须带模型面：{"base_url": …, "api_key": …, "models": ["<model-id>"]}。',
+            )
+        return _row("json", base, key, models), None, None
 
     return (
         None,
         "未检出任何真实凭据",
         "二选一预置后再运行：\n"
-        "  A. export ANTHROPIC_AUTH_TOKEN=sk-…        # 可选：export ANTHROPIC_BASE_URL=https://网关地址\n"
-        '  B. export SEBAS_SMOKE_PROVIDER_JSON=/path/to/provider.json   # 文件内容：{"base_url_anthropic": "https://…", "api_key": "sk-…"}\n'
+        "  A. export ANTHROPIC_AUTH_TOKEN=sk-… ANTHROPIC_MODEL=<model-id>   # 可选：export ANTHROPIC_BASE_URL=https://网关地址\n"
+        '  B. export SEBAS_SMOKE_PROVIDER_JSON=/path/to/provider.json   # 文件内容：{"base_url": "https://…", "api_key": "sk-…", "models": ["…"]}\n'
         "冒烟不读取、不复制运行实例的 ~/.sebas。",
     )
 
@@ -1633,8 +1641,7 @@ def smoke_real(c, timeout=120, keep=False):
         print(f"[cred] 形态 A：继承 shell 的 ANTHROPIC_AUTH_TOKEN → 上游 {cred['base_url']}")
     else:
         print(f"[cred] 形态 B：SEBAS_SMOKE_PROVIDER_JSON → 上游 {cred['base_url']}")
-    if cred["model"]:
-        print(f"[cred] 模型：{cred['model']}（provider JSON 的 default_model / models 首项）")
+    print(f"[cred] 模型：{cred['model']}（provider 行 models 首项 = 默认模型）")
     print("[cred] 凭据去向：登记进一次性状态库 settings.db（目录退出即删）——"
           "不会只停留在环境变量里")
 
@@ -1662,7 +1669,7 @@ def smoke_real(c, timeout=120, keep=False):
     )
     # 凭据只走注册表这一条路：不把 ANTHROPIC_* 继承给子进程，否则「provider
     # 登记是否生效」会被环境继承掩盖，测的就不是产品真实路径了。
-    for name in ("ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL"):
+    for name in ("ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL", "ANTHROPIC_MODEL"):
         env.pop(name, None)
 
     log_path = os.path.join(work, "core.log")
@@ -1696,7 +1703,7 @@ def smoke_real(c, timeout=120, keep=False):
             print(f"error: provider 登记失败 status={status} resp={body}")
             print(_smoke_log_tail(log_path))
             raise SystemExit(1)
-        print(f"[provider] 已登记 {cred['row']['name']}（{cred['row']['protocol']} → {cred['base_url']}）")
+        print(f"[provider] 已登记 {cred['row']['name']}（→ {cred['base_url']}）")
 
         # 项目注册 → 创建会话（真实 wire 形态：project_id + agent，一次带 prompt）。
         work_dir = os.path.join(work, "work")

@@ -154,6 +154,8 @@ impl DispatchHandle {
                 // 会话消亡 = 不会再有 ModeChanged/Error 来消费在飞的自动
                 // 模式切换记录，取走即弃（permission-mode-auto-gate）。
                 let _ = self.auto_mode_switches.take(sid).await;
+                // 同理：操作者在途切换（sebas-da14）也不会再有回执事件。
+                let _ = self.pending_mode_switches.write().await.remove(sid);
                 // 终态会话同时清 root msg_id（与 web_close_session 对称），防止
                 // session_id→msg_id 条目长期积累内存泄漏 / 复用 id 继承 stale msg_id。
                 self.msgid.drop(sid).await;

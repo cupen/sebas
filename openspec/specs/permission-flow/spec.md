@@ -169,6 +169,14 @@ into generic markdown).
 - **THEN** no success contract entry is written; the failure is presented
   through the existing typed-rejection surface
 
+#### Scenario: 空切换不留痕
+
+- **WHEN** the requested mode equals the session's current desired mode (e.g.
+  a session created with the default `ask` on an agent that advertises no
+  session modes)
+- **THEN** no `permission_mode_result` entry is written and the desired mode
+  stays as it was — a switch that changes nothing reports nothing
+
 ### Requirement: 审批决策结果可见
 
 After a parked permission request is decided (allow once, allow for

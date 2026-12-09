@@ -101,7 +101,11 @@ mod tests {
             &serde_json::json!({
                 "op": "put",
                 "name": "unreachable",
-                "item": {"base_url_anthropic": "http://127.0.0.1:1", "api_key": "sk-x"},
+                "item": {
+                    "base_url": "http://127.0.0.1:1",
+                    "api_key": "sk-x",
+                    "models": ["m"],
+                },
             }),
         )
         .await

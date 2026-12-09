@@ -10,8 +10,10 @@
  *   1. 统一目录形态：内置 `sebas` 行恒在且只读（无编辑/删除/安装）；config
  *      种子 claude 行可达 + 可编辑 + 可删除；未装配方行（OpenCode）与已装
  *      行同列，行内「安装」按钮——独立配方区块不再存在。
- *   2. 启动定义回填与部分更新：编辑表单以存量值预填（显示名 / 启动参数 /
- *      工作目录），选「保持现有启动定义」保存 → driver/path 不动、只改提交面。
+ *   2. 启动定义回填与部分更新：编辑表单以存量值预填（显示名 / 工作目录 /
+ *      完整 argv 命令框），非 opencode 预设的 agent 落在「自定义 ACP 命令」；
+ *      改命令框保存 → driver/path 不动、只改提交面；切回「保持现有启动定义」
+ *      → 存量参数回到参数区（同一份参数只有一个落点）。
  *   3. new-session 联动：任意 agent 在创建对话框里都只有 provider/模型目录
  *      （「模型档位」下拉已随退役装配消失）；确认创建 → 0-turn 会话入册并
  *      绑定该 agent。
@@ -31,6 +33,7 @@ import {
   listSessions,
   resetState,
 } from './helpers'
+import { pickSelectOption } from './helpers/pages/react'
 
 const AGENT_ID = 'slot-acp'
 const DISPLAY = 'Slot ACP'
@@ -147,16 +150,18 @@ test.describe.serial('Settings → Agents 统一目录与 ACP 启动定义', () 
     await expect(dialog.getByRole('button', { name: /保\s*存/ })).toBeVisible()
 
     // 存量值预填（agent-settings「编辑表单以存储值预填」明文）：显示名、
-    // 启动参数、工作目录。启动定义缺省停在「保持现有启动定义」。
+    // 工作目录，以及**完整 argv**（path + 全部参数）在命令框里——非 opencode
+    // 预设的 agent 直接落在「自定义 ACP 命令」，argv[0] 不会被硬编码覆盖。
     await expect(dialog.getByLabel('agent 显示名')).toHaveValue(DISPLAY)
-    await expect(dialog.getByLabel('启动参数')).toHaveValue('--scenario empty')
     await expect(dialog.getByLabel('工作目录')).toHaveValue(workDir)
+    await expect(dialog.getByLabel('ACP 命令')).toHaveValue(`${fakeAcpBin()} --scenario empty`)
+    await expect(dialog.getByLabel('启动参数')).toHaveValue('')
     await expect(
-      dialog.locator('.ant-select-content').filter({ hasText: '保持现有启动定义' }),
+      dialog.locator('.ant-select-content').filter({ hasText: '自定义 ACP 命令' }),
     ).toBeVisible()
 
-    // 只改启动参数（部分更新语义）：driver/path 保留存量。
-    await dialog.getByLabel('启动参数').fill('--delta-gap-ms 500')
+    // 改命令框里的参数（部分更新语义）：driver/path 保留存量。
+    await dialog.getByLabel('ACP 命令').fill(`${fakeAcpBin()} --delta-gap-ms 500`)
     await dialog.getByRole('button', { name: /保\s*存/ }).click()
     await expect(settings.panel.getByRole('alert')).toContainText(`已更新 ${AGENT_ID}`)
 
@@ -172,6 +177,12 @@ test.describe.serial('Settings → Agents 统一目录与 ACP 启动定义', () 
     // 重开表单：预填跟随新值（不恢复旧值）。
     await row.getByRole('button', { name: /编\s*辑/ }).click()
     await expect(dialog.getByRole('button', { name: /保\s*存/ })).toBeVisible()
+    await expect(dialog.getByLabel('ACP 命令')).toHaveValue(`${fakeAcpBin()} --delta-gap-ms 500`)
+
+    // 切到「保持现有启动定义」：命令框收起，存量参数回到参数区（同一份参数
+    // 只有一个落点，不会被写两遍）。
+    await pickSelectOption(page, dialog.getByRole('combobox', { name: '启动定义' }), '保持现有启动定义')
+    await expect(dialog.getByLabel('ACP 命令')).toHaveCount(0)
     await expect(dialog.getByLabel('启动参数')).toHaveValue('--delta-gap-ms 500')
     await dialog.getByRole('button', { name: /取\s*消/ }).click()
     await expect(dialog).toBeHidden()

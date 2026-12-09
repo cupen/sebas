@@ -99,24 +99,24 @@ port = 9797
 #   false = task routes return 503 naming this key.
 
 # ── Providers ───────────────────────────────────────────────────────────
-# Top-level [provider.<name>]; the name is the preset
-# (anthropic/openai/deepseek/kimi/glm/minimax/ark/dashscope/gemini).
-# Presets carry base_url/models from the built-in table — writing those fields
-# on a preset entry is a config error. User-owned fields are api_key and
-# api_key_env. Credentials can also be set in Settings → Models (state DB).
+# Top-level [provider.<name>] seeds the Settings → Models form only — the
+# built-in `sebas` kernel reads the state-store registry, never this file.
+# An entry has exactly three fields and no others (any other field is rejected
+# by name): base_url (the Anthropic Messages endpoint root — turns POST
+# {base_url}/v1/messages, probes GET {base_url}/v1/models), api_key (omit =
+# anonymous) and models (model ids, strongest first; the first id is the
+# default). A real-endpoint row needs at least one model id. Credentials
+# normally live in Settings → Models (state DB).
 #
-# [provider.anthropic]
-# api_key_env = "ANTHROPIC_API_KEY"
-#
-# [provider.deepseek]
-# api_key = "..."
-#
-# Custom providers must set at least one of the three base_url slots.
 # [provider.my-gateway]
-# base_url_anthropic = "https://my-gateway.example/anthropic"
-# base_url_openai_chat = "https://my-gateway.example/v1"
-# base_url_openai_responses = "https://my-gateway.example/v1"
-# api_key_env = "MY_GATEWAY_KEY"
+# base_url = "https://my-gateway.example/anthropic"
+# api_key = "sk-..."
+# models = ["claude-sonnet-4-5", "claude-haiku-4-5"]
+#
+# In-process fake upstream (zero process / zero port / zero credential):
+# [provider.fake]
+# base_url = "fake://"
+# models = ["test/full", "test/text"]
 
 # ── Card rendering (fallback for the settings page) ─────────────────────
 # Stored preferences in the state DB take precedence; this section is the

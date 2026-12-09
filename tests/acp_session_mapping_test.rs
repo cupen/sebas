@@ -92,6 +92,7 @@ async fn spawn_fresh(
         vec![fake_acp().to_string_lossy().into_owned(), scenario.into()],
         None,
         None,
+        None,
     )
     .await
     .expect("fresh acp spawn must succeed");

@@ -470,27 +470,6 @@ fn rejection_from_dispatch(e: sebas_dispatch::error::DispatchError) -> SessionRe
     }
 }
 
-/// 代码内置 preset 表的 JSON 形状（make-core-own-provider-data 1.3；与 core
-/// channel 的 presets 域 / router `/admin/presets` 同一 wire：name + 三槽位 +
-/// api_key_env + models）。preset 数据跟随代码，只读、无存储副本。models 是
-/// 条目列表（id + 能力标记；redesign-provider-models-settings 1.2）。
-fn preset_table_value() -> serde_json::Value {
-    let out: Vec<serde_json::Value> = sebas_provider::config::presets()
-        .iter()
-        .map(|p| {
-            serde_json::json!({
-                "name": p.name,
-                "base_url_anthropic": p.base_url_anthropic,
-                "base_url_openai_chat": p.base_url_openai_chat,
-                "base_url_openai_responses": p.base_url_openai_responses,
-                "api_key_env": p.api_key_env,
-                "models": p.models.iter().map(sebas_provider::config::PresetModel::to_entry).collect::<Vec<_>>(),
-            })
-        })
-        .collect();
-    serde_json::json!({ "presets": out })
-}
-
 /// In-process backend over the router. Used by `sebas run --webui`, where the
 /// webui lives in the same process as the session authority.
 pub struct InProcessBackend {
@@ -774,24 +753,11 @@ impl SessionBackend for InProcessBackend {
                 key: key.reference.clone(),
             });
         };
-        // 期望值先记在映射上（快照立即反映操作者意图）；effective 由
-        // `ModeChanged` 事件落定（engine 的 apply_event 处理）。
-        // （3.2，D5b）desired 非空：切换必须给出控制面词之一。
-        // 前端来的拼写按线语义解读（未知词保留原样，交给节点边界以
-        // `UnsupportedMode` 如实拒绝——不在这里静默降级成 ask）。
-        self.router
-            .map
-            .set_desired_mode(&key, sebas_domain::session::SessionMode::from_wire(&mode))
-            .await;
-        self.router
-            .emit(sebas_dispatch::Out::SendAcp {
-                session_id: sid.clone(),
-                cmd: sebas_acp::DriverCommand::SetMode {
-                    session_id: sid,
-                    mode,
-                },
-            })
-            .await;
+        // 引擎入口（sebas-da14）：记在途切换 → 期望值落映射（快照立即反映操作者
+        // 意图）→ 发射 SetMode；effective 由 `ModeChanged` 落定，失败写回执并回滚
+        // desired。前端来的拼写按线语义解读（未知词保留原样，交给执行体边界如实
+        // 拒绝——不在这里静默降级成 ask）。
+        self.router.begin_mode_switch(&key, &sid, &mode).await;
         Ok(())
     }
 
@@ -910,11 +876,6 @@ impl SessionBackend for InProcessBackend {
     }
 
     async fn state_snapshot(&self, domain: &str) -> Option<serde_json::Value> {
-        // preset 表是只读代码数据，不依赖状态库（make-core-own-provider-data
-        // 1.3）：无论引擎是否初始化都可读。
-        if domain == "presets" {
-            return Some(preset_table_value());
-        }
         // In-process backend: use the engine when available.
         let engine = sebas_dispatch::state_store::engine()?;
         match domain {

@@ -355,7 +355,7 @@ Every session-detail read the client issues SHALL carry `focus=0`, so that readi
 
 ### Requirement: Operations views are read-only
 
-The archive, usage, provider, agent and skill verbs SHALL only read: `archive list`, `archive show`, `usage`, `providers list`, `providers presets`, `providers defaults`, `providers probe`, `agents list`, `skills list`, `skills show`. No verb in the group SHALL create, update or delete a provider, an agent, a skill, or a user.
+The archive, usage, provider, agent and skill verbs SHALL only read: `archive list`, `archive show`, `usage`, `providers list`, `providers defaults`, `providers probe`, `agents list`, `skills list`, `skills show`. No verb in the group SHALL create, update or delete a provider, an agent, a skill, or a user. The preset table is retired with the single-`base_url` provider contract, so `providers presets` SHALL NOT be a verb.
 
 #### Scenario: Provider secrets are never printed
 

@@ -95,8 +95,11 @@ State-changing workbench API mutations SHALL be POST-only (non-POST gets 405)
 and guarded by an origin check: empty origin or loopback origin (`127.0.0.1`,
 `localhost`, `::1`) passes; a non-loopback origin is rejected with 403.
 Provider management mutation routes under `/api/providers*` follow the same
-posture: POST-only with the same origin check, applying to the provider store
-in-process. In the shipped UI, browser buttons post with a loopback origin,
+posture under the methods their routes declare — POST, PUT, or DELETE, never a
+read method — with the same origin check, applying to the provider store
+in-process; the default-selection writes under `/api/provider-defaults`
+(`PUT` / `DELETE`) carry the same origin check. In the shipped UI, browser
+buttons send a loopback origin,
 which is the operative mutation guard. When auth is configured, a mutation
 SHALL also require a session and the permission its route declares; with auth
 off no such gate applies.
@@ -111,11 +114,12 @@ off no such gate applies.
 - **WHEN** a mutation POST carries `Origin: https://evil.example`
 - **THEN** the response is 403
 
-#### Scenario: router mutation is post-only and origin-checked
+#### Scenario: router mutation is mutation-only and origin-checked
 
-- **WHEN** a GET hits `/api/providers` or a provider mutation POST carries a
-  non-loopback origin
-- **THEN** the response is 405 (GET) or 403 (foreign origin)
+- **WHEN** a GET hits a mutation-only route such as `/api/providers/alpha`, or
+  a provider mutation carries a non-loopback origin
+- **THEN** the response is 405 (GET on the mutation route) or 403 (foreign
+  origin)
 
 #### Scenario: control plane needs only the workbench session
 
@@ -138,7 +142,7 @@ WebUI-originated network connection to any router process. The session core
 and the WebUI run in one process, so the server side has no IPC edge:
 session, provider, and defaults data flows read and write the state store
 in-process. LLM inference traffic SHALL NOT transit the WebUI; agent drivers
-reach upstream providers directly in the provider mode in effect.
+reach upstream providers directly at the registry row's `base_url`.
 
 #### Scenario: retired router namespace is gone
 
@@ -374,161 +378,54 @@ The WebUI config SHALL support an `archive_retention_days` field under the `[ser
 The WebUI settings SHALL provide a provider management page backed by the
 core-owned provider store (see `provider-management`), reached through the
 WebUI's `/api/providers` surface. It SHALL support: listing providers with
-name, preset-or-custom mark, base URL slots, key-configured state, kernel
-availability, and each model entry's capability tags; creating a provider
-either from a preset or as custom; editing an existing provider; and deleting
-a provider. Fetching a provider's official model list is specified separately
-by the `Fetch models from the provider's official base URL` requirement, not
-here.
+name, base URL, key-configured state, usability with its reason, and the model
+id list; creating a provider; editing an existing provider; and deleting a
+provider. Fetching a provider's official model list is specified separately by
+the `Fetch models from the provider's official base URL` requirement, not here.
 
-The editor SHALL be one form whose field set follows the preset selection.
-With a preset selected it SHALL offer the instance name (defaulting to the
-preset name), the API key, and the default model only; it SHALL NOT render
-a base URL input, the model entries, or a protocol input. Without a preset
-it SHALL offer the instance name, the API key, one base URL input, the model
-entries, the default model, and — behind an Advanced disclosure collapsed by
-default — `api_key_env`. That single base URL SHALL be the Anthropic Messages
-endpoint the built-in kernel dials, and it SHALL be stored as
-`base_url_anthropic`; the two OpenAI base URL slots SHALL NOT be user inputs,
-and a save SHALL leave their stored values unchanged. The editor SHALL offer
-at most one base URL per provider: a second protocol surface requires a second
-provider row. The model rename map
-SHALL NOT be a user input, and a save SHALL leave it as stored. The editor
-SHALL NOT offer a protocol input.
-
-The model list SHALL be a dynamic form: one row per entry the operator may
-add to and remove from freely, each entry carrying an id and its capability
-tags (`text` implicit, with `vision`, `audio`, and `video` selectable). The
-list SHALL be editable for custom providers; a preset-derived provider's
-editor SHALL NOT offer it. The Models block SHALL carry the fetch action that
-reads the model list from the editor's base URL.
-
-The default model control SHALL offer the editor's current model entries (the
-preset's code-table entries for a preset-derived provider) plus a free-text
-value; an empty value SHALL mean the first model entry.
-
-The editor and every store-backed provider row SHALL report whether the
-built-in `sebas` kernel can resolve that provider, naming the missing piece.
-A `config.toml` seed row is a read-only projection that carries no credential
-state, so it carries no such report. This report SHALL NOT block saving.
-
-The editor SHALL render a control that stores a provider with
-`protocol = "fake"` only while the workbench reports the fake entry as enabled
-(see `fake-provider-upstream`).
+A provider item SHALL carry exactly three fields — `base_url`, an optional
+`api_key`, and `models` (plain model id strings) — and the page SHALL NOT
+offer any other input: no preset choice, no wire protocol, no additional base
+URL slots, no model rename map, no `api_key_env` fallback, no per-model
+capability tags, and no separate default model. The model list SHALL be free
+text the operator may edit; the first id is that provider's default model.
+The page SHALL also carry the default selection: marking a usable provider as
+the default for new sessions (written through `PUT /api/provider-defaults`)
+and clearing it (`DELETE /api/provider-defaults`).
 
 Secret inputs SHALL never be pre-filled, and an empty secret submit SHALL
 preserve the stored key. Mutations SHALL surface their errors (duplicate,
-validation, unavailable) in the page. Choosing an option inside any select
-control of the provider editor SHALL NOT close the editor. A submit SHALL be
-rejected only for a missing or duplicate instance name.
+validation, unavailable) in the page.
 
-#### Scenario: preset-derived provider shows read-only URLs
+#### Scenario: create carries the three fields
 
-- **WHEN** the user opens provider `glm` (preset-derived) for editing
-- **THEN** the editor offers the instance name, the API key, and the default
-  model only; neither the base URL slots nor the model entries are rendered,
-  while the provider row keeps showing the preset's code-owned URLs read-only
+- **WHEN** the user creates provider `alpha` entering a base URL, an API key,
+  and the model ids `m1`, `m2`
+- **THEN** the create request carries exactly `name`, `base_url`, `api_key`
+  and `models`, and the provider appears in the list
 
-#### Scenario: create from preset
+#### Scenario: edit keeps the stored key on an empty submit
 
-- **WHEN** the user creates a provider from preset `glm` entering an API key
-  and a default model
-- **THEN** the create request carries the preset selection, the key, and the
-  default model, but no base URL fields and no model entries, and the provider
-  appears in the list
+- **WHEN** the user edits a provider and submits with the API key field left
+  empty
+- **THEN** the stored key is unchanged and no key material was rendered
 
-#### Scenario: custom provider full editing
+#### Scenario: unusable row is marked
 
-- **WHEN** the user creates a custom provider filling the single base URL
-- **THEN** the create succeeds and the edit form exposes that same single base
-  URL input for later adjustment
+- **WHEN** a stored provider cannot serve turns
+- **THEN** the row shows an unusable mark with the stated reason, and cannot
+  be made the default
 
-#### Scenario: probe from the page
+#### Scenario: default selection is writable from the page
 
-- **WHEN** the user runs a fetch on a provider with a usable base URL
-- **THEN** the page shows the returned model ids without leaving the page
+- **WHEN** the user marks a usable provider as the default and later clears it
+- **THEN** the selection is written through `/api/provider-defaults` and the
+  page header reflects the stored value
 
 #### Scenario: delete reflects immediately
 
 - **WHEN** the user deletes provider `alpha` from the page
 - **THEN** the provider disappears from the list without a page reload
-
-#### Scenario: preset instance name defaults without input
-
-- **WHEN** the user creates from preset `glm` without opening the Advanced
-  disclosure
-- **THEN** the provider is stored under the name `glm`, and renaming it is
-  the only path to a second instance of the same preset
-
-#### Scenario: custom provider minimal input
-
-- **WHEN** the user creates a custom provider entering only an instance name
-- **THEN** the create succeeds with warnings about the missing endpoint and
-  credential, without the operator opening the Advanced disclosure
-
-#### Scenario: advanced section collapsed by default
-
-- **WHEN** the custom provider editor opens, in create or edit mode
-- **THEN** `api_key_env` is behind a collapsed disclosure and is not submitted
-  as a user-entered value unless the operator opens it, and a preset-derived
-  editor offers no `api_key_env` input at all
-
-#### Scenario: openai slots are preserved and not offered
-
-- **WHEN** the user saves a custom provider that stores OpenAI base URL slots
-- **THEN** those slots keep their stored values and the editor offers no input
-  for them
-
-#### Scenario: multiple model entries with capability tags
-
-- **WHEN** the user adds several model entries to a custom provider and marks
-  one as `vision`
-- **THEN** the list preserves order, that entry carries `vision` alongside
-  the implicit `text`, and the others carry `text` alone
-
-#### Scenario: model list is editable for a custom provider
-
-- **WHEN** the user adds a model entry to a custom provider
-- **THEN** the entry is stored on that provider without altering any preset's
-  code-table data
-
-#### Scenario: model list is editable for a preset-derived provider
-
-- **WHEN** an API client adds a model entry to a preset-derived provider
-- **THEN** the entry is stored on that provider without altering the preset's
-  code-table data, and the settings editor keeps offering no model-list input
-  for that provider
-
-#### Scenario: preset-derived model list stays as stored
-
-- **WHEN** the user saves a preset-derived provider after changing only its
-  default model
-- **THEN** the provider's stored model list is unchanged
-
-#### Scenario: one base URL per provider
-
-- **WHEN** the operator opens the custom provider editor
-- **THEN** exactly one base URL input is rendered, and adding a second protocol
-  surface means creating a second provider row
-
-#### Scenario: kernel availability is reported
-
-- **WHEN** a custom provider has no Anthropic base URL
-- **THEN** the editor and the provider row both report that the built-in
-  kernel cannot resolve it, naming the missing endpoint, and the provider can
-  still be saved
-
-#### Scenario: selecting an option does not close the editor
-
-- **WHEN** the user picks a preset, a default model, or a capability tag
-  inside the provider editor
-- **THEN** the editor stays open and the chosen value is retained
-
-#### Scenario: secret is preserved on empty submit
-
-- **WHEN** the user edits a provider and submits with the API key field left
-  empty
-- **THEN** the stored key is unchanged and no key material was rendered
 
 ### Requirement: web_spawn 失败的立即内显
 webui 在为会话派生 acp 子进程（web_spawn）时 SHALL 把 spawn failure 立即 inline 到 transcript 作为可读错误事件，**不**延后到后续 Removed 事件或会话状态变更。错误事件 SHALL 包含失败原因（exit code / stderr 末行 / spawn error message）与时间戳；transcript SHALL 在新子进程的未成功期间持续呈现该错误而不被后续成功 turn 隐式覆盖。Removed 事件仍可作为次要信号补充，但 SHALL NOT 作为 spawn failure 的首次呈现路径。
@@ -708,26 +605,19 @@ The `model` field of `POST /api/sessions` SHALL be honored for ACP-backend sessi
 ### Requirement: Fetch models from the provider's official base URL
 
 The WebUI provider surface SHALL offer a fetch action that retrieves the model ids the
-provider's official base URL currently serves. The action SHALL live inside the
-provider editor, next to the Models block heading — the provider row SHALL NOT carry
-a fetch button. It SHALL read the model list from the editor's single base URL
-(`{base_url}/v1/models`) and be available while creating as well as while editing:
-while creating it dials the editor's unsaved base URL with the editor's unsaved
-plain-text API key, and in edit mode it dials the stored provider row (its stored
-slots and resolved key), so an unsaved URL edit applies to the fetch only after a
-save. It SHALL be offered for preset-derived providers as a connectivity check —
-while creating, only when the preset's code-table Anthropic URL exists. It
-SHALL be hidden when the provider has no usable base URL; an in-process fake row
-has no upstream but keeps the fetch entry, which answers from the scenario
-catalogue. Only some vendors serve that
-endpoint, so a fetch failure SHALL leave the editor's model list untouched and report
-the sanitized reason; a failure SHALL NOT be presented as an empty successful list.
-Fetching SHALL persist nothing by itself: the returned ids replace the editor's in-memory model
-list wholesale (deduplicated by id; an existing entry whose id also appears in the
-fetched list keeps its manually assigned capability tags), and the replacement reaches
-the stored provider only through the editor's normal save. For a preset-derived
-provider, whose editor exposes no model list, the fetch SHALL report the upstream model
-count and SHALL NOT modify any list.
+provider's base URL currently serves (`GET {base_url}/v1/models`). The action SHALL live
+inside the provider editor, next to the Models block heading — the provider row SHALL NOT
+carry a fetch button. It SHALL be available while editing a provider whose base URL is
+set, and SHALL be hidden when there is none. Fetching SHALL persist nothing by itself: the
+returned ids replace the editor's in-memory model id list wholesale (deduplicated, order
+preserved), and the replacement reaches the stored provider only through the editor's
+normal save. A failed fetch SHALL leave the editor's model list untouched and report the
+sanitized reason; a failure SHALL NOT be presented as an empty successful list.
+
+The same entry SHALL be available in the editor's create mode, before any provider row
+exists: it dials the base URL typed into the editor (with the typed key when there is
+one) through the draft probe route, and its result follows the same rules — nothing is
+persisted, the draft is replaced wholesale, and cancelling discards it.
 
 #### Scenario: fetch lists the official model ids
 
@@ -736,6 +626,12 @@ count and SHALL NOT modify any list.
 - **THEN** the returned ids replace the editor's in-memory model list, and the
   provider's stored data is unchanged until the operator saves the editor
 
+#### Scenario: create mode fetches from the unsaved base URL
+
+- **WHEN** the operator fills a base URL in the create editor and runs fetch
+- **THEN** the ids served by that base URL replace the editor's draft model list, and no
+  provider row exists until the operator saves the editor
+
 #### Scenario: fetch lists the official model ids into the editor
 
 - **WHEN** the operator opens the provider editor and runs fetch on a provider whose
@@ -743,36 +639,11 @@ count and SHALL NOT modify any list.
 - **THEN** the editor's model list is replaced by `m1`, `m2`, and the provider's
   stored data is unchanged until the operator saves the editor
 
-#### Scenario: fetch dials the editor base URL
-
-- **WHEN** the operator runs fetch on a custom provider whose base URL is `https://x`
-- **THEN** the workbench issues a single GET to `https://x/v1/models` carrying the
-  provider's resolved key
-
-#### Scenario: fetch before the provider is stored
-
-- **WHEN** the operator runs fetch from the create editor for a provider that is not
-  yet stored
-- **THEN** the editor's model list is replaced by the returned ids and no provider is
-  written
-
-#### Scenario: picking a fetched model edits the list
+#### Scenario: saving a fetched list stores it
 
 - **WHEN** a fetch returns model ids and the operator saves the editor
-- **THEN** the fetched ids join the provider's stored model list through the ordinary
-  editor save, each with the implicit text capability and no invented parameters
-
-#### Scenario: picking tags is preserved for surviving ids
-
-- **WHEN** the editor lists model `m1` tagged `vision` and a fetch returns `m1`, `m2`
-- **THEN** after the replacement `m1` still carries its `vision` tag and `m2` starts
-  with no capability tags beyond the implicit text capability
-
-#### Scenario: preset-derived fetch is a connectivity check
-
-- **WHEN** the operator runs fetch on a preset-derived provider
-- **THEN** the editor reports the upstream model count, no model list changes, and the
-  provider's stored data is unchanged
+- **THEN** the fetched ids become the provider's stored model list through the ordinary
+  editor save, with no invented parameters
 
 #### Scenario: cancelling the editor discards the fetch
 
@@ -781,7 +652,7 @@ count and SHALL NOT modify any list.
 
 #### Scenario: no base URL means no fetch entry
 
-- **WHEN** a provider has no usable base URL
+- **WHEN** a provider has no base URL
 - **THEN** the editor renders no fetch action for it
 
 #### Scenario: failure is reported honestly
@@ -789,19 +660,6 @@ count and SHALL NOT modify any list.
 - **WHEN** the upstream fetch fails
 - **THEN** the editor's model list keeps its prior content and the surface shows the
   sanitized reason, not an empty list presented as success
-
-#### Scenario: edit-mode fetch dials the stored row
-
-- **WHEN** the operator edits a stored provider, changes its base URL without
-  saving, and runs fetch
-- **THEN** the workbench probes the stored row — its stored slots and resolved
-  key — and the edited URL applies to the fetch only after a save
-
-#### Scenario: fake row keeps its fetch entry
-
-- **WHEN** the editor's fake control is enabled, so the draft has no base URL
-- **THEN** the fetch entry stays available and answers from the scenario model
-  catalogue without any upstream request
 
 ### Requirement: Session payload carries the conversation
 
@@ -943,8 +801,8 @@ mode 切换下拉（含创建对话框的 mode 下拉）SHALL 支持连续指针
 
 WebUI SHALL 提供只读端点 `GET /api/env`：读取**工作台进程自身**的环境变量，返回**策划过**的变量清单（每项含名字、人读解释、按分类的值展示）。策划清单之外的环境变量（内部管道、测试专用）SHALL NOT 出现在响应中。清单分类与展示语义：
 
-- **非敏感**（路径与开关，如 `SEBAS_HOME`、`SEBAS_WORKSPACE_ROOT`、`SEBAS_LOG_LEVEL`、`SEBAS_HANG_TIMEOUT_SECS`）：已设置显示实际值；未设置标注「未设置（用默认）」且解释里写明默认值。
-- **敏感**（凭据类，如 `SEBAS_AGENT_PROVIDER_API_KEY`）：SHALL 只显示「已设置 / 未设置」，**值本身 SHALL NOT 出现在响应里**（遮蔽在服务端完成）。
+- **非敏感**（路径与开关，如 `SEBAS_HOME`、`SEBAS_WORKSPACE_ROOT`、`SEBAS_LOG_LEVEL`）：已设置显示实际值；未设置标注「未设置（用默认）」且解释里写明默认值。
+- **敏感**（凭据类，如 `SEBAS_WEBUI_PASSWORD`、`SEBAS_WEBUI_TOKEN`）：SHALL 只显示「已设置 / 未设置」，**值本身 SHALL NOT 出现在响应里**（遮蔽在服务端完成）。
 
 前端 `Env Vars` 分区 SHALL 消费该端点渲染只读表；端点失败时分区 SHALL 如实呈现错误状态而非空白或编造数据。
 
@@ -955,7 +813,7 @@ WebUI SHALL 提供只读端点 `GET /api/env`：读取**工作台进程自身**�
 
 #### Scenario: 敏感值永不出现在响应
 
-- **WHEN** `SEBAS_AGENT_PROVIDER_API_KEY` 已设置且操作员请求 `GET /api/env`
+- **WHEN** `SEBAS_WEBUI_TOKEN` 已设置且操作员请求 `GET /api/env`
 - **THEN** 响应中该项只标「已设置」，任何字段都不含其值明文
 
 #### Scenario: 内部与测试变量不列
@@ -1146,8 +1004,9 @@ The Settings→Models page SHALL make the two provider sources legible:
 providers managed in the store AND providers seeded from `config.toml`
 SHALL both be visible, with each row indicating its source (store-managed
 vs config-seeded). A config-seeded provider SHALL NOT silently vanish from
-the page while it governs session behavior; if config-seeded entries are
-read-only in the page, the page SHALL say so. The New-session model catalog
+the page; config seeds are form seeds only — they never feed the kernel — so
+the page SHALL render them read-only with their base URL and say so. The
+New-session model catalog
 and the Models page SHALL present a consistent picture of what providers
 exist.
 
@@ -1476,8 +1335,7 @@ known agent recipe into the sebas-private prefix under the sebas home, per
 the agent-settings capability — same mutation origin posture as the other
 agent mutations),
 the skills surface `GET/POST /api/skills` (store listing; sync trigger) and
-`GET/DELETE /api/skills/{name}`, `GET /api/provider-presets` (read-only preset
-table), the project APIs `GET /api/projects` and `POST
+`GET/DELETE /api/skills/{name}`, the project APIs `GET /api/projects` and `POST
 /api/projects` (register), `POST /api/projects/reorder`, `POST
 /api/projects/{id}/remove`, `GET /api/projects/{id}/branch`, `GET
 /api/fs/browse-dirs` (lazy directory listing for the folder picker, scoped to
@@ -1490,15 +1348,17 @@ archived session's snapshot), and `GET /ws` (WebSocket session
 stream). Project and session mutations are POST-only and carry the same
 posture as the existing session APIs. The provider management cluster under
 `/api/*` (`GET/POST /api/providers`, `PUT/DELETE /api/providers/{name}`,
-`POST /api/providers/{name}/probe`, `GET /api/provider-defaults`) SHALL be
+`POST /api/providers/{name}/probe`, `POST /api/providers/probe-draft`,
+`GET/PUT/DELETE /api/provider-defaults`)
+SHALL be
 fulfilled by the WebUI backend from the provider store in-process, never by
 proxying a separate gateway process; the agent management cluster SHALL
 likewise be fulfilled from the agents store in-process. The retired
 `/router/api/*` namespace (including `POST /router/api/reload`), the retired
 `GET /api/router` endpoint, and the retired node, alias, admin, and settings
 endpoints (`/api/model-aliases*`, `GET /api/nodes`, `/api/admin/*`,
-`GET /api/settings`) SHALL NOT be served. The authentication endpoints
-`POST /api/auth/login`, `GET /api/auth/me` and `POST /api/auth/logout` are
+`GET /api/settings`, `GET /api/provider-presets`) SHALL NOT be served. The
+authentication endpoints `POST /api/auth/login`, `GET /api/auth/me` and `POST /api/auth/logout` are
 served again — `GET /api/auth/me` in every auth mode, login and logout in
 `rbac` mode — and the root-only user-management surface `/api/users*` SHALL be
 served in `rbac` mode only; `token` mode SHALL NOT register it. Their contracts
@@ -1573,7 +1433,8 @@ position, disposition (`staging` | `turn`) and priority flag.
 #### Scenario: retired router surface is gone
 
 - **WHEN** any request hits `/router/api/*`, `GET /api/router`, `/api/admin/*`,
-  `/api/model-aliases*`, `GET /api/nodes`, or `GET /api/settings`
+  `/api/model-aliases*`, `GET /api/nodes`, `GET /api/settings`, or
+  `GET /api/provider-presets`
 - **THEN** the response is 404
 
 #### Scenario: agents catalog lists configured agents and sebas
@@ -1799,7 +1660,7 @@ sebas 缺 provider 凭据），SHALL NOT 以笼统的「不可达」字样掩盖
 
 ### Requirement: 不可用 agent 的禁用提示如实且指向启用条件
 
-会话创建对话框对不可用 agent 的禁用选项 SHALL 如实呈现不可用原因与启用条件。sebas 内核不可用时，提示 SHALL 指向真实启用条件——provider 注册表中至少一个 provider 能解析出 endpoint 与凭据（到「设置 → 模型」配置）——并 SHALL NOT 引导操作者到对启用无效的界面，也 SHALL NOT 在默认可见文案中暴露环境变量名等实现标识（此类标识只可出现在 tooltip 或帮助链接中）。其它 agent 的不可用提示（如启动定义缺失指向「设置 → Agent」）不受本要求影响，按既有口径保留。
+会话创建对话框对不可用 agent 的禁用选项 SHALL 如实呈现不可用原因与启用条件。sebas 内核不可用时，提示 SHALL 指向真实启用条件——provider 注册表中至少一个 provider 带 `base_url` 与模型面（到「设置 → 模型」配置）——并 SHALL NOT 引导操作者到对启用无效的界面，也 SHALL NOT 在默认可见文案中暴露环境变量名等实现标识（此类标识只可出现在 tooltip 或帮助链接中）。其它 agent 的不可用提示（如启动定义缺失指向「设置 → Agent」）不受本要求影响，按既有口径保留。
 
 #### Scenario: sebas 禁用提示指向 provider 注册表
 
@@ -1809,7 +1670,7 @@ sebas 缺 provider 凭据），SHALL NOT 以笼统的「不可达」字样掩盖
 
 #### Scenario: 配置 provider 后 sebas 可用性随之变化
 
-- **WHEN** 操作者在「设置 → 模型」添加一个能解析出 endpoint 与凭据的 provider
+- **WHEN** 操作者在「设置 → 模型」添加一个带 `base_url` 与模型面的 provider
 - **THEN** sebas 选项的可用性随之点亮（无需重启进程），禁用提示不再出现
 
 ### Requirement: Session backend seam is a swappable abstraction
@@ -2086,41 +1947,3 @@ SHALL NOT 因缺会话或权限对这些路径返回 401 / 403。该豁免 SHALL
 
 - **WHEN** 鉴权已配置且未认证的客户端请求 `/api/sessions` 或发起 `/ws` 升级
 - **THEN** 响应 401——静态豁免不覆盖数据面与事件流
-
-### Requirement: Draft probe route
-
-The WebUI SHALL serve `POST /api/providers/probe-draft` from the workbench process: it
-probes an endpoint and credential supplied in the request body, returns the model ids,
-and persists nothing. The request body SHALL carry the endpoint, an optional
-plain-text key, and an optional protocol; the route SHALL authenticate only with that
-plain-text key and SHALL NOT resolve any environment variable named by the client.
-The route SHALL be POST-only under the same origin check as the
-other provider mutations, SHALL be ungated like `POST /api/providers/{name}/probe`,
-SHALL never echo key material, and SHALL report a sanitized reason on failure.
-
-#### Scenario: draft probe answers without storing
-
-- **WHEN** a client posts an Anthropic base URL and a key to the draft probe route
-- **THEN** the response lists the upstream model ids and no provider field is written
-
-#### Scenario: draft probe is post-only and origin-checked
-
-- **WHEN** a GET hits the draft probe route, or a POST carries a non-loopback origin
-- **THEN** the response is 405 for the GET and 403 for the foreign origin
-
-#### Scenario: draft probe failure is sanitized
-
-- **WHEN** the upstream the draft probe dials is unreachable
-- **THEN** the response carries the sanitized reason and no key material
-
-#### Scenario: draft probe without a key
-
-- **WHEN** the request body carries no key
-- **THEN** the upstream request carries no authorization header
-
-#### Scenario: draft probe never resolves a client-named environment variable
-
-- **WHEN** a client posts a base URL together with an `api_key_env` name to the
-  draft probe route
-- **THEN** the upstream request carries no authorization header derived from that
-  name, and no value from the workbench process environment leaves the workbench

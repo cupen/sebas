@@ -210,11 +210,8 @@ test.describe('对话视图（workbench-conversation-view）', () => {
       const created = await page.request.post('/api/providers', {
         data: {
           name: 'catalog-provider',
-          base_url_openai_chat: 'http://127.0.0.1:9/v1',
-          models: [
-            { id: 'cat-small', tags: [] },
-            { id: 'cat-large', tags: ['vision'] },
-          ],
+          base_url: 'fake://',
+          models: ['cat-small', 'cat-large'],
         },
       })
       expect(created.ok()).toBe(true)
@@ -255,11 +252,8 @@ test.describe('对话视图（workbench-conversation-view）', () => {
       const created = await page.request.post('/api/providers', {
         data: {
           name: 'memory-provider',
-          base_url_openai_chat: 'http://127.0.0.1:9/v1',
-          models: [
-            { id: 'mem-first', tags: [] },
-            { id: 'mem-second', tags: [] },
-          ],
+          base_url: 'fake://',
+          models: ['mem-first', 'mem-second'],
         },
       })
       expect(created.ok()).toBe(true)
@@ -300,8 +294,8 @@ test.describe('对话视图（workbench-conversation-view）', () => {
         const updated = await page.request.put('/api/providers/memory-provider', {
           data: {
             name: 'memory-provider',
-            base_url_openai_chat: 'http://127.0.0.1:9/v1',
-            models: [{ id: 'mem-other', tags: [] }],
+            base_url: 'fake://',
+            models: ['mem-other'],
           },
         })
         expect(updated.ok()).toBe(true)

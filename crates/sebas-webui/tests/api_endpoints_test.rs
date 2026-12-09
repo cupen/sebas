@@ -1473,8 +1473,9 @@ mod multiuser_rbac {
 // on the auth mode」：provider 增 / 改 / 删挂 settings.manage（root + admin）；
 // member / viewer 只读（服务端 403，防线在路由层，store 不动）；列表读面对全部
 // 登录角色保留；`POST /api/providers/{name}/probe` 是只读拨测，不按角色执法；
-// `auth` 未配置时变更面不设角色门。模型别名命名空间已退休（D13），任何角色
-// 请求它都落到 404 而不是角色门。
+// `POST /api/providers/probe-draft` 由调用者自带端点与 key（任意端点拨号），
+// 同挂 settings.manage；`auth` 未配置时变更面不设角色门。模型别名命名空间已
+// 退休（D13），任何角色请求它都落到 404 而不是角色门。
 mod provider_role_gate {
     use axum::body::Body;
     use axum::extract::ConnectInfo;
@@ -1504,7 +1505,11 @@ mod provider_role_gate {
         backend.set_state_domain(
             "providers",
             Some(serde_json::json!({
-                "providers": {"anthropic": {"name": "anthropic"}},
+                "providers": {"anthropic": {
+                    "base_url": "https://example.test",
+                    "api_key": "sk-fixture",
+                    "models": ["model-a"]
+                }},
                 "deleted": []
             })),
         );
@@ -1649,6 +1654,22 @@ mod provider_role_gate {
             "member 删除 provider 必须 403: {v}"
         );
 
+        // 默认选择的写面同属 settings.manage（权限表 `/api/provider-defaults` 行）。
+        for (method, body) in [
+            (
+                "PUT",
+                Some(r#"{"provider":"anthropic","model":"model-a"}"#.to_string()),
+            ),
+            ("DELETE", None),
+        ] {
+            let (status, v) = request(&app, method, "/api/provider-defaults", Some(&member), body).await;
+            assert_eq!(
+                status,
+                StatusCode::FORBIDDEN,
+                "member {method} /api/provider-defaults 必须 403: {v}"
+            );
+        }
+
         // 读面对 member 保留（spec「Read access … remains available」）。
         let (status, _) = request(&app, "GET", "/api/providers", Some(&member), None).await;
         assert_eq!(status, StatusCode::OK, "member 读 provider 列表放行");
@@ -1676,6 +1697,12 @@ mod provider_role_gate {
                 Some(r#"{"api_key":"sk-x"}"#.to_string()),
             ),
             ("DELETE", "/api/providers/anthropic", None),
+            (
+                "PUT",
+                "/api/provider-defaults",
+                Some(r#"{"provider":"anthropic","model":"model-a"}"#.to_string()),
+            ),
+            ("DELETE", "/api/provider-defaults", None),
         ] {
             let (status, v) = request(&app, method, uri, Some(&viewer), body).await;
             assert_eq!(
@@ -1721,6 +1748,22 @@ mod provider_role_gate {
         )
         .await;
         assert_eq!(status, StatusCode::OK, "root 删除放行: {v}");
+
+        let (status, v) = request(
+            &app,
+            "PUT",
+            "/api/provider-defaults",
+            Some(&admin),
+            Some(r#"{"provider":"anthropic","model":"model-a"}"#.into()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "admin 设默认放行: {v}");
+        assert_eq!(v["default_provider"], "anthropic", "{v}");
+        assert_eq!(v["default_model"], "model-a", "{v}");
+        let (status, v) = request(&app, "DELETE", "/api/provider-defaults", Some(&root), None).await;
+        assert_eq!(status, StatusCode::OK, "root 清默认放行: {v}");
+        assert!(v["default_provider"].is_null(), "{v}");
+        assert!(v["default_model"].is_null(), "{v}");
     }
 
     /// spec 场景「Probe stays ungated」：`POST /api/providers/{name}/probe` 是只读
@@ -1745,6 +1788,56 @@ mod provider_role_gate {
 
         let (status, _) = request(&app, "POST", "/api/providers/anthropic/probe", None, None).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED, "匿名 probe 仍吃登录门");
+    }
+
+    /// spec 场景「Draft probe is not a free dial」：`POST /api/providers/probe-draft`
+    /// 由调用者自带端点与 key，等于一次任意端点拨号——member / viewer 一律 403
+    /// （handler 不可达，不发上游请求）；root 穿过角色门；匿名仍吃登录门。
+    #[tokio::test]
+    async fn provider_probe_draft_is_role_gated_unlike_the_stored_probe() {
+        let (app, _dir) = rbac_app();
+        for (who, username) in [("member", "bob"), ("viewer", "vic")] {
+            let cookie = login(&app, username, PASSWORD).await;
+            let (status, v) = request(
+                &app,
+                "POST",
+                "/api/providers/probe-draft",
+                Some(&cookie),
+                Some(r#"{"base_url":"fake://"}"#.into()),
+            )
+            .await;
+            assert_eq!(
+                status,
+                StatusCode::FORBIDDEN,
+                "{who} 的草稿探测必须 403: {v}"
+            );
+        }
+
+        // root 穿过角色门（fake:// 短路，零网络）。
+        let root = login(&app, "alice", PASSWORD).await;
+        let (status, v) = request(
+            &app,
+            "POST",
+            "/api/providers/probe-draft",
+            Some(&root),
+            Some(r#"{"base_url":"fake://"}"#.into()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "root 的草稿探测必须被服务: {v}");
+        assert!(
+            v["models"].as_array().is_some_and(|models| !models.is_empty()),
+            "{v}"
+        );
+
+        let (status, _) = request(
+            &app,
+            "POST",
+            "/api/providers/probe-draft",
+            None,
+            Some(r#"{"base_url":"fake://"}"#.into()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "匿名草稿探测仍吃登录门");
     }
 
     /// 认证门先于角色门：未登录的 provider 写是 401 而不是 403。

@@ -3,11 +3,9 @@ pub mod card_state;
 pub mod cards;
 pub mod cards_ui;
 pub mod commands;
-pub mod crud;
 pub mod engine;
 pub mod error;
 pub mod native_bridge;
-pub mod provider_state;
 pub mod state;
 pub mod state_store;
 pub mod title;
@@ -28,7 +26,6 @@ pub use crate::engine::failure_class;
 pub use crate::engine::tool_entry_title;
 pub use cards::{CardConfig, ThinkingDisplay};
 pub use commands::{Command, RouterAction, parse_command};
-pub use crud::{CrudForm, CrudStore, FileStore, InMemoryStore, Item, ProviderForms};
 pub use state::{
     MAX_PENDING_SUBMISSIONS, Mapping, PendingDisposition, PendingOpError, PendingSubmission,
     QueuedTurn, SessionIdentity, SessionMap,

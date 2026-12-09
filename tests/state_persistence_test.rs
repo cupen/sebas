@@ -163,8 +163,9 @@ fn providers_and_aliases_survive_writer_restart() {
             state.providers.insert(
                 "anthropic".into(),
                 serde_json::json!({
-                    "base_url_anthropic": "https://api.anthropic.com",
-                    "api_key_env": "ANTHROPIC_API_KEY",
+                    "base_url": "https://api.anthropic.com",
+                    "api_key": "sk-persist",
+                    "models": ["claude-sonnet-4"],
                 })
                 .as_object()
                 .unwrap()
@@ -281,7 +282,11 @@ fn defaults_round_trip_with_provider_data_and_no_defaults_file() {
         let mut state = engine.load_persisted_state().await;
         state.providers.insert(
             "deepseek".into(),
-            serde_json::json!({"preset": "deepseek", "api_key": "sk-x"})
+            serde_json::json!({
+                "base_url": "https://api.deepseek.com/anthropic",
+                "api_key": "sk-x",
+                "models": ["deepseek-chat"],
+            })
                 .as_object()
                 .unwrap()
                 .clone(),

@@ -1,611 +1,400 @@
-//! provider 定义与内置 preset 表（原 `sebas-router::config` 的 provider 部分）。
+//! provider 条目的契约：一条 Anthropic Messages 端点 + 凭据 + 模型面。
 //!
-//! 顶层 `[provider.<name>]` 是 provider 定义的唯一写法：名称即 preset（或显式
-//! `preset = \"...\"` 别名）。preset 数据跟随代码表——base_url 三槽位
-//! （anthropic / openai_chat / openai_responses）与缺省模型目录在 resolve 期物化，
-//! preset 派生条目显式写这些字段即配置错误。用户仅拥有 api_key / api_key_env /
-//! default_model / protocol。统一槽 `base_url_openai` 已移除（未发布，不留别名），
-//! 出现即拒绝。
+//! provider 行只有三个字段（`name` 是键，不在条目里）：
 //!
-//! router 的运行配置（listen / 鉴权 / 限流 / 用量库）不在这里：留在 `sebas-router`。
+//! - `base_url`：内置内核唯一会拨的 Anthropic Messages 根——回合请求打
+//!   `{base_url}/v1/messages`，模型列表打 `{base_url}/v1/models`。
+//!   `fake://` 是进程内假上游的显式声明（零进程、零端口、零凭据）。
+//! - `api_key`：明文凭据；缺省 / 空串 = 匿名（本地网关）。
+//! - `models`：模型 id 列表，顺序即强→弱，首条是默认模型。
+//!
+//! 校验只此一处（状态库写路径与 `config.toml` 的 `[provider.*]` 种子共用），
+//! 且**写入即保证内核能用**：真端点行必须带至少一个模型 id，fake 行不带凭据。
+//! 于是注册表里不存在「存得进去却永远不可达」的行。
 
-use serde::Deserialize;
+use serde_json::{Map, Value};
 use std::collections::HashMap;
 
-use crate::proto::WireProtocol;
-
-/// provider 定义解析错误。消息与原 `RouterError::Config` 的载荷逐字一致
-/// （router 侧映射回 `RouterError::Config`，行为与错误文案不变）。
+/// provider 定义解析错误。消息恒含 provider 名（写路径直接作为 400 body）。
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("{0}")]
 pub struct ConfigError(pub String);
 
 pub type Result<T> = std::result::Result<T, ConfigError>;
-/// 上游 provider。`api_key_env` 优先；明文 `api_key` 由 UI/overlay 正常
-/// 写入（resolve 时 debug 提示，不再告警）。两者均无 → Config 错误。
-///
-/// 三个 base_url 槽位各自独立：同一 provider 可同时暴露三种协议面
-/// （anthropic / openai chat completions / openai responses），请求按协议取
-/// 对应槽位，缺位 → `ProtocolMismatch`。至少一项必填。
-/// `preset` 记录派生来源（resolve 期物化，供 admin 展示与 probe 跳过回写）。
-#[derive(Debug, Clone, Deserialize)]
-pub struct ProviderConfig {
-    /// 派生本 provider 的 preset 名；`None` = 自定义 provider。
-    #[serde(default)]
-    pub preset: Option<String>,
-    #[serde(default)]
-    pub base_url_anthropic: Option<String>,
-    #[serde(default)]
-    pub base_url_openai_chat: Option<String>,
-    #[serde(default)]
-    pub base_url_openai_responses: Option<String>,
-    #[serde(default)]
-    pub api_key_env: Option<String>,
-    #[serde(default)]
+
+/// 条目的合法字段集。未知字段一律拒绝（不静默丢弃）。
+pub const KNOWN_FIELDS: &[&str] = &["base_url", "api_key", "models"];
+
+/// 校验后的 provider 条目。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProviderEntry {
+    pub base_url: String,
+    /// `None` = 匿名（不带凭据头）。
     pub api_key: Option<String>,
-    /// 上游 model id 改名映射：`{旧名: 新名}`。router 收到旧名时改写成
-    /// 新名再走路由；用于同一 provider 多名（同模型被官方重命名或别名）。
-    /// 与 `models` 功能部分重合但独立——
-    /// `models` 决定 OPUS/SONNET/HAIKU 赋值，`model_map` 决定请求时
-    /// model 字段的最终名字。
-    #[serde(default)]
-    pub model_map: HashMap<String, String>,
-    /// 按从强到弱排列的模型**条目**列表（手写或 preset 物化；条目 = id +
-    /// 能力标记，见 `crate::models::ModelEntry`）。`[n]` 后缀（如 `[1m]`）
-    /// 既是模型名一部分，也表示上下文长度。`models` 顺序 = 强→弱，作为
-    /// 目录/探测元数据（首条即默认模型）；与 `model_map` 不重复，前者定
-    /// model 列表的强弱档位，后者定上游 id 重命名。
-    ///
-    /// （add-claude-model-slots 2.1）provider 模型清单**不再**派生子进程
-    /// 模型 env——spawn 模型 env 的唯一来源是 claude agent 的档位映射。
-    ///
-    /// 兼容读取：遗留的裸字符串条目反序列化为仅隐含 `text` 的条目，写入
-    /// 一律是条目对象（redesign-provider-models-settings task 1.1）。
-    #[serde(default)]
-    pub models: Vec<crate::models::ModelEntry>,
+    /// 强→弱；首条是默认模型。
+    pub models: Vec<String>,
 }
 
-/// 给定请求协议返回对应槽位 URL；三槽全空视为未配置（由 validate 拒绝）。
-impl ProviderConfig {
-    pub fn url_for(&self, proto: WireProtocol) -> Option<&str> {
-        match proto {
-            WireProtocol::Anthropic => self.base_url_anthropic.as_deref(),
-            WireProtocol::OpenAiChat => self.base_url_openai_chat.as_deref(),
-            WireProtocol::OpenAiResponses => self.base_url_openai_responses.as_deref(),
-        }
+impl ProviderEntry {
+    pub fn is_fake(&self) -> bool {
+        crate::inprocess::is_fake_base_url(&self.base_url)
     }
 
-    /// 解析某个模型的静态能力（上下文 / 输出上限）。`[n]` 后缀自动覆盖上下文。
-    pub fn model_caps(&self, model: &str) -> crate::models::ModelCaps {
-        crate::models::resolve_caps(model)
-    }
-
-    /// 最强模型（列表首条条目的 id）＝ provider 的默认模型。空列表 → `None`。
-    /// task 1.3：默认模型取首条**条目的 id**，顺序语义与字符串时代一致。
+    /// 默认模型 = 列表首条；空列表（只有 fake 行可能）→ `None`。
     pub fn default_model(&self) -> Option<&str> {
-        self.models.first().map(|m| m.id.as_str())
+        self.models.first().map(String::as_str)
     }
 
-    /// 条目 id 视图（顺序保持强→弱）。供需要纯 id 列表的消费方（卡片表单、
-    /// spawn env、admin 投影）复用，避免各自内联映射。
-    pub fn model_ids(&self) -> Vec<&str> {
-        self.models.iter().map(|m| m.id.as_str()).collect()
-    }
-}
-
-/// TOML 原始形态的 provider 段：字段全 Option，preset 物化后收敛成
-/// 对外 `ProviderConfig`（preset 派生禁写 url；自定义至少一槽）。
-/// `base_url_openai` 统一槽已移除，字段保留仅为显式拒绝（见 resolve）。
-/// `models` 条目经 `ModelEntry` 的兼容反序列化：裸字符串（旧写法）与
-/// `{id, tags}` 表（新写法）都接受。
-#[derive(Deserialize)]
-pub struct RawProviderConfig {
-    /// 显式 preset 别名；缺省时「名称即 preset」。
-    #[serde(default)]
-    preset: Option<String>,
-    #[serde(default)]
-    base_url_anthropic: Option<String>,
-    /// 已移除的统一槽：出现即配置错误（无别名、不迁移）。
-    #[serde(default)]
-    base_url_openai: Option<String>,
-    #[serde(default)]
-    base_url_openai_chat: Option<String>,
-    #[serde(default)]
-    base_url_openai_responses: Option<String>,
-    #[serde(default)]
-    api_key_env: Option<String>,
-    #[serde(default)]
-    api_key: Option<String>,
-    #[serde(default)]
-    model_map: HashMap<String, String>,
-    #[serde(default)]
-    models: Vec<crate::models::ModelEntry>,
-}
-
-/// provider 惯例默认（见 openspec/specs/provider-management/spec.md 的 Provider 格局调研）。
-/// preset 数据跟随代码表：三槽位与 models 全部在 resolve 期物化，派生条目
-/// 不可覆盖。默认 env 名均可被 `api_key_env` 覆盖。pub 暴露供 bot 侧
-/// `/provider` 表单预填默认值（见 `src/provider.rs` 的 preset 规范化）。
-pub struct ProviderPreset {
-    pub name: &'static str,
-    /// anthropic 协议端点；`None` = 该 preset 不提供 anthropic 端点。
-    pub base_url_anthropic: Option<&'static str>,
-    /// openai chat-completions 端点；`None` = 该 preset 不提供。
-    pub base_url_openai_chat: Option<&'static str>,
-    /// openai Responses API 端点；仅供应商公开支持时填写。
-    pub base_url_openai_responses: Option<&'static str>,
-    /// 默认 env 变量名（可被 `api_key_env` 覆盖）。
-    pub api_key_env: &'static str,
-    /// 该 provider 提供的 model 条目列表（静态约定，覆盖主页宣传的常用
-    /// model；不调 /v1/models 动态拉取）。条目携带能力标记（task 1.2）：
-    /// `text` 隐含不写，`vision` 等显式标注。
-    pub models: &'static [PresetModel],
-}
-
-/// preset 代码表的单个模型条目（静态形态的 `crate::models::ModelEntry`）。
-pub struct PresetModel {
-    pub id: &'static str,
-    /// 显式能力标记；`text` 隐含、永不出现。空 = 纯文本模型。
-    pub tags: &'static [crate::models::ModelCapability],
-}
-
-impl PresetModel {
-    /// 条目视图（wire 形状由 `ModelEntry` 的 Serialize 统一承载）。
-    pub fn to_entry(&self) -> crate::models::ModelEntry {
-        crate::models::ModelEntry {
-            id: self.id.to_string(),
-            tags: self.tags.to_vec(),
+    /// 条目 → wire 形状（写回状态库 / 种子投影共用）。
+    pub fn to_item(&self) -> Map<String, Value> {
+        let mut item = Map::new();
+        item.insert("base_url".into(), Value::String(self.base_url.clone()));
+        if let Some(key) = &self.api_key {
+            item.insert("api_key".into(), Value::String(key.clone()));
         }
+        item.insert(
+            "models".into(),
+            Value::Array(self.models.iter().cloned().map(Value::String).collect()),
+        );
+        item
     }
 }
 
-/// 常用标记简写，保持 preset 表可读。
-const VISION: &[crate::models::ModelCapability] = &[crate::models::ModelCapability::Vision];
-const VISION_AUDIO: &[crate::models::ModelCapability] = &[
-    crate::models::ModelCapability::Vision,
-    crate::models::ModelCapability::Audio,
-];
-
-const PROVIDER_PRESETS: &[ProviderPreset] = &[
-    ProviderPreset {
-        name: "anthropic",
-        base_url_anthropic: Some("https://api.anthropic.com"),
-        base_url_openai_chat: None,
-        base_url_openai_responses: None,
-        api_key_env: "ANTHROPIC_API_KEY",
-        models: &[
-            PresetModel {
-                id: "claude-opus-4-20250514",
-                tags: VISION,
-            },
-            PresetModel {
-                id: "claude-sonnet-4-20250514",
-                tags: VISION,
-            },
-            PresetModel {
-                id: "claude-haiku-4-20250514",
-                tags: VISION,
-            },
-            PresetModel {
-                id: "claude-3-7-sonnet-20250219",
-                tags: VISION,
-            },
-            PresetModel {
-                id: "claude-3-5-haiku-20241022",
-                tags: &[],
-            },
-        ],
-    },
-    ProviderPreset {
-        name: "openai",
-        base_url_anthropic: None,
-        base_url_openai_chat: Some("https://api.openai.com/v1"),
-        base_url_openai_responses: Some("https://api.openai.com/v1"),
-        api_key_env: "OPENAI_API_KEY",
-        models: &[
-            PresetModel {
-                id: "gpt-4o",
-                tags: VISION_AUDIO,
-            },
-            PresetModel {
-                id: "gpt-4o-mini",
-                tags: VISION,
-            },
-            PresetModel {
-                id: "gpt-4-turbo",
-                tags: VISION,
-            },
-            PresetModel {
-                id: "o1",
-                tags: &[],
-            },
-            PresetModel {
-                id: "o1-mini",
-                tags: &[],
-            },
-            PresetModel {
-                id: "o3-mini",
-                tags: &[],
-            },
-            PresetModel {
-                id: "gpt-3.5-turbo",
-                tags: &[],
-            },
-        ],
-    },
-    ProviderPreset {
-        name: "deepseek",
-        base_url_anthropic: Some("https://api.deepseek.com/anthropic"),
-        base_url_openai_chat: Some("https://api.deepseek.com"),
-        base_url_openai_responses: None,
-        api_key_env: "DEEPSEEK_API_KEY",
-        models: &[
-            PresetModel {
-                id: "deepseek-chat",
-                tags: &[],
-            },
-            PresetModel {
-                id: "deepseek-reasoner",
-                tags: &[],
-            },
-        ],
-    },
-    ProviderPreset {
-        name: "kimi",
-        base_url_anthropic: Some("https://api.moonshot.cn/anthropic"),
-        base_url_openai_chat: Some("https://api.moonshot.cn/v1"),
-        base_url_openai_responses: None,
-        api_key_env: "MOONSHOT_API_KEY",
-        models: &[
-            PresetModel {
-                id: "moonshot-v1-8k",
-                tags: &[],
-            },
-            PresetModel {
-                id: "moonshot-v1-32k",
-                tags: &[],
-            },
-            PresetModel {
-                id: "moonshot-v1-128k",
-                tags: &[],
-            },
-            PresetModel {
-                id: "kimi-k2-0711-preview",
-                tags: &[],
-            },
-        ],
-    },
-    ProviderPreset {
-        name: "glm",
-        base_url_anthropic: Some("https://open.bigmodel.cn/api/anthropic"),
-        base_url_openai_chat: Some("https://open.bigmodel.cn/api/paas/v4"),
-        base_url_openai_responses: None,
-        api_key_env: "ZHIPU_API_KEY",
-        models: &[
-            PresetModel {
-                id: "glm-4-plus",
-                tags: &[],
-            },
-            PresetModel {
-                id: "glm-4-0520",
-                tags: VISION,
-            },
-            PresetModel {
-                id: "glm-4-air",
-                tags: &[],
-            },
-            PresetModel {
-                id: "glm-4-airx",
-                tags: &[],
-            },
-            PresetModel {
-                id: "glm-4-flash",
-                tags: VISION,
-            },
-        ],
-    },
-    ProviderPreset {
-        name: "minimax",
-        base_url_anthropic: Some("https://api.minimaxi.com/anthropic"),
-        base_url_openai_chat: Some("https://api.minimaxi.com/v1"),
-        base_url_openai_responses: None,
-        api_key_env: "MINIMAX_API_KEY",
-        // TODO: 实际 ids 待确认 (MiniMax 官方 model 命名常变)
-        models: &[
-            PresetModel {
-                id: "MiniMax-Text-01",
-                tags: &[],
-            },
-            PresetModel {
-                id: "MiniMax-VL-01",
-                tags: VISION,
-            },
-            PresetModel {
-                id: "abab6.5s-chat",
-                tags: &[],
-            },
-            PresetModel {
-                id: "abab6.5g-chat",
-                tags: &[],
-            },
-        ],
-    },
-    ProviderPreset {
-        name: "ark",
-        base_url_anthropic: Some("https://ark.cn-beijing.volces.com/api/plan"),
-        base_url_openai_chat: Some("https://ark.cn-beijing.volces.com/api/plan/v3"),
-        base_url_openai_responses: None,
-        api_key_env: "ARK_API_KEY",
-        // TODO: 实际 endpoint ids (doubao-pro / lite 等含版本号后缀) 待确认
-        models: &[
-            PresetModel {
-                id: "doubao-pro",
-                tags: VISION,
-            },
-            PresetModel {
-                id: "doubao-lite",
-                tags: &[],
-            },
-            PresetModel {
-                id: "doubao-1-5-pro",
-                tags: &[],
-            },
-        ],
-    },
-    ProviderPreset {
-        name: "dashscope",
-        base_url_anthropic: None,
-        base_url_openai_chat: Some("https://dashscope.aliyuncs.com/compatible-mode/v1"),
-        base_url_openai_responses: None,
-        api_key_env: "DASHSCOPE_API_KEY",
-        models: &[
-            PresetModel {
-                id: "qwen-turbo",
-                tags: &[],
-            },
-            PresetModel {
-                id: "qwen-plus",
-                tags: &[],
-            },
-            PresetModel {
-                id: "qwen-max",
-                tags: &[],
-            },
-            PresetModel {
-                id: "qwen-long",
-                tags: &[],
-            },
-        ],
-    },
-    ProviderPreset {
-        name: "gemini",
-        base_url_anthropic: None,
-        base_url_openai_chat: Some("https://generativelanguage.googleapis.com/v1beta/openai"),
-        base_url_openai_responses: None,
-        api_key_env: "GEMINI_API_KEY",
-        models: &[
-            PresetModel {
-                id: "gemini-1.5-pro",
-                tags: VISION,
-            },
-            PresetModel {
-                id: "gemini-1.5-flash",
-                tags: VISION,
-            },
-            PresetModel {
-                id: "gemini-1.5-flash-8b",
-                tags: &[],
-            },
-            PresetModel {
-                id: "gemini-2.0-flash-exp",
-                tags: VISION_AUDIO,
-            },
-        ],
-    },
-];
-
-pub fn find_preset(name: &str) -> Option<&'static ProviderPreset> {
-    PROVIDER_PRESETS.iter().find(|p| p.name == name)
+/// 校验单个 provider 条目。未知字段 / 类型错误 / 语义不合法 → `Err`
+/// （文案含 provider 名与字段名）。
+pub fn validate_provider_item(name: &str, item: &Map<String, Value>) -> Result<ProviderEntry> {
+    validate_item(name, item, true)
 }
 
-/// 内置 provider preset 表（供 bot 侧表单选项与默认值预填使用）。
-pub fn presets() -> &'static [ProviderPreset] {
-    PROVIDER_PRESETS
+/// 草稿探测（未落库行）的校验：与 [`validate_provider_item`] 同一套规则，但
+/// **不要求 `models`**——草稿探测的目的正是拿到模型面。未知字段照旧点名拒绝
+/// （`protocol` / `api_key_env` 一类退休键在这里同样被拒）。
+pub fn validate_draft_item(item: &Map<String, Value>) -> Result<ProviderEntry> {
+    validate_item("草稿行", item, false)
 }
 
-/// raw → resolved：把每个 provider 收敛成对外 `ProviderConfig`。
-/// - 名称即 preset（或显式 `preset = "..."` 别名）：preset 数据跟随代码，
-///   三槽位在 resolve 期物化；派生条目显式写任一 url 槽 → 配置错误；
-///   `models` 自 redesign-provider-models-settings 起是实例级目录：条目
-///   自带（非空）优先，否则物化 preset 代码表（「模型列表对 preset 派生
-///   provider 可编辑，但不改代码表本身」——webui spec delta 场景）；
-/// - 无 preset（自定义 provider）→ 三个 url 槽至少一个必填。
-pub fn resolve_providers(
-    raw: HashMap<String, RawProviderConfig>,
-) -> Result<HashMap<String, ProviderConfig>> {
-    let mut out = HashMap::with_capacity(raw.len());
-    for (name, r) in raw {
-        if r.base_url_openai.is_some() {
+fn validate_item(
+    name: &str,
+    item: &Map<String, Value>,
+    require_models: bool,
+) -> Result<ProviderEntry> {
+    for key in item.keys() {
+        if !KNOWN_FIELDS.contains(&key.as_str()) {
             return Err(ConfigError(format!(
-                "provider.{name}: base_url_openai 已移除，请改用 base_url_openai_chat / base_url_openai_responses"
+                "provider '{name}' 含未知字段 '{key}'（合法字段：base_url / api_key / models）"
             )));
         }
-        let preset_name = r.preset.clone().unwrap_or_else(|| name.clone());
-        let preset = find_preset(&preset_name);
-        let (base_url_anthropic, base_url_openai_chat, base_url_openai_responses, models) =
-            match preset {
-                Some(p) => {
-                    // preset 连接数据跟随代码：任何 url 槽覆盖都拒绝。
-                    for (field, v) in [
-                        ("base_url_anthropic", &r.base_url_anthropic),
-                        ("base_url_openai_chat", &r.base_url_openai_chat),
-                        ("base_url_openai_responses", &r.base_url_openai_responses),
-                    ] {
-                        if v.is_some() {
-                            return Err(ConfigError(format!(
-                                "provider.{name}: preset '{preset_name}' 的数据跟随代码，不能写 {field}"
-                            )));
-                        }
-                    }
-                    (
-                        p.base_url_anthropic.unwrap_or_default().to_string(),
-                        p.base_url_openai_chat.unwrap_or_default().to_string(),
-                        p.base_url_openai_responses.unwrap_or_default().to_string(),
-                        // 条目自带目录优先；缺省物化代码表（跟随代码更新）。
-                        if r.models.is_empty() {
-                            p.models.iter().map(PresetModel::to_entry).collect()
-                        } else {
-                            r.models
-                        },
-                    )
+    }
+
+    let base_url = match item.get("base_url") {
+        Some(Value::String(s)) => s.trim().to_string(),
+        Some(Value::Null) | None => String::new(),
+        Some(_) => {
+            return Err(ConfigError(format!(
+                "provider '{name}' 字段 'base_url' 必须是字符串"
+            )));
+        }
+    };
+    if base_url.is_empty() {
+        return Err(ConfigError(format!(
+            "provider '{name}' 缺少 base_url（Anthropic Messages 端点根，或 fake://）"
+        )));
+    }
+    let fake = crate::inprocess::is_fake_base_url(&base_url);
+    if !fake && !is_http_url(&base_url) {
+        return Err(ConfigError(format!(
+            "provider '{name}' 的 base_url 必须是 http(s):// 端点或 fake://，收到 '{base_url}'"
+        )));
+    }
+
+    let api_key = match item.get("api_key") {
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        }
+        Some(Value::Null) | None => None,
+        Some(_) => {
+            return Err(ConfigError(format!(
+                "provider '{name}' 字段 'api_key' 必须是字符串"
+            )));
+        }
+    };
+    if fake && api_key.is_some() {
+        return Err(ConfigError(format!(
+            "provider '{name}' 是 fake:// 行（进程内假上游），不接受 api_key"
+        )));
+    }
+
+    let models = match item.get("models") {
+        Some(Value::Array(arr)) => {
+            let mut out: Vec<String> = Vec::with_capacity(arr.len());
+            for el in arr {
+                let id = el.as_str().ok_or_else(|| {
+                    ConfigError(format!(
+                        "provider '{name}' 字段 'models' 的元素必须是模型 id 字符串"
+                    ))
+                })?;
+                let id = id.trim();
+                if id.is_empty() {
+                    return Err(ConfigError(format!(
+                        "provider '{name}' 字段 'models' 含空模型 id"
+                    )));
                 }
-                None => {
-                    let a = r.base_url_anthropic.unwrap_or_default();
-                    let c = r.base_url_openai_chat.unwrap_or_default();
-                    let rs = r.base_url_openai_responses.unwrap_or_default();
-                    if a.is_empty() && c.is_empty() && rs.is_empty() {
-                        return Err(ConfigError(format!(
-                            "provider.{name}: 自定义 provider 至少需要 base_url_anthropic / base_url_openai_chat / base_url_openai_responses 之一"
-                        )));
-                    }
-                    (a, c, rs, r.models)
+                if !out.iter().any(|seen| seen == id) {
+                    out.push(id.to_string());
                 }
-            };
-        // 默认 env 名只在「未显式指定任何 key 来源」时注入：显式 `api_key_env`
-        // 优先；显式 `api_key`（明文）则不应被 preset 默认 env 覆盖。
-        let api_key_env = r.api_key_env.clone().or_else(|| {
-            if r.api_key.is_none() {
-                preset.map(|p| p.api_key_env.to_string())
-            } else {
-                None
             }
-        });
-        out.insert(
-            name,
-            ProviderConfig {
-                preset: preset.map(|p| p.name.to_string()),
-                base_url_anthropic: option_string(base_url_anthropic),
-                base_url_openai_chat: option_string(base_url_openai_chat),
-                base_url_openai_responses: option_string(base_url_openai_responses),
-                api_key_env,
-                api_key: r.api_key,
-                model_map: r.model_map,
-                models,
-            },
-        );
+            out
+        }
+        Some(Value::Null) | None => Vec::new(),
+        Some(_) => {
+            return Err(ConfigError(format!(
+                "provider '{name}' 字段 'models' 必须是模型 id 字符串数组"
+            )));
+        }
+    };
+    if require_models && !fake && models.is_empty() {
+        return Err(ConfigError(format!(
+            "provider '{name}' 至少需要一个模型 id（models）——内核按列表发请求，空列表无法服务"
+        )));
+    }
+
+    Ok(ProviderEntry {
+        base_url,
+        api_key,
+        models,
+    })
+}
+
+fn is_http_url(url: &str) -> bool {
+    let lower = url.to_ascii_lowercase();
+    lower.starts_with("http://") || lower.starts_with("https://")
+}
+
+/// 只解析顶层 `[provider.*]` 种子（`config.toml`），逐条走同一套校验。
+/// 种子只是表单/静态信息的来源，**不喂内核**（内核只读状态库注册表）。
+pub fn parse_provider_seeds(raw: &str) -> Result<HashMap<String, ProviderEntry>> {
+    let file: toml::Value =
+        toml::from_str(raw).map_err(|e| ConfigError(format!("toml parse: {e}")))?;
+    let Some(table) = file.get("provider").and_then(toml::Value::as_table) else {
+        return Ok(HashMap::new());
+    };
+    let mut out = HashMap::with_capacity(table.len());
+    for (name, value) in table {
+        let json = serde_json::to_value(value)
+            .map_err(|e| ConfigError(format!("provider.{name}: 无法转换为 JSON: {e}")))?;
+        let item = json
+            .as_object()
+            .ok_or_else(|| ConfigError(format!("provider.{name}: 必须是表")))?;
+        out.insert(name.clone(), validate_provider_item(name, item)?);
     }
     Ok(out)
 }
 
-/// 校验候选 provider 条目：overlay JSON Map 在内存里完整跑 resolve 管线
-/// （preset 解析、URL 校验），不碰文件。admin 写路径（providers CRUD、
-/// reload）用它做「写前 400」判定；返回解析后的 ProviderConfig 供进一步检查。
-/// 错误信息恒含 provider 名（admin 400 body 直接可读）。
-pub fn validate_provider_entry(
-    name: &str,
-    item: &serde_json::Map<String, serde_json::Value>,
-) -> Result<ProviderConfig> {
-    if item.contains_key("base_url_openai") {
-        return Err(ConfigError(format!(
-            "provider.{name}: base_url_openai 已移除，请改用 base_url_openai_chat / base_url_openai_responses"
-        )));
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn item(v: Value) -> Map<String, Value> {
+        v.as_object().cloned().expect("object")
     }
-    let raw = RawProviderConfig {
-        preset: item
-            .get("preset")
-            .and_then(serde_json::Value::as_str)
-            .map(str::to_string),
-        base_url_anthropic: item
-            .get("base_url_anthropic")
-            .and_then(serde_json::Value::as_str)
-            .map(str::to_string),
-        base_url_openai: None,
-        base_url_openai_chat: item
-            .get("base_url_openai_chat")
-            .and_then(serde_json::Value::as_str)
-            .map(str::to_string),
-        base_url_openai_responses: item
-            .get("base_url_openai_responses")
-            .and_then(serde_json::Value::as_str)
-            .map(str::to_string),
-        api_key_env: item
-            .get("api_key_env")
-            .and_then(serde_json::Value::as_str)
-            .map(str::to_string),
-        api_key: item
-            .get("api_key")
-            .and_then(serde_json::Value::as_str)
-            .map(str::to_string),
-        model_map: HashMap::new(),
-        models: parse_models_list(name, item)?,
-    };
-    let mut resolved = resolve_providers(HashMap::from([(name.to_string(), raw)]))?;
-    resolved
-        .remove(name)
-        .ok_or_else(|| ConfigError(format!("provider.{name}: 解析结果丢失")))
-}
 
-/// 空字符串归 None（非空为 Some）。
-fn option_string(s: String) -> Option<String> {
-    if s.is_empty() { None } else { Some(s) }
-}
+    #[test]
+    fn accepts_a_minimal_real_row() {
+        let e = validate_provider_item(
+            "deepseek",
+            &item(json!({
+                "base_url": "https://api.deepseek.com/anthropic",
+                "api_key": "sk-ds",
+                "models": ["ds-chat", "ds-reasoner"],
+            })),
+        )
+        .expect("valid");
+        assert_eq!(e.base_url, "https://api.deepseek.com/anthropic");
+        assert_eq!(e.api_key.as_deref(), Some("sk-ds"));
+        assert_eq!(e.models, vec!["ds-chat", "ds-reasoner"]);
+        assert_eq!(e.default_model(), Some("ds-chat"));
+        assert!(!e.is_fake());
+    }
 
-/// 从 provider overlay JSON 条目里读 `models`（task 1.1 兼容读取）。支持：
-/// - 条目对象数组（新写法）：`[{"id":"a","tags":["vision"]}, …]`
-/// - 裸字符串数组（遗留写法）：`["a", "b"]` → 仅隐含 `text` 的条目
-/// - 逗号分隔字符串（来自 `/provider` 表单提交）：`"a,b"`
-///
-/// 每个元素经 `ModelEntry` 反序列化：未知能力标记 / 形状非法 → Err
-/// （task 1.4「拒绝」语义；错误信息含 provider 名）。保持书写顺序 = 强→弱。
-/// 缺省 → 空列表。
-fn parse_models_list(
-    name: &str,
-    item: &serde_json::Map<String, serde_json::Value>,
-) -> Result<Vec<crate::models::ModelEntry>> {
-    let entries: Vec<crate::models::ModelEntry> =
-        match item.get("models") {
-            None | Some(serde_json::Value::Null) => Vec::new(),
-            Some(serde_json::Value::Array(arr)) => {
-                let mut out = Vec::with_capacity(arr.len());
-                for el in arr {
-                    out.push(serde_json::from_value(el.clone()).map_err(|e| {
-                        ConfigError(format!("provider.{name}: models 条目非法: {e}"))
-                    })?);
-                }
-                out
-            }
-            Some(serde_json::Value::String(s)) => s
-                .split(',')
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(crate::models::ModelEntry::text_only)
-                .collect(),
-            Some(_) => {
-                return Err(ConfigError(format!(
-                    "provider.{name}: models 必须是条目数组或逗号分隔字符串"
-                )));
-            }
-        };
-    Ok(entries)
-}
+    #[test]
+    fn trims_and_dedupes_models_preserving_order() {
+        let e = validate_provider_item(
+            "x",
+            &item(json!({
+                "base_url": "https://x",
+                "models": [" a ", "b", "a", "b"],
+            })),
+        )
+        .expect("valid");
+        assert_eq!(e.models, vec!["a", "b"]);
+        assert_eq!(e.api_key, None, "缺省 api_key = 匿名");
+    }
 
-/// 顶层 `[provider.*]` 的只读视图：**不**消费 `[router]` 段，也不应用任何
-/// router 运行参数（listen / 鉴权 / 限流）。root 进程与 webui 的 provider
-/// 静态信息经此入口取得，无须构造 router 配置。
-#[derive(Deserialize)]
-struct ProviderFile {
-    #[serde(default)]
-    provider: HashMap<String, RawProviderConfig>,
-}
+    #[test]
+    fn empty_or_null_api_key_is_anonymous() {
+        for key in [json!(""), json!("   "), json!(null)] {
+            let e = validate_provider_item(
+                "x",
+                &item(json!({"base_url": "https://x", "api_key": key, "models": ["m"]})),
+            )
+            .expect("valid");
+            assert_eq!(e.api_key, None);
+        }
+    }
 
-/// 只解析顶层 `[provider.*]` 种子，不应用 router 运行参数。
-///
-/// lean-workbench-phase1 D5：root 进程不再持有 router 配置（`router` provider
-/// 模式已退役），但 `/provider` 表单种子与 webui 的 provider 静态信息仍来自
-/// config.toml 的顶层 provider 表。这个入口把「provider 种子」与「router 运行
-/// 配置」切开，root 无须 `RouterConfig::parse`。
-pub fn parse_provider_seeds(raw: &str) -> Result<HashMap<String, ProviderConfig>> {
-    let file: ProviderFile =
-        toml::from_str(raw).map_err(|e| ConfigError(format!("toml parse: {e}")))?;
-    resolve_providers(file.provider)
+    #[test]
+    fn unknown_fields_are_rejected_by_name() {
+        for field in [
+            "preset",
+            "protocol",
+            "api_key_env",
+            "model_map",
+            "default_model",
+            "base_url_anthropic",
+            "base_url_openai_chat",
+            "base_url_openai_responses",
+            "name",
+        ] {
+            let err = validate_provider_item(
+                "x",
+                &item(json!({"base_url": "https://x", "models": ["m"], field: "v"})),
+            )
+            .expect_err("old field must be rejected");
+            assert!(err.to_string().contains(field), "{field}: {err}");
+        }
+    }
+
+    #[test]
+    fn base_url_must_be_http_or_fake() {
+        for url in ["", "   ", "ftp://x", "anthropic://x", "api.example.com"] {
+            let err = validate_provider_item("x", &item(json!({"base_url": url, "models": ["m"]})))
+                .expect_err("non-http base_url must be rejected");
+            assert!(err.to_string().contains("base_url"), "{url}: {err}");
+        }
+        assert!(
+            validate_provider_item(
+                "x",
+                &item(json!({"base_url": "http://127.0.0.1:1", "models": ["m"]}))
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn real_rows_need_at_least_one_model() {
+        let err = validate_provider_item("x", &item(json!({"base_url": "https://x"})))
+            .expect_err("empty models must be rejected");
+        assert!(err.to_string().contains("models"), "{err}");
+        let err = validate_provider_item("x", &item(json!({"base_url": "https://x", "models": []})))
+            .expect_err("empty array must be rejected");
+        assert!(err.to_string().contains("models"), "{err}");
+    }
+
+    #[test]
+    fn models_must_be_an_array_of_non_empty_strings() {
+        for bad in [
+            json!("a,b"),
+            json!({"id": "a"}),
+            json!([{"id": "a", "tags": ["vision"]}]),
+            json!([""]),
+            json!(["  "]),
+            json!([1]),
+        ] {
+            let err =
+                validate_provider_item("x", &item(json!({"base_url": "https://x", "models": bad})))
+                    .expect_err("bad models must be rejected");
+            assert!(err.to_string().contains("models"), "{bad}: {err}");
+        }
+    }
+
+    #[test]
+    fn fake_rows_take_no_key_and_may_omit_models() {
+        let e = validate_provider_item("f", &item(json!({"base_url": "fake://"})))
+            .expect("fake row without models is valid");
+        assert!(e.is_fake());
+        assert!(e.models.is_empty());
+        assert_eq!(e.default_model(), None);
+
+        let e = validate_provider_item(
+            "f",
+            &item(json!({"base_url": "FAKE://", "models": ["test/text", "test/full"]})),
+        )
+        .expect("scheme is case-insensitive");
+        assert_eq!(e.models, vec!["test/text", "test/full"]);
+
+        let err =
+            validate_provider_item("f", &item(json!({"base_url": "fake://", "api_key": "sk-x"})))
+                .expect_err("fake row must not carry a key");
+        assert!(err.to_string().contains("api_key"), "{err}");
+    }
+
+    #[test]
+    fn to_item_round_trips_through_validation() {
+        let original = validate_provider_item(
+            "x",
+            &item(json!({"base_url": "https://x", "api_key": "k", "models": ["m"]})),
+        )
+        .unwrap();
+        let back = validate_provider_item("x", &original.to_item()).unwrap();
+        assert_eq!(back, original);
+    }
+
+    #[test]
+    fn seeds_parse_and_reject_retired_keys() {
+        let seeds = parse_provider_seeds(
+            r#"
+[provider.deepseek]
+base_url = "https://api.deepseek.com/anthropic"
+api_key = "sk-ds"
+models = ["ds-chat"]
+"#,
+        )
+        .expect("seeds parse");
+        assert_eq!(seeds["deepseek"].models, vec!["ds-chat"]);
+
+        let err = parse_provider_seeds(
+            r#"
+[provider.anthropic]
+preset = "anthropic"
+api_key_env = "ANTHROPIC_API_KEY"
+"#,
+        )
+        .expect_err("retired seed keys must be rejected");
+        assert!(err.to_string().contains("未知字段"), "{err}");
+
+        assert!(parse_provider_seeds("").expect("no provider section").is_empty());
+    }
+
+    #[test]
+    fn draft_items_share_the_rules_but_need_no_models() {
+        let e = validate_draft_item(&item(json!({"base_url": " https://x/ "})))
+            .expect("a draft has no model surface yet");
+        assert_eq!(e.base_url, "https://x/");
+        assert!(e.models.is_empty());
+        assert_eq!(e.api_key, None);
+
+        let e = validate_draft_item(&item(json!({"base_url": "https://x", "api_key": "sk-x"})))
+            .expect("key is optional but allowed");
+        assert_eq!(e.api_key.as_deref(), Some("sk-x"));
+
+        for bad in [
+            json!({}),
+            json!({"base_url": ""}),
+            json!({"base_url": "ftp://x"}),
+            json!({"base_url": "https://x", "protocol": "anthropic"}),
+            json!({"base_url": "https://x", "api_key_env": "K"}),
+            json!({"base_url": "fake://", "api_key": "sk-x"}),
+            json!({"base_url": 7}),
+        ] {
+            let err = validate_draft_item(&item(bad.clone())).expect_err("draft must be rejected");
+            assert!(
+                err.to_string().contains("base_url")
+                    || err.to_string().contains("api_key")
+                    || err.to_string().contains("未知字段"),
+                "{bad}: {err}"
+            );
+        }
+    }
 }

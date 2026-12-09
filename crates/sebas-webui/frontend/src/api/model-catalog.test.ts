@@ -40,12 +40,11 @@ import {
 function provider(name: string, models: ProviderAdmin['models']): ProviderAdmin {
   return {
     name,
-    base_url_anthropic: null,
-    base_url_openai_chat: null,
-    base_url_openai_responses: null,
-    api_key_env: null,
+    base_url: 'https://example.test',
     api_key_configured: true,
     models,
+    usable: true,
+    reason: null,
   }
 }
 
@@ -53,8 +52,8 @@ describe('toModelCatalog', () => {
   it('flattens providers × models into pairs in payload order', () => {
     const catalog = toModelCatalog(
       [
-        provider('alpha', [{ id: 'a1', tags: [] }, { id: 'a2', tags: ['vision'] }]),
-        provider('beta', [{ id: 'b1', tags: [] }]),
+        provider('alpha', ['a1', 'a2']),
+        provider('beta', ['b1']),
       ],
       { default_provider: 'beta', default_model: 'b1' },
     )
@@ -76,7 +75,7 @@ describe('toModelCatalog', () => {
 
   it('a provider without models contributes no pairs (nothing fabricated)', () => {
     const catalog = toModelCatalog(
-      [provider('empty', []), provider('full', [{ id: 'm', tags: [] }])],
+      [provider('empty', []), provider('full', ['m'])],
       null,
     )
     expect(catalog.pairs).toEqual([{ provider: 'full', model: 'm' }])
@@ -84,7 +83,7 @@ describe('toModelCatalog', () => {
 
   it('defaults absent from the catalog pass through untouched (caller decides)', () => {
     const catalog = toModelCatalog(
-      [provider('alpha', [{ id: 'a1', tags: [] }])],
+      [provider('alpha', ['a1'])],
       { default_provider: 'ghost', default_model: 'nope' },
     )
     expect(catalog.pairs).toEqual([{ provider: 'alpha', model: 'a1' }])
@@ -96,7 +95,7 @@ describe('toModelCatalog', () => {
 
   it('model ids pass through verbatim — no interpretation of the structure', () => {
     const catalog = toModelCatalog(
-      [provider('p', [{ id: 'weird [1m] id', tags: ['vision', 'audio'] }])],
+      [provider('p', ['weird [1m] id'])],
       null,
     )
     expect(catalog.pairs[0].model).toBe('weird [1m] id')
@@ -108,7 +107,7 @@ describe('toModelCatalog', () => {
 describe('loadModelCatalog', () => {
   it('fetches providers + defaults in parallel and reports a usable catalog', async () => {
     ;(api.providers as ReturnType<typeof vi.fn>).mockResolvedValue({
-      providers: [provider('alpha', [{ id: 'a1', tags: [] }])],
+      providers: [provider('alpha', ['a1'])],
     })
     ;(api.providerDefaults as ReturnType<typeof vi.fn>).mockResolvedValue({
       default_provider: 'alpha',
@@ -122,7 +121,7 @@ describe('loadModelCatalog', () => {
 
   it('defaults fetch failing does not sink the catalog', async () => {
     ;(api.providers as ReturnType<typeof vi.fn>).mockResolvedValue({
-      providers: [provider('alpha', [{ id: 'a1', tags: [] }])],
+      providers: [provider('alpha', ['a1'])],
     })
     ;(api.providerDefaults as ReturnType<typeof vi.fn>).mockRejectedValue(new Error('503'))
     const { catalog, unavailable } = await loadModelCatalog()
@@ -152,8 +151,8 @@ describe('loadModelCatalog', () => {
 describe('preselectLastUsed（preselect-last-used-model 1.1 三级规则）', () => {
   const catalog = toModelCatalog(
     [
-      provider('alpha', [{ id: 'a1', tags: [] }, { id: 'a2', tags: [] }]),
-      provider('beta', [{ id: 'b1', tags: [] }]),
+      provider('alpha', ['a1', 'a2']),
+      provider('beta', ['b1']),
     ],
     // defaults 载荷仍在 adapter 里透传，但不再参与预选——预选只看 last-used。
     { default_provider: 'beta', default_model: 'b1' },
@@ -218,8 +217,8 @@ describe('last-used memory (localStorage, preselect-last-used-model 1.1)', () =>
 describe('groupSessionModels (design D3)', () => {
   const catalog = toModelCatalog(
     [
-      provider('anthropic', [{ id: 'sonnet', tags: [] }, { id: 'haiku', tags: [] }]),
-      provider('deepseek', [{ id: 'deepseek-chat', tags: [] }]),
+      provider('anthropic', ['sonnet', 'haiku']),
+      provider('deepseek', ['deepseek-chat']),
     ],
     null,
   )
@@ -295,7 +294,7 @@ describe('toAliasChoices / mergeAliasEntries（round14 3.1/3.2）', () => {
 describe('loadModelCatalog carries the alias choices (round14 3.1/3.2)', () => {
   it('aliases ride the providers read payload without extra requests', async () => {
     ;(api.providers as ReturnType<typeof vi.fn>).mockResolvedValue({
-      providers: [provider('alpha', [{ id: 'a1', tags: [] }])],
+      providers: [provider('alpha', ['a1'])],
       model_aliases: { deep: { provider: 'alpha' } },
     })
     ;(api.providerDefaults as ReturnType<typeof vi.fn>).mockResolvedValue({

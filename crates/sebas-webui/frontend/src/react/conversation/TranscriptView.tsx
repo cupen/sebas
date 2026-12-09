@@ -10,6 +10,7 @@ import {
   mergeAdjacentThinking,
   mergeSpawnErrors,
   parseEscalateDowngradePayload,
+  parseModeResultPayload,
   parseModelChangePayload,
   processItemLabel,
   processRunOutcome,
@@ -282,13 +283,28 @@ const Unit = memo(function Unit({
       </article>
     )
   }
-  if (unit.kind !== 'agent') {
+  if (unit.kind === 'mode_result') {
+    // sebas-da14: the mode-switch receipt is a first-class contract entry —
+    // render success / honest refusal with the driver's reason, never raw JSON.
+    const payload = parseModeResultPayload(unit.entry.content)
     return (
-      <article className={`${styles.unit} ${styles.system}`}>
-        <div className={styles.role}>{unit.kind === 'mode_result' ? '模式' : '系统'}</div>
-        <pre className={styles.plain}>{unit.entry.content}</pre>
+      <article className={`${styles.unit} ${styles.notice}`} data-testid="mode-result-entry">
+        <div className={styles.role}>模式</div>
+        <p className={styles.plain}>
+          {payload.ok
+            ? `权限模式已切换：${payload.mode}`
+            : `权限模式切换失败（模式未变）：${payload.mode}${
+                payload.detail ? ` — ${payload.detail}` : ''
+              }`}
+        </p>
       </article>
     )
+  }
+  if (unit.kind !== 'agent') {
+    // 穷尽性守卫：unit 种类是封闭并集（`groupConversation` 是唯一生产者），
+    // 新增种类必须在这里补渲染分支，否则编译不过。
+    const unhandled: never = unit
+    return unhandled
   }
   return (
     <article className={`${styles.unit} ${styles.agent}`}>

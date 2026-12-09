@@ -26,23 +26,16 @@ use sebas_models::setting::SettingRow;
 /// settings / agents（add-agent-settings-and-session-titles）。DDL 只在"建新库/覆盖式重建"时执行, 与注册列逐一对应; 日常同步
 /// 只对比派生列 vs `PRAGMA table_info`。建表段与索引段分开注册
 /// （retire-schema-reset D3：覆盖式重建要以临时表名重组建表段）；providers
-/// 已扁平化为类型化列（single-state-dir 3.2，列名与既有 provider JSON 键对齐）。
+/// 是类型化列，列名与 provider 条目的三个字段对齐（base_url / api_key /
+/// models）。
 pub static SETTINGS_TABLES: &[TableSchema] = &[
     TableSchema {
         name: "providers",
         create_table_ddl: "CREATE TABLE providers (
             id          TEXT PRIMARY KEY,
-            name        TEXT,
-            preset      TEXT,
-            base_url_anthropic        TEXT,
-            base_url_openai_chat      TEXT,
-            base_url_openai_responses TEXT,
+            base_url    TEXT,
             api_key     TEXT,
-            api_key_env TEXT,
-            default_model TEXT,
-            protocol    TEXT,
-            models      TEXT,            -- JSON 文本（id/tags 条目数组）
-            model_map   TEXT,            -- JSON 文本（对象）
+            models      TEXT,            -- JSON 文本（模型 id 字符串数组）
             deleted     INTEGER NOT NULL DEFAULT 0,
             created_at  INTEGER NOT NULL,
             updated_at  INTEGER NOT NULL
@@ -250,16 +243,14 @@ pub fn load_persisted_state(
         );
     }
 
-    // 读 settings 中的 mode/default_selection (如果存在)。旧词表值
-    // （`router` / `gateway`）在这里解析失败并点名 settings 存储——不猜模式
-    // （lean-workbench-phase1 D5）。
-    let (mode, default_selection) = runtime_state::load_runtime_state(conn)?;
+    // 读 settings 中的 default_selection（如果存在）。行无法解析时以 Err
+    // 点名 settings 存储——不静默丢一个可能有效的默认选择。
+    let default_selection = runtime_state::load_runtime_state(conn)?;
 
     Ok(PersistedState {
         version: sebas_dispatch::state_store::STATE_VERSION_V2,
         providers,
         deleted,
-        mode,
         default_selection,
         model_aliases,
     })
@@ -317,7 +308,6 @@ pub fn save_persisted_state(
 
     // 写 runtime state
     let runtime = RuntimeStateRow {
-        mode: state.mode.clone(),
         default_selection: state.default_selection.clone(),
     };
     runtime_state::save_runtime_state(&tx, &runtime)?;
@@ -411,7 +401,6 @@ mod tests {
     use super::*;
     use rusqlite::Connection;
     use sebas_db::schema::open_and_sync;
-    use sebas_dispatch::provider_state::ProviderMode;
     use sebas_dispatch::state_store::{DefaultSelection, PersistedState};
     use std::collections::BTreeMap;
     use tempfile::tempdir;
@@ -543,31 +532,24 @@ mod tests {
         let state = load_persisted_state(&mut conn).unwrap();
         assert!(state.providers.is_empty());
         assert!(state.deleted.is_empty());
-        assert_eq!(state.mode, ProviderMode::Off);
         assert_eq!(state.default_selection, None);
     }
 
-    /// provider-management「pre-rename state value rejected」（任务 2.3
-    /// 验收）：settings 库里存着 `router` / `gateway` 时，加载以 Err 拒绝并
-    /// 点名 settings 存储，而不是静默猜一个模式。
+    /// 存量 runtime_state 行里的 `mode` 键被忽略（路由模式已删除）：加载
+    /// 照常成功并读出默认选择，不拒启、不猜。
     #[test]
-    fn stored_retired_mode_value_is_rejected_naming_the_store() {
-        for kind in ["router", "gateway"] {
-            let (_dir, mut conn) = settings_db();
-            SettingRow {
-                key: runtime_state::RUNTIME_STATE_KEY.to_string(),
-                value: format!(r#"{{"mode":{{"kind":"{kind}"}}}}"#),
-            }
-            .save(&conn)
-            .unwrap();
-
-            let err = load_persisted_state(&mut conn).expect_err("retired mode must be rejected");
-            assert!(
-                err.contains("settings") && err.contains("runtime_state"),
-                "错误须点名 settings 存储与 runtime_state: {err}"
-            );
-            assert!(err.contains(kind), "错误须点名非法值 {kind}: {err}");
+    fn stored_legacy_mode_key_is_ignored() {
+        let (_dir, mut conn) = settings_db();
+        SettingRow {
+            key: runtime_state::RUNTIME_STATE_KEY.to_string(),
+            value: r#"{"mode":{"kind":"router"},"default_selection":{"provider":"p"}}"#
+                .to_string(),
         }
+        .save(&conn)
+        .unwrap();
+
+        let state = load_persisted_state(&mut conn).expect("legacy row loads");
+        assert_eq!(state.default_selection, Some(DefaultSelection::new("p")));
     }
 
     /// 3.2 验收：providers 的 wire 形状（Item）经 save/load 往返与写入时
@@ -578,11 +560,9 @@ mod tests {
 
         let item = serde_json::from_value::<serde_json::Map<String, serde_json::Value>>(
             serde_json::json!({
-                "name": "deepseek",
-                "preset": "deepseek",
-                "base_url_openai_chat": "https://api.deepseek.com",
+                "base_url": "https://api.deepseek.com/anthropic",
                 "api_key": "sk-x",
-                "models": [{"id": "deepseek-chat", "tags": []}],
+                "models": ["deepseek-chat"],
             }),
         )
         .unwrap();
@@ -591,9 +571,6 @@ mod tests {
             version: 2,
             providers: BTreeMap::from([("deepseek".into(), item)]),
             deleted: vec!["openai".into()],
-            mode: ProviderMode::Direct {
-                provider: "deepseek".into(),
-            },
             default_selection: Some(DefaultSelection::with_model("deepseek", "deepseek-chat")),
             model_aliases: BTreeMap::new(),
         };
@@ -608,12 +585,6 @@ mod tests {
             "provider wire 形状经类型化列往返逐字段一致"
         );
         assert!(loaded.deleted.contains(&"openai".to_string()));
-        assert_eq!(
-            loaded.mode,
-            ProviderMode::Direct {
-                provider: "deepseek".into()
-            }
-        );
         assert_eq!(
             loaded.default_selection,
             Some(DefaultSelection::with_model("deepseek", "deepseek-chat"))
@@ -682,18 +653,14 @@ mod tests {
         let (_dir, mut conn) = settings_db();
 
         update_persisted_state(&mut conn, |s| {
-            s.mode = ProviderMode::Direct {
-                provider: "deepseek".into(),
-            };
+            s.default_selection = Some(DefaultSelection::new("deepseek"));
         })
         .unwrap();
 
         let state = load_persisted_state(&mut conn).unwrap();
         assert_eq!(
-            state.mode,
-            ProviderMode::Direct {
-                provider: "deepseek".into()
-            }
+            state.default_selection,
+            Some(DefaultSelection::new("deepseek"))
         );
     }
 
@@ -711,12 +678,13 @@ mod tests {
             version: 2,
             providers: BTreeMap::from([(
                 "deepseek".into(),
-                serde_json::from_value(serde_json::json!({"preset": "deepseek"})).unwrap(),
+                serde_json::from_value(serde_json::json!({
+                    "base_url": "https://api.deepseek.com/anthropic",
+                    "models": ["deepseek-chat"],
+                }))
+                .unwrap(),
             )]),
             deleted: vec!["openai".into()],
-            mode: ProviderMode::Direct {
-                provider: "deepseek".into(),
-            },
             default_selection: Some(DefaultSelection::new("deepseek")),
             model_aliases: BTreeMap::from([(
                 "my-claude".into(),
@@ -739,12 +707,7 @@ mod tests {
         assert_eq!(providers, 2, "1 行在用 + 1 行墓碑");
         assert_eq!(aliases, 1);
         let runtime = runtime_state::load_runtime_state(&mut conn).expect("valid runtime row");
-        assert_eq!(
-            runtime.0,
-            ProviderMode::Direct {
-                provider: "deepseek".into()
-            }
-        );
+        assert_eq!(runtime, Some(DefaultSelection::new("deepseek")));
         let project_tables: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM sqlite_master WHERE type='table' \
@@ -931,24 +894,16 @@ mod tests {
     #[test]
     fn registered_tables_match_baseline_columns() {
         // 派生列与基线对齐的护栏: 列名 + 亲和逐一核对。
-        // providers 基线是 single-state-dir 3.2 的扁平化列（与 provider
-        // JSON 键对齐）；其余四表与迁移前逐字一致。
+        // providers 基线是类型化列（与 provider 条目的三个字段对齐）；
+        // 其余四表与迁移前逐字一致。
         let settings: &[(&str, &[(&str, &str)])] = &[
             (
                 "providers",
                 &[
                     ("id", "TEXT"),
-                    ("name", "TEXT"),
-                    ("preset", "TEXT"),
-                    ("base_url_anthropic", "TEXT"),
-                    ("base_url_openai_chat", "TEXT"),
-                    ("base_url_openai_responses", "TEXT"),
+                    ("base_url", "TEXT"),
                     ("api_key", "TEXT"),
-                    ("api_key_env", "TEXT"),
-                    ("default_model", "TEXT"),
-                    ("protocol", "TEXT"),
                     ("models", "TEXT"),
-                    ("model_map", "TEXT"),
                     ("deleted", "INTEGER"),
                     ("created_at", "INTEGER"),
                     ("updated_at", "INTEGER"),
@@ -1170,8 +1125,8 @@ mod tests {
         {
             let (conn, _) = open_and_sync(&settings_path, SETTINGS_TABLES).unwrap();
             conn.execute(
-                "INSERT INTO providers (id, name, deleted, created_at, updated_at)
-                 VALUES ('p1', 'keep', 0, 1, 1)",
+                "INSERT INTO providers (id, base_url, deleted, created_at, updated_at)
+                 VALUES ('p1', 'https://keep', 0, 1, 1)",
                 [],
             )
             .unwrap();
@@ -1200,14 +1155,14 @@ mod tests {
         }
 
         let settings_tables =
-            registry_with_renamed_column(SETTINGS_TABLES, "providers", "name", "title");
+            registry_with_renamed_column(SETTINGS_TABLES, "providers", "base_url", "url");
         let projects_tables =
             registry_with_renamed_column(PROJECTS_TABLES, "projects", "name", "title");
 
-        // ---- settings.db：改名（providers.name ← title）----
+        // ---- settings.db：改名（providers.base_url ← url）----
         {
             let conn = sebas_db::conn::open(&settings_path).unwrap();
-            conn.execute_batch("ALTER TABLE providers RENAME COLUMN name TO title;")
+            conn.execute_batch("ALTER TABLE providers RENAME COLUMN base_url TO url;")
                 .unwrap();
         }
         let projects_before = snapshot(&projects_path);
@@ -1222,12 +1177,12 @@ mod tests {
             },
             "settings.db 的声明改名应原位执行"
         );
-        let name: String = conn
-            .query_row("SELECT name FROM providers WHERE id = 'p1'", [], |r| {
+        let base_url: String = conn
+            .query_row("SELECT base_url FROM providers WHERE id = 'p1'", [], |r| {
                 r.get(0)
             })
             .unwrap();
-        assert_eq!(name, "keep", "改名后 settings.db 存量行保值");
+        assert_eq!(base_url, "https://keep", "改名后 settings.db 存量行保值");
         assert_eq!(
             snapshot(&projects_path),
             projects_before,
@@ -1466,22 +1421,15 @@ mod active_record_tests {
     /// 黄金样本（3.3）：生成的 upsert SQL 与既有仓储语义的规范化形态逐字
     /// 一致——`INSERT INTO t (全列) VALUES (?1..?n) ON CONFLICT(主键)
     /// DO UPDATE SET 非键列 = excluded.非键列`。逐表钉死，SQL 形状漂移即红。
-    /// providers 的列清单是 single-state-dir 3.2 的扁平化形状。
+    /// providers 的列清单是类型化三字段形状。
     #[test]
     fn generated_upsert_sql_matches_golden_samples() {
         assert_eq!(
             upsert_sql::<ProviderRow>(),
-            "INSERT INTO providers (id, name, preset, base_url_anthropic, \
-             base_url_openai_chat, base_url_openai_responses, api_key, api_key_env, \
-             default_model, protocol, models, model_map, deleted, created_at, updated_at) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15) \
-             ON CONFLICT(id) DO UPDATE SET name = excluded.name, preset = excluded.preset, \
-             base_url_anthropic = excluded.base_url_anthropic, \
-             base_url_openai_chat = excluded.base_url_openai_chat, \
-             base_url_openai_responses = excluded.base_url_openai_responses, \
-             api_key = excluded.api_key, api_key_env = excluded.api_key_env, \
-             default_model = excluded.default_model, protocol = excluded.protocol, \
-             models = excluded.models, model_map = excluded.model_map, \
+            "INSERT INTO providers (id, base_url, api_key, models, deleted, \
+             created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) \
+             ON CONFLICT(id) DO UPDATE SET base_url = excluded.base_url, \
+             api_key = excluded.api_key, models = excluded.models, \
              deleted = excluded.deleted, created_at = excluded.created_at, \
              updated_at = excluded.updated_at"
         );
@@ -1540,17 +1488,9 @@ mod active_record_tests {
         let (_dir, conn) = settings_db();
         let row = ProviderRow {
             id: "p1".into(),
-            name: Some("p1".into()),
-            preset: Some("deepseek".into()),
-            base_url_anthropic: None,
-            base_url_openai_chat: Some("https://x".into()),
-            base_url_openai_responses: None,
+            base_url: Some("https://x".into()),
             api_key: Some("sk-x".into()),
-            api_key_env: None,
-            default_model: None,
-            protocol: None,
-            models: Some(r#"[{"id":"m","tags":[]}]"#.into()),
-            model_map: None,
+            models: Some(r#"["m"]"#.into()),
             deleted: 0,
             created_at: 100,
             updated_at: 200,
@@ -1573,7 +1513,11 @@ mod active_record_tests {
         // model_aliases.provider 有 REFERENCES providers(id) 外键：先落 provider。
         let provider = ProviderRow::from_item(
             "anthropic",
-            &serde_json::from_value(serde_json::json!({"preset": "anthropic"})).unwrap(),
+            &serde_json::from_value(serde_json::json!({
+                "base_url": "https://api.anthropic.com",
+                "models": ["claude-sonnet-4"],
+            }))
+            .unwrap(),
         );
         provider.save(&conn).unwrap();
         let row = ModelAliasRow {

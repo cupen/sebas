@@ -571,3 +571,197 @@ async fn set_model_rejected_leaves_current_unchanged() {
 
     mgr.kill(&sid).await;
 }
+// ---------------------------------------------------------------------------
+// SetMode (add-agent-mode-selection / sebas-san): the generic ACP driver applies
+// the agent's own advertised session modes via `session/set_mode`, addressed to
+// the REAL ACP session id; success → ModeChanged; an id the agent never
+// advertised is refused honestly (naming what it does advertise) and never
+// reaches the wire; an agent rejection is a non-terminal Error carrying the
+// engine's "模式未变" marker.
+// ---------------------------------------------------------------------------
+
+/// `mock_args` plus `--mode-options`（mode 列表 + currentModeId = 首项）。
+fn mock_args_with_modes(scenario: &str, modes: &str) -> Vec<String> {
+    let mut args = mock_args(scenario);
+    args.push("--mode-options".into());
+    args.push(modes.into());
+    args
+}
+
+/// Drain events until a `ModeChanged` or non-terminal `Error` arrives.
+async fn wait_for_mode_event(mgr: &SessionManager, id: &str) -> DriverEvent {
+    for _ in 0..20 {
+        let evt = tokio::time::timeout(Duration::from_secs(3), mgr.next_event(id))
+            .await
+            .expect("timeout waiting for mode event")
+            .expect("event stream closed");
+        match &evt {
+            DriverEvent::ModeChanged { .. } | DriverEvent::Error { terminal: false, .. } => return evt,
+            DriverEvent::Error { terminal: true, .. } => {
+                panic!("unexpected terminal error before mode event: {evt:?}")
+            }
+            _ => {}
+        }
+    }
+    panic!("no ModeChanged/Error within 20 events");
+}
+
+#[tokio::test]
+async fn set_mode_succeeds_and_emits_mode_changed() {
+    let mgr = acp_manager(Duration::from_secs(10));
+    let journal_dir = tempfile::tempdir().expect("tempdir for journal");
+    let journal = journal_dir.path().join("journal.jsonl");
+
+    let mut args = mock_args_with_modes("load-ok", "ask,edit");
+    args.push("--journal".into());
+    args.push(journal.to_string_lossy().into_owned());
+    let sid = mgr
+        .create_session("acp", args, None, vec![], "".into())
+        .await
+        .expect("fresh spawn must succeed");
+
+    mgr.set_mode(&sid, "edit")
+        .await
+        .expect("send-side accepts the command");
+    match wait_for_mode_event(&mgr, &sid).await {
+        DriverEvent::ModeChanged { mode, .. } => {
+            assert_eq!(mode, "edit", "ModeChanged carries the accepted mode")
+        }
+        other => panic!("expected ModeChanged, got {other:?}"),
+    }
+
+    // Wire-level: the mock journaled `session/set_mode` with the REAL ACP
+    // session id (not the routing uuid).
+    let log = std::fs::read_to_string(&journal).expect("journal readable");
+    let line = log
+        .lines()
+        .find(|l| l.contains("\"method\":\"session/set_mode\""))
+        .unwrap_or_else(|| panic!("no session/set_mode in journal:\n{log}"));
+    let parsed: serde_json::Value = serde_json::from_str(line).unwrap();
+    assert_eq!(parsed["mode_id"].as_str(), Some("edit"));
+    assert_eq!(
+        parsed["session_id"].as_str(),
+        mgr.get_acp_session_id(&sid).await.as_deref(),
+        "set_mode must address the real ACP session id"
+    );
+
+    mgr.kill(&sid).await;
+}
+
+#[tokio::test]
+async fn set_mode_rejected_by_agent_reports_mode_unchanged() {
+    let mgr = acp_manager(Duration::from_secs(10));
+    let journal_dir = tempfile::tempdir().expect("tempdir for journal");
+    let journal = journal_dir.path().join("journal.jsonl");
+
+    let mut args = mock_args_with_modes("load-ok", "ask,edit");
+    args.push("--reject-mode".into());
+    args.push("edit".into());
+    args.push("--journal".into());
+    args.push(journal.to_string_lossy().into_owned());
+    let sid = mgr
+        .create_session("acp", args, None, vec![], "".into())
+        .await
+        .expect("fresh spawn must succeed");
+
+    mgr.set_mode(&sid, "edit")
+        .await
+        .expect("send-side must accept the command (the agent rejects it)");
+    match wait_for_mode_event(&mgr, &sid).await {
+        DriverEvent::Error {
+            message,
+            terminal: false,
+            ..
+        } => {
+            assert!(message.contains("edit"), "error names the rejected mode: {message}");
+            assert!(message.contains("模式未变"), "carries the engine marker: {message}");
+        }
+        other => panic!("expected non-terminal Error for rejected mode, got {other:?}"),
+    }
+    // 请求确实到了 wire（agent 自己拒绝的，不是本地短路）。
+    let log = std::fs::read_to_string(&journal).expect("journal readable");
+    assert!(
+        log.contains("\"method\":\"session/set_mode\""),
+        "a rejected-but-advertised mode is still sent to the agent:\n{log}"
+    );
+
+    mgr.kill(&sid).await;
+}
+
+#[tokio::test]
+async fn set_mode_unadvertised_is_refused_without_touching_the_wire() {
+    let mgr = acp_manager(Duration::from_secs(10));
+    let journal_dir = tempfile::tempdir().expect("tempdir for journal");
+    let journal = journal_dir.path().join("journal.jsonl");
+
+    let mut args = mock_args_with_modes("load-ok", "ask");
+    args.push("--journal".into());
+    args.push(journal.to_string_lossy().into_owned());
+    let sid = mgr
+        .create_session("acp", args, None, vec![], "".into())
+        .await
+        .expect("fresh spawn must succeed");
+
+    mgr.set_mode(&sid, "auto")
+        .await
+        .expect("send-side accepts the command");
+    match wait_for_mode_event(&mgr, &sid).await {
+        DriverEvent::Error {
+            message,
+            terminal: false,
+            ..
+        } => {
+            assert!(message.contains("auto"), "error names the requested mode: {message}");
+            assert!(message.contains("ask"), "error names what the agent advertises: {message}");
+            assert!(message.contains("模式未变"), "carries the engine marker: {message}");
+        }
+        other => panic!("expected honest refusal for unadvertised mode, got {other:?}"),
+    }
+    let log = std::fs::read_to_string(&journal).unwrap_or_default();
+    assert!(
+        !log.contains("\"method\":\"session/set_mode\""),
+        "an id the agent never advertised must not reach the wire:\n{log}"
+    );
+
+    mgr.kill(&sid).await;
+}
+
+#[tokio::test]
+async fn set_mode_without_advertised_modes_is_refused() {
+    let mgr = acp_manager(Duration::from_secs(10));
+    let journal_dir = tempfile::tempdir().expect("tempdir for journal");
+    let journal = journal_dir.path().join("journal.jsonl");
+
+    let mut args = mock_args("load-ok");
+    args.push("--journal".into());
+    args.push(journal.to_string_lossy().into_owned());
+    let sid = mgr
+        .create_session("acp", args, None, vec![], "".into())
+        .await
+        .expect("fresh spawn must succeed");
+
+    mgr.set_mode(&sid, "edit")
+        .await
+        .expect("send-side accepts the command");
+    match wait_for_mode_event(&mgr, &sid).await {
+        DriverEvent::Error {
+            message,
+            terminal: false,
+            ..
+        } => {
+            assert!(
+                message.contains("未广告任何会话模式"),
+                "an agent without session modes is told so: {message}"
+            );
+            assert!(message.contains("模式未变"), "carries the engine marker: {message}");
+        }
+        other => panic!("expected honest refusal without advertised modes, got {other:?}"),
+    }
+    let log = std::fs::read_to_string(&journal).unwrap_or_default();
+    assert!(
+        !log.contains("\"method\":\"session/set_mode\""),
+        "no session modes advertised → nothing to send:\n{log}"
+    );
+
+    mgr.kill(&sid).await;
+}

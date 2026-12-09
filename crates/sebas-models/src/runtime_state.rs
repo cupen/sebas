@@ -1,20 +1,19 @@
-//! runtime 状态（mode + default_selection）与 legacy defaults 一次性导入的
-//! 域查询（repo.rs 原位搬迁，make-core-own-provider-data D3/1.4 语义不变）。
+//! 默认选择（`default_selection`）的域查询与 legacy defaults 一次性导入
+//! （repo.rs 原位搬迁，make-core-own-provider-data D3/1.4 语义不变）。
 //!
-//! runtime 状态整体作为 `settings` 表 `runtime_state` 键下的一个 JSON 行存
-//! 储——通过 [`SettingRow`]（ActiveRecord）读写，本模块只定义 JSON 形状
-//! （[`RuntimeStateRow`]) 与域级语义。
+//! 默认选择整体作为 `settings` 表 `runtime_state` 键下的一个 JSON 行存储
+//! ——通过 [`SettingRow`]（ActiveRecord）读写，本模块只定义 JSON 形状
+//! （[`RuntimeStateRow`]）与域级语义。
 
 use crate::setting::SettingRow;
 use sebas_db::rusqlite::Connection;
-use sebas_domain::provider::{DefaultSelection, ProviderMode};
+use sebas_domain::provider::DefaultSelection;
 use serde::{Deserialize, Serialize};
 
-/// 运行时状态行 (mode + default_selection) 的 JSON 形状。
+/// runtime 状态行的 JSON 形状：只余默认选择。旧行里的 `mode` 键被 serde
+/// 忽略——provider 路由模式已随契约收敛删除，不再解析也不再拒绝。
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct RuntimeStateRow {
-    #[serde(default)]
-    pub mode: ProviderMode,
     #[serde(default)]
     pub default_selection: Option<DefaultSelection>,
 }
@@ -25,15 +24,9 @@ pub const RUNTIME_STATE_KEY: &str = "runtime_state";
 /// legacy defaults 一次性导入的标记键（在场即不再读 legacy defaults.json）。
 pub const DEFAULTS_IMPORTED_KEY: &str = "defaults_imported";
 
-/// 从 DB 加载 runtime 状态 (mode + default_selection)。
-///
-/// 行缺失 = 缺省值。行在场但无法解析（包括旧词表值 `router` / `gateway`
-/// ——lean-workbench-phase1 D5 只接受 `off` / `direct`）→ **Err 并点名
-/// settings 存储**：不静默猜一个模式（provider-management「pre-rename
-/// state value rejected」）。
-pub fn load_runtime_state(
-    conn: &mut Connection,
-) -> Result<(ProviderMode, Option<DefaultSelection>), String> {
+/// 从 DB 加载默认选择。行缺失 = `None`。行在场但无法解析 → **Err 并点名
+/// settings 存储**（不静默丢一个可能有效的默认选择）。
+pub fn load_runtime_state(conn: &mut Connection) -> Result<Option<DefaultSelection>, String> {
     let raw: Option<String> = SettingRow::find(conn, RUNTIME_STATE_KEY)
         .ok()
         .flatten()
@@ -41,12 +34,12 @@ pub fn load_runtime_state(
 
     match raw {
         Some(raw) => match serde_json::from_str::<RuntimeStateRow>(&raw) {
-            Ok(row) => Ok((row.mode, row.default_selection)),
+            Ok(row) => Ok(row.default_selection),
             Err(e) => Err(format!(
                 "settings 存储（settings.db）的 runtime_state 解析失败: {e}"
             )),
         },
-        None => Ok((ProviderMode::default(), None)),
+        None => Ok(None),
     }
 }
 
@@ -97,7 +90,7 @@ pub fn import_defaults_once(
     if done.is_some() {
         return Ok(false);
     }
-    // RMW runtime_state：只改 default_selection，mode 原样保留。
+    // RMW runtime_state：只改 default_selection。
     let existing = SettingRow::find(&tx, RUNTIME_STATE_KEY)
         .map_err(|e| format!("读取 runtime state 失败: {e}"))?;
     let mut row: RuntimeStateRow = existing
@@ -146,43 +139,51 @@ mod tests {
     #[test]
     fn runtime_state_round_trips() {
         let (_dir, mut conn) = conn();
-        let (mode, sel) = load_runtime_state(&mut conn).expect("missing row is default");
-        assert_eq!(mode, ProviderMode::default());
-        assert_eq!(sel, None);
+        assert_eq!(load_runtime_state(&mut conn).expect("missing row is default"), None);
 
-        let direct = ProviderMode::Direct {
-            provider: "p".into(),
-        };
         save_runtime_state(
             &conn,
             &RuntimeStateRow {
-                mode: direct.clone(),
                 default_selection: Some(DefaultSelection::with_model("p", "m")),
             },
         )
         .unwrap();
-        let (mode, sel) = load_runtime_state(&mut conn).expect("valid row parses");
-        assert_eq!(mode, direct);
-        assert_eq!(sel, Some(DefaultSelection::with_model("p", "m")));
+        assert_eq!(
+            load_runtime_state(&mut conn).expect("valid row parses"),
+            Some(DefaultSelection::with_model("p", "m"))
+        );
     }
 
-    /// lean-workbench-phase1 D5 / provider-management「pre-rename state value
-    /// rejected」：库里存着 `router` / `gateway` 时解析失败并点名 settings
-    /// 存储，而不是猜一个模式。
+    /// 存量行里的 `mode` 键被忽略：路由模式不再存在，旧行照常读出默认
+    /// 选择（不拒启、不猜）。
     #[test]
-    fn retired_mode_value_is_rejected_naming_the_store() {
-        for kind in ["router", "gateway"] {
-            let (_dir, mut conn) = conn();
-            SettingRow {
-                key: RUNTIME_STATE_KEY.to_string(),
-                value: format!(r#"{{"mode":{{"kind":"{kind}"}}}}"#),
-            }
-            .save(&conn)
-            .unwrap();
-            let err = load_runtime_state(&mut conn).expect_err("retired mode must fail");
-            assert!(err.contains("settings"), "错误须点名存储: {err}");
-            assert!(err.contains(kind), "错误须点名非法值: {err}");
+    fn legacy_mode_key_is_ignored() {
+        let (_dir, mut conn) = conn();
+        SettingRow {
+            key: RUNTIME_STATE_KEY.to_string(),
+            value: r#"{"mode":{"kind":"router"},"default_selection":{"provider":"p"}}"#
+                .to_string(),
         }
+        .save(&conn)
+        .unwrap();
+        assert_eq!(
+            load_runtime_state(&mut conn).expect("legacy row parses"),
+            Some(DefaultSelection::new("p"))
+        );
+    }
+
+    /// 无法解析的行 → Err 并点名 settings 存储。
+    #[test]
+    fn unparsable_row_is_rejected_naming_the_store() {
+        let (_dir, mut conn) = conn();
+        SettingRow {
+            key: RUNTIME_STATE_KEY.to_string(),
+            value: r#"{"default_selection":42}"#.to_string(),
+        }
+        .save(&conn)
+        .unwrap();
+        let err = load_runtime_state(&mut conn).expect_err("bad row must fail");
+        assert!(err.contains("settings"), "错误须点名存储: {err}");
     }
 
     #[test]
@@ -198,15 +199,14 @@ mod tests {
         save_runtime_state(
             &conn,
             &RuntimeStateRow {
-                mode: ProviderMode::Direct {
-                    provider: "user-pick".into(),
-                },
                 default_selection: Some(DefaultSelection::new("user-pick")),
             },
         )
         .unwrap();
         assert!(!import_defaults_once(&mut conn, DefaultSelection::new("legacy2")).unwrap());
-        let (_, sel) = load_runtime_state(&mut conn).expect("valid row parses");
-        assert_eq!(sel, Some(DefaultSelection::new("user-pick")));
+        assert_eq!(
+            load_runtime_state(&mut conn).expect("valid row parses"),
+            Some(DefaultSelection::new("user-pick"))
+        );
     }
 }

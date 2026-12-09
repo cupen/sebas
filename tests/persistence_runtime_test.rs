@@ -96,8 +96,15 @@ fn assert_tree_has_no_sebas_crates(package: &str) {
         "tree root should be {package} itself: {root}"
     );
     for line in lines {
+        // 只看包名 token：worktree 路径里可能自带 "sebas-"（如
+        // `…/sebas-workbench-gaps/crates/libactor`），整行子串匹配会误报。
+        let name = line
+            .trim_start_matches(['│', '├', '└', '─', ' '])
+            .split_whitespace()
+            .next()
+            .unwrap_or_default();
         assert!(
-            !line.contains("sebas-"),
+            !name.starts_with("sebas-"),
             "{package} 依赖树出现 sebas-* crate（叶子属性被破坏）: {line}"
         );
     }

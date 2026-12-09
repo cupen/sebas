@@ -323,6 +323,49 @@ describe('TranscriptView contract entries', () => {
     expect(unit.textContent).toContain('test/long')
   })
 
+  it('renders a failed mode switch receipt with the honest reason, not raw JSON', () => {
+    const view = render(
+      <TranscriptView
+        entries={[
+          entry(
+            0,
+            'content',
+            'permission_mode_result',
+            JSON.stringify({
+              request_id: '',
+              ok: false,
+              mode: 'edit',
+              detail: 'set mode "edit" 不在该 agent 广告的会话模式内（可用：ask），模式未变',
+            }),
+          ),
+        ]}
+      />,
+    )
+    const unit = view.container.querySelector('[data-testid="mode-result-entry"]')!
+    expect(unit.textContent).toContain('权限模式切换失败')
+    expect(unit.textContent).toContain('edit')
+    expect(unit.textContent).toContain('可用：ask')
+    expect(unit.textContent).not.toContain('{"request_id"')
+  })
+
+  it('renders a successful mode switch receipt', () => {
+    const view = render(
+      <TranscriptView
+        entries={[
+          entry(
+            0,
+            'content',
+            'permission_mode_result',
+            JSON.stringify({ request_id: '', ok: true, mode: 'auto' }),
+          ),
+        ]}
+      />,
+    )
+    const unit = view.container.querySelector('[data-testid="mode-result-entry"]')!
+    expect(unit.textContent).toContain('权限模式已切换')
+    expect(unit.textContent).toContain('auto')
+  })
+
   it('renders a zero-output notice as a neutral bar, not an error bubble', () => {
     const view = render(
       <TranscriptView

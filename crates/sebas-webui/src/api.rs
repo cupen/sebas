@@ -103,13 +103,54 @@ pub async fn summary(State(state): State<WebUiState>) -> Response {
         // wire-webui-sebas-agent-e2e：双执行体的逐体可用性。前端 composer 按
         // 此渲染（缺 provider 的 sebas 禁选 + cause 标注）；后端不区分执行体时
         // 省略该段（前端降级为只看整体 reachability）。
-        "execution_bodies": state
-            .backend
-            .execution_bodies()
-            .await
-            .map(|bodies| serde_json::to_value(bodies).unwrap_or_default()),
+        "execution_bodies": summary_execution_bodies(&state).await,
     });
     Json(data).into_response()
+}
+
+/// `/api/summary` 的 `execution_bodies`：后端逐体上报 + `acp` 体的目录裁决
+/// （sebas-ewgp）。零 ACP agent 定义时 `acp` 如实 `ok:false`——「进程内权威
+/// 可达」不等于「有可用 agent」。单个 agent 二进制缺失仍由 `/api/agents` 的
+/// `reachable:false` 承担，两种缺法不混。
+async fn summary_execution_bodies(state: &WebUiState) -> Option<serde_json::Value> {
+    let mut bodies = state.backend.execution_bodies().await?;
+    if acp_agent_ids(state).await.is_empty() {
+        for body in bodies.iter_mut().filter(|b| b.name == "acp") {
+            body.ok = false;
+            body.cause = Some(crate::agent_kinds::ACP_NO_AGENT_CAUSE.to_string());
+        }
+    }
+    serde_json::to_value(bodies).ok()
+}
+
+/// ACP agent 目录并集的 id 列表：config 种子 ∪ store 存活行（同 id store 行
+/// 赢），墓碑 id 与内置 `sebas` 除外。行级同源实现是 [`agent_kinds`]——
+/// 「目录里有没有 agent」只有这一份判定，`/api/summary` 不另造。
+async fn acp_agent_ids(state: &WebUiState) -> Vec<String> {
+    let mut ids = state.agent_kinds.agent_kind_ids().await;
+    if let Some(snapshot) = state.backend.state_snapshot("agents").await
+        && snapshot.get("error").is_none()
+    {
+        let store_ids: std::collections::BTreeSet<String> = snapshot
+            .get("agents")
+            .and_then(serde_json::Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|r| r.get("id").and_then(serde_json::Value::as_str))
+            .map(str::to_string)
+            .collect();
+        let deleted_ids: std::collections::BTreeSet<String> = snapshot
+            .get("deleted_ids")
+            .and_then(serde_json::Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|v| v.as_str().map(str::to_string))
+            .collect();
+        ids.retain(|id| !store_ids.contains(id) && !deleted_ids.contains(id));
+        ids.extend(store_ids);
+    }
+    ids.retain(|id| id != "sebas");
+    ids
 }
 
 /// Serialize the reachability report for the composer gate. Only the
@@ -573,10 +614,11 @@ impl EnvVarKind {
 /// 策划清单的静态条目（design D1）：名字、人读解释、分类、未设置时的默认值
 /// 说明。清单迁自前端硬编码表（settings-modal.ts 的 ENV_VARS，描述文案原样
 /// 保留）；single-state-dir 起以 `SEBAS_STATE_DIR`（状态目录）替代退休的
-/// `SEBAS_STATE_DB`。未设置默认值与各读取点逐一核对
-/// （sebas-router config.rs、sebas-dispatch state_store.rs、acp claude
-/// driver、run.rs）。内部管道与测试专用变量（`SEBAS_IPC`、
+/// `SEBAS_STATE_DB`。未设置默认值与各读取点逐一核对（src/run.rs、
+/// src/config.rs）。内部管道与测试专用变量（`SEBAS_IPC`、
 /// `SEBAS_CORE_SOCKET` 等）不在表内，即整体不出现（design Non-Goals）。
+/// 表内只留在用的变量：router / feishu / hang-timeout 一族已随对应能力
+/// 退休（代码里不再读取），不再展示。
 struct EnvVarSpec {
     name: &'static str,
     what: &'static str,
@@ -586,18 +628,6 @@ struct EnvVarSpec {
 }
 
 const ENV_VAR_SPECS: &[EnvVarSpec] = &[
-    EnvVarSpec {
-        name: "SEBAS_ROUTER_CONFIG",
-        what: "Router config file path",
-        kind: EnvVarKind::Plain,
-        unset_default: Some("<SEBAS_HOME>/config.toml"),
-    },
-    EnvVarSpec {
-        name: "SEBAS_ROUTER_LISTEN",
-        what: "Router listen address override",
-        kind: EnvVarKind::Plain,
-        unset_default: Some("127.0.0.1:8787"),
-    },
     EnvVarSpec {
         name: "SEBAS_HOME",
         what: "Sebas home: every sebas-owned file location derives from it (per-file vars override)",
@@ -610,7 +640,19 @@ const ENV_VAR_SPECS: &[EnvVarSpec] = &[
         kind: EnvVarKind::Plain,
         unset_default: Some("~/.sebas"),
     },
-    // 凭据类（*_PASSWORD / *_SECRET）一律 set_unset：
+    EnvVarSpec {
+        name: "SEBAS_WORKSPACE_ROOT",
+        what: "Workspace root override: the single boundary for project register/list, sessions and browse-dirs",
+        kind: EnvVarKind::Plain,
+        unset_default: Some("[workspace] root（再缺省回退进程 cwd）"),
+    },
+    EnvVarSpec {
+        name: "SEBAS_LOG_LEVEL",
+        what: "Core log filter",
+        kind: EnvVarKind::Plain,
+        unset_default: Some("info"),
+    },
+    // 凭据类（*_PASSWORD / *_SECRET / *_TOKEN）一律 set_unset：
     // 值不出现在响应的任何字段（design D2）。
     EnvVarSpec {
         name: "SEBAS_WEBUI_PASSWORD",
@@ -619,32 +661,8 @@ const ENV_VAR_SPECS: &[EnvVarSpec] = &[
         unset_default: None,
     },
     EnvVarSpec {
-        name: "SEBAS_CONTROL_SECRET",
-        what: "Router control-plane secret",
-        kind: EnvVarKind::SetUnset,
-        unset_default: None,
-    },
-    EnvVarSpec {
-        name: "SEBAS_LOG_LEVEL",
-        what: "Core log filter",
-        kind: EnvVarKind::Plain,
-        unset_default: Some("info"),
-    },
-    EnvVarSpec {
-        name: "SEBAS_HANG_TIMEOUT_SECS",
-        what: "Agent driver hang timeout (seconds)",
-        kind: EnvVarKind::Plain,
-        unset_default: Some("300 (5 min)"),
-    },
-    EnvVarSpec {
-        name: "SEBAS_FEISHU_APP_ID",
-        what: "Feishu app id",
-        kind: EnvVarKind::Plain,
-        unset_default: Some("config file's feishu.app_id"),
-    },
-    EnvVarSpec {
-        name: "SEBAS_FEISHU_APP_SECRET",
-        what: "Feishu app secret",
+        name: "SEBAS_WEBUI_TOKEN",
+        what: "WebUI single-token credential (auth = \"token\"; served as root)",
         kind: EnvVarKind::SetUnset,
         unset_default: None,
     },
@@ -3250,17 +3268,20 @@ mod env_endpoint_tests {
     #[tokio::test]
     async fn plain_set_item_exposes_actual_value() {
         let _lock = crate::test_env::lock();
-        let _var = EnvVar::set("SEBAS_ROUTER_CONFIG", Some("/tmp/sebas-test-router.toml"));
+        let _var = EnvVar::set("SEBAS_WORKSPACE_ROOT", Some("/tmp/sebas-test-workspace"));
         let app = app();
         let (status, body) = get_env(&app).await;
         assert_eq!(status, StatusCode::OK);
-        let entry = item(&body, "SEBAS_ROUTER_CONFIG");
+        let entry = item(&body, "SEBAS_WORKSPACE_ROOT");
         assert_shape(entry);
         assert_eq!(entry["kind"], "plain");
-        assert_eq!(entry["value"], "/tmp/sebas-test-router.toml");
+        assert_eq!(entry["value"], "/tmp/sebas-test-workspace");
         assert_eq!(entry["set"], true);
         // 已设置时解释不带默认值标注。
-        assert_eq!(entry["what"], "Router config file path");
+        assert_eq!(
+            entry["what"],
+            "Workspace root override: the single boundary for project register/list, sessions and browse-dirs"
+        );
     }
 
     #[allow(clippy::await_holding_lock)] // 进程 env 临界区有意横跨 await
@@ -3295,17 +3316,12 @@ mod env_endpoint_tests {
     async fn set_unset_items_never_leak_values() {
         let _lock = crate::test_env::lock();
         let _password = EnvVar::set("SEBAS_WEBUI_PASSWORD", Some("pw-super-secret-1234"));
-        let _feishu = EnvVar::set("SEBAS_FEISHU_APP_SECRET", Some("fl-secret-6789"));
-        let _control = EnvVar::set("SEBAS_CONTROL_SECRET", Some("ctrl-secret-abcd"));
+        let _token = EnvVar::set("SEBAS_WEBUI_TOKEN", Some("tok-secret-6789"));
         let app = app();
         let (status, body) = get_env(&app).await;
         assert_eq!(status, StatusCode::OK);
 
-        for name in [
-            "SEBAS_WEBUI_PASSWORD",
-            "SEBAS_FEISHU_APP_SECRET",
-            "SEBAS_CONTROL_SECRET",
-        ] {
+        for name in ["SEBAS_WEBUI_PASSWORD", "SEBAS_WEBUI_TOKEN"] {
             let entry = item(&body, name);
             assert_shape(entry);
             assert_eq!(entry["kind"], "set_unset", "{name}");
@@ -3315,7 +3331,7 @@ mod env_endpoint_tests {
 
         // 遮蔽钉死：整个响应体的任何字段都不含明文。
         let raw = serde_json::to_string(&body).unwrap();
-        for literal in ["pw-super-secret-1234", "fl-secret-6789", "ctrl-secret-abcd"] {
+        for literal in ["pw-super-secret-1234", "tok-secret-6789"] {
             assert!(!raw.contains(literal), "response leaks secret: {raw}");
         }
     }
@@ -3352,21 +3368,19 @@ mod env_endpoint_tests {
         // 清单全量钉死（single-state-dir：SEBAS_STATE_DB 退休，
         // SEBAS_STATE_DIR 上位；retire-legacy-state-json 3.6：
         // SEBAS_ROUTER_PROVIDER_OVERLAY / SEBAS_STATE_FILE 也退休并从本清单
-        // 删除；unify-sebas-home：SEBAS_HOME 单一 home 变量上位入表）：
+        // 删除；unify-sebas-home：SEBAS_HOME 单一 home 变量上位入表；
+        // 本轮：router / feishu / hang-timeout 一族随能力退休出表，
+        // SEBAS_WORKSPACE_ROOT 与 SEBAS_WEBUI_TOKEN 入表）：
         // 增删条目须显式过这里。
         assert_eq!(
             names,
             [
-                "SEBAS_ROUTER_CONFIG",
-                "SEBAS_ROUTER_LISTEN",
                 "SEBAS_HOME",
                 "SEBAS_STATE_DIR",
-                "SEBAS_WEBUI_PASSWORD",
-                "SEBAS_CONTROL_SECRET",
+                "SEBAS_WORKSPACE_ROOT",
                 "SEBAS_LOG_LEVEL",
-                "SEBAS_HANG_TIMEOUT_SECS",
-                "SEBAS_FEISHU_APP_ID",
-                "SEBAS_FEISHU_APP_SECRET",
+                "SEBAS_WEBUI_PASSWORD",
+                "SEBAS_WEBUI_TOKEN",
             ],
             "策划清单被改动：须同步核对 spec delta 与描述文案"
         );
@@ -4031,5 +4045,120 @@ mod about_build_info_tests {
                 "field {field} must surface unknown: {v}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod summary_execution_body_tests {
+    //! sebas-ewgp：零 ACP agent 定义时 `/api/summary` 的 `acp` 执行体必须如实
+    //! `ok:false`——「进程内权威可达」不等于「有可用 agent」。
+
+    use super::*;
+    use crate::agent_kinds::{ACP_NO_AGENT_CAUSE, AgentKindSource, ConfigAgentKindProvider};
+    use crate::models::RouterInfo;
+    use crate::session_backend::{ExecutionBodyStatus, FakeBackend};
+    use crate::skills::UnwiredSkills;
+    use http_body_util::BodyExt;
+    use sebas_dispatch::CardConfig;
+    use std::sync::Arc;
+    use std::time::Instant;
+
+    fn body(name: &str) -> ExecutionBodyStatus {
+        ExecutionBodyStatus {
+            name: name.into(),
+            ok: true,
+            cause: None,
+        }
+    }
+
+    fn state(
+        config_slugs: &[&str],
+        agents_snapshot: Option<serde_json::Value>,
+    ) -> (WebUiState, Arc<FakeBackend>) {
+        let backend = Arc::new(FakeBackend::new());
+        backend.set_execution_bodies(Some(vec![body("acp"), body("sebas")]));
+        backend.set_state_domain("agents", agents_snapshot);
+        let sources = config_slugs
+            .iter()
+            .map(|slug| AgentKindSource {
+                slug: (*slug).to_string(),
+                command: vec!["/nonexistent/agent".into()],
+                display: None,
+            })
+            .collect();
+        (
+            WebUiState {
+                backend: backend.clone(),
+                router: RouterInfo::default(),
+                started_at: Instant::now(),
+                card_config: CardConfig::default(),
+                agent_kinds: Arc::new(ConfigAgentKindProvider::new(sources)),
+                archive_retention_days: 30,
+                auth: crate::server::WebUiAuth::Off,
+                workspace_root: std::env::current_dir().unwrap_or_else(|_| ".".into()),
+                skills: Arc::new(UnwiredSkills),
+                build: crate::server::BuildInfo::unknown(),
+                tasks: Arc::new(crate::task_events::TaskEventHub::new()),
+                task_center_enabled: true,
+            },
+            backend,
+        )
+    }
+
+    async fn summary_json(state: WebUiState) -> serde_json::Value {
+        let resp = summary(State(state)).await;
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        serde_json::from_slice(&bytes).expect("summary body must be JSON")
+    }
+
+    fn acp_body(v: &serde_json::Value) -> &serde_json::Value {
+        v["execution_bodies"]
+            .as_array()
+            .expect("execution_bodies present")
+            .iter()
+            .find(|b| b["name"] == "acp")
+            .expect("acp body")
+    }
+
+    #[tokio::test]
+    async fn empty_catalogue_marks_the_acp_body_unavailable() {
+        let (state, _backend) = state(&[], None);
+        let v = summary_json(state).await;
+        let acp = acp_body(&v);
+        assert_eq!(acp["ok"], false, "{v}");
+        assert_eq!(acp["cause"], ACP_NO_AGENT_CAUSE, "{v}");
+        // 内置内核体的裁决不受影响（两体各报各的）。
+        let sebas = v["execution_bodies"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|b| b["name"] == "sebas")
+            .expect("sebas body");
+        assert_eq!(sebas["ok"], true, "{v}");
+    }
+
+    #[tokio::test]
+    async fn a_store_row_keeps_the_acp_body_available() {
+        let (state, _backend) = state(&[], Some(serde_json::json!({"agents": [{"id": "fakeacp"}]})));
+        let v = summary_json(state).await;
+        assert_eq!(acp_body(&v)["ok"], true, "{v}");
+    }
+
+    #[tokio::test]
+    async fn a_config_seed_keeps_the_acp_body_available() {
+        let (state, _backend) = state(&["fakeacp"], None);
+        let v = summary_json(state).await;
+        assert_eq!(acp_body(&v)["ok"], true, "{v}");
+    }
+
+    #[tokio::test]
+    async fn a_tombstoned_config_seed_does_not_count() {
+        let (state, _backend) = state(
+            &["fakeacp"],
+            Some(serde_json::json!({"agents": [], "deleted_ids": ["fakeacp"]})),
+        );
+        let v = summary_json(state).await;
+        assert_eq!(acp_body(&v)["ok"], false, "{v}");
+        assert_eq!(acp_body(&v)["cause"], ACP_NO_AGENT_CAUSE, "{v}");
     }
 }

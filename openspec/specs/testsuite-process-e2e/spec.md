@@ -22,7 +22,7 @@
 
 ### Requirement: 沙箱全隔离
 
-每个用例 MUST 运行在一次性沙箱内：以 `sebas`（无子命令）单进程形态启动工作台（fake agent 桩按需装配；需要场景模型时另起 `sebas fake-provider` 独立上游），配置文件落在 scratch 目录（含 media download_dir、acp sessions_dir/work_dir、workspace root、skills dir、service.webui host/port），端口 SHALL 不同于 9797；环境变量 MUST 把 `SEBAS_HOME` 与 `HOME` 钉进沙箱目录，MUST NOT 注入 `SEBAS_CORE_SECRET` 等通道变量。套件 MUST NOT 读写操作员真实 `~/.sebas`、真实凭据或占用其端口。套件 SHALL 断言沙箱内不出现通道痕迹：无 `run/` socket、无 channel secret、无 service-state 与 node registry 文件。
+每个用例 MUST 运行在一次性沙箱内：以 `sebas`（无子命令）单进程形态启动工作台（fake agent 桩按需装配；需要场景模型时另起 `sebas fake-provider` 独立上游），配置文件落在 scratch 目录（含 media download_dir、acp agents 的 driver/command、workspace root、skills dir、service.webui host/port），端口 SHALL 不同于 9797；环境变量 MUST 把 `SEBAS_HOME` 与 `HOME` 钉进沙箱目录，MUST NOT 注入 `SEBAS_CORE_SECRET` 等通道变量。套件 MUST NOT 读写操作员真实 `~/.sebas`、真实凭据或占用其端口。套件 SHALL 断言沙箱内不出现通道痕迹：无 `run/` socket、无 channel secret、无 service-state 与 node registry 文件。
 
 #### Scenario: 与操作员实例完全隔离
 
@@ -207,7 +207,7 @@ test 模型 journey 的价值在于其**证明力**，套件 SHALL 按以下标�
 
 ### Requirement: test 模型场景 journey（内置 agent 通路）
 
-套件 SHALL 以场景模型（`test/<scenario>`）驱动进程级验收 journey，覆盖核心功能集中**LLM 形状相关**的工作台能力，全程零真实凭据、零真实上游外呼；沙箱装配为单进程工作台（内置 agent 旅程无 agent 桩；ACP 通路旅程另配 `fake-acp-agent`），模型经 provider 配置走场景载体。载体 SHALL 是**进程内 fake provider**（`protocol = "fake"`：零进程、零端口、零凭据）或 `sebas fake-provider` 独立上游（需要 journal、`--scenario` 剧本或拨号透传断言时）；两种载体 SHALL 给出同一套场景形状。场景与被覆盖能力的对应关系 SHALL 按 `extend-test-model-scenarios` 的覆盖矩阵执行：
+套件 SHALL 以场景模型（`test/<scenario>`）驱动进程级验收 journey，覆盖核心功能集中**LLM 形状相关**的工作台能力，全程零真实凭据、零真实上游外呼；沙箱装配为单进程工作台（内置 agent 旅程无 agent 桩；ACP 通路旅程另配 `fake-acp-agent`），模型经 provider 配置走场景载体。载体 SHALL 是**进程内 fake provider**（`base_url = "fake://"`：零进程、零端口、零凭据）或 `sebas fake-provider` 独立上游（需要 journal、`--scenario` 剧本或拨号透传断言时）；两种载体 SHALL 给出同一套场景形状。场景与被覆盖能力的对应关系 SHALL 按 `extend-test-model-scenarios` 的覆盖矩阵执行：
 
 - **sebas kernel 工具环 journey**（`test/tool-use`）：tool_use → 权限请求 → 批准 → 工具执行 → tool_result → 终文本 → Done；
 - **并行权限 journey**（`test/tools-parallel`）：一回合多个 tool_use 各自产生独立权限请求，逐一批准/拒绝后回合继续；
@@ -271,6 +271,6 @@ test 模型 journey 的价值在于其**证明力**，套件 SHALL 按以下标�
 
 #### Scenario: 进程内 fake 载体跑通同一场景
 
-- **WHEN** 一条 journey 以 `protocol = "fake"` 的 provider 行驱动 `test/<scenario>` 回合
+- **WHEN** 一条 journey 以 `base_url = "fake://"` 的 provider 行驱动 `test/<scenario>` 回合
 - **THEN** 回合的块顺序、stop_reason 与确定性 usage 与 HTTP 假上游载体一致
 - **AND** 沙箱内没有任何假上游子进程，也没有真实上游外呼

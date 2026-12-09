@@ -213,25 +213,8 @@ export interface CardConfig {
 
 export interface ProviderInfo {
   name: string
-  /** 派生 preset 名；缺省 = 自定义 provider。 */
-  preset?: string | null
-  base_url_anthropic: string | null
-  base_url_openai_chat: string | null
-  base_url_openai_responses: string | null
-}
-
-/**
- * 模型条目的能力标记词表（redesign-provider-models-settings D2）。`text`
- * 隐含于每个条目、**不在 wire 上出现**；其余三个显式标注多模态输入能力。
- * 标记是纯展示/编辑用的元数据：不影响路由与请求准入。
- */
-export type ModelCapability = 'vision' | 'audio' | 'video'
-
-/** provider 模型列表的一个条目（redesign-provider-models-settings 1.1）：
- * 模型 id + 显式能力标记。遗留的裸字符串在读取侧归一化为 `tags: []`。 */
-export interface ProviderModelEntry {
-  id: string
-  tags: ModelCapability[]
+  /** config.toml `[provider.*]` 种子值（只读展示，不喂内核）。 */
+  base_url: string | null
 }
 
 /**
@@ -243,67 +226,39 @@ export interface ModelAliasEntry {
   upstream_model?: string
 }
 
-/** /api/providers 的 admin 列表条目（BFF 透传 core 状态库投影）。 */
+/** /api/providers 的列表行（BFF 透传 core 状态库投影）。 */
 export interface ProviderAdmin {
   name: string
-  preset?: string | null
-  base_url_anthropic: string | null
-  base_url_openai_chat: string | null
-  base_url_openai_responses: string | null
-  api_key_env: string | null
+  /** 内核唯一会拨的 Anthropic Messages 端点根；`fake://` = 进程内假上游。 */
+  base_url: string
+  /** 密钥只报是否已配置，原值永不出现在响应里。 */
   api_key_configured: boolean
-  models: ProviderModelEntry[]
-  /** 条目上存的默认 model（编辑回填用；null = 未设）。 */
-  default_model?: string | null
-  /** 协议偏好（auto/anthropic/openai；编辑回填用）。 */
-  protocol?: string | null
-  /** 上游 model id 改名映射（Advanced 编辑用；null/缺省 = 未设）。 */
-  model_map?: Record<string, string> | null
+  /** 模型 id 列表（强→弱，首条是默认模型）。 */
+  models: string[]
+  /** 该行能否被内核解析；`false` 时 `reason` 点名原因（存量脏行）。 */
+  usable: boolean
+  reason: string | null
 }
 
 /** （fix-webui-qa-findings M7）config.toml 种子 provider 行（Models 页只读视图）。 */
 export interface ConfigSeededProvider {
   name: string
-  preset?: string | null
-  base_url_anthropic: string | null
-  base_url_openai_chat: string | null
-  base_url_openai_responses: string | null
+  base_url: string | null
   source: 'config'
   editable: false
   /** store 已有同名行 = store 赢（运行时权威），config 行仅存档语义。 */
   also_in_store: boolean
 }
-/** /api/provider-presets 的条目（内置 preset 表只读视图，跟随代码）。 */
-export interface ProviderPreset {
-  name: string
-  base_url_anthropic: string | null
-  base_url_openai_chat: string | null
-  base_url_openai_responses: string | null
-  api_key_env: string
-  /** 该 preset 的 `api_key_env` 在工作台进程里是否已设置为非空；缺省 = 未声明，按 false 处理。 */
-  api_key_env_set?: boolean
-  models: ProviderModelEntry[]
-}
 
-/** provider 创建/编辑 payload（admin API 的键值子集）。`models` 是模型条目
- *  目录（条目对象数组；add-fetch-models 起抓取结果的挑选经普通编辑写入）。
- *
- *  （revamp-provider-editor 4.1/5.1）编辑路径的 `PUT` 是 merge：缺省的键保留
- *  旧值、显式 `null`/空串清除该键，所以载荷**只带用户实际编辑过的键**，隐藏
- *  字段（`protocol` / `model_map` / 两个 OpenAI 槽）绝不靠前端回填。`api_key`
- *  是例外：缺省或空串保留旧 key，仅 `null` 清除（编辑态「清除已保存的 key」）。 */
+/** provider 创建/编辑 payload：条目只有三个字段（`name` 是映射键，服务端从
+ *  条目里剥掉）。`api_key` 空串 = 匿名；编辑时留空 = 保留库里的旧值
+ *  （`base_url` 改成 `fake://` 时旧值不再继承）。 */
 export interface ProviderPayload {
   name?: string
-  preset?: string
-  base_url_anthropic?: string
-  base_url_openai_chat?: string
-  base_url_openai_responses?: string
-  api_key?: string | null
-  api_key_env?: string
-  default_model?: string
-  protocol?: string
-  model_map?: Record<string, string>
-  models?: ProviderModelEntry[]
+  base_url: string
+  api_key?: string
+  /** 模型 id 列表，强→弱，首条是默认模型；`fake://` 行可留空。 */
+  models: string[]
 }
 
 export interface RouterInfo {
@@ -598,9 +553,9 @@ export interface AgentKindInfo {
   driver_raw?: string
   /**
    * （fix-webui-qa-round14 4.8，D-4-4）store 行的存量启动 path（未兜底）：
-   * 编辑表单切「启动定义」到 claude 形态时 path 预填以它——不得以硬编码
-   * `claude` 覆盖存量值（agent-settings「以存储值预填」明文）。键缺省 =
-   * 未设置（config 种子行 / 内置行不携带）。
+   * 编辑表单的「自定义 ACP 命令」以它（加存量参数）预填——不得以硬编码
+   * `opencode` 覆盖存量 argv[0]（agent-settings「以存储值预填」明文）。键
+   * 缺省 = 未设置（config 种子行 / 内置行不携带）。
    */
   path_raw?: string
   args?: string[]
@@ -615,9 +570,10 @@ export interface AgentKindInfo {
 
 /**
  * agents 域 mutation 的 launch 定义载荷（add-agent-settings-and-session-titles
- * 5.3）：与 core 校验词表逐字对齐。`driver` 封闭于 `claude` | `acp`（opencode
- * 是表单预设 = `acp` + `["opencode","acp"]`，不是驱动）。POST 需要完整定义；
- * PUT 是**部分更新**——只提交改动面，未提交的字段保留存量，显式 `null` 清除。
+ * 5.3）：与 core 校验词表逐字对齐。`driver` 封闭于 `acp`（opencode 是表单
+ * 预设 = `driver: "acp"` + `path: "opencode"` + `args: ["acp"]`，不是驱动）。
+ * POST 需要完整定义；PUT 是**部分更新**——只提交改动面，未提交的字段保留
+ * 存量，显式 `null` 清除。
  */
 export interface AgentLaunchPayload {
   driver: string
@@ -928,7 +884,6 @@ const NOTIFY_EXEMPT_PATHS: RegExp[] = [
   /^\/api\/agents$/, // 新建会话对话框 / composer 目录（「目录不可用」内联态）
   /^\/api\/skills(\/|$)/,
   /^\/api\/providers(\/|$)/, // 含 /probe 抓模型（settings 表单内联）
-  /^\/api\/provider-presets$/,
   /^\/api\/provider-defaults$/, // settings + 新建会话对话框（目录不可用态）
   // composer 提交与回合内控制（composer / turn-stream / review-card 内联）。
   /^\/api\/sessions\/[^/]+\/(message|model|mode|cancel|pending|activate)/,
@@ -1402,7 +1357,7 @@ export const api = {
       `/api/sessions/${encodedKey}/activate`,
     ),
 
-  // Provider 管理（BFF → core 状态库；preset 表跟随代码）。
+  // Provider 管理（BFF → core 状态库）。
   // `model_aliases` 随本读面下发（composer 模型选择面的别名并入项）。
   providers: () =>
     get<{
@@ -1419,19 +1374,21 @@ export const api = {
     get<{ default_provider: string | null; default_model: string | null }>(
       '/api/provider-defaults',
     ),
-  /**
-   * 内置 preset 表（只读，跟随代码）。`fake_entry_enabled` 是
-   * （revamp-provider-editor 3.1）下发的 UI fake 入口门：缺省 = 未声明，按
-   * 关闭处理，调用方不得假定它一定存在。
-   */
-  providerPresets: () =>
-    get<{ presets: ProviderPreset[]; fake_entry_enabled?: boolean }>('/api/provider-presets'),
   providerCreate: (payload: ProviderPayload) =>
     post<{ created: string }>('/api/providers', payload),
   providerUpdate: (name: string, payload: ProviderPayload) =>
     put<{ updated: string }>(`/api/providers/${encodeURIComponent(name)}`, payload),
   providerDelete: (name: string) =>
     del<{ deleted: string }>(`/api/providers/${encodeURIComponent(name)}`),
+  /** 设默认 `(provider, model)`；`model` 省略 = 不钉模型（服务端存 null，
+   *  解析时回落该行模型面首条）。 */
+  providerDefaultsSet: (payload: { provider: string; model?: string }) =>
+    put<{ default_provider: string; default_model: string | null }>(
+      '/api/provider-defaults',
+      payload,
+    ),
+  providerDefaultsClear: () =>
+    del<{ default_provider: null; default_model: null }>('/api/provider-defaults'),
   /**
    * （add-fetch-models）从 provider 官方 base url 抓取 model id 列表。core
    * 只读 GET，**不落库**：返回的 ids 仅用于呈现，挑选某个 id 才是普通编辑
@@ -1443,19 +1400,13 @@ export const api = {
       `/api/providers/${encodeURIComponent(name)}/probe`,
     ),
   /**
-   * （revamp-provider-editor 8.1）草稿探测 `POST /api/providers/probe-draft`：
-   * 用编辑器里**尚未入库**的端点与凭据试探上游，打 `{base_url}/v1/models`。
-   * 只读、不落库；失败抛 ApiError（message 是净化后的原因，绝无 key 材料）。
-   * `protocol = "fake"` 的草稿没有上游——路由直接回场景模型清单（零网络、
-   * 零凭据）。未填 key 时不带 `api_key` 键，上游请求也就没有 auth 头。
-   * **绝不携带 `api_key_env`**：草稿探测路由不解析环境变量（按名字读进程环境
-   * 会把凭据送到客户端指定的 URL），env 名只在保存后由内核解析。
+   * 草稿行（**未落库**）抓模型：新建表单里先填端点与 key 就能拿到模型面，
+   * 不必先猜一个 id 存进去再改。同一套校验与同一套请求头，**不写状态库**；
+   * `fake://` 短路回场景模型清单。失败抛 ApiError，message 是净化后的原因
+   * （状态码/类别，绝无密钥材料）。
    */
-  probeDraft: (draft: {
-    base_url: string
-    api_key?: string
-    protocol?: string
-  }) => post<{ models: string[] }>('/api/providers/probe-draft', draft),
+  probeDraft: (draft: { base_url: string; api_key?: string }) =>
+    post<{ models: string[] }>('/api/providers/probe-draft', draft),
 
   // Project registry (Workbench left rail).
   projects,

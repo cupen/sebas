@@ -1462,19 +1462,16 @@ impl NativeAgentBackend {
         mode: SessionMode,
         task_id: Option<String>,
     ) -> Result<ChannelKey, SessionRejection> {
-        if self.assembly.unavailable_cause().is_some() {
-            // 操作者可能在进程启动后刚注册了 provider（`POST /api/providers`
-            // 已把 `/api/summary` 翻成可达）：重读注册表再判定，让「报告
-            // 可达」与「能建会话」同源（own-sebas-agent 5.4）。注入装配的
-            // `refresh()` 是无操作。
-            self.assembly.refresh().await;
-            if let Some(cause) = self.assembly.unavailable_cause() {
-                // fix-webui-detached-status：执行体侧拒绝不再冒充"核心不可达"。
-                return Err(SessionRejection::BackendUnavailable {
-                    backend: "sebas".into(),
-                    cause,
-                });
-            }
+        // 每次 spawn 前重读注册表再判定（注入装配的 `refresh()` 是无操作）：
+        // 操作者注册 / 改 / 删 provider 后无需重启即生效，让「报告可达」与
+        // 「能建会话」同源（own-sebas-agent 5.4）。
+        self.assembly.refresh().await;
+        if let Some(cause) = self.assembly.unavailable_cause() {
+            // fix-webui-detached-status：执行体侧拒绝不再冒充"核心不可达"。
+            return Err(SessionRejection::BackendUnavailable {
+                backend: "sebas".into(),
+                cause,
+            });
         }
         let workdir: PathBuf = match project_dir.as_ref() {
             Some(dir) => {
@@ -1641,14 +1638,12 @@ impl NativeAgentBackend {
                 Some(_) => {}
             }
         }
-        if self.assembly.unavailable_cause().is_some() {
-            self.assembly.refresh().await;
-            if let Some(cause) = self.assembly.unavailable_cause() {
-                return Err(SessionRejection::BackendUnavailable {
-                    backend: "sebas".into(),
-                    cause,
-                });
-            }
+        self.assembly.refresh().await;
+        if let Some(cause) = self.assembly.unavailable_cause() {
+            return Err(SessionRejection::BackendUnavailable {
+                backend: "sebas".into(),
+                cause,
+            });
         }
         let (key, rx, provider_name) = {
             let mut g = self.sessions.write().await;
@@ -2345,13 +2340,11 @@ impl SessionBackend for NativeAgentBackend {
     async fn reachability(&self) -> Reachability {
         // 与 [`Self::open_session`] 同一判定：报告与 spawn 同源。启动时注册表
         // 为空、操作者随后注册 provider → 重读一次即翻成可达。
-        if self.assembly.unavailable_cause().is_some() {
-            self.assembly.refresh().await;
-            if let Some(cause) = self.assembly.unavailable_cause() {
-                // A1.1: this seam only knows "the agent is unavailable right now"
-                // — the generic runtime-down shape of the three-way enum.
-                return Reachability::Disconnected { cause };
-            }
+        self.assembly.refresh().await;
+        if let Some(cause) = self.assembly.unavailable_cause() {
+            // A1.1: this seam only knows "the agent is unavailable right now"
+            // — the generic runtime-down shape of the three-way enum.
+            return Reachability::Disconnected { cause };
         }
         Reachability::Reachable
     }
@@ -2694,7 +2687,7 @@ impl SessionBackend for DualSessionBackend {
     }
 
     // make-core-own-provider-data 3.1：状态库域不属于任何一个执行体（provider
-    // /aliases/settings/projects/presets 是 core 持有的共享数据）。复合后端
+    // /aliases/settings/projects 是 core 持有的共享数据）。复合后端
     // 必须转发到承载状态库的一侧（acp 桥，内嵌形态即 InProcessBackend→
     // engine），否则内嵌 webui 的 provider 管理面会误报不可达。native 侧
     // 不持有状态库。
@@ -3149,14 +3142,13 @@ mod tests {
     }
 
     /// （own-sebas-agent 5.4 修复）spawn 与可用性同源：启动时注册表为空 →
-    /// `open_session` 以 typed cause 拒绝；操作者随后注册 provider（槽位整体
-    /// 替换）后，同一装配面的 spawn 立即放行——无需重启。
+    /// `open_session` 以 typed cause 拒绝；操作者随后把 provider 写进注册表，
+    /// 下一次 spawn 重读即放行——无需重启。
     #[tokio::test]
     async fn open_session_rechecks_registry_after_provider_registration() {
         // 空注册表（内存引擎，无网络、无真实状态库）。
         let _engine = sebas_dispatch::test_engine::install_fresh();
         let assembly = registry_assembly();
-        assembly.apply_provider(None);
         let backend = NativeAgentBackend::with_assembly(assembly.clone());
 
         // 空注册表 → 执行体不可用，cause 是操作者语言。
@@ -3172,21 +3164,29 @@ mod tests {
             other => panic!("expected BackendUnavailable, got {other:?}"),
         }
 
-        // 操作者注册 provider → 同一装配面立即放行（空 prompt = 占位创建，
-        // 不开轮、不碰网络）。
-        assembly.apply_provider(Some(crate::provider_resolution::ResolvedProvider {
-            name: "deepseek".into(),
-            base_url: "https://api.deepseek.com/anthropic".into(),
-            api_key: "sk-ds".into(),
-            default_model: "ds-chat".into(),
-            available_models: vec!["ds-chat".into()],
-            fake: false,
-        }));
+        // 操作者经写路径注册 provider → 下一次 spawn 重读注册表即放行（空
+        // prompt = 占位创建，不开轮、不碰网络）。
+        let engine = sebas_dispatch::state_store::engine().expect("memory engine installed");
+        sebas_dispatch::state_store::providers_mutation(
+            engine,
+            &serde_json::json!({
+                "op": "put",
+                "name": "deepseek",
+                "item": {
+                    "base_url": "https://api.deepseek.com/anthropic",
+                    "api_key": "sk-ds",
+                    "models": ["ds-chat"],
+                },
+            }),
+        )
+        .await
+        .expect("register provider");
         let key = backend
             .open_session(String::new(), None, None, SessionMode::Ask, None)
             .await
             .expect("注册 provider 后必须可建会话");
         assert_eq!(key.channel_str(), "feishu");
+        assert_eq!(assembly.default_model(), "ds-chat", "槽位跟随注册表");
         backend.close(key).await.unwrap();
     }
 
@@ -3578,8 +3578,9 @@ mod tests {
             providers.insert(
                 "deepseek".to_string(),
                 serde_json::json!({
-                    "base_url_anthropic": "https://api.deepseek.com/anthropic",
+                    "base_url": "https://api.deepseek.com/anthropic",
                     "api_key": "sk-ds-ready",
+                    "models": ["ds-chat"],
                 })
                 .as_object()
                 .cloned()
@@ -3587,9 +3588,6 @@ mod tests {
             );
             let state = sebas_dispatch::state_store::PersistedState {
                 providers,
-                mode: sebas_dispatch::provider_state::ProviderMode::Direct {
-                    provider: "deepseek".into(),
-                },
                 default_selection: Some(sebas_domain::provider::DefaultSelection::new(
                     "deepseek",
                 )),

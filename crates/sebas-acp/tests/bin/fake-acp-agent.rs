@@ -126,6 +126,14 @@
 //!   `session/new`/`session/load` with `currentValue = <first>`.
 //! - `--reject-model m` → `session/set_config_option` for `m` is answered with
 //!   an RPC error (invalid model).
+//! - `--mode-options ask,plan,…` → advertise a `modes` state on
+//!   `session/new`/`session/load` (`currentModeId` = the first id) and accept
+//!   `session/set_mode` for every advertised id. Without this flag the stub
+//!   advertises **no** session modes — an agent that does not support mode
+//!   selection at all.
+//! - `--reject-mode <id>` → `session/set_mode` for that id is answered with an
+//!   RPC error (invalid mode id). Ids that were never advertised are rejected
+//!   the same way: a real agent does not accept a mode it does not offer.
 //! - `--commands "goal:<hint>,compact"` → advertise that command table after
 //!   `session/new` / `session/load` and again on EVERY `session/prompt`.
 //! - `--advertise-commands` → shorthand for `--commands "goal,compact"` (used
@@ -150,6 +158,7 @@
 //! New facts (append-only; relays assert them offline):
 //!
 //! ```text
+//! {"method":"session/set_mode","session_id":"<ACP session id>","mode_id":"<id>"}
 //! {"method":"session/prompt","prompt":"<raw prompt text>"}
 //! {"method":"session/cancel","session_id":"<ACP session id>"}
 //! {"method":"session/request_permission","request_id":"<tool_call_id>","tool_name":"<title>","args":<raw_input>}
@@ -167,9 +176,10 @@ use agent_client_protocol::schema::v1::{
     LoadSessionRequest, LoadSessionResponse, NewSessionRequest, NewSessionResponse,
     PermissionOption, PermissionOptionKind, PromptRequest, PromptResponse,
     RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse,
-    SessionConfigOption, SessionConfigOptionCategory, SessionConfigSelectOption,
-    SetSessionConfigOptionRequest, SetSessionConfigOptionResponse, StopReason, TextContent,
-    ToolCall, ToolCallContent, ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields,
+    SessionConfigOption, SessionConfigOptionCategory, SessionConfigSelectOption, SessionMode,
+    SessionModeState, SetSessionConfigOptionRequest, SetSessionConfigOptionResponse,
+    SetSessionModeRequest, SetSessionModeResponse, StopReason, TextContent, ToolCall,
+    ToolCallContent, ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields,
     UnstructuredCommandInput,
 };
 use agent_client_protocol::schema::v1::{SessionNotification, SessionUpdate};
@@ -183,6 +193,7 @@ const NEW_SESSION: &str = "session/new";
 const LOAD_SESSION: &str = "session/load";
 const PROMPT: &str = "session/prompt";
 const SET_CONFIG_OPTION: &str = "session/set_config_option";
+const SET_MODE: &str = "session/set_mode";
 
 /// Scripted argv, parsed once at startup.
 struct Flags {
@@ -195,6 +206,8 @@ struct Flags {
     delta_gap_ms: u64,
     model_options: Vec<String>,
     reject_models: Vec<String>,
+    mode_options: Vec<String>,
+    reject_modes: Vec<String>,
     commands_spec: Option<String>,
     advertise_commands: bool,
     default_reply: Option<String>,
@@ -212,6 +225,8 @@ impl Default for Flags {
             delta_gap_ms: 0,
             model_options: Vec::new(),
             reject_models: Vec::new(),
+            mode_options: Vec::new(),
+            reject_modes: Vec::new(),
             commands_spec: None,
             advertise_commands: false,
             default_reply: None,
@@ -327,6 +342,21 @@ fn model_config_options(model_options: &[String]) -> Option<Vec<SessionConfigOpt
     ])
 }
 
+/// Build the `modes` state advertised on new/load responses when
+/// `--mode-options` was given: `currentModeId` = the first id, `availableModes`
+/// = every id (same convention as `model_config_options`). `None` = the stub
+/// advertises no session modes at all.
+fn mode_state(mode_options: &[String]) -> Option<SessionModeState> {
+    let first = mode_options.first()?;
+    Some(SessionModeState::new(
+        first.clone(),
+        mode_options
+            .iter()
+            .map(|id| SessionMode::new(id.clone(), id.clone()))
+            .collect(),
+    ))
+}
+
 /// Append-only JSONL journal. Cloned into every handler; `None` = no journal.
 #[derive(Clone, Default)]
 struct Journal(Option<std::sync::Arc<PathBuf>>);
@@ -370,6 +400,15 @@ impl Journal {
             json_str(session_id),
             json_str(config_id),
             json_str(value),
+        ));
+    }
+
+    /// `session/set_mode` line.
+    fn set_mode(&self, session_id: &str, mode_id: &str) {
+        self.write(&format!(
+            r#"{{"method":"{SET_MODE}","session_id":{},"mode_id":{}}}"#,
+            json_str(session_id),
+            json_str(mode_id),
         ));
     }
 
@@ -478,6 +517,17 @@ fn parse_flags() -> Flags {
                     flags.reject_models.push(m);
                 }
             }
+            "--mode-options" => {
+                flags.mode_options = args
+                    .next()
+                    .map(|s| s.split(',').map(str::to_string).collect())
+                    .unwrap_or_default();
+            }
+            "--reject-mode" => {
+                if let Some(m) = args.next() {
+                    flags.reject_modes.push(m);
+                }
+            }
             "--commands" => flags.commands_spec = args.next(),
             "--advertise-commands" => flags.advertise_commands = true,
             // 缺省回复文案覆盖（缺值 / 空串 = 不覆盖，仍回显会话 id）。
@@ -531,6 +581,11 @@ async fn run(flags: Flags, commands: Vec<AvailableCommand>) {
     let model_config_load = model_config.clone();
     let model_config_set = model_config.clone();
     let reject_models = flags.reject_models.clone();
+    let modes = mode_state(&flags.mode_options);
+    let modes_new = modes.clone();
+    let modes_load = modes.clone();
+    let mode_options = flags.mode_options.clone();
+    let reject_modes = flags.reject_modes.clone();
     let commands_new = commands.clone();
     let commands_load = commands.clone();
     let commands_prompt = commands.clone();
@@ -591,6 +646,9 @@ async fn run(flags: Flags, commands: Vec<AvailableCommand>) {
                     if let Some(opts) = &model_config_new {
                         resp = resp.config_options(opts.clone());
                     }
+                    if let Some(state) = &modes_new {
+                        resp = resp.modes(state.clone());
+                    }
                     // session-slash-commands 1.3：会话建立后立即广告命令表。
                     if !commands_new.is_empty() {
                         let _ = cx.send_notification(SessionNotification::new(
@@ -620,6 +678,9 @@ async fn run(flags: Flags, commands: Vec<AvailableCommand>) {
                             let mut resp = LoadSessionResponse::new();
                             if let Some(opts) = &model_config_load {
                                 resp = resp.config_options(opts.clone());
+                            }
+                            if let Some(state) = &modes_load {
+                                resp = resp.modes(state.clone());
                             }
                             // session-slash-commands 1.3：load 后同样广告。
                             if !commands_load.is_empty() {
@@ -675,6 +736,27 @@ async fn run(flags: Flags, commands: Vec<AvailableCommand>) {
                             );
                     }
                     responder.respond(SetSessionConfigOptionResponse::new(opts))
+                }
+            },
+            agent_client_protocol::on_receive_request!(),
+        )
+        .on_receive_request(
+            {
+                let journal = journal.clone();
+                async move |req: SetSessionModeRequest, responder, _cx| {
+                    let mode_id = req.mode_id.0.to_string();
+                    journal.set_mode(&req.session_id.to_string(), &mode_id);
+                    // 脚本化拒绝与「未广告的 id」同款：真实 agent 不会接受
+                    // 自己没提供的 mode。
+                    if reject_modes.iter().any(|m| m == &mode_id)
+                        || !mode_options.iter().any(|m| m == &mode_id)
+                    {
+                        responder.respond_with_error(
+                            AcpError::invalid_params().data("invalid mode id"),
+                        )?;
+                        return Ok(());
+                    }
+                    responder.respond(SetSessionModeResponse::new())
                 }
             },
             agent_client_protocol::on_receive_request!(),

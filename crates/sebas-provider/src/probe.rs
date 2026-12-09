@@ -1,28 +1,17 @@
-//! Model 列表抓取（add-fetch-models D1/D4）：自旧 router admin probe 面
-//! （`/admin/providers/{name}/probe` 的 `fetch_models`，已被
-//! make-core-own-provider-data 下线）抽取的可复用实现。core 的 providers 域
-//! 抓取 op 直调本模块，不重复实现协议形状。
+//! Model 列表抓取：单端点、一次只读 GET、5s 硬上界。
 //!
-//! 契约（specs delta 原文口径）：
-//! - URL 候选顺序：`{base_url_openai_chat}/models` →
-//!   `{base_url_openai_responses}/models` → `{base_url_anthropic}/v1/models`。
-//!   **只按槽位有无选一个 URL**——失败不回退其他槽位（provider-management
-//!   spec「single-URL probe choice」scenario；design D4 明确否决跨候选重试）。
-//! - 一次只读 GET，5s 总超时，无重试（D4：one bounded, sanitized call）。
-//! - 解析只认 `data[].id`（OpenAI 与 Anthropic envelope 同形状）。
-//! - 错误串脱敏：只含状态码/类别，绝不含 key 与上游 body 内容。
+//! provider 行只有一个 `base_url`（内置内核唯一会拨的 Anthropic Messages 根），
+//! 探测目标因此也只有一个：[`models_url`] 拼出的 `{base_url}/v1/models`，带
+//! `x-api-key`（匿名行为空串）与 `anthropic-version`——与 `sebas-llm` 的回合
+//! 客户端同一套头。**没有候选列表、不回退**：失败就如实失败。
+//!
+//! 错误串脱敏：只含状态码/类别，绝不含 key 与上游 body 内容。
 
 use serde_json::Value;
 use std::time::Duration;
 
-/// 抓取目标 base url 的协议族（决定 `/models` 的追加形状）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FetchBaseKind {
-    /// OpenAI 家族：`{base}/models`。
-    OpenAi,
-    /// Anthropic：`{base}/v1/models`。
-    Anthropic,
-}
+/// 探测与回合共用的 Anthropic 版本头。
+pub const ANTHROPIC_VERSION: &str = "2023-06-01";
 
 /// 单次抓取的超时上限（provider-management spec「5 s timeout」）。
 pub const FETCH_TIMEOUT: Duration = Duration::from_secs(5);
@@ -36,7 +25,6 @@ pub fn fetch_client() -> reqwest::Client {
         .unwrap_or_default()
 }
 
-/// 去掉末尾 `/`（反复 normalize 到单一 url 拼接；与旧卡片 helper 同规则）。
 fn trim_trailing_slash(s: &str) -> &str {
     let mut end = s.len();
     while end > 0 && s.as_bytes()[end - 1] == b'/' {
@@ -45,58 +33,33 @@ fn trim_trailing_slash(s: &str) -> &str {
     &s[..end]
 }
 
-/// 槽位优先级解析：openai_chat → openai_responses → anthropic。三槽全空 →
-/// `None`（调用方回 typed rejection naming that reason，且不发上游请求）。
-pub fn resolve_fetch_url(
-    base_url_openai_chat: Option<&str>,
-    base_url_openai_responses: Option<&str>,
-    base_url_anthropic: Option<&str>,
-) -> Option<(String, FetchBaseKind)> {
-    fn nonempty(s: Option<&str>) -> Option<&str> {
-        s.map(str::trim).filter(|s| !s.is_empty())
-    }
-    if let Some(base) = nonempty(base_url_openai_chat) {
-        return Some((
-            format!("{}/models", trim_trailing_slash(base)),
-            FetchBaseKind::OpenAi,
-        ));
-    }
-    if let Some(base) = nonempty(base_url_openai_responses) {
-        return Some((
-            format!("{}/models", trim_trailing_slash(base)),
-            FetchBaseKind::OpenAi,
-        ));
-    }
-    if let Some(base) = nonempty(base_url_anthropic) {
-        return Some((
-            format!("{}/v1/models", trim_trailing_slash(base)),
-            FetchBaseKind::Anthropic,
-        ));
-    }
-    None
+/// 模型列表 URL：尾斜杠归一后拼 `/v1/models`（多根尾斜杠不产生 `//models`）。
+pub fn models_url(base_url: &str) -> String {
+    format!("{}/v1/models", trim_trailing_slash(base_url.trim()))
 }
 
-/// GET 上游 model 列表（OpenAI `data[].id` / Anthropic `data[].id` 两种形状）。
-/// 错误串脱敏：只含状态码/类别，不含 key 与 body。解析不出 `data` 数组 →
-/// 空 Vec（HTTP 200 下的真实空列表；调用方决定呈现口径）。
+/// GET 上游 model 列表（`data[].id`）。错误串脱敏：只含状态码/类别，不含 key
+/// 与 body。解析不出 `data` 数组 → 空 Vec（HTTP 200 下的真实空列表；调用方
+/// 决定呈现口径）。
 pub async fn fetch_models(
     client: &reqwest::Client,
     url: &str,
     key: Option<&str>,
 ) -> Result<Vec<String>, String> {
-    // D4 的硬上界在调用层执行：builder 失败退化出的默认客户端也不会越过 5s。
+    // 5s 硬上界在调用层执行：builder 失败退化出的默认客户端也不会越过它。
     let send = async {
-        let mut req = client.get(url);
-        if let Some(k) = key {
-            req = req.bearer_auth(k);
-        }
-        req.send().await
+        client
+            .get(url)
+            .header("x-api-key", key.unwrap_or_default())
+            .header("anthropic-version", ANTHROPIC_VERSION)
+            .send()
+            .await
     };
     let resp = match tokio::time::timeout(FETCH_TIMEOUT, send).await {
         Ok(Ok(resp)) => resp,
         Ok(Err(e)) => {
-            // reqwest 错误文本可能带 URL（不含 key——key 走 Authorization 头），
-            // 但也可能带代理/IO 细节；这里只保留类别 + 状态码（若有）。
+            // reqwest 错误文本可能带 URL（不含 key——key 走请求头），但也可能
+            // 带代理/IO 细节；这里只保留类别 + 状态码（若有）。
             let cat = if e.is_timeout() {
                 "超时"
             } else if e.is_connect() {
@@ -138,99 +101,100 @@ pub async fn fetch_models(
 mod tests {
     use super::*;
 
-    /// 槽位优先级：chat > responses > anthropic；全空 → None。
     #[test]
-    fn resolve_fetch_url_follows_slot_priority() {
-        let (url, kind) = resolve_fetch_url(
-            Some("https://chat.example/v1"),
-            Some("https://resp.example/v1"),
-            Some("https://anth.example"),
-        )
-        .unwrap();
-        assert_eq!(url, "https://chat.example/v1/models");
-        assert_eq!(kind, FetchBaseKind::OpenAi);
-
-        let (url, kind) = resolve_fetch_url(
-            None,
-            Some("https://resp.example/v1"),
-            Some("https://anth.example"),
-        )
-        .unwrap();
-        assert_eq!(url, "https://resp.example/v1/models");
-        assert_eq!(kind, FetchBaseKind::OpenAi);
-
-        let (url, kind) = resolve_fetch_url(None, None, Some("https://anth.example/")).unwrap();
-        assert_eq!(url, "https://anth.example/v1/models");
-        assert_eq!(kind, FetchBaseKind::Anthropic);
-
-        assert!(resolve_fetch_url(None, None, None).is_none());
-        // 空白串视同未配置。
-        assert!(resolve_fetch_url(Some("  "), Some(""), None).is_none());
+    fn models_url_appends_the_anthropic_path() {
+        assert_eq!(models_url("https://api.example"), "https://api.example/v1/models");
+        assert_eq!(
+            models_url(" https://api.example/anthropic/ "),
+            "https://api.example/anthropic/v1/models"
+        );
     }
 
-    /// 尾斜杠 normalize：多根尾斜杠归一，不产生 `//models`。
+    /// 尾斜杠 normalize：多根尾斜杠归一，不产生 `//models`。`base_url` 里的
+    /// `/v1` 不做特殊处理——回合客户端同样无条件拼 `/v1/messages`，探测与回合
+    /// 因此对同一个 base_url 给出同一种结果（写错就一起失败，不各错各的）。
     #[test]
-    fn resolve_fetch_url_trims_trailing_slashes() {
-        let (url, _) =
-            resolve_fetch_url(Some("https://api.example.com/v1///"), None, None).unwrap();
-        assert_eq!(url, "https://api.example.com/v1/models");
+    fn models_url_trims_trailing_slashes() {
+        assert_eq!(
+            models_url("https://api.example.com///"),
+            "https://api.example.com/v1/models"
+        );
+        assert_eq!(
+            models_url("https://api.example.com/v1"),
+            "https://api.example.com/v1/v1/models"
+        );
     }
 
-    /// fetch_models：HTTP 200 + `data[].id` → id 列表（本地内存 mock，无外联）。
-    #[tokio::test]
-    async fn fetch_models_parses_data_ids() {
+    /// 本地内存 mock（无外联）：把收到的请求头交回测试，回固定响应。
+    fn serve_once(status_line: &str, body: &str) -> (String, std::sync::mpsc::Receiver<String>) {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let response = format!(
+            "{status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
         std::thread::spawn(move || {
             use std::io::{Read, Write};
             for stream in listener.incoming().flatten() {
                 let mut s = stream;
-                let mut buf = [0u8; 2048];
-                let _ = s.read(&mut buf);
-                let body = r#"{"object":"list","data":[{"id":"m-one"},{"id":"m-two"}]}"#;
-                let resp = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                    body.len(),
-                    body
-                );
-                let _ = s.write_all(resp.as_bytes());
+                let mut buf = [0u8; 4096];
+                let n = s.read(&mut buf).unwrap_or(0);
+                let _ = tx.send(String::from_utf8_lossy(&buf[..n]).to_string());
+                let _ = s.write_all(response.as_bytes());
             }
         });
-        let client = fetch_client();
-        let models = fetch_models(&client, &format!("http://{addr}/v1/models"), Some("sk-x"))
+        (format!("http://{addr}/v1/models"), rx)
+    }
+
+    fn received(rx: &std::sync::mpsc::Receiver<String>) -> String {
+        rx.recv_timeout(std::time::Duration::from_secs(5))
+            .expect("upstream received a request")
+    }
+
+    #[tokio::test]
+    async fn fetch_models_parses_data_ids_with_anthropic_headers() {
+        let (url, rx) = serve_once(
+            "HTTP/1.1 200 OK",
+            r#"{"data":[{"id":"m-one"},{"id":"m-two"}]}"#,
+        );
+        let models = fetch_models(&fetch_client(), &url, Some("sk-x"))
             .await
             .expect("200 with data[] parses");
         assert_eq!(models, vec!["m-one".to_string(), "m-two".to_string()]);
+
+        let request = received(&rx).to_ascii_lowercase();
+        assert!(request.contains("x-api-key: sk-x"), "{request}");
+        assert!(
+            request.contains(&format!("anthropic-version: {ANTHROPIC_VERSION}")),
+            "{request}"
+        );
     }
 
-    /// fetch_models：非 2xx → 只含状态码的错误（不带 body、不带 key）。
+    /// 匿名行（无 key）仍带 `x-api-key` 头且值为空——与回合客户端同一形状。
+    #[tokio::test]
+    async fn anonymous_fetch_sends_an_empty_key_header() {
+        let (url, rx) = serve_once("HTTP/1.1 200 OK", r#"{"data":[]}"#);
+        let models = fetch_models(&fetch_client(), &url, None)
+            .await
+            .expect("anonymous 200 parses");
+        assert!(models.is_empty());
+        let request = received(&rx).to_ascii_lowercase();
+        assert!(request.contains("x-api-key:"), "{request}");
+        assert!(!request.contains("sk-"), "no key material: {request}");
+    }
+
+    /// 非 2xx → 只含状态码的错误（不带 body、不带 key）。
     #[tokio::test]
     async fn fetch_models_sanitizes_error_status() {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        std::thread::spawn(move || {
-            use std::io::{Read, Write};
-            for stream in listener.incoming().flatten() {
-                let mut s = stream;
-                let mut buf = [0u8; 2048];
-                let _ = s.read(&mut buf);
-                let body = r#"{"error":"secret-upstream-detail"}"#;
-                let resp = format!(
-                    "HTTP/1.1 401 Unauthorized\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                    body.len(),
-                    body
-                );
-                let _ = s.write_all(resp.as_bytes());
-            }
-        });
-        let client = fetch_client();
-        let err = fetch_models(
-            &client,
-            &format!("http://{addr}/v1/models"),
-            Some("sk-leaky"),
-        )
-        .await
-        .expect_err("401 must be an error");
+        let (url, _rx) = serve_once(
+            "HTTP/1.1 401 Unauthorized",
+            r#"{"error":"secret-upstream-detail"}"#,
+        );
+        let err = fetch_models(&fetch_client(), &url, Some("sk-leaky"))
+            .await
+            .expect_err("401 must be an error");
         assert!(err.contains("401"), "error names the status: {err}");
         assert!(
             !err.contains("secret-upstream-detail"),
@@ -239,12 +203,11 @@ mod tests {
         assert!(!err.contains("sk-leaky"), "no key material: {err}");
     }
 
-    /// fetch_models：连接不通 → 类别化错误（不 panic、被 5s 上界兜住）。
+    /// 连接不通 → 类别化错误（不 panic、被 5s 上界兜住）。
     #[tokio::test]
     async fn fetch_models_connection_failure_is_category_error() {
         // 端口 1（tcpmux）在本环境无监听者：连接立即被拒。
-        let client = fetch_client();
-        let err = fetch_models(&client, "http://127.0.0.1:1/v1/models", None)
+        let err = fetch_models(&fetch_client(), "http://127.0.0.1:1/v1/models", None)
             .await
             .expect_err("unroutable port must fail");
         assert!(

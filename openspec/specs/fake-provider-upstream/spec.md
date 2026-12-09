@@ -200,11 +200,11 @@ overrides the default deterministic usage.
 
 ### Requirement: 进程内 fake provider 可由 provider 或模型名激活
 
-内核 SHALL 支持不经任何上游进程、不占端口、不带凭据的进程内 fake provider，两种激活面等价：`protocol = "fake"` 的 provider 行 SHALL 在无端点、无凭据时解析成功并由进程内客户端应答；任意 provider 上模型名为 `fake` 或 `fake/<scenario>` 的回合 SHALL 同样由进程内客户端应答（`test/*` 不拦截）。应答 SHALL 与 HTTP 假上游同源（场景表与内置 agent-loop 规则），并经真实 SSE 解析链装配成事件与回合。
+内核 SHALL 支持不经任何上游进程、不占端口、不带凭据的进程内 fake provider，两种激活面等价：`base_url = "fake://"` 的 provider 行 SHALL 在无端点、无凭据时解析成功并由进程内客户端应答；任意 provider 上模型名为 `fake` 或 `fake/<scenario>` 的回合 SHALL 同样由进程内客户端应答（`test/*` 不拦截）。应答 SHALL 与 HTTP 假上游同源（场景表与内置 agent-loop 规则），并经真实 SSE 解析链装配成事件与回合。
 
 #### Scenario: fake provider 行无需端点与凭据
 
-- **WHEN** 注册 `protocol = "fake"` 的 provider 行并用它建会话发消息
+- **WHEN** 注册 `base_url = "fake://"` 的 provider 行并用它建会话发消息
 - **THEN** 该行解析成功、回合由进程内应答完成
 - **AND** 不发起任何网络请求，也不拉起任何上游进程
 
@@ -224,38 +224,21 @@ overrides the default deterministic usage.
 - **WHEN** 以模型 `test/long` 或 `fake/long` 发起流式回合
 - **THEN** 应答按固定窗口逐帧到达，增量拼接结果与非流式一致
 
-### Requirement: UI fake provider entry is gated by build or environment
+### Requirement: fake provider 行是普通 provider 行
 
-The settings provider editor SHALL offer a control that stores a provider with
-`protocol = "fake"` only while the workbench reports the fake entry as enabled: a debug
-build, or `SEBAS_WEBUI_ALLOW_FAKE_PROVIDER=1` in the workbench process environment. A
-release build without that variable SHALL NOT render the control. The gate SHALL affect
-the surface only: the provider store SHALL continue to accept `protocol = "fake"` rows
-from any client, and the kernel SHALL keep resolving them.
+fake provider SHALL 只是 `base_url` 为 `fake://` 的普通 provider 行：provider 表单不设独立开关，也不设构建或环境门——Base URL 填 `fake://` 即建出 fake 行。该行 SHALL 不带 `api_key`（带 key 材料的 fake 行被拒绝），`models` MAY 省略（缺省回落非场景 id `fake-provider`）。任何客户端 SHALL 都能写入 fake 行，内核照常解析。
 
-#### Scenario: debug build renders the fake control
+#### Scenario: 表单建 fake 行只需 Base URL
 
-- **WHEN** the workbench runs a debug build and the operator opens the provider editor
-- **THEN** the editor renders the control that stores a provider with `protocol = "fake"`
+- **WHEN** 操作员在 provider 表单把 Base URL 填成 `fake://` 并保存
+- **THEN** 该行被存下并如实出现在列表里，不存在被构建或环境变量隐藏的入口
 
-#### Scenario: release build hides the fake control
+#### Scenario: fake 行拒绝 key 材料
 
-- **WHEN** the workbench runs a release build without `SEBAS_WEBUI_ALLOW_FAKE_PROVIDER`
-  and the operator opens the provider editor
-- **THEN** the editor renders no fake control
+- **WHEN** 提交 `base_url = "fake://"` 且带 `api_key`
+- **THEN** 请求被拒绝并点名 `api_key`，不写行
 
-#### Scenario: environment variable enables the control in a release build
+#### Scenario: fake 行探测零网络
 
-- **WHEN** a release build runs with `SEBAS_WEBUI_ALLOW_FAKE_PROVIDER=1`
-- **THEN** the editor renders the fake control
-
-#### Scenario: the gate does not restrict the store
-
-- **WHEN** a client creates a provider with `protocol = "fake"` through the provider API
-  on a release build without the variable
-- **THEN** the row is stored and the kernel resolves it as an in-process fake provider
-
-#### Scenario: fake control stores no endpoint or credential
-
-- **WHEN** the operator saves a provider with the fake control enabled
-- **THEN** the stored row carries `protocol = "fake"` and no base URL and no key material
+- **WHEN** 对 `fake://` 行或草稿发起模型探测
+- **THEN** 直接回场景模型清单，不发起任何网络请求

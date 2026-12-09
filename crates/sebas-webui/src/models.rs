@@ -280,12 +280,9 @@ pub struct RouterInfo {
 #[derive(Debug, Clone, Serialize)]
 pub struct ProviderInfo {
     pub name: String,
-    /// 派生 preset 名；`None` = 自定义 provider。
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub preset: Option<String>,
-    pub base_url_anthropic: Option<String>,
-    pub base_url_openai_chat: Option<String>,
-    pub base_url_openai_responses: Option<String>,
+    /// 内核唯一会拨的 Anthropic Messages 端点根（config.toml `[provider.*]`
+    /// 种子值；只读展示，不喂内核）。
+    pub base_url: Option<String>,
 }
 
 /// Card config data for the settings page.

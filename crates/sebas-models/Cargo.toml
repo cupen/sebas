@@ -12,8 +12,9 @@ rust-version = "1.90"
 # 持久层 runtime：连接/同步/单写 actor + ActiveRecord 生成代码引用的
 # `::sebas_db::record::Record`。
 sebas-db = { path = "../sebas-db" }
-# runtime_state 的 ProviderMode / DefaultSelection 词表（仍是词表的部分——
-# `ProjectRow` ↔ `ProjectEntry` 的转换已随两者合并消失，不再是这里的理由）。
+# runtime_state 的 DefaultSelection 词表（仍是词表的部分——`ProjectRow` ↔
+# `ProjectEntry` 的转换已随两者合并消失，不再是这里的理由；ProviderMode 已随
+# 单 base_url 契约删除）。
 sebas-domain = { path = "../sebas-domain" }
 # ActiveRecord 生成器（SchemaColumns + ActiveRecord）。
 sebas-schema-derive = { path = "../sebas-schema-derive" }

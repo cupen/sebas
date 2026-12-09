@@ -493,19 +493,17 @@ async fn handle(State(mock): State<Mock>, req: Request) -> Response {
             json!({
                 "providers": [{
                     "name": "p1",
-                    "protocol": "openai",
-                    "default_model": "m1",
-                    "models": [{"id":"m1"}],
+                    "base_url": "https://api.example.com",
+                    "api_key_configured": true,
+                    "models": ["m1"],
+                    "usable": true,
+                    "reason": null,
                     // 真实服务端行不含它；这里放一个标记，断言人类渲染不 dump。
                     "api_key": "SUPER-SECRET"
                 }],
                 "config_providers": [],
                 "model_aliases": {}
             }),
-        ),
-        "/api/provider-presets" => json_response(
-            StatusCode::OK,
-            json!({"presets":[{"name":"openai","protocol":"openai","api_key_env":"OPENAI_API_KEY"}],"fake_entry_enabled":false}),
         ),
         "/api/provider-defaults" => json_response(
             StatusCode::OK,
@@ -1400,14 +1398,22 @@ async fn providers_and_agents_and_skills_are_read_only() {
     assert_success(&out, "providers list");
     assert!(out.stdout.contains("p1"), "{}", out.stdout);
     assert!(
+        out.stdout.contains("https://api.example.com")
+            && out.stdout.contains("key=true")
+            && out.stdout.contains("models=1")
+            && out.stdout.contains("usable=true"),
+        "provider 行按单 base_url 契约渲染: {}",
+        out.stdout
+    );
+    assert!(
         !out.stdout.contains("SUPER-SECRET"),
         "provider 行不得 dump 密钥: {}",
         out.stdout
     );
 
+    // preset 表随单 base_url 契约整体退役：动词不复存在（clap 用法错误）。
     let out = run_shell(&server.url, &["providers", "presets"], &[]).await;
-    assert_success(&out, "providers presets");
-    assert!(out.stdout.contains("openai"), "{}", out.stdout);
+    assert_eq!(out.code, Some(2), "stderr={}", out.stderr);
 
     let out = run_shell(&server.url, &["providers", "defaults"], &[]).await;
     assert_success(&out, "providers defaults");

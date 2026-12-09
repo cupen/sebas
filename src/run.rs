@@ -461,7 +461,6 @@ pub async fn run(
         cfg.acp.default_kind().to_string(),
         build_agent_registry(&cfg).await,
     ));
-    let provider_forms = crate::provider::build_form(&raw_config);
     // 内置 `sebas` 内核装配面（own-sebas-agent 5.4）：webui 与直连桥共享
     // 同一个执行面（LLM 通道 / 工具面 / 审批 hub / 策略配置）。端点、凭据与
     // 模型面一律来自 provider 注册表——与 `/api/summary` 的可用性判定同源。
@@ -476,12 +475,11 @@ pub async fn run(
         crate::agent_backend::NativeAgentBackend::with_assembly(native_assembly.clone());
     // 先建 router（native = None），再构造桥（桥需要 router 句柄），最后注入——
     // 解决桥↔router 循环依赖。
-    let (router, mut out_rx) = DispatchHandle::new_with_provider_form(
+    let (router, mut out_rx) = DispatchHandle::new_with_manager(
         map,
         merged_card_cfg.clone(),
         cfg.dispatch.channel_buffer,
-        provider_forms,
-        Some(mgr.clone()),
+        mgr.clone(),
     );
     let native_bridge = crate::native_dispatch_bridge::DispatchNativeBridge::new(
         native_assembly.clone(),
@@ -810,17 +808,14 @@ fn init_tracing(cfg: &Config) {
 /// `auth_token` / `debug` 随 `router` 模式退役），这里只投影 TOML 声明的
 /// provider 目录；webui 的静态事实不再声称一个可拨的 router 地址。
 pub(crate) fn build_router_info(
-    seeds: &std::collections::HashMap<String, sebas_provider::config::ProviderConfig>,
+    seeds: &std::collections::HashMap<String, sebas_provider::config::ProviderEntry>,
     has_auth: bool,
 ) -> sebas_webui::models::RouterInfo {
     let providers: Vec<_> = seeds
         .iter()
         .map(|(name, p)| sebas_webui::models::ProviderInfo {
             name: name.clone(),
-            preset: p.preset.clone(),
-            base_url_anthropic: p.base_url_anthropic.clone(),
-            base_url_openai_chat: p.base_url_openai_chat.clone(),
-            base_url_openai_responses: p.base_url_openai_responses.clone(),
+            base_url: Some(p.base_url.clone()),
         })
         .collect();
     sebas_webui::models::RouterInfo {
@@ -845,21 +840,16 @@ fn fallback_settings(cfg: &Config) -> sebas_dispatch::CardConfig {
 #[cfg(test)]
 mod router_info_tests {
     use super::build_router_info;
-    use sebas_provider::config::ProviderConfig;
+    use sebas_provider::config::ProviderEntry;
     use std::collections::HashMap;
 
-    fn provider_seeds() -> HashMap<String, ProviderConfig> {
+    fn provider_seeds() -> HashMap<String, ProviderEntry> {
         HashMap::from([(
             "anthropic".into(),
-            ProviderConfig {
-                preset: Some("anthropic".into()),
-                base_url_anthropic: Some("https://api.anthropic.com".into()),
-                base_url_openai_chat: None,
-                base_url_openai_responses: None,
-                api_key_env: None,
+            ProviderEntry {
+                base_url: "https://api.anthropic.com".into(),
                 api_key: Some("sk-x".into()),
-                model_map: HashMap::new(),
-                models: vec![],
+                models: vec!["claude-sonnet-4".into()],
             },
         )])
     }

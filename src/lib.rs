@@ -31,7 +31,6 @@ mod dispatch;
 pub mod error;
 pub mod fake_provider_cmd;
 pub mod native_dispatch_bridge;
-pub mod provider;
 /// 内置 `sebas` 内核的 provider 注册表解析（端点 / 凭据 / 模型面与可用性）。
 pub mod provider_resolution;
 /// 内置 `sebas` 内核装配面的**活** provider 槽位（注册表在进程启动后变化
