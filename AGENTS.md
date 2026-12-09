@@ -207,9 +207,10 @@ indicator, same word list the UI banner uses); `execution_bodies` is an
 **array** of `{name, ok, cause}` objects reporting per-body availability,
 where `name` is `"acp"` or `"sebas"` and `cause` is `null` when the body is
 available. The `sebas` body is `ok: false` until a provider is registered —
-report that honestly. The `acp` body reports the ACP side's reachability and
-can read `ok: true` even with an empty agent catalogue (known 偏差，bd
-`sebas-ewgp`) — 「有没有可用 agent」以 `/api/agents` 与实际建会话为准。
+report that honestly. The `acp` body is `ok: false` while the agent catalogue
+(config seeds ∪ live store rows, built-in `sebas` excluded) is empty — an
+individual agent's missing binary is still reported per row by `/api/agents`
+(`reachable: false`).
 
 ### Sandbox debug recipe (proven end-to-end, agent-runnable)
 

@@ -963,10 +963,22 @@ mod summary_bodies_tests {
                 cause: Some("未配置模型 provider".into()),
             },
         ]));
-        let app = build_router(
+        // 非空 agent 目录：acp 体的后端上报原样透传（零目录时它如实 `ok:false`
+        // ——见 api.rs 的 summary_execution_body_tests）。
+        let app = build_router_with(
             Arc::new(backend),
             RouterInfo::default(),
             CardConfig::default(),
+            WebUiOptions {
+                agent_kinds: Arc::new(ConfigAgentKindProvider::new(vec![
+                    crate::agent_kinds::AgentKindSource {
+                        slug: "fakeacp".into(),
+                        command: vec!["/nonexistent/agent".into()],
+                        display: None,
+                    },
+                ])),
+                ..WebUiOptions::default()
+            },
         );
 
         let (status, body) = get_summary(app).await;

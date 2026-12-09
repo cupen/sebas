@@ -103,13 +103,54 @@ pub async fn summary(State(state): State<WebUiState>) -> Response {
         // wire-webui-sebas-agent-e2e：双执行体的逐体可用性。前端 composer 按
         // 此渲染（缺 provider 的 sebas 禁选 + cause 标注）；后端不区分执行体时
         // 省略该段（前端降级为只看整体 reachability）。
-        "execution_bodies": state
-            .backend
-            .execution_bodies()
-            .await
-            .map(|bodies| serde_json::to_value(bodies).unwrap_or_default()),
+        "execution_bodies": summary_execution_bodies(&state).await,
     });
     Json(data).into_response()
+}
+
+/// `/api/summary` 的 `execution_bodies`：后端逐体上报 + `acp` 体的目录裁决
+/// （sebas-ewgp）。零 ACP agent 定义时 `acp` 如实 `ok:false`——「进程内权威
+/// 可达」不等于「有可用 agent」。单个 agent 二进制缺失仍由 `/api/agents` 的
+/// `reachable:false` 承担，两种缺法不混。
+async fn summary_execution_bodies(state: &WebUiState) -> Option<serde_json::Value> {
+    let mut bodies = state.backend.execution_bodies().await?;
+    if acp_agent_ids(state).await.is_empty() {
+        for body in bodies.iter_mut().filter(|b| b.name == "acp") {
+            body.ok = false;
+            body.cause = Some(crate::agent_kinds::ACP_NO_AGENT_CAUSE.to_string());
+        }
+    }
+    serde_json::to_value(bodies).ok()
+}
+
+/// ACP agent 目录并集的 id 列表：config 种子 ∪ store 存活行（同 id store 行
+/// 赢），墓碑 id 与内置 `sebas` 除外。行级同源实现是 [`agent_kinds`]——
+/// 「目录里有没有 agent」只有这一份判定，`/api/summary` 不另造。
+async fn acp_agent_ids(state: &WebUiState) -> Vec<String> {
+    let mut ids = state.agent_kinds.agent_kind_ids().await;
+    if let Some(snapshot) = state.backend.state_snapshot("agents").await
+        && snapshot.get("error").is_none()
+    {
+        let store_ids: std::collections::BTreeSet<String> = snapshot
+            .get("agents")
+            .and_then(serde_json::Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|r| r.get("id").and_then(serde_json::Value::as_str))
+            .map(str::to_string)
+            .collect();
+        let deleted_ids: std::collections::BTreeSet<String> = snapshot
+            .get("deleted_ids")
+            .and_then(serde_json::Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|v| v.as_str().map(str::to_string))
+            .collect();
+        ids.retain(|id| !store_ids.contains(id) && !deleted_ids.contains(id));
+        ids.extend(store_ids);
+    }
+    ids.retain(|id| id != "sebas");
+    ids
 }
 
 /// Serialize the reachability report for the composer gate. Only the
@@ -4031,5 +4072,120 @@ mod about_build_info_tests {
                 "field {field} must surface unknown: {v}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod summary_execution_body_tests {
+    //! sebas-ewgp：零 ACP agent 定义时 `/api/summary` 的 `acp` 执行体必须如实
+    //! `ok:false`——「进程内权威可达」不等于「有可用 agent」。
+
+    use super::*;
+    use crate::agent_kinds::{ACP_NO_AGENT_CAUSE, AgentKindSource, ConfigAgentKindProvider};
+    use crate::models::RouterInfo;
+    use crate::session_backend::{ExecutionBodyStatus, FakeBackend};
+    use crate::skills::UnwiredSkills;
+    use http_body_util::BodyExt;
+    use sebas_dispatch::CardConfig;
+    use std::sync::Arc;
+    use std::time::Instant;
+
+    fn body(name: &str) -> ExecutionBodyStatus {
+        ExecutionBodyStatus {
+            name: name.into(),
+            ok: true,
+            cause: None,
+        }
+    }
+
+    fn state(
+        config_slugs: &[&str],
+        agents_snapshot: Option<serde_json::Value>,
+    ) -> (WebUiState, Arc<FakeBackend>) {
+        let backend = Arc::new(FakeBackend::new());
+        backend.set_execution_bodies(Some(vec![body("acp"), body("sebas")]));
+        backend.set_state_domain("agents", agents_snapshot);
+        let sources = config_slugs
+            .iter()
+            .map(|slug| AgentKindSource {
+                slug: (*slug).to_string(),
+                command: vec!["/nonexistent/agent".into()],
+                display: None,
+            })
+            .collect();
+        (
+            WebUiState {
+                backend: backend.clone(),
+                router: RouterInfo::default(),
+                started_at: Instant::now(),
+                card_config: CardConfig::default(),
+                agent_kinds: Arc::new(ConfigAgentKindProvider::new(sources)),
+                archive_retention_days: 30,
+                auth: crate::server::WebUiAuth::Off,
+                workspace_root: std::env::current_dir().unwrap_or_else(|_| ".".into()),
+                skills: Arc::new(UnwiredSkills),
+                build: crate::server::BuildInfo::unknown(),
+                tasks: Arc::new(crate::task_events::TaskEventHub::new()),
+                task_center_enabled: true,
+            },
+            backend,
+        )
+    }
+
+    async fn summary_json(state: WebUiState) -> serde_json::Value {
+        let resp = summary(State(state)).await;
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        serde_json::from_slice(&bytes).expect("summary body must be JSON")
+    }
+
+    fn acp_body(v: &serde_json::Value) -> &serde_json::Value {
+        v["execution_bodies"]
+            .as_array()
+            .expect("execution_bodies present")
+            .iter()
+            .find(|b| b["name"] == "acp")
+            .expect("acp body")
+    }
+
+    #[tokio::test]
+    async fn empty_catalogue_marks_the_acp_body_unavailable() {
+        let (state, _backend) = state(&[], None);
+        let v = summary_json(state).await;
+        let acp = acp_body(&v);
+        assert_eq!(acp["ok"], false, "{v}");
+        assert_eq!(acp["cause"], ACP_NO_AGENT_CAUSE, "{v}");
+        // 内置内核体的裁决不受影响（两体各报各的）。
+        let sebas = v["execution_bodies"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|b| b["name"] == "sebas")
+            .expect("sebas body");
+        assert_eq!(sebas["ok"], true, "{v}");
+    }
+
+    #[tokio::test]
+    async fn a_store_row_keeps_the_acp_body_available() {
+        let (state, _backend) = state(&[], Some(serde_json::json!({"agents": [{"id": "fakeacp"}]})));
+        let v = summary_json(state).await;
+        assert_eq!(acp_body(&v)["ok"], true, "{v}");
+    }
+
+    #[tokio::test]
+    async fn a_config_seed_keeps_the_acp_body_available() {
+        let (state, _backend) = state(&["fakeacp"], None);
+        let v = summary_json(state).await;
+        assert_eq!(acp_body(&v)["ok"], true, "{v}");
+    }
+
+    #[tokio::test]
+    async fn a_tombstoned_config_seed_does_not_count() {
+        let (state, _backend) = state(
+            &["fakeacp"],
+            Some(serde_json::json!({"agents": [], "deleted_ids": ["fakeacp"]})),
+        );
+        let v = summary_json(state).await;
+        assert_eq!(acp_body(&v)["ok"], false, "{v}");
+        assert_eq!(acp_body(&v)["cause"], ACP_NO_AGENT_CAUSE, "{v}");
     }
 }

@@ -264,6 +264,11 @@ pub fn source_from_store_item(item: &serde_json::Value) -> Option<AgentKindSourc
     })
 }
 
+/// 零 ACP agent 定义时 `acp` 执行体的操作者指引：只指向配置面
+/// （设置 → Agent），不点名安装、二进制或环境变量名（sebas-ewgp）。
+pub const ACP_NO_AGENT_CAUSE: &str =
+    "未配置任何 ACP agent — 到「设置 → Agent」添加一个可用的 agent";
+
 /// Supplies the agent-kind list to the webui server. The binary crate injects
 /// the real provider (config-driven); tests inject a canned provider.
 #[async_trait]
