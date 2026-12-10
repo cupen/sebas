@@ -159,6 +159,47 @@
   gap: 8px;
 }
 
+.field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  width: 100%;
+}
+
+.fieldHead {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.modelRows {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  width: 100%;
+}
+
+.modelRow {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.modelRow :global(.ant-input) {
+  flex: 1;
+  min-width: 0;
+}
+
+.modelMark {
+  flex: none;
+  min-width: 72px;
+  text-align: center;
+}
+
+.rowName {
+  cursor: pointer;
+}
+
 .facts {
   display: grid;
   grid-template-columns: max-content 1fr;

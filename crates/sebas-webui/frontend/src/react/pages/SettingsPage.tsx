@@ -1,16 +1,27 @@
-import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import {
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ClipboardEvent,
+  type KeyboardEvent,
+  type ReactNode,
+} from 'react'
 import {
   Alert,
   Button,
   Card,
+  Dropdown,
   Empty,
   Input,
   Modal,
+  Popconfirm,
   Select,
   Space,
   Spin,
   Tag,
   Typography,
+  type InputRef,
 } from 'antd'
 import {
   api,
@@ -561,32 +572,137 @@ interface ProviderForm {
   name: string
   baseUrl: string
   apiKey: string
-  models: string
+  /** 一行一个模型 id（允许暂时空行，保存前归一）。 */
+  models: string[]
+  /** 编辑态：显式清空已存密钥（提交 `api_key: null`）。 */
+  clearKey: boolean
+  /** 编辑态：库内行的端点与密钥状态（抓取路由与换主机护栏用）。 */
+  storedBaseUrl: string
+  storedKeyConfigured: boolean
 }
 
 function emptyProviderForm(): ProviderForm {
-  return { mode: 'create', name: '', baseUrl: '', apiKey: '', models: '' }
+  return {
+    mode: 'create',
+    name: '',
+    baseUrl: '',
+    apiKey: '',
+    models: [''],
+    clearKey: false,
+    storedBaseUrl: '',
+    storedKeyConfigured: false,
+  }
 }
 
-function modelText(models: readonly string[]): string {
-  return models.join(', ')
-}
+const MODEL_SEPARATOR = /[\n,，]/
 
-function modelIds(text: string): string[] {
+function splitModelIds(text: string): string[] {
   return text
-    .split(',')
+    .split(MODEL_SEPARATOR)
     .map((id) => id.trim())
     .filter(Boolean)
 }
 
-/** 抓取结果 → 草稿文本：去空、去重，保持抓取顺序（首条即默认模型）。 */
-function fetchedModelText(models: readonly string[]): string {
+/** 行列表 → 提交用的有序 id 数组：拆行、去空、去重（保持顺序，首条即默认）。 */
+function normalizeModelRows(rows: readonly string[]): string[] {
   const ids: string[] = []
-  for (const model of models) {
-    const id = model.trim()
-    if (id !== '' && !ids.includes(id)) ids.push(id)
+  for (const row of rows) {
+    for (const id of splitModelIds(row)) {
+      if (!ids.includes(id)) ids.push(id)
+    }
   }
-  return modelText(ids)
+  return ids
+}
+
+/** 重复 id 所在的行号：保存只保留一条，行内先标出来。 */
+function duplicateRowIndexes(rows: readonly string[]): Set<number> {
+  const counts = new Map<string, number>()
+  for (const row of rows) {
+    for (const id of splitModelIds(row)) counts.set(id, (counts.get(id) ?? 0) + 1)
+  }
+  const duplicates = new Set<number>()
+  rows.forEach((row, index) => {
+    if (splitModelIds(row).some((id) => (counts.get(id) ?? 0) > 1)) duplicates.add(index)
+  })
+  return duplicates
+}
+
+function isFakeBaseUrl(url: string): boolean {
+  return /^fake:\/\//i.test(url.trim())
+}
+
+function isEndpointUrl(url: string): boolean {
+  return /^(https?|fake):\/\//i.test(url.trim())
+}
+
+function endpointHost(url: string): string {
+  const trimmed = url.trim()
+  try {
+    return new URL(trimmed).host.toLowerCase()
+  } catch {
+    return trimmed.toLowerCase()
+  }
+}
+
+/** 新建态名称建议：端点主机的主标签（去掉 `api.` 前缀；IP 端点不给建议）。 */
+function suggestProviderName(url: string): string {
+  const trimmed = url.trim()
+  if (isFakeBaseUrl(trimmed)) return 'fake'
+  if (!isEndpointUrl(trimmed)) return ''
+  let host: string
+  try {
+    host = new URL(trimmed).host
+  } catch {
+    return ''
+  }
+  const label = host
+    .replace(/:\d+$/, '')
+    .replace(/^api\./i, '')
+    .split('.')[0]
+  if (label === undefined || label === '' || /^\d+$/.test(label)) return ''
+  return label.replace(/[^a-zA-Z0-9._-]/g, '')
+}
+
+interface FormErrors {
+  name?: string
+  baseUrl?: string
+  apiKey?: string
+  models?: string
+}
+
+const NO_ERRORS: FormErrors = {}
+
+/** 字段级校验：名称、端点形态、真实端点至少一个模型、换主机不得静默带走旧密钥。 */
+function validateProviderForm(
+  form: ProviderForm,
+  existing: readonly ProviderAdmin[],
+): FormErrors {
+  const errors: FormErrors = {}
+  const name = form.name.trim()
+  const baseUrl = form.baseUrl.trim()
+  const fake = isFakeBaseUrl(baseUrl)
+  if (form.mode === 'create') {
+    if (name === '') errors.name = '名称必填'
+    else if (existing.some((provider) => provider.name === name)) {
+      errors.name = '已有同名 provider，请改用编辑'
+    }
+  }
+  if (baseUrl === '') errors.baseUrl = 'Base URL 必填（Anthropic Messages 端点根，或 fake://）'
+  else if (!isEndpointUrl(baseUrl)) errors.baseUrl = 'Base URL 需以 http(s):// 或 fake:// 开头'
+  if (!fake && normalizeModelRows(form.models).length === 0) {
+    errors.models = '真实端点至少需要一个模型 id（可点「从 URL 抓取模型」）'
+  }
+  if (
+    form.mode === 'edit' &&
+    form.storedKeyConfigured &&
+    !form.clearKey &&
+    form.apiKey.trim() === '' &&
+    !fake &&
+    endpointHost(baseUrl) !== endpointHost(form.storedBaseUrl)
+  ) {
+    errors.apiKey = '已存密钥不会带到新端点：填写新 Key，或点「清空密钥」'
+  }
+  return errors
 }
 
 /** Provider list, editor and config-seeded read-only rows. */
@@ -625,11 +741,23 @@ export function ModelsPanel({
   const [error, setError] = useState<string | null>(null)
   const [action, setAction] = useState<{ ok: boolean; text: string } | null>(null)
   const [form, setForm] = useState<ProviderForm | null>(null)
+  const [touched, setTouched] = useState<Record<string, boolean>>({})
   const [formError, setFormError] = useState<string | null>(null)
   const [fetchNote, setFetchNote] = useState<string | null>(null)
+  const [fetchHint, setFetchHint] = useState<string | null>(null)
   const [fetching, setFetching] = useState(false)
-  const [busy, setBusy] = useState(false)
+  const [saving, setSaving] = useState(false)
+  const [rowBusy, setRowBusy] = useState<string | null>(null)
+  const [defaultBusy, setDefaultBusy] = useState(false)
   const writable = canManageProviders(role)
+  const rowRefs = useRef<Array<InputRef | null>>([])
+  const autoProbed = useRef<string | null>(null)
+  const formRef = useRef<ProviderForm | null>(null)
+  const errors = useMemo(
+    () => (form === null ? NO_ERRORS : validateProviderForm(form, providers ?? [])),
+    [form, providers],
+  )
+  const duplicateRows = useMemo(() => duplicateRowIndexes(form?.models ?? []), [form])
 
   async function reload(): Promise<void> {
     try {
@@ -658,44 +786,184 @@ export function ModelsPanel({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [load, loadDefaults])
 
-  function openCreate(): void {
+  useEffect(() => {
+    formRef.current = form
+  }, [form])
+
+  function touch(field: keyof FormErrors): void {
+    setTouched((current) => (current[field] ? current : { ...current, [field]: true }))
+  }
+
+  function shownError(field: keyof FormErrors): string | undefined {
+    return touched[field] ? errors[field] : undefined
+  }
+
+  /** 改任一字段即清掉服务端错误（错误留在底部 Alert，输入时消失）。 */
+  function patch(changes: Partial<ProviderForm>): void {
+    setFormError(null)
+    setForm((current) => (current === null ? current : { ...current, ...changes }))
+  }
+
+  function resetEditor(): void {
     setFormError(null)
     setFetchNote(null)
+    setFetchHint(null)
+    setTouched({})
+    autoProbed.current = null
+  }
+
+  function openCreate(): void {
+    resetEditor()
     setForm(emptyProviderForm())
   }
 
   function openEdit(provider: ProviderAdmin): void {
-    setFormError(null)
-    setFetchNote(null)
+    resetEditor()
     setForm({
       mode: 'edit',
       name: provider.name,
       baseUrl: provider.base_url,
       apiKey: '',
-      models: modelText(provider.models),
+      models: provider.models.length > 0 ? [...provider.models] : [''],
+      clearKey: false,
+      storedBaseUrl: provider.base_url,
+      storedKeyConfigured: provider.api_key_configured,
     })
   }
 
-  async function save(): Promise<void> {
-    if (form === null || busy) return
-    const name = form.name.trim()
-    if (name === '') {
-      setFormError('provider 名称必填')
+  function setRow(index: number, value: string): void {
+    setFormError(null)
+    setForm((current) => {
+      if (current === null) return current
+      const rows = [...current.models]
+      rows[index] = value
+      return { ...current, models: rows }
+    })
+  }
+
+  function focusRow(index: number): void {
+    requestAnimationFrame(() => rowRefs.current[index]?.focus())
+  }
+
+  function addRow(after?: number): void {
+    const at = after === undefined ? (form?.models.length ?? 0) : after + 1
+    setFormError(null)
+    setForm((current) => {
+      if (current === null) return current
+      const rows = [...current.models]
+      rows.splice(after === undefined ? rows.length : after + 1, 0, '')
+      return { ...current, models: rows }
+    })
+    focusRow(at)
+  }
+
+  function removeRow(index: number): void {
+    setFormError(null)
+    setForm((current) => {
+      if (current === null) return current
+      const rows = [...current.models]
+      rows.splice(index, 1)
+      return { ...current, models: rows.length > 0 ? rows : [''] }
+    })
+  }
+
+  function makeDefault(index: number): void {
+    setForm((current) => {
+      if (current === null || index === 0) return current
+      const rows = [...current.models]
+      const [row] = rows.splice(index, 1)
+      rows.unshift(row ?? '')
+      return { ...current, models: rows }
+    })
+  }
+
+  /** 失焦归一：含分隔符的行拆成多行（粘贴多行/逗号列表），空行丢弃。 */
+  function splitRow(index: number): void {
+    setForm((current) => {
+      if (current === null) return current
+      const raw = current.models[index] ?? ''
+      const ids = splitModelIds(raw)
+      if (ids.length === 1 && ids[0] === raw) return current
+      const rows = [...current.models]
+      if (ids.length === 0) rows.splice(index, 1)
+      else rows.splice(index, 1, ...ids)
+      return { ...current, models: rows.length > 0 ? rows : [''] }
+    })
+  }
+
+  function pasteRow(index: number, event: ClipboardEvent<HTMLInputElement>): void {
+    const text = event.clipboardData?.getData('text') ?? ''
+    if (!MODEL_SEPARATOR.test(text)) return
+    event.preventDefault()
+    const ids = splitModelIds(text)
+    setForm((current) => {
+      if (current === null) return current
+      const rows = [...current.models]
+      const known = new Set(normalizeModelRows(rows))
+      const fresh = ids.filter((id) => {
+        if (known.has(id)) return false
+        known.add(id)
+        return true
+      })
+      if (fresh.length === 0) return current
+      if ((rows[index] ?? '').trim() === '') rows.splice(index, 1, ...fresh)
+      else rows.splice(index + 1, 0, ...fresh)
+      return { ...current, models: rows }
+    })
+  }
+
+  function rowKeyDown(index: number, event: KeyboardEvent<HTMLInputElement>): void {
+    if (event.key === 'Enter' && !event.metaKey && !event.ctrlKey && !event.shiftKey) {
+      event.preventDefault()
+      addRow(index)
       return
     }
+    if (
+      event.key === 'Backspace' &&
+      (form?.models[index] ?? '') === '' &&
+      (form?.models.length ?? 0) > 1
+    ) {
+      event.preventDefault()
+      removeRow(index)
+      focusRow(Math.max(0, index - 1))
+    }
+  }
+
+  /** 端点失焦：补名称建议；模型列表仍为空时自动抓一次（失败只给提示）。 */
+  function baseUrlBlur(): void {
+    touch('baseUrl')
+    if (form === null) return
     const baseUrl = form.baseUrl.trim()
-    if (baseUrl === '') {
-      setFormError('Base URL 必填（Anthropic Messages 端点根，或 fake://）')
-      return
+    if (form.mode === 'create' && form.name.trim() === '') {
+      const suggestion = suggestProviderName(baseUrl)
+      const taken = (providers ?? []).some((provider) => provider.name === suggestion)
+      if (suggestion !== '' && !taken) patch({ name: suggestion })
     }
+    if (!isEndpointUrl(baseUrl)) return
+    if (normalizeModelRows(form.models).length > 0) return
+    if (autoProbed.current === baseUrl) return
+    autoProbed.current = baseUrl
+    void fetchFromUrl(true)
+  }
+
+  async function save(): Promise<void> {
+    if (form === null || saving) return
+    setTouched({ name: true, baseUrl: true, apiKey: true, models: true })
+    if (Object.keys(validateProviderForm(form, providers ?? [])).length > 0) return
+    const name = form.name.trim()
+    const baseUrl = form.baseUrl.trim()
     const payload: ProviderPayload = {
       name,
       base_url: baseUrl,
-      // 编辑时留空 = 保留库里的旧 key（服务端合并）；新建留空 = 匿名。
-      api_key: form.apiKey,
-      models: modelIds(form.models),
+      models: normalizeModelRows(form.models),
+      // 编辑时留空 = 保留库里的旧 key（服务端合并）；显式清空发 null；fake 行不带 key。
+      ...(isFakeBaseUrl(baseUrl)
+        ? {}
+        : form.clearKey
+          ? { api_key: null }
+          : { api_key: form.apiKey }),
     }
-    setBusy(true)
+    setSaving(true)
     setFormError(null)
     try {
       if (form.mode === 'create') {
@@ -710,12 +978,13 @@ export function ModelsPanel({
     } catch (failure) {
       setFormError(errorText(failure))
     } finally {
-      setBusy(false)
+      setSaving(false)
     }
   }
 
-  async function act(text: string, run: () => Promise<unknown>): Promise<void> {
-    setBusy(true)
+  async function act(text: string, run: () => Promise<unknown>, row?: string): Promise<void> {
+    if (row === undefined) setDefaultBusy(true)
+    else setRowBusy(row)
     setAction(null)
     try {
       await run()
@@ -725,40 +994,60 @@ export function ModelsPanel({
     } catch (failure) {
       setAction({ ok: false, text: errorText(failure) })
     } finally {
-      setBusy(false)
+      setDefaultBusy(false)
+      setRowBusy(null)
     }
   }
 
   /**
-   * 从 URL 抓取模型：编辑态走 store 探测（按行名，打库里已存的端点与 key），
-   * 新建态走草稿探测（打表单里的端点，只带明文 key——草稿路由不解析环境
-   * 变量）。成功整单替换草稿（去重、保持抓取顺序，保存才落库）；失败不动
-   * 草稿、如实呈现净化原因（绝不把失败呈现成空列表）。
+   * 从 URL 抓取模型：打表单里当前的端点——编辑态若端点或密钥与库内不同（新建态
+   * 恒同）走草稿探测（只带明文 key，草稿路由不解析环境变量），否则走库内行探测
+   * （带已存 key）。显式抓取整单替换草稿（去重、保持抓取顺序，保存才落库）；自动
+   * 抓取只在列表仍为空时落地，失败只给提示。失败绝不动草稿（绝不把失败呈现成空
+   * 列表）。
    */
-  async function fetchFromUrl(): Promise<void> {
+  async function fetchFromUrl(auto: boolean): Promise<void> {
     if (form === null || fetching) return
     const baseUrl = form.baseUrl.trim()
-    if (baseUrl === '') return
+    if (!isEndpointUrl(baseUrl)) return
+    const key = form.apiKey.trim()
+    const stored =
+      form.mode === 'edit' &&
+      baseUrl === form.storedBaseUrl.trim() &&
+      key === '' &&
+      !form.clearKey
     setFetching(true)
-    setFormError(null)
-    setFetchNote(null)
+    if (!auto) {
+      setFormError(null)
+      setFetchNote(null)
+    }
+    setFetchHint(null)
     try {
-      const key = form.apiKey.trim()
-      const models =
-        form.mode === 'edit'
-          ? (await fetchModels(form.name)).models
-          : (
-              await probeDraft({
-                base_url: baseUrl,
-                ...(key !== '' ? { api_key: key } : {}),
-              })
-            ).models
-      const text = fetchedModelText(models)
-      setForm((current) => (current ? { ...current, models: text } : current))
-      setFetchNote(`已从 URL 抓取 ${modelIds(text).length} 个模型（保存后才写入）`)
+      const models = stored
+        ? (await fetchModels(form.name)).models
+        : (
+            await probeDraft({
+              base_url: baseUrl,
+              ...(key !== '' ? { api_key: key } : {}),
+            })
+          ).models
+      const ids = normalizeModelRows(models)
+      const latest = formRef.current
+      if (latest === null || latest.baseUrl.trim() !== baseUrl) {
+        setFetchHint('端点已变更，已丢弃抓取结果')
+        return
+      }
+      if (auto && normalizeModelRows(latest.models).length > 0) return
+      setForm((current) => {
+        if (current === null || current.baseUrl.trim() !== baseUrl) return current
+        if (auto && normalizeModelRows(current.models).length > 0) return current
+        return { ...current, models: ids.length > 0 ? ids : auto ? current.models : [''] }
+      })
+      setFetchNote(`已从 URL 抓取 ${ids.length} 个模型（保存后才写入）`)
     } catch (failure) {
       // 草稿原样不动；原因已由后端净化（状态码/类别，绝无 key 材料）。
-      setFormError(errorText(failure))
+      if (auto) setFetchHint(`自动抓取失败：${errorText(failure)}`)
+      else setFormError(errorText(failure))
     } finally {
       setFetching(false)
     }
@@ -777,7 +1066,7 @@ export function ModelsPanel({
         {writable && defaults.provider ? (
           <Button
             size="small"
-            loading={busy}
+            loading={defaultBusy}
             onClick={() => void act('已清除默认', () => clearDefault())}
           >
             清除默认
@@ -792,54 +1081,106 @@ export function ModelsPanel({
       {providers?.length === 0 && configProviders.length === 0 ? (
         <Empty description="还没有 provider" />
       ) : null}
-      {providers?.map((provider) => (
-        <div key={provider.name} className={styles.row}>
-          <div>
-            <strong>{provider.name}</strong>{' '}
-            <Tag color={provider.api_key_configured ? 'green' : 'default'}>
-              {provider.api_key_configured ? '已配 key' : '未配 key'}
-            </Tag>
-            {provider.usable ? null : <Tag color="red">不可用</Tag>}
-            {defaults.provider === provider.name ? <Tag color="blue">默认</Tag> : null}
-            <span className={styles.meta}>{provider.base_url || '无 base URL'}</span>
-            {provider.reason ? <div className={styles.meta}>{provider.reason}</div> : null}
-            <div className={styles.chips}>
-              {provider.models.map((model) => (
-                <Tag key={model}>{model}</Tag>
-              ))}
-            </div>
-          </div>
-          {writable ? (
-            <Space size={4}>
-              <Button size="small" onClick={() => openEdit(provider)}>
-                编辑
-              </Button>
-              <Button
-                size="small"
-                disabled={!provider.usable || defaults.provider === provider.name}
-                loading={busy}
-                onClick={() =>
-                  void act(`已设为默认 ${provider.name}`, () =>
-                    // 模型面首条显式随行下发：服务端在 model 缺省时存 null，
-                    // 读面就看不到具体模型。
-                    setDefault({ provider: provider.name, model: provider.models[0] }),
-                  )
+      {providers?.map((provider) => {
+        const isDefault = defaults.provider === provider.name
+        const busyRow = rowBusy === provider.name
+        const shownModels = provider.models.slice(0, 5)
+        const hiddenModels = provider.models.length - shownModels.length
+        const pinDefault = (model?: string): void => {
+          void act(
+            `已设为默认 ${provider.name}`,
+            () =>
+              setDefault({
+                provider: provider.name,
+                // 模型显式随行下发：服务端在 model 缺省时存 null，读面就看不到具体模型。
+                ...(model === undefined || model === '' ? {} : { model }),
+              }),
+            provider.name,
+          )
+        }
+        return (
+          <div key={provider.name} className={styles.row}>
+            <div>
+              <strong
+                className={writable ? styles.rowName : undefined}
+                role={writable ? 'button' : undefined}
+                tabIndex={writable ? 0 : undefined}
+                onClick={writable ? () => openEdit(provider) : undefined}
+                onKeyDown={
+                  writable
+                    ? (event) => {
+                        if (event.key === 'Enter' || event.key === ' ') {
+                          event.preventDefault()
+                          openEdit(provider)
+                        }
+                      }
+                    : undefined
                 }
               >
-                设为默认
-              </Button>
-              <Button
-                size="small"
-                danger
-                loading={busy}
-                onClick={() => void act(`已删除 ${provider.name}`, () => remove(provider.name))}
-              >
-                删除
-              </Button>
-            </Space>
-          ) : null}
-        </div>
-      ))}
+                {provider.name}
+              </strong>{' '}
+              <Tag color={provider.api_key_configured ? 'green' : 'default'}>
+                {provider.api_key_configured ? '已配 key' : '未配 key'}
+              </Tag>
+              {provider.usable ? null : <Tag color="red">不可用</Tag>}
+              {isDefault ? <Tag color="blue">默认</Tag> : null}
+              <span className={styles.meta}>{provider.base_url || '无 base URL'}</span>
+              {provider.reason ? <div className={styles.meta}>{provider.reason}</div> : null}
+              <div className={styles.chips}>
+                {shownModels.map((model) => (
+                  <Tag key={model}>{model}</Tag>
+                ))}
+                {hiddenModels > 0 ? <Tag>+{hiddenModels}</Tag> : null}
+              </div>
+            </div>
+            {writable ? (
+              <Space size={4}>
+                <Button size="small" loading={busyRow} onClick={() => openEdit(provider)}>
+                  编辑
+                </Button>
+                {provider.models.length > 1 ? (
+                  <Dropdown
+                    trigger={['click']}
+                    menu={{
+                      items: provider.models.map((model) => ({ key: model, label: model })),
+                      onClick: ({ key }) => pinDefault(key),
+                    }}
+                  >
+                    <Button
+                      size="small"
+                      disabled={!provider.usable || isDefault}
+                      loading={busyRow}
+                    >
+                      设为默认
+                    </Button>
+                  </Dropdown>
+                ) : (
+                  <Button
+                    size="small"
+                    disabled={!provider.usable || isDefault}
+                    loading={busyRow}
+                    onClick={() => pinDefault(provider.models[0])}
+                  >
+                    设为默认
+                  </Button>
+                )}
+                <Popconfirm
+                  title={`删除 provider ${provider.name}？`}
+                  okText="确认删除"
+                  cancelText="取消"
+                  onConfirm={() =>
+                    void act(`已删除 ${provider.name}`, () => remove(provider.name), provider.name)
+                  }
+                >
+                  <Button size="small" danger loading={busyRow}>
+                    删除
+                  </Button>
+                </Popconfirm>
+              </Space>
+            ) : null}
+          </div>
+        )
+      })}
       {configProviders.map((provider) => (
         <div key={`config-${provider.name}`} className={styles.row}>
           <div>
@@ -855,57 +1196,205 @@ export function ModelsPanel({
         title={form?.mode === 'edit' ? `编辑 provider：${form.name}` : '新建 provider'}
         okText={form?.mode === 'edit' ? '保存' : '创建'}
         cancelText="取消"
-        confirmLoading={busy}
+        mask={{ closable: false }}
+        confirmLoading={saving}
         onCancel={() => setForm(null)}
         onOk={() => void save()}
       >
         {form !== null ? (
-          <Space orientation="vertical" className={styles.form}>
-            <Input
-              aria-label="provider 名称"
-              placeholder="名称"
-              disabled={form.mode === 'edit'}
-              value={form.name}
-              onChange={(event) => setForm({ ...form, name: event.target.value })}
-            />
-            <Input
-              aria-label="Base URL"
-              placeholder="Base URL（Anthropic Messages 端点根，或 fake://）"
-              value={form.baseUrl}
-              onChange={(event) => setForm({ ...form, baseUrl: event.target.value })}
-            />
-            <Input.Password
-              aria-label="API Key"
-              placeholder={
-                form.mode === 'edit' ? 'API Key（留空 = 保留已存密钥）' : 'API Key（可留空 = 匿名）'
+          <div
+            className={styles.form}
+            onKeyDown={(event) => {
+              if ((event.metaKey || event.ctrlKey) && event.key === 'Enter') {
+                event.preventDefault()
+                void save()
               }
-              value={form.apiKey}
-              onChange={(event) => setForm({ ...form, apiKey: event.target.value })}
-            />
+            }}
+          >
+            <div className={styles.field}>
+              <label className={styles.fieldHead} htmlFor="provider-name">
+                <Typography.Text strong>名称</Typography.Text>
+                {form.mode === 'create' ? (
+                  <Typography.Text type="danger">*</Typography.Text>
+                ) : (
+                  <Typography.Text type="secondary">不可改名</Typography.Text>
+                )}
+              </label>
+              <Input
+                id="provider-name"
+                aria-label="provider 名称"
+                placeholder="名称"
+                disabled={form.mode === 'edit'}
+                status={shownError('name') === undefined ? undefined : 'error'}
+                value={form.name}
+                onChange={(event) => patch({ name: event.target.value })}
+                onBlur={() => touch('name')}
+              />
+              {shownError('name') === undefined ? null : (
+                <Typography.Text type="danger">{shownError('name')}</Typography.Text>
+              )}
+            </div>
+            <div className={styles.field}>
+              <label className={styles.fieldHead} htmlFor="provider-base-url">
+                <Typography.Text strong>Base URL</Typography.Text>
+                <Typography.Text type="danger">*</Typography.Text>
+              </label>
+              <Input
+                id="provider-base-url"
+                aria-label="Base URL"
+                placeholder="https://api.anthropic.com 或 fake://"
+                status={shownError('baseUrl') === undefined ? undefined : 'error'}
+                value={form.baseUrl}
+                onChange={(event) => patch({ baseUrl: event.target.value })}
+                onBlur={baseUrlBlur}
+              />
+              {shownError('baseUrl') === undefined ? null : (
+                <Typography.Text type="danger">{shownError('baseUrl')}</Typography.Text>
+              )}
+            </div>
+            {isFakeBaseUrl(form.baseUrl) ? null : (
+              <div className={styles.field}>
+                <div className={styles.fieldHead}>
+                  <label htmlFor="provider-api-key">
+                    <Typography.Text strong>API Key</Typography.Text>
+                  </label>
+                  {form.mode === 'edit' ? (
+                    <Tag
+                      color={!form.clearKey && form.storedKeyConfigured ? 'green' : 'default'}
+                    >
+                      {form.clearKey
+                        ? '保存后清空'
+                        : form.storedKeyConfigured
+                          ? '已配置'
+                          : '未配置'}
+                    </Tag>
+                  ) : null}
+                  {form.mode === 'edit' && form.storedKeyConfigured && !form.clearKey ? (
+                    <Button
+                      size="small"
+                      type="text"
+                      danger
+                      onClick={() => patch({ clearKey: true, apiKey: '' })}
+                    >
+                      清空密钥
+                    </Button>
+                  ) : null}
+                  {form.clearKey ? (
+                    <Button size="small" type="text" onClick={() => patch({ clearKey: false })}>
+                      撤销
+                    </Button>
+                  ) : null}
+                </div>
+                <Input.Password
+                  id="provider-api-key"
+                  aria-label="API Key"
+                  placeholder={
+                    form.clearKey
+                      ? '保存后清空已存密钥'
+                      : form.mode === 'edit'
+                        ? '留空 = 保留已存密钥'
+                        : '可留空 = 匿名'
+                  }
+                  status={shownError('apiKey') === undefined ? undefined : 'error'}
+                  value={form.apiKey}
+                  onChange={(event) => patch({ apiKey: event.target.value, clearKey: false })}
+                />
+                {shownError('apiKey') === undefined ? null : (
+                  <Typography.Text type="danger">{shownError('apiKey')}</Typography.Text>
+                )}
+              </div>
+            )}
             <div className={styles.modelsBlock}>
               <div className={styles.modelsHead}>
                 <Typography.Text strong>模型</Typography.Text>
+                <Typography.Text type="secondary">首条即默认</Typography.Text>
                 {form.baseUrl.trim() !== '' ? (
-                  <Button size="small" loading={fetching} onClick={() => void fetchFromUrl()}>
+                  <Button size="small" loading={fetching} onClick={() => void fetchFromUrl(false)}>
                     从 URL 抓取模型
                   </Button>
                 ) : null}
+                {form.baseUrl.trim() !== '' && normalizeModelRows(form.models).length > 0 ? (
+                  <Typography.Text type="secondary">抓取会覆盖当前列表</Typography.Text>
+                ) : null}
+                <Button size="small" onClick={() => addRow()}>
+                  添加模型
+                </Button>
               </div>
-              <Input.TextArea
-                aria-label="模型列表"
-                placeholder="模型 id，逗号分隔（首条是默认模型）"
-                rows={3}
-                value={form.models}
-                onChange={(event) => setForm({ ...form, models: event.target.value })}
-              />
-              {fetchNote !== null ? (
-                <Typography.Text type="secondary">{fetchNote}</Typography.Text>
+              <div className={styles.modelRows} role="group" aria-label="模型列表">
+                {form.models.map((row, index) => (
+                  <div className={styles.modelRow} key={index}>
+                    {index === 0 ? (
+                      <Tag color="blue" className={styles.modelMark}>
+                        默认
+                      </Tag>
+                    ) : (
+                      <Button
+                        size="small"
+                        type="text"
+                        className={styles.modelMark}
+                        onMouseDown={(event) => event.preventDefault()}
+                        onClick={() => makeDefault(index)}
+                      >
+                        设为默认
+                      </Button>
+                    )}
+                    <Input
+                      ref={(node) => {
+                        rowRefs.current[index] = node
+                      }}
+                      aria-label="模型 id"
+                      placeholder="模型 id"
+                      status={
+                        shownError('models') === undefined && !duplicateRows.has(index)
+                          ? undefined
+                          : 'error'
+                      }
+                      value={row}
+                      onChange={(event) => setRow(index, event.target.value)}
+                      onPaste={(event) => pasteRow(index, event)}
+                      onBlur={() => {
+                        touch('models')
+                        splitRow(index)
+                      }}
+                      onKeyDown={(event) => rowKeyDown(index, event)}
+                    />
+                    <Button
+                      size="small"
+                      type="text"
+                      danger
+                      aria-label="删除模型"
+                      onMouseDown={(event) => event.preventDefault()}
+                      onClick={() => removeRow(index)}
+                    >
+                      删除
+                    </Button>
+                  </div>
+                ))}
+              </div>
+              {shownError('models') === undefined ? null : (
+                <Typography.Text type="danger">{shownError('models')}</Typography.Text>
+              )}
+              {duplicateRows.size > 0 ? (
+                <Typography.Text type="warning">
+                  有重复的模型 id，保存时只保留一条
+                </Typography.Text>
               ) : null}
+              {isFakeBaseUrl(form.baseUrl) ? (
+                <Typography.Text type="secondary">
+                  可留空 = 使用内置 fake-provider；抓取回场景模型
+                </Typography.Text>
+              ) : null}
+              {fetchNote === null ? null : (
+                <Typography.Text type="secondary">{fetchNote}</Typography.Text>
+              )}
+              {fetchHint === null ? null : (
+                <Typography.Text type="secondary">{fetchHint}</Typography.Text>
+              )}
             </div>
             {formError !== null ? (
               <Alert className={styles.probeError} type="error" showIcon title={formError} />
             ) : null}
-          </Space>
+          </div>
         ) : null}
       </Modal>
     </>

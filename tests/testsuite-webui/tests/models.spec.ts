@@ -29,6 +29,7 @@
 import { expect, test } from '@playwright/test'
 import http from 'node:http'
 import type { AddressInfo } from 'node:net'
+import type { Locator } from '@playwright/test'
 import {
   createSession,
   ensureSceneProject,
@@ -42,6 +43,13 @@ import {
   cjk,
   waitStatus,
 } from './helpers/index'
+
+/** 编辑器模型行（`aria-label="模型 id"`）按序断言。 */
+async function expectModelRows(editor: Locator, ids: readonly string[]): Promise<void> {
+  for (const [index, id] of ids.entries()) {
+    await expect(editor.getByLabel('模型 id').nth(index)).toHaveValue(id, { timeout: 10_000 })
+  }
+}
 
 test.describe('模型管理覆盖', () => {
   let collector: ErrorCollector
@@ -182,10 +190,12 @@ test.describe('模型管理覆盖', () => {
       // The provider row carries no fetch button (the entry lives in the editor).
       await expect(row.getByRole('button', { name: '从 URL 抓取模型' })).toHaveCount(0)
 
-      // The model face is editable through the editor's comma-separated list.
+      // The model face is editable through the editor's ordered model rows.
       await row.getByRole('button', { name: /编\s*辑/ }).click()
       const editor = page.getByRole('dialog', { name: /编辑 provider：editable/ })
-      await editor.getByLabel('模型列表').fill('entry-a, entry-b')
+      await editor.getByLabel('模型 id').first().fill('entry-a')
+      await editor.getByRole('button', { name: '添加模型' }).click()
+      await editor.getByLabel('模型 id').nth(1).fill('entry-b')
       await editor.getByRole('button', { name: cjk('保存') }).click()
       await expect(editor).toBeHidden({ timeout: 10_000 })
 
@@ -206,6 +216,107 @@ test.describe('模型管理覆盖', () => {
 
       // Browsing + editing never dialed an upstream.
       expect(fetchCalls).toBe(0)
+      await settings.close()
+
+      expect(collector.clean()).toEqual([])
+    })
+
+    test('editor rows: paste splits, promote default, explicit clear, host guard, fake hides key', async ({
+      page,
+    }) => {
+      const settings = new SettingsModal(page)
+
+      await resetState(page.request)
+      const name = `rows-${Date.now()}`
+      const created = await page.request.post('/api/providers', {
+        data: {
+          name,
+          base_url: 'http://127.0.0.1:9',
+          api_key: 'sk-rows',
+          models: ['keep-a', 'keep-b'],
+        },
+      })
+      expect(created.ok()).toBe(true)
+
+      const storedRow = async (): Promise<{
+        base_url: string
+        api_key_configured: boolean
+        models: string[]
+      }> => {
+        const resp = await page.request.get('/api/providers')
+        expect(resp.ok()).toBe(true)
+        const body = (await resp.json()) as {
+          providers?: Array<{
+            name: string
+            base_url: string
+            api_key_configured: boolean
+            models: string[]
+          }>
+        }
+        const found = body.providers?.find((p) => p.name === name)
+        expect(found).toBeTruthy()
+        return found!
+      }
+
+      await page.goto('/')
+      await settings.openViaSidebar()
+      await settings.openSection('模型')
+      const row = settings.panel.getByText(name, { exact: true }).locator('xpath=../..')
+      await expect(row).toBeVisible({ timeout: 10_000 })
+
+      // ── 凭据状态徽标 + 换主机护栏：已存密钥不会被静默带到新端点。
+      await row.getByRole('button', { name: /编\s*辑/ }).click()
+      let editor = page.getByRole('dialog', { name: new RegExp(`编辑 provider：${name}`) })
+      await expect(editor.getByText('已配置')).toBeVisible()
+      await editor.getByLabel('Base URL').fill('http://127.0.0.1:10')
+      await editor.getByRole('button', { name: cjk('保存') }).click()
+      await expect(editor.getByText(/已存密钥不会带到新端点/)).toBeVisible()
+      expect((await storedRow()).base_url).toBe('http://127.0.0.1:9')
+
+      // ── 显式清空：提交 api_key: null，行报「未配置」。
+      await editor.getByLabel('Base URL').fill('http://127.0.0.1:9')
+      await editor.getByRole('button', { name: '清空密钥' }).click()
+      await expect(editor.getByText('保存后清空')).toBeVisible()
+      await editor.getByRole('button', { name: cjk('保存') }).click()
+      await expect(editor).toBeHidden({ timeout: 10_000 })
+      expect((await storedRow()).api_key_configured).toBe(false)
+
+      // ── 模型行：粘贴列表拆行 + 「设为默认」置顶（首条即默认模型）。
+      await row.getByRole('button', { name: /编\s*辑/ }).click()
+      editor = page.getByRole('dialog', { name: new RegExp(`编辑 provider：${name}`) })
+      await expect(editor.getByText('未配置')).toBeVisible()
+      await editor.getByRole('button', { name: '添加模型' }).click()
+      await editor.getByLabel('模型 id').nth(2).fill('paste-1, paste-2')
+      await editor.getByLabel('模型 id').nth(2).press('Tab')
+      await expectModelRows(editor, ['keep-a', 'keep-b', 'paste-1', 'paste-2'])
+      await editor.getByRole('button', { name: '设为默认' }).nth(2).click()
+      await expectModelRows(editor, ['paste-2', 'keep-a', 'keep-b', 'paste-1'])
+      await editor.getByRole('button', { name: cjk('保存') }).click()
+      await expect(editor).toBeHidden({ timeout: 10_000 })
+      expect((await storedRow()).models).toEqual(['paste-2', 'keep-a', 'keep-b', 'paste-1'])
+
+      // ── fake:// 行：表单不提供 API Key 输入，模型可留空（失焦自动抓取补上）。
+      const fakeName = `rows-fake-${Date.now()}`
+      await settings.panel.getByRole('button', { name: '新建 provider' }).click()
+      const creator = page.getByRole('dialog', { name: '新建 provider' })
+      await creator.getByLabel('provider 名称').fill(fakeName)
+      await creator.getByLabel('Base URL').fill('fake://')
+      await expect(creator.getByLabel('API Key')).toHaveCount(0)
+      // 端点失焦后空列表自动抓一次（fake 行零网络，直接回场景模型）。
+      await creator.getByLabel('Base URL').press('Tab')
+      await expect(creator.getByLabel('模型 id').first()).not.toHaveValue('', { timeout: 10_000 })
+      await creator.getByRole('button', { name: cjk('创建') }).click()
+      await expect(creator).toBeHidden({ timeout: 10_000 })
+      const fakeResp = await page.request.get('/api/providers')
+      const fakeBody = (await fakeResp.json()) as {
+        providers?: Array<{ name: string; api_key_configured: boolean; usable: boolean }>
+      }
+      const fakeRow = fakeBody.providers?.find((p) => p.name === fakeName)
+      expect(fakeRow?.api_key_configured).toBe(false)
+      expect(fakeRow?.usable).toBe(true)
+
+      await page.request.delete(`/api/providers/${name}`)
+      await page.request.delete(`/api/providers/${fakeName}`)
       await settings.close()
 
       expect(collector.clean()).toEqual([])
@@ -275,9 +386,7 @@ test.describe('模型管理覆盖', () => {
         await editor.getByRole('button', { name: '从 URL 抓取模型' }).click()
 
         // The draft now lists the upstream ids in order.
-        await expect(editor.getByLabel('模型列表')).toHaveValue('fetch-m-1, fetch-m-2', {
-          timeout: 10_000,
-        })
+        await expectModelRows(editor, ['fetch-m-1', 'fetch-m-2'])
 
         // Fetch persists nothing by itself.
         expect(await storedModels()).toEqual(['fetch-m-2'])
@@ -296,10 +405,7 @@ test.describe('模型管理覆盖', () => {
         await editor.getByRole('button', { name: '从 URL 抓取模型' }).click()
         // fetch-m-1 只在抓取完成后出现在草稿里（存量模型面只有 fetch-m-2）——
         // 以它为同步锚点。
-        await expect(editor.getByLabel('模型列表')).toHaveValue(
-          'fetch-m-1, fetch-m-2',
-          { timeout: 10_000 },
-        )
+        await expectModelRows(editor, ['fetch-m-1', 'fetch-m-2'])
         await editor.getByRole('button', { name: cjk('保存') }).click()
         await expect(editor).toBeHidden({ timeout: 10_000 })
         await expect.poll(storedModels, { timeout: 10_000, intervals: [250] }).toEqual([
@@ -351,9 +457,7 @@ test.describe('模型管理覆盖', () => {
         // The create editor offers the same entry — the draft probe route dials
         // the UNSAVED base URL.
         await editor.getByRole('button', { name: '从 URL 抓取模型' }).click()
-        await expect(editor.getByLabel('模型列表')).toHaveValue('draft-m-1, draft-m-2', {
-          timeout: 10_000,
-        })
+        await expectModelRows(editor, ['draft-m-1', 'draft-m-2'])
 
         // Nothing is persisted before the save.
         const before = await page.request.get('/api/providers')
@@ -369,9 +473,7 @@ test.describe('模型管理覆盖', () => {
         await reopened.getByLabel('provider 名称').fill('draft-seam')
         await reopened.getByLabel('Base URL').fill(`http://127.0.0.1:${port}`)
         await reopened.getByRole('button', { name: '从 URL 抓取模型' }).click()
-        await expect(reopened.getByLabel('模型列表')).toHaveValue('draft-m-1, draft-m-2', {
-          timeout: 10_000,
-        })
+        await expectModelRows(reopened, ['draft-m-1', 'draft-m-2'])
         await reopened.getByRole('button', { name: cjk('创建') }).click()
         await expect(reopened).toBeHidden({ timeout: 10_000 })
 
@@ -439,9 +541,7 @@ test.describe('模型管理覆盖', () => {
         await row.getByRole('button', { name: /编\s*辑/ }).click()
         const editor = page.getByRole('dialog', { name: /编辑 provider：dialog-seam/ })
         await editor.getByRole('button', { name: '从 URL 抓取模型' }).click()
-        await expect(editor.getByLabel('模型列表')).toHaveValue('dlg-m-1, dlg-m-2', {
-          timeout: 10_000,
-        })
+        await expectModelRows(editor, ['dlg-m-1', 'dlg-m-2'])
         await editor.getByRole('button', { name: cjk('保存') }).click()
         await expect(editor).toBeHidden({ timeout: 10_000 })
 

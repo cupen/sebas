@@ -76,7 +76,15 @@ describe('ModelsPanel', () => {
     expect(screen.queryByRole('button', { name: '新建 provider' })).toBeNull()
   })
 
-  it('creates a provider with the three-field payload', async () => {
+  function modelRows(): HTMLInputElement[] {
+    return within(screen.getByRole('dialog')).getAllByLabelText('模型 id') as HTMLInputElement[]
+  }
+
+  function rowValues(): string[] {
+    return modelRows().map((input) => input.value)
+  }
+
+  it('creates a provider from model rows with the three-field payload', async () => {
     const create = vi.fn(async () => ({}))
     render(
       <ModelsPanel
@@ -90,7 +98,9 @@ describe('ModelsPanel', () => {
     fireEvent.change(screen.getByLabelText('provider 名称'), { target: { value: 'p1' } })
     fireEvent.change(screen.getByLabelText('Base URL'), { target: { value: 'https://p1.test' } })
     fireEvent.change(screen.getByLabelText('API Key'), { target: { value: 'sk-p1' } })
-    fireEvent.change(screen.getByLabelText('模型列表'), { target: { value: 'm1, m2' } })
+    fireEvent.change(modelRows()[0]!, { target: { value: 'm1' } })
+    fireEvent.click(screen.getByRole('button', { name: '添加模型' }))
+    fireEvent.change(modelRows()[1]!, { target: { value: 'm2' } })
     fireEvent.click(screen.getByRole('button', { name: /创\s*建/ }))
     await waitFor(() =>
       expect(create).toHaveBeenCalledWith({
@@ -102,7 +112,127 @@ describe('ModelsPanel', () => {
     )
   })
 
-  it('edits an existing provider, probes its model list and keeps the stored key', async () => {
+  it('submits rows in order and promotes a chosen row to the default', async () => {
+    const create = vi.fn(async () => ({}))
+    render(
+      <ModelsPanel
+        role="admin"
+        load={async () => ({ providers: [] })}
+        loadDefaults={noDefaults}
+        create={create}
+      />,
+    )
+    fireEvent.click(await screen.findByRole('button', { name: '新建 provider' }))
+    fireEvent.change(screen.getByLabelText('provider 名称'), { target: { value: 'p1' } })
+    fireEvent.change(screen.getByLabelText('Base URL'), { target: { value: 'https://p1.test' } })
+    fireEvent.change(modelRows()[0]!, { target: { value: 'm1' } })
+    fireEvent.click(screen.getByRole('button', { name: '添加模型' }))
+    fireEvent.change(modelRows()[1]!, { target: { value: 'm2' } })
+    fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: '设为默认' }))
+    expect(rowValues()).toEqual(['m2', 'm1'])
+    fireEvent.click(screen.getByRole('button', { name: /创\s*建/ }))
+    await waitFor(() =>
+      expect(create).toHaveBeenCalledWith(
+        expect.objectContaining({ models: ['m2', 'm1'] }),
+      ),
+    )
+  })
+
+  it('splits a pasted list into ordered rows and drops duplicates', async () => {
+    const create = vi.fn(async () => ({}))
+    render(
+      <ModelsPanel
+        role="admin"
+        load={async () => ({ providers: [] })}
+        loadDefaults={noDefaults}
+        create={create}
+      />,
+    )
+    fireEvent.click(await screen.findByRole('button', { name: '新建 provider' }))
+    fireEvent.change(screen.getByLabelText('provider 名称'), { target: { value: 'p1' } })
+    fireEvent.change(screen.getByLabelText('Base URL'), { target: { value: 'https://p1.test' } })
+    fireEvent.paste(modelRows()[0]!, {
+      clipboardData: { getData: () => 'm1, m2\nm3，m1' },
+    })
+    expect(rowValues()).toEqual(['m1', 'm2', 'm3'])
+    fireEvent.click(screen.getByRole('button', { name: /创\s*建/ }))
+    await waitFor(() =>
+      expect(create).toHaveBeenCalledWith(expect.objectContaining({ models: ['m1', 'm2', 'm3'] })),
+    )
+  })
+
+  it('splits a comma list typed into one row when the row loses focus', async () => {
+    render(
+      <ModelsPanel
+        role="admin"
+        load={async () => ({ providers: [] })}
+        loadDefaults={noDefaults}
+        probeDraft={vi.fn(async () => ({ models: [] }))}
+      />,
+    )
+    fireEvent.click(await screen.findByRole('button', { name: '新建 provider' }))
+    fireEvent.change(screen.getByLabelText('Base URL'), { target: { value: 'https://p1.test' } })
+    fireEvent.change(modelRows()[0]!, { target: { value: ' a , b ' } })
+    fireEvent.blur(modelRows()[0]!)
+    expect(rowValues()).toEqual(['a', 'b'])
+  })
+
+  it('adds a row on Enter and saves on Ctrl+Enter', async () => {
+    const create = vi.fn(async () => ({}))
+    render(
+      <ModelsPanel
+        role="admin"
+        load={async () => ({ providers: [] })}
+        loadDefaults={noDefaults}
+        create={create}
+      />,
+    )
+    fireEvent.click(await screen.findByRole('button', { name: '新建 provider' }))
+    fireEvent.change(screen.getByLabelText('provider 名称'), { target: { value: 'p1' } })
+    fireEvent.change(screen.getByLabelText('Base URL'), { target: { value: 'https://p1.test' } })
+    fireEvent.change(modelRows()[0]!, { target: { value: 'm1' } })
+    fireEvent.keyDown(modelRows()[0]!, { key: 'Enter' })
+    await waitFor(() => expect(modelRows()).toHaveLength(2))
+    fireEvent.change(modelRows()[1]!, { target: { value: 'm2' } })
+    fireEvent.keyDown(modelRows()[1]!, { key: 'Enter', ctrlKey: true })
+    await waitFor(() =>
+      expect(create).toHaveBeenCalledWith({
+        name: 'p1',
+        base_url: 'https://p1.test',
+        api_key: '',
+        models: ['m1', 'm2'],
+      }),
+    )
+  })
+
+  it('validates name, endpoint shape and the model requirement in place', async () => {
+    const create = vi.fn(async () => ({}))
+    render(
+      <ModelsPanel
+        role="admin"
+        load={async () => ({ providers: [] })}
+        loadDefaults={noDefaults}
+        create={create}
+      />,
+    )
+    fireEvent.click(await screen.findByRole('button', { name: '新建 provider' }))
+    fireEvent.click(screen.getByRole('button', { name: /创\s*建/ }))
+    expect(create).not.toHaveBeenCalled()
+    expect(screen.getByText('名称必填')).toBeTruthy()
+    expect(screen.getByText(/Base URL 必填/)).toBeTruthy()
+
+    fireEvent.change(screen.getByLabelText('provider 名称'), { target: { value: 'p1' } })
+    fireEvent.change(screen.getByLabelText('Base URL'), { target: { value: 'ftp://p1.test' } })
+    fireEvent.click(screen.getByRole('button', { name: /创\s*建/ }))
+    expect(screen.getByText(/Base URL 需以/)).toBeTruthy()
+
+    fireEvent.change(screen.getByLabelText('Base URL'), { target: { value: 'https://p1.test' } })
+    fireEvent.click(screen.getByRole('button', { name: /创\s*建/ }))
+    expect(screen.getByText(/真实端点至少需要一个模型 id/)).toBeTruthy()
+    expect(create).not.toHaveBeenCalled()
+  })
+
+  it('edits an existing provider, probes its stored row and keeps the stored key', async () => {
     const update = vi.fn(async () => ({}))
     const probe = vi.fn(async () => ({ models: ['m9', 'm8'] }))
     const probeDraft = vi.fn(async () => ({ models: ['never'] }))
@@ -121,9 +251,7 @@ describe('ModelsPanel', () => {
     fireEvent.click(screen.getByRole('button', { name: '从 URL 抓取模型' }))
     await waitFor(() => expect(probe).toHaveBeenCalledWith('openrouter'))
     expect(probeDraft).not.toHaveBeenCalled()
-    await waitFor(() =>
-      expect((screen.getByLabelText('模型列表') as HTMLTextAreaElement).value).toBe('m9, m8'),
-    )
+    await waitFor(() => expect(rowValues()).toEqual(['m9', 'm8']))
     fireEvent.click(screen.getByRole('button', { name: /保\s*存/ }))
     await waitFor(() =>
       expect(update).toHaveBeenCalledWith('openrouter', {
@@ -133,6 +261,162 @@ describe('ModelsPanel', () => {
         models: ['m9', 'm8'],
       }),
     )
+  })
+
+  it('dials the edited endpoint through the draft probe in edit mode', async () => {
+    const probe = vi.fn(async () => ({ models: ['stored'] }))
+    const probeDraft = vi.fn(async () => ({ models: ['draft-model'] }))
+    render(
+      <ModelsPanel
+        role="admin"
+        load={async () => ({ providers })}
+        loadDefaults={noDefaults}
+        fetchModels={probe}
+        probeDraft={probeDraft}
+      />,
+    )
+    fireEvent.click(await screen.findByRole('button', { name: /编\s*辑/ }))
+    fireEvent.change(screen.getByLabelText('Base URL'), { target: { value: 'https://other.test' } })
+    fireEvent.click(screen.getByRole('button', { name: '从 URL 抓取模型' }))
+    await waitFor(() => expect(probeDraft).toHaveBeenCalledWith({ base_url: 'https://other.test' }))
+    expect(probe).not.toHaveBeenCalled()
+    await waitFor(() => expect(rowValues()).toEqual(['draft-model']))
+  })
+
+  it('clears the stored key through the explicit control', async () => {
+    const update = vi.fn(async () => ({}))
+    render(
+      <ModelsPanel
+        role="admin"
+        load={async () => ({ providers })}
+        loadDefaults={noDefaults}
+        update={update}
+      />,
+    )
+    fireEvent.click(await screen.findByRole('button', { name: /编\s*辑/ }))
+    expect(screen.getByText('已配置')).toBeTruthy()
+    fireEvent.click(screen.getByRole('button', { name: '清空密钥' }))
+    fireEvent.click(screen.getByRole('button', { name: /保\s*存/ }))
+    await waitFor(() =>
+      expect(update).toHaveBeenCalledWith('openrouter', {
+        name: 'openrouter',
+        base_url: 'https://example.test',
+        api_key: null,
+        models: ['deepseek-chat'],
+      }),
+    )
+  })
+
+  it('refuses to carry a stored key to a different host', async () => {
+    const update = vi.fn(async () => ({}))
+    render(
+      <ModelsPanel
+        role="admin"
+        load={async () => ({ providers })}
+        loadDefaults={noDefaults}
+        update={update}
+      />,
+    )
+    fireEvent.click(await screen.findByRole('button', { name: /编\s*辑/ }))
+    fireEvent.change(screen.getByLabelText('Base URL'), { target: { value: 'https://other.test' } })
+    fireEvent.click(screen.getByRole('button', { name: /保\s*存/ }))
+    expect(update).not.toHaveBeenCalled()
+    expect(screen.getByText(/已存密钥不会带到新端点/)).toBeTruthy()
+
+    fireEvent.change(screen.getByLabelText('API Key'), { target: { value: 'sk-new' } })
+    fireEvent.click(screen.getByRole('button', { name: /保\s*存/ }))
+    await waitFor(() =>
+      expect(update).toHaveBeenCalledWith(
+        'openrouter',
+        expect.objectContaining({ base_url: 'https://other.test', api_key: 'sk-new' }),
+      ),
+    )
+  })
+
+  it('hides the API Key input for a fake:// row and submits no key', async () => {
+    const create = vi.fn(async () => ({}))
+    render(
+      <ModelsPanel
+        role="admin"
+        load={async () => ({ providers: [] })}
+        loadDefaults={noDefaults}
+        create={create}
+        probeDraft={vi.fn(async () => ({ models: [] }))}
+      />,
+    )
+    fireEvent.click(await screen.findByRole('button', { name: '新建 provider' }))
+    fireEvent.change(screen.getByLabelText('provider 名称'), { target: { value: 'fake-row' } })
+    fireEvent.change(screen.getByLabelText('Base URL'), { target: { value: 'fake://' } })
+    expect(screen.queryByLabelText('API Key')).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: /创\s*建/ }))
+    await waitFor(() =>
+      expect(create).toHaveBeenCalledWith({ name: 'fake-row', base_url: 'fake://', models: [] }),
+    )
+  })
+
+  it('auto-fetches on base URL blur only while the model list is empty', async () => {
+    const probeDraft = vi.fn(async () => ({ models: ['auto-1'] }))
+    render(
+      <ModelsPanel
+        role="admin"
+        load={async () => ({ providers: [] })}
+        loadDefaults={noDefaults}
+        probeDraft={probeDraft}
+      />,
+    )
+    fireEvent.click(await screen.findByRole('button', { name: '新建 provider' }))
+    const baseUrl = screen.getByLabelText('Base URL')
+    fireEvent.change(baseUrl, { target: { value: 'https://api.anthropic.com' } })
+    fireEvent.blur(baseUrl)
+    await waitFor(() =>
+      expect(probeDraft).toHaveBeenCalledWith({ base_url: 'https://api.anthropic.com' }),
+    )
+    await waitFor(() => expect(rowValues()).toEqual(['auto-1']))
+    expect(screen.getByText('已从 URL 抓取 1 个模型（保存后才写入）')).toBeTruthy()
+    // 名称建议 + 列表已有内容后不再自动抓。
+    expect((screen.getByLabelText('provider 名称') as HTMLInputElement).value).toBe('anthropic')
+    fireEvent.blur(baseUrl)
+    expect(probeDraft).toHaveBeenCalledTimes(1)
+  })
+
+  it('never lets an automatic fetch replace an edited list', async () => {
+    const probeDraft = vi.fn(async () => ({ models: ['auto-1'] }))
+    render(
+      <ModelsPanel
+        role="admin"
+        load={async () => ({ providers: [] })}
+        loadDefaults={noDefaults}
+        probeDraft={probeDraft}
+      />,
+    )
+    fireEvent.click(await screen.findByRole('button', { name: '新建 provider' }))
+    fireEvent.change(modelRows()[0]!, { target: { value: 'typed-m' } })
+    const baseUrl = screen.getByLabelText('Base URL')
+    fireEvent.change(baseUrl, { target: { value: 'https://p1.test' } })
+    fireEvent.blur(baseUrl)
+    await waitFor(() => expect(probeDraft).not.toHaveBeenCalled())
+    expect(rowValues()).toEqual(['typed-m'])
+  })
+
+  it('reports an automatic fetch failure as a hint, not an error', async () => {
+    const probeDraft = vi.fn(async () => {
+      throw new ApiError(502, 'HTTP 404')
+    })
+    render(
+      <ModelsPanel
+        role="admin"
+        load={async () => ({ providers: [] })}
+        loadDefaults={noDefaults}
+        probeDraft={probeDraft}
+      />,
+    )
+    fireEvent.click(await screen.findByRole('button', { name: '新建 provider' }))
+    const baseUrl = screen.getByLabelText('Base URL')
+    fireEvent.change(baseUrl, { target: { value: 'https://p1.test' } })
+    fireEvent.blur(baseUrl)
+    await waitFor(() => expect(screen.getByText(/自动抓取失败：HTTP 404/)).toBeTruthy())
+    expect(within(screen.getByRole('dialog')).queryByRole('alert')).toBeNull()
+    expect(rowValues()).toEqual([''])
   })
 
   it('fetches from the draft base URL while creating and replaces the draft wholesale', async () => {
@@ -150,14 +434,12 @@ describe('ModelsPanel', () => {
     fireEvent.click(await screen.findByRole('button', { name: '新建 provider' }))
     fireEvent.change(screen.getByLabelText('provider 名称'), { target: { value: 'p1' } })
     fireEvent.change(screen.getByLabelText('Base URL'), { target: { value: 'https://p1.test' } })
-    fireEvent.change(screen.getByLabelText('模型列表'), { target: { value: 'typed-m' } })
+    fireEvent.change(modelRows()[0]!, { target: { value: 'typed-m' } })
 
     fireEvent.click(screen.getByRole('button', { name: '从 URL 抓取模型' }))
     await waitFor(() => expect(probeDraft).toHaveBeenCalledWith({ base_url: 'https://p1.test' }))
     // 草稿被整单替换：去重、保持抓取顺序；抓取本身不落库。
-    await waitFor(() =>
-      expect((screen.getByLabelText('模型列表') as HTMLTextAreaElement).value).toBe('m2, m1'),
-    )
+    await waitFor(() => expect(rowValues()).toEqual(['m2', 'm1']))
     expect(screen.getByText('已从 URL 抓取 2 个模型（保存后才写入）')).toBeTruthy()
 
     fireEvent.click(screen.getByRole('button', { name: /创\s*建/ }))
@@ -222,13 +504,89 @@ describe('ModelsPanel', () => {
     )
     fireEvent.click(await screen.findByRole('button', { name: '新建 provider' }))
     fireEvent.change(screen.getByLabelText('Base URL'), { target: { value: 'https://p1.test' } })
-    fireEvent.change(screen.getByLabelText('模型列表'), { target: { value: 'typed-m' } })
+    fireEvent.change(modelRows()[0]!, { target: { value: 'typed-m' } })
     fireEvent.click(screen.getByRole('button', { name: '从 URL 抓取模型' }))
 
     const editor = screen.getByRole('dialog')
     await waitFor(() => expect(within(editor).getByRole('alert').textContent).toContain('HTTP 404'))
     // 失败绝不呈现成空列表：草稿原样保留。
-    expect((within(editor).getByLabelText('模型列表') as HTMLTextAreaElement).value).toBe('typed-m')
+    expect(rowValues()).toEqual(['typed-m'])
+  })
+
+  it('confirms before deleting a provider', async () => {
+    const remove = vi.fn(async () => ({}))
+    render(
+      <ModelsPanel
+        role="admin"
+        load={async () => ({ providers })}
+        loadDefaults={noDefaults}
+        remove={remove}
+      />,
+    )
+    fireEvent.click(await screen.findByRole('button', { name: /删\s*除/ }))
+    expect(remove).not.toHaveBeenCalled()
+    fireEvent.click(await screen.findByRole('button', { name: '确认删除' }))
+    await waitFor(() => expect(remove).toHaveBeenCalledWith('openrouter'))
+  })
+
+  it('opens the editor when the row name is clicked', async () => {
+    render(
+      <ModelsPanel
+        role="admin"
+        load={async () => ({ providers })}
+        loadDefaults={noDefaults}
+      />,
+    )
+    fireEvent.click(await screen.findByText('openrouter'))
+    const editor = await screen.findByRole('dialog')
+    expect(within(editor).getByLabelText('Base URL')).toBeTruthy()
+  })
+
+  it('pins a chosen model when a provider serves several', async () => {
+    const setDefault = vi.fn(async () => ({}))
+    const multi: ProviderAdmin[] = [
+      {
+        name: 'multi',
+        base_url: 'https://m.test',
+        api_key_configured: false,
+        models: ['a', 'b'],
+        usable: true,
+        reason: null,
+      },
+    ]
+    render(
+      <ModelsPanel
+        role="admin"
+        load={async () => ({ providers: multi })}
+        loadDefaults={noDefaults}
+        setDefault={setDefault}
+      />,
+    )
+    fireEvent.click(await screen.findByRole('button', { name: /设为默认/ }))
+    fireEvent.click(await screen.findByRole('menuitem', { name: 'b' }))
+    await waitFor(() => expect(setDefault).toHaveBeenCalledWith({ provider: 'multi', model: 'b' }))
+  })
+
+  it('folds a long model list into a +N chip', async () => {
+    const many: ProviderAdmin[] = [
+      {
+        name: 'many',
+        base_url: 'https://m.test',
+        api_key_configured: false,
+        models: ['m1', 'm2', 'm3', 'm4', 'm5', 'm6', 'm7'],
+        usable: true,
+        reason: null,
+      },
+    ]
+    render(
+      <ModelsPanel
+        role="member"
+        load={async () => ({ providers: many })}
+        loadDefaults={noDefaults}
+      />,
+    )
+    expect(await screen.findByText('+2')).toBeTruthy()
+    expect(screen.queryByText('m7')).toBeNull()
   })
 
   it('marks an unusable row with its reason and refuses to make it the default', async () => {

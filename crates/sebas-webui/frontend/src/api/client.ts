@@ -252,11 +252,11 @@ export interface ConfigSeededProvider {
 
 /** provider 创建/编辑 payload：条目只有三个字段（`name` 是映射键，服务端从
  *  条目里剥掉）。`api_key` 空串 = 匿名；编辑时留空 = 保留库里的旧值
- *  （`base_url` 改成 `fake://` 时旧值不再继承）。 */
+ *  （`base_url` 改成 `fake://` 时旧值不再继承）；显式 `null` = 清空已存密钥。 */
 export interface ProviderPayload {
   name?: string
   base_url: string
-  api_key?: string
+  api_key?: string | null
   /** 模型 id 列表，强→弱，首条是默认模型；`fake://` 行可留空。 */
   models: string[]
 }

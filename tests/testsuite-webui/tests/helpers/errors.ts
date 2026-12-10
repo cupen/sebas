@@ -90,6 +90,12 @@ export class ErrorCollector {
       // provider probe answers 502 BY DESIGN — the journey asserts the long
       // cause renders in full, not network silence.
       if (text.includes('502') && /\/api\/providers\/.+\/probe$/.test(url)) return
+      // Intentional automatic model probe (provider-editor-ux): the editor
+      // probes the endpoint in the form when the model list is still empty and
+      // the field loses focus. Journeys that point the editor at a deliberately
+      // dead endpoint (127.0.0.1:9) get an honest 502 from the draft probe — the
+      // journey asserts the hint-level presentation, not network silence.
+      if (text.includes('502') && /\/api\/providers\/probe-draft$/.test(url)) return
       // Deliberate SERVER-DEATH window (singleprocess-dead-core journey): the
       // one workbench process is SIGKILLed mid-journey by design — in-flight
       // /api fetches and the page's /ws reconnect both fail with

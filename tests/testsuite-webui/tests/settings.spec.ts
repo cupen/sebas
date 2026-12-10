@@ -186,9 +186,10 @@ test.describe('设置面', () => {
         .locator('xpath=../..')
       await expect(seededRow).toBeVisible({ timeout: 10_000 })
 
-      // 写路径：设为默认 → PUT /api/provider-defaults（model 省略 = 该行
-      // 模型面首条），读面随之翻转。
+      // 写路径：设为默认 → 行内选模型（多个模型时给选择器）→ PUT
+      // /api/provider-defaults，读面随之翻转。
       await seededRow.getByRole('button', { name: /设为默认/ }).click()
+      await page.getByRole('menuitem', { name: 'spec-model', exact: true }).click()
       await expect
         .poll(async () => (await page.request.get('/api/provider-defaults')).json())
         .toEqual({ default_provider: seededName, default_model: 'spec-model' })
@@ -234,7 +235,7 @@ test.describe('设置面', () => {
       const editor = page.getByRole('dialog', { name: '新建 provider' })
       await expect(editor.getByRole('button', { name: cjk('创建') })).toBeVisible()
       await editor.getByRole('button', { name: cjk('创建') }).click()
-      await expect(editor.getByRole('alert')).toContainText('provider 名称必填')
+      await expect(editor.getByText('名称必填')).toBeVisible()
       expect(postCalls).toBe(0)
 
       // A named create with a base URL + model face SUCCEEDS; dialog closes,
@@ -243,7 +244,9 @@ test.describe('设置面', () => {
       await editor.getByLabel('provider 名称').fill(probeName)
       await editor.getByLabel('Base URL').fill('http://127.0.0.1:9')
       await editor.getByLabel('API Key').fill('sk-spec-create')
-      await editor.getByLabel('模型列表').fill('spec-m1, spec-m2')
+      await editor.getByLabel('模型 id').first().fill('spec-m1')
+      await editor.getByRole('button', { name: '添加模型' }).click()
+      await editor.getByLabel('模型 id').nth(1).fill('spec-m2')
       await editor.getByRole('button', { name: cjk('创建') }).click()
       await expect(editor).toBeHidden({ timeout: 10_000 })
       await expect
@@ -316,9 +319,10 @@ test.describe('设置面', () => {
         .locator('xpath=../..')
       await expect(seededRow).toBeVisible({ timeout: 10_000 })
 
-      // React provider rows delete directly (no confirm dialog); the row and
-      // API truth must converge.
+      // React provider rows confirm before deleting; the row and API truth
+      // must converge after the confirmation.
       await seededRow.getByRole('button', { name: /删\s*除/ }).click()
+      await page.getByRole('button', { name: '确认删除' }).click()
       await expect(seededRow).toHaveCount(0, { timeout: 10_000 })
       await expect
         .poll(async () => (await listRouterProviders(page.request)).includes(seededName))

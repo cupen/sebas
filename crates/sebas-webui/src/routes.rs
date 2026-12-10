@@ -520,6 +520,29 @@ pub async fn provider_create(
     )
 }
 
+/// 更新面的 key 合并：把 store 里的旧 key 填回提交的条目。
+///
+/// 提交面**没给** key（缺省 / 空串 / 纯空白 / 非字符串）= 保留旧值；显式
+/// `null` = 清空（校验器把 `null` 归一成匿名行）；非空字符串 = 用提交的值。
+/// 切到 `fake://` 行时不继承（进程内假上游不带凭据）。
+fn merge_stored_api_key(item: &mut serde_json::Value, stored_key: Option<&serde_json::Value>) {
+    let keep = match item.get("api_key") {
+        Some(serde_json::Value::Null) => false,
+        Some(serde_json::Value::String(s)) => s.trim().is_empty(),
+        _ => true,
+    };
+    let fake = item
+        .get("base_url")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(sebas_provider::inprocess::is_fake_base_url);
+    if !keep || fake {
+        return;
+    }
+    if let (Some(old_key), Some(obj)) = (stored_key, item.as_object_mut()) {
+        obj.insert("api_key".into(), old_key.clone());
+    }
+}
+
 pub async fn provider_update(
     State(state): State<WebUiState>,
     Path(name): Path<String>,
@@ -541,26 +564,12 @@ pub async fn provider_update(
     if let Some(obj) = item.as_object_mut() {
         obj.remove("name");
     }
-    // 合并旧值：空/缺 api_key → 保留 store 里的 key 材料（旧 admin 语义）；
+    // 合并旧值：提交面没给 key → 保留 store 里的 key 材料；显式 `null` → 清空；
     // 切到 fake:// 行时不继承（进程内假上游不带凭据）。
-    let empty_key = item
-        .get("api_key")
-        .and_then(serde_json::Value::as_str)
-        .map(str::is_empty)
-        .unwrap_or(true);
-    let fake = item
-        .get("base_url")
-        .and_then(serde_json::Value::as_str)
-        .is_some_and(sebas_provider::inprocess::is_fake_base_url);
-    if empty_key
-        && !fake
-        && let Some(old_key) = stored_providers(&snapshot)
-            .get(&name)
-            .and_then(|old| old.get("api_key"))
-        && let Some(obj) = item.as_object_mut()
-    {
-        obj.insert("api_key".into(), old_key.clone());
-    }
+    let stored_key = stored_providers(&snapshot)
+        .get(&name)
+        .and_then(|old| old.get("api_key"));
+    merge_stored_api_key(&mut item, stored_key);
     map_mutation_result(
         state
             .backend
@@ -1114,5 +1123,67 @@ mod usage_projection_tests {
         assert_eq!(v["usage"]["total_input"], 42);
         assert_eq!(v["usage"]["total_output"], 7);
         assert!(v["usage"].get("model").is_none());
+    }
+}
+
+#[cfg(test)]
+mod provider_key_merge_tests {
+    //! 更新面凭据语义：没给 = 保留、纯空白 = 保留、显式 `null` = 清空、非空 =
+    //! 覆盖；`fake://` 行永不继承旧 key。
+
+    use super::*;
+
+    fn merged(item: serde_json::Value, stored: Option<&str>) -> serde_json::Value {
+        let mut item = item;
+        let stored = stored.map(|k| serde_json::Value::String(k.to_string()));
+        merge_stored_api_key(&mut item, stored.as_ref());
+        item
+    }
+
+    #[test]
+    fn absent_empty_and_blank_keep_the_stored_key() {
+        for item in [
+            serde_json::json!({"base_url": "https://x.test", "models": ["m"]}),
+            serde_json::json!({"base_url": "https://x.test", "api_key": "", "models": ["m"]}),
+            serde_json::json!({"base_url": "https://x.test", "api_key": "   ", "models": ["m"]}),
+        ] {
+            assert_eq!(merged(item, Some("sk-old"))["api_key"], "sk-old");
+        }
+    }
+
+    #[test]
+    fn explicit_null_clears_the_stored_key() {
+        let item = merged(
+            serde_json::json!({"base_url": "https://x.test", "api_key": null, "models": ["m"]}),
+            Some("sk-old"),
+        );
+        assert!(item["api_key"].is_null());
+    }
+
+    #[test]
+    fn a_typed_key_wins_over_the_stored_one() {
+        let item = merged(
+            serde_json::json!({"base_url": "https://x.test", "api_key": " sk-new ", "models": ["m"]}),
+            Some("sk-old"),
+        );
+        assert_eq!(item["api_key"], " sk-new ");
+    }
+
+    #[test]
+    fn fake_rows_never_inherit_the_stored_key() {
+        let item = merged(
+            serde_json::json!({"base_url": "fake://", "models": []}),
+            Some("sk-old"),
+        );
+        assert!(item.get("api_key").is_none());
+    }
+
+    #[test]
+    fn no_stored_key_leaves_the_item_untouched() {
+        let item = merged(
+            serde_json::json!({"base_url": "https://x.test", "api_key": "   ", "models": ["m"]}),
+            None,
+        );
+        assert_eq!(item["api_key"], "   ");
     }
 }
