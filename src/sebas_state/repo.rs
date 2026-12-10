@@ -753,7 +753,7 @@ mod tests {
         let (conn, outcome) = open_and_sync(&projects_path, PROJECTS_TABLES).unwrap();
         assert_eq!(
             outcome,
-            sebas_db::schema::SyncOutcome::Synced {
+            sebas_db::schema::SyncOutcome::Migrated {
                 added_columns: 0,
                 renamed: 0,
                 rebuilt: 0,
@@ -790,7 +790,7 @@ mod tests {
         let (mut conn, outcome) = open_and_sync(&settings_path, SETTINGS_TABLES).unwrap();
         assert_eq!(
             outcome,
-            sebas_db::schema::SyncOutcome::UpToDate,
+            sebas_db::schema::SyncOutcome::Unchanged,
             "settings.db 未被牵连"
         );
         assert!(
@@ -842,7 +842,7 @@ mod tests {
         let (conn, outcome) = open_and_sync(&db, SETTINGS_TABLES).unwrap();
         assert_eq!(
             outcome,
-            sebas_db::schema::SyncOutcome::Synced {
+            sebas_db::schema::SyncOutcome::Migrated {
                 added_columns: 1,
                 renamed: 0,
                 rebuilt: 0,
@@ -1169,7 +1169,7 @@ mod tests {
         let (conn, outcome) = open_and_sync(&settings_path, settings_tables).unwrap();
         assert_eq!(
             outcome,
-            sebas_db::schema::SyncOutcome::Synced {
+            sebas_db::schema::SyncOutcome::Migrated {
                 added_columns: 0,
                 renamed: 1,
                 rebuilt: 0,
@@ -1204,7 +1204,7 @@ mod tests {
         let (conn, outcome) = open_and_sync(&settings_path, SETTINGS_TABLES).unwrap();
         assert_eq!(
             outcome,
-            sebas_db::schema::SyncOutcome::Synced {
+            sebas_db::schema::SyncOutcome::Migrated {
                 added_columns: 0,
                 renamed: 0,
                 rebuilt: 1,
@@ -1237,7 +1237,7 @@ mod tests {
         let (conn, outcome) = open_and_sync(&settings_path, SETTINGS_TABLES).unwrap();
         assert_eq!(
             outcome,
-            sebas_db::schema::SyncOutcome::Synced {
+            sebas_db::schema::SyncOutcome::Migrated {
                 added_columns: 0,
                 renamed: 0,
                 rebuilt: 0,
@@ -1262,7 +1262,7 @@ mod tests {
         let (conn, outcome) = open_and_sync(&projects_path, projects_tables).unwrap();
         assert_eq!(
             outcome,
-            sebas_db::schema::SyncOutcome::Synced {
+            sebas_db::schema::SyncOutcome::Migrated {
                 added_columns: 0,
                 renamed: 1,
                 rebuilt: 0,
@@ -1309,7 +1309,7 @@ mod tests {
         let (conn, outcome) = open_and_sync(&projects_path, PROJECTS_TABLES).unwrap();
         assert_eq!(
             outcome,
-            sebas_db::schema::SyncOutcome::Synced {
+            sebas_db::schema::SyncOutcome::Migrated {
                 added_columns: 0,
                 renamed: 0,
                 rebuilt: 1,
@@ -1328,13 +1328,13 @@ mod tests {
             settings_before,
             "projects.db 迁移不得触碰 settings.db"
         );
-        // 再开一次必须 UpToDate：重建后的实表布局与注册 DDL 逐列自洽
+        // 再开一次必须 Unchanged：重建后的实表布局与注册 DDL 逐列自洽
         // （`name` 已是 TEXT）——比读 pragma 元数据更强，且不引入表结构
         // diff 原语（机械门禁只允许 sebas-db 一份）。
         let (conn, outcome) = open_and_sync(&projects_path, PROJECTS_TABLES).unwrap();
         assert_eq!(
             outcome,
-            sebas_db::schema::SyncOutcome::UpToDate,
+            sebas_db::schema::SyncOutcome::Unchanged,
             "重建后的 projects 表与注册 DDL 自洽（name 已回到 TEXT）"
         );
         drop(conn);
@@ -1348,7 +1348,7 @@ mod tests {
         let (conn, outcome) = open_and_sync(&projects_path, PROJECTS_TABLES).unwrap();
         assert_eq!(
             outcome,
-            sebas_db::schema::SyncOutcome::Synced {
+            sebas_db::schema::SyncOutcome::Migrated {
                 added_columns: 0,
                 renamed: 0,
                 rebuilt: 0,
@@ -1664,7 +1664,7 @@ mod active_record_tests {
         let (conn, outcome) = open_and_sync(&db_path, PROJECTS_TABLES).unwrap();
         assert_eq!(
             outcome,
-            sebas_db::schema::SyncOutcome::Synced {
+            sebas_db::schema::SyncOutcome::Migrated {
                 added_columns: 1,
                 renamed: 0,
                 rebuilt: 0,
@@ -1984,7 +1984,7 @@ mod writer_wiring_tests {
         // 新注册表（含 agents）重开 → 原地补表，存量 provider 数据完好。
         let (mut conn, outcome) = open_and_sync(&path, SETTINGS_TABLES).unwrap();
         assert!(
-            matches!(outcome, sebas_db::schema::SyncOutcome::Synced { .. }),
+            matches!(outcome, sebas_db::schema::SyncOutcome::Migrated { .. }),
             "加表走 Synced，实际 {outcome:?}"
         );
         let state = load_persisted_state(&mut conn).unwrap();
@@ -1994,7 +1994,7 @@ mod writer_wiring_tests {
         );
         assert!(load_agents(&mut conn).unwrap().is_empty(), "新表为空但可读");
 
-        // 补表后再写一行 + 再开一次 = UpToDate（幂等稳定）。
+        // 补表后再写一行 + 再开一次 = Unchanged（幂等稳定）。
         save_agent(
             &mut conn,
             sebas_models::agent::AgentRow::from_definition(
@@ -2009,7 +2009,7 @@ mod writer_wiring_tests {
         )
         .unwrap();
         let (conn2, outcome2) = open_and_sync(&path, SETTINGS_TABLES).unwrap();
-        assert_eq!(outcome2, sebas_db::schema::SyncOutcome::UpToDate);
+        assert_eq!(outcome2, sebas_db::schema::SyncOutcome::Unchanged);
         drop(conn2);
         assert_eq!(load_agents(&mut conn).unwrap().len(), 1);
     }

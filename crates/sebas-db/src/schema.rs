@@ -95,16 +95,34 @@ pub struct TableSchema {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SyncOutcome {
     /// 全新库: 按注册 DDL 建 schema 并打版本键。
-    FreshCreated,
+    Created,
     /// 结构一致, 无需变更 (版本值若有差异仅随写 meta)。
-    UpToDate,
+    Unchanged,
     /// 有结构差异，已按原位保数据迁移执行完毕（计数即实际动作数）。
-    Synced {
+    Migrated {
         added_columns: usize,
         renamed: usize,
         rebuilt: usize,
         dropped: usize,
     },
+}
+
+impl std::fmt::Display for SyncOutcome {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Created => f.write_str("created"),
+            Self::Unchanged => f.write_str("unchanged"),
+            Self::Migrated {
+                added_columns,
+                renamed,
+                rebuilt,
+                dropped,
+            } => write!(
+                f,
+                "migrated(add={added_columns},rename={renamed},rebuild={rebuilt},drop={dropped})"
+            ),
+        }
+    }
 }
 
 /// 打开数据库并同步 schema。这是写者线程的启动入口。
@@ -172,19 +190,19 @@ pub fn sync_conn(
 
     if fresh {
         rebuild_schema(&mut conn, tables)?;
-        return Ok((conn, SyncOutcome::FreshCreated));
+        return Ok((conn, SyncOutcome::Created));
     }
 
     if plan.actions.is_empty() {
         // 结构一致: 版本值差异不触发任何动作, 仅随写 meta 更新。
         run_in_transaction(&mut conn, &plan, false)?;
-        return Ok((conn, SyncOutcome::UpToDate));
+        return Ok((conn, SyncOutcome::Unchanged));
     }
 
     execute_plan(&mut conn, &plan)?;
     Ok((
         conn,
-        SyncOutcome::Synced {
+        SyncOutcome::Migrated {
             added_columns: plan.added_columns,
             renamed: plan.renamed,
             rebuilt: plan.rebuilt,
@@ -1203,7 +1221,7 @@ mod tests {
         let (_dir, path) = temp_db("fresh.db");
         let (conn, outcome) = open_and_sync(&path, TEST_TABLES).unwrap();
 
-        assert_eq!(outcome, SyncOutcome::FreshCreated);
+        assert_eq!(outcome, SyncOutcome::Created);
         let tables = table_names(&conn);
         assert!(
             tables.iter().any(|t| t == "alpha"),
@@ -1222,9 +1240,9 @@ mod tests {
     fn second_open_with_matching_structure_is_up_to_date() {
         let (_dir, path) = temp_db("uptodate.db");
         let (_conn, first) = open_and_sync(&path, TEST_TABLES).unwrap();
-        assert_eq!(first, SyncOutcome::FreshCreated);
+        assert_eq!(first, SyncOutcome::Created);
         let (_conn, second) = open_and_sync(&path, TEST_TABLES).unwrap();
-        assert_eq!(second, SyncOutcome::UpToDate);
+        assert_eq!(second, SyncOutcome::Unchanged);
     }
 
     /// 场景「Missing column is added in place」。
@@ -1255,7 +1273,7 @@ mod tests {
         let (conn, outcome) = open_and_sync(&path, TEST_TABLES).unwrap();
         assert_eq!(
             outcome,
-            SyncOutcome::Synced {
+            SyncOutcome::Migrated {
                 added_columns: 1,
                 renamed: 0,
                 rebuilt: 0,
@@ -1301,7 +1319,7 @@ mod tests {
         let (conn, outcome) = open_and_sync(&path, RENAME_ALPHA_TABLES).unwrap();
         assert_eq!(
             outcome,
-            SyncOutcome::Synced {
+            SyncOutcome::Migrated {
                 added_columns: 0,
                 renamed: 1,
                 rebuilt: 0,
@@ -1348,7 +1366,7 @@ mod tests {
         let (conn, outcome) = open_and_sync(&path, PAIR_ALPHA_TABLES).unwrap();
         assert_eq!(
             outcome,
-            SyncOutcome::Synced {
+            SyncOutcome::Migrated {
                 added_columns: 1,
                 renamed: 0,
                 rebuilt: 0,
@@ -1397,7 +1415,7 @@ mod tests {
         let (conn, outcome) = open_and_sync(&path, ALPHA_INDEXED_TABLES).unwrap();
         assert_eq!(
             outcome,
-            SyncOutcome::Synced {
+            SyncOutcome::Migrated {
                 added_columns: 0,
                 renamed: 0,
                 rebuilt: 1,
@@ -1469,7 +1487,7 @@ mod tests {
         let (conn, outcome) = open_and_sync(&path, DROP_NOTE_TABLES).unwrap();
         assert_eq!(
             outcome,
-            SyncOutcome::Synced {
+            SyncOutcome::Migrated {
                 added_columns: 0,
                 renamed: 0,
                 rebuilt: 0,
@@ -1516,7 +1534,7 @@ mod tests {
         let (conn, outcome) = open_and_sync(&path, DROP_NOTE_TABLES).unwrap();
         assert_eq!(
             outcome,
-            SyncOutcome::Synced {
+            SyncOutcome::Migrated {
                 added_columns: 0,
                 renamed: 0,
                 rebuilt: 1,
@@ -1561,7 +1579,7 @@ mod tests {
         let (conn, outcome) = open_and_sync(&path, TWO_TABLE_REGISTRY).unwrap();
         assert_eq!(
             outcome,
-            SyncOutcome::Synced {
+            SyncOutcome::Migrated {
                 added_columns: 0,
                 renamed: 0,
                 rebuilt: 0,
@@ -1588,7 +1606,7 @@ mod tests {
         }
 
         let (conn, outcome) = open_and_sync(&path, TEST_TABLES).unwrap();
-        assert_eq!(outcome, SyncOutcome::UpToDate, "结构一致 → 仅补 meta 键");
+        assert_eq!(outcome, SyncOutcome::Unchanged, "结构一致 → 仅补 meta 键");
         assert_eq!(
             meta_get(&conn, "version_format").as_deref(),
             Some("date"),
@@ -1626,7 +1644,7 @@ mod tests {
         let (conn, outcome) = open_and_sync(&path, TEST_TABLES).unwrap();
         assert_eq!(
             outcome,
-            SyncOutcome::Synced {
+            SyncOutcome::Migrated {
                 added_columns: 1,
                 renamed: 0,
                 rebuilt: 0,
@@ -1665,7 +1683,7 @@ mod tests {
         let (conn, outcome) = open_and_sync(&path, TEST_TABLES).unwrap();
         assert_eq!(
             outcome,
-            SyncOutcome::UpToDate,
+            SyncOutcome::Unchanged,
             "结构一致时版本值不同绝不动作"
         );
         let value: String = conn
@@ -1792,7 +1810,7 @@ mod tests {
         let (conn, outcome) = open_and_sync(&path, TEST_TABLES).unwrap();
         assert_eq!(
             outcome,
-            SyncOutcome::Synced {
+            SyncOutcome::Migrated {
                 added_columns: 0,
                 renamed: 0,
                 rebuilt: 0,
@@ -1840,7 +1858,7 @@ mod tests {
         let (conn, outcome) = open_and_sync(&path, TWO_TABLE_REGISTRY).unwrap();
         assert_eq!(
             outcome,
-            SyncOutcome::Synced {
+            SyncOutcome::Migrated {
                 added_columns: 0,
                 renamed: 0,
                 rebuilt: 1,
@@ -2087,7 +2105,7 @@ mod tests {
         let (conn, outcome) = open_and_sync(&path, RENAME_MISS_TABLES).unwrap();
         assert_eq!(
             outcome,
-            SyncOutcome::Synced {
+            SyncOutcome::Migrated {
                 added_columns: 1,
                 renamed: 0,
                 rebuilt: 0,

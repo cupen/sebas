@@ -164,7 +164,7 @@ fn added_column_reads_back_at_default_through_generated_crud() {
         sebas_db::schema::open_and_sync(&path, LEGACY_PROJECTS_TABLE).unwrap();
     assert_eq!(
         outcome,
-        SyncOutcome::Synced {
+        SyncOutcome::Migrated {
             added_columns: 4,
             renamed: 0,
             rebuilt: 0,

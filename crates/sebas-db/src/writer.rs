@@ -172,7 +172,7 @@ impl StateWriter {
                     return Err(format!("状态库初始化失败: {e}"));
                 }
             };
-            tracing::info!(path = %db_path.display(), outcome = ?outcome, "state store schema synced");
+            tracing::info!(path = %db_path.display(), status = %outcome, "state store schema synced");
             tracing::info!(path = %db_path.display(), "state writer ready");
             Ok(StateActor { conn })
         })?;
