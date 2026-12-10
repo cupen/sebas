@@ -2,9 +2,10 @@ use clap::{Args, Parser, Subcommand};
 
 /// `sebas` 顶层入口（lean-workbench-phase1 D1/2.1）。
 ///
-/// 不带子命令 = 单进程工作台（原 `core --webui` 的进程内形态）；`--webui` /
-/// `--no-webui` 随 `core` 子命令一起消失（webui 恒开）。`-c/--config` 在
-/// 二进制名之后、子命令之前接受；保留子命令各自也接受 `-c`。
+/// 不带子命令 = 单进程工作台（原 `core --webui` 的进程内形态），`sebas run`
+/// 是同一入口的子命令形态；`--webui` / `--no-webui` 随 `core` 子命令一起消失
+/// （webui 恒开）。`-c/--config` 在二进制名之后、子命令之前接受；保留子命令
+/// 各自也接受 `-c`。
 #[derive(Parser)]
 #[command(version)]
 pub struct Cli {
@@ -73,6 +74,10 @@ pub fn resolve_bind_address(
 
 #[derive(Subcommand)]
 pub enum Cmd {
+    /// 启动单进程工作台——与不带子命令的 `sebas` 逐字等价（历史入口名，保留
+    /// 给既有脚本 / appkeeper 之类的进程管理器）。旗标与顶层同名同义：子命令
+    /// 级显式值优先，缺席回退顶层。
+    Run(RunArgs),
     /// 本地 Anthropic 线协议假上游（测试与演示用，零 token、确定性应答）。
     /// 只实现 `/v1/messages`；auth header 不校验；`--journal` 落请求留痕。
     /// 仅供 dummy key 的测试上游使用，绝不可指向生产。
@@ -100,12 +105,11 @@ pub enum Cmd {
     // ── 已移出二期的子命令（隐藏拒绝桩，lean-workbench-phase1 D2/2.2）──────
     //
     // 不补全、不解析参数（`RemovedArgs` 尾随全收），处理函数只打印一行指引
-    // 后 `exit(1)`。名字与规格逐字对应：supervisor/control（run, ctl,
-    // control, status, services, update, service）、独立进程（core, webui,
-    // router, im）、远程节点（node-link）、聊天通道工具（feishu, record,
-    // replay）。账户管理 `auth` 已随 restore-webui-auth 4.2 回到真实子命令。
-    #[command(name = "run", hide = true, disable_help_flag = true)]
-    Run(RemovedArgs),
+    // 后 `exit(1)`。名字与规格逐字对应：supervisor/control（ctl, control,
+    // status, services, update, service）、独立进程（core, webui, router,
+    // im）、远程节点（node-link）、聊天通道工具（feishu, record, replay）。
+    // `run` 已恢复为真实子命令（启动单进程工作台），账户管理 `auth` 已随
+    // restore-webui-auth 4.2 回到真实子命令——两者都不在本清单里。
     #[command(name = "ctl", hide = true, disable_help_flag = true)]
     Ctl(RemovedArgs),
     #[command(name = "control", hide = true, disable_help_flag = true)]
@@ -166,8 +170,52 @@ impl Cmd {
     }
 }
 
+/// `sebas run` 的参数：与顶层旗标同名同义（子命令级显式值优先，缺席回退
+/// 顶层，布尔旗标取或）。旧 watchdog 形态的旗标（`--router` / `--debug` 等）
+/// 已随二期移出——clap 按未知参数拒绝，不再静默吞掉。
+#[derive(Args, Debug, Clone, Default)]
+pub struct RunArgs {
+    /// Path to the sebas config.toml（缺省 `<SEBAS_HOME>/config.toml`）。
+    #[arg(short = 'c', long)]
+    pub config: Option<String>,
+
+    /// 工作台 WebUI 的绑定地址。缺省回退 `[service.webui] host`，再回退
+    /// `127.0.0.1`。
+    #[arg(long)]
+    pub host: Option<String>,
+
+    /// 工作台 WebUI 的端口。缺省回退 `[service.webui] port`，再回退 `9797`。
+    #[arg(long)]
+    pub port: Option<u16>,
+
+    /// 显式放行非 loopback 绑定（等价于 `[service.webui] allow_non_loopback_bind`）。
+    #[arg(long)]
+    pub allow_non_loopback_bind: bool,
+}
+
+/// 工作台启动参数（顶层旗标与 `run` 子命令级旗标合并后的形状）。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WorkbenchArgs {
+    pub config: Option<String>,
+    pub host: Option<String>,
+    pub port: Option<u16>,
+    pub allow_non_loopback_bind: bool,
+}
+
+impl RunArgs {
+    /// 子命令级显式值优先，缺席回退顶层；布尔旗标取或。
+    pub fn merged(self, top: WorkbenchArgs) -> WorkbenchArgs {
+        WorkbenchArgs {
+            config: self.config.or(top.config),
+            host: self.host.or(top.host),
+            port: self.port.or(top.port),
+            allow_non_loopback_bind: self.allow_non_loopback_bind || top.allow_non_loopback_bind,
+        }
+    }
+}
+
 /// 已移出二期的子命令参数（隐藏拒绝桩）：不解释任何参数，`trailing_var_arg`
-/// + `allow_hyphen_values` 保证 `sebas run --foo` 也落到指引行，而不是 clap
+/// + `allow_hyphen_values` 保证 `sebas ctl --foo` 也落到指引行，而不是 clap
 ///   的 unknown-argument 报错（D2 备选方案否决的理由）。
 #[derive(Args, Debug, Clone, Default)]
 pub struct RemovedArgs {
@@ -390,9 +438,19 @@ mod tests {
         assert_eq!(resolve_config(&cli.config), "./config.toml");
     }
 
-    /// 保留子命令照常解析（fake-provider / agent-kinds / skills / auth）。
+    /// 保留子命令照常解析（run / fake-provider / agent-kinds / skills / auth）。
     #[test]
     fn retained_subcommands_still_parse() {
+        let cli = Cli::try_parse_from(["sebas", "run", "-c", "x.toml"])
+            .expect("`sebas run -c x.toml` must parse");
+        let Some(Cmd::Run(args)) = cli.cmd else {
+            panic!("expected Run subcommand");
+        };
+        assert_eq!(args.config.as_deref(), Some("x.toml"));
+        assert!(args.host.is_none());
+        assert!(args.port.is_none());
+        assert!(!args.allow_non_loopback_bind);
+
         let cli = Cli::try_parse_from([
             "sebas",
             "fake-provider",
@@ -553,13 +611,13 @@ mod tests {
         );
     }
 
-    /// 15 个已删子命令全部解析为隐藏桩（`cli_name` 逐字点名），且尾随参数
+    /// 14 个已删子命令全部解析为隐藏桩（`cli_name` 逐字点名），且尾随参数
     /// （含 `--flag`）被 `RemovedArgs` 全收——不会落到 clap 的 unknown-argument。
-    /// `auth` 已随 restore-webui-auth 4.2 回到真实子命令，不再是桩。
+    /// `auth` 已随 restore-webui-auth 4.2 回到真实子命令，`run` 已恢复为启动
+    /// 工作台的真实子命令——两者都不再是桩。
     #[test]
     fn removed_subcommands_parse_as_hidden_stubs() {
-        const REMOVED: [&str; 15] = [
-            "run",
+        const REMOVED: [&str; 14] = [
             "ctl",
             "control",
             "status",
@@ -582,11 +640,11 @@ mod tests {
             assert_eq!(cmd.cli_name(), name, "stub must name `{name}`");
         }
 
-        // 尾随参数（含形似 flag 的）全收：`sebas run --foo bar`。
-        let cli = Cli::try_parse_from(["sebas", "run", "--foo", "bar"])
-            .expect("`sebas run --foo bar` must parse");
-        let Some(Cmd::Run(args)) = cli.cmd else {
-            panic!("expected Run stub");
+        // 尾随参数（含形似 flag 的）全收：`sebas ctl --foo bar`。
+        let cli = Cli::try_parse_from(["sebas", "ctl", "--foo", "bar"])
+            .expect("`sebas ctl --foo bar` must parse");
+        let Some(Cmd::Ctl(args)) = cli.cmd else {
+            panic!("expected Ctl stub");
         };
         assert_eq!(args.rest, vec!["--foo".to_string(), "bar".to_string()]);
 
@@ -599,6 +657,72 @@ mod tests {
         assert_eq!(
             args.rest,
             vec!["--config".to_string(), "x.toml".to_string()]
+        );
+    }
+
+    /// `run` 是真实子命令：未知旗标按 clap 参数错误拒绝（旧 watchdog 形态的
+    /// `--router` / `--debug` 已随二期移出，不再被静默吞掉）。
+    #[test]
+    fn run_rejects_unknown_flags() {
+        for argv in [
+            &["sebas", "run", "--foo", "bar"][..],
+            &["sebas", "run", "--router"][..],
+            &["sebas", "run", "--debug"][..],
+        ] {
+            assert!(
+                Cli::try_parse_from(argv).is_err(),
+                "`{}` must be a clap error",
+                argv.join(" ")
+            );
+        }
+    }
+
+    /// `run` 子命令级旗标与顶层合并：子命令级显式值优先，缺席回退顶层，
+    /// 布尔旗标取或。
+    #[test]
+    fn run_flags_merge_over_top_level() {
+        let cli = Cli::try_parse_from([
+            "sebas",
+            "-c",
+            "top.toml",
+            "--host",
+            "10.0.0.1",
+            "--port",
+            "1111",
+            "run",
+            "-c",
+            "sub.toml",
+            "--allow-non-loopback-bind",
+        ])
+        .expect("`sebas -c top.toml … run -c sub.toml …` must parse");
+        let top = WorkbenchArgs {
+            config: cli.config.clone(),
+            host: cli.host.clone(),
+            port: cli.port,
+            allow_non_loopback_bind: cli.allow_non_loopback_bind,
+        };
+        let Some(Cmd::Run(args)) = cli.cmd else {
+            panic!("expected Run subcommand");
+        };
+        assert_eq!(
+            args.merged(top),
+            WorkbenchArgs {
+                config: Some("sub.toml".to_string()),
+                host: Some("10.0.0.1".to_string()),
+                port: Some(1111),
+                allow_non_loopback_bind: true,
+            },
+            "子命令级 -c 赢；缺席的 --host/--port 回退顶层；布尔取或"
+        );
+
+        // 两处都不给 = 全缺席（缺省由消费点解析）。
+        let cli = Cli::try_parse_from(["sebas", "run"]).expect("`sebas run` must parse");
+        let Some(Cmd::Run(args)) = cli.cmd else {
+            panic!("expected Run subcommand");
+        };
+        assert_eq!(
+            args.merged(WorkbenchArgs::default()),
+            WorkbenchArgs::default()
         );
     }
 }
