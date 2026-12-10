@@ -9,12 +9,18 @@ configuration file discovery, and environment-variable overrides.
 
 ### Requirement: Subcommand tree
 
-The CLI SHALL provide exactly the subcommands `fake-provider` (本地 Anthropic 线协议假上游，测试与演示用，见 `fake-provider-upstream` 能力), `agent-kinds`, and `skills` (skill 仓管理: list/add/remove/sync). Invoking `sebas` with no subcommand SHALL start the workbench — the single process defined by the `single-process-workbench` capability — instead of printing a usage error. The names of the moved-out capabilities — the supervisor and control plane, the separate processes, remote nodes, user management, and the chat-channel tooling — SHALL be refused as hidden stubs: the process SHALL exit non-zero without starting anything and print one line naming the subcommand as unavailable in this phase and pointing at `sebas` without arguments, as specified by `single-process-workbench`. Any other name the tree does not declare — including subcommands whose surfaces left the product with the v1 kernel (`drafts/sebas-agent-v1/`) — SHALL be reported as an unknown subcommand and exit non-zero without starting anything. A runtime crash after the workbench has started SHALL keep the existing exit-code semantics (typically 1), distinct from the plain non-zero start-up failure.
+The CLI SHALL provide exactly the subcommands `run` (启动单进程工作台，与无子命令的 `sebas` 同一入口), `fake-provider` (本地 Anthropic 线协议假上游，测试与演示用，见 `fake-provider-upstream` 能力), `agent-kinds`, and `skills` (skill 仓管理: list/add/remove/sync). Invoking `sebas` with no subcommand SHALL start the workbench — the single process defined by the `single-process-workbench` capability — instead of printing a usage error. The names of the moved-out capabilities — the supervisor and control plane, the separate processes, remote nodes, user management, and the chat-channel tooling — SHALL be refused as hidden stubs: the process SHALL exit non-zero without starting anything and print one line naming the subcommand as unavailable in this phase and pointing at `sebas` without arguments, as specified by `single-process-workbench`. Any other name the tree does not declare — including subcommands whose surfaces left the product with the v1 kernel (`drafts/sebas-agent-v1/`) — SHALL be reported as an unknown subcommand and exit non-zero without starting anything. A runtime crash after the workbench has started SHALL keep the existing exit-code semantics (typically 1), distinct from the plain non-zero start-up failure.
 
 #### Scenario: bare invocation starts the workbench
 
 - **WHEN** the operator runs `sebas` with no arguments
 - **THEN** the workbench process starts, hosting the session core and the web UI in-process
+
+#### Scenario: `run` subcommand starts the workbench
+
+- **WHEN** the operator runs `sebas run -c config/config.toml`
+- **THEN** the same single workbench process starts from that configuration
+  file; no supervisor, no second process, and no refusal notice is printed
 
 #### Scenario: bare invocation rejected
 
@@ -51,7 +57,7 @@ The CLI SHALL provide exactly the subcommands `fake-provider` (本地 Anthropic 
 
 #### Scenario: removed subcommand refused with a pointer
 
-- **WHEN** `sebas run` or `sebas router` is invoked
+- **WHEN** `sebas ctl` or `sebas router` is invoked
 - **THEN** the process exits non-zero, prints one line naming the subcommand as unavailable and pointing at `sebas` without arguments, and starts nothing
 
 #### Scenario: pre-rename subcommand aliases rejected

@@ -1,6 +1,6 @@
 # sebas 进程 · 通道 · 子命令入口总览
 
-> **二期草稿（历史文档）**：独立进程拓扑、IPC 通道与 router/watchdog 子命令已随 `lean-workbench-phase1` 移出产品；现行形态是单进程工作台（见 README）。本文仅作历史参考，规格见 `openspec/drafts/`。例外：§3.2 的 `auth`（add/passwd/list）已由 `restore-webui-auth` 抬回为现行子命令（用户库 `auth.db`，`SEBAS_WEBUI_AUTH_DB` 可覆盖；`[service.webui] auth` 模式串决定登录面是否生效）；`shell`（add-shell-cli）也是现行的一次性动词组——纯 HTTP 客户端，只打运行中工作台的 JSON API，不拉起/停止任何进程、不开状态库、不落盘。
+> **二期草稿（历史文档）**：独立进程拓扑、IPC 通道与 router/watchdog 子命令已随 `lean-workbench-phase1` 移出产品；现行形态是单进程工作台（见 README）。本文仅作历史参考，规格见 `openspec/drafts/`。例外：§3.2 的 `auth`（add/passwd/list）已由 `restore-webui-auth` 抬回为现行子命令（用户库 `auth.db`，`SEBAS_WEBUI_AUTH_DB` 可覆盖；`[service.webui] auth` 模式串决定登录面是否生效）；`shell`（add-shell-cli）也是现行的一次性动词组——纯 HTTP 客户端，只打运行中工作台的 JSON API，不拉起/停止任何进程、不开状态库、不落盘；`run` 也已恢复为真实子命令，但语义是**启动单进程工作台**（与无子命令的 `sebas` 等价），不是本文描述的 watchdog 守护。
 
 > **定位与维护方式**：本文回答三个问题——哪些进程、谁拉起谁（§1）；进程之间用什么
 > 说话、去哪找、带什么钥匙（§2）；每个子命令从哪个入口进、委托给哪个 crate（§3）。
