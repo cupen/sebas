@@ -8,11 +8,12 @@
 //!
 //! restore-webui-auth 4.2：`auth` 已从拒绝桩清单移除并回到真实子命令
 //! （`sebas webui` 仍是桩）；新增根旗标 `--allow-non-loopback-bind` 只做
-//! 解析面断言（绑定闸本身的进程级判定归 3.6）。
+//! 解析面断言（绑定闸本身的进程级判定归 3.6）。`run` 已恢复为启动工作台的
+//! 真实子命令——桩清单相应缩到 14 个。
 
-/// 15 个已移出二期的子命令名（逐字对应规格清单；`auth` 已恢复为真实子命令）。
-const REMOVED: [&str; 15] = [
-    "run",
+/// 14 个已移出二期的子命令名（逐字对应规格清单；`auth` 与 `run` 已是真实
+/// 子命令）。
+const REMOVED: [&str; 14] = [
     "ctl",
     "control",
     "status",
@@ -67,13 +68,71 @@ fn removed_subcommand_with_trailing_args_still_points() {
     // clap 对未知参数本会报 unknown-argument（退出码 2）；拒绝桩必须吞掉
     // 尾随参数（含 `--flag` 形态），仍走指引行 + 退出码 1。
     let out = sebas()
-        .args(["run", "--foo", "bar"])
+        .args(["ctl", "--foo", "bar"])
         .output()
-        .expect("spawn sebas run --foo bar");
+        .expect("spawn sebas ctl --foo bar");
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert_eq!(out.status.code(), Some(1), "stderr={stderr}");
-    assert!(stderr.contains("sebas run"), "stderr={stderr}");
+    assert!(stderr.contains("sebas ctl"), "stderr={stderr}");
     assert!(stderr.contains("unavailable"), "stderr={stderr}");
+}
+
+/// `run` 是真实子命令（与无子命令等价启动工作台），不再是拒绝桩。
+/// 沙箱：`SEBAS_HOME` / `HOME` 钉进一次性目录；只走「配置解析即拒」路径
+/// （`[service.webui] enabled`），不绑定任何端口、不触达真实 `~/.sebas`。
+#[test]
+fn run_is_a_real_subcommand_not_a_refused_stub() {
+    let home = tempfile::tempdir().expect("tempdir");
+    let config = home.path().join("config.toml");
+    std::fs::write(&config, "[service.webui]\nenabled = true\n").expect("write rejected config");
+
+    // 解析面：`sebas run --help` 出真实子命令面（拒绝桩 `disable_help_flag` 不会出）。
+    let out = sebas()
+        .args(["run", "--help"])
+        .output()
+        .expect("spawn sebas run --help");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "`sebas run --help` must succeed");
+    for flag in ["--config", "--host", "--port", "--allow-non-loopback-bind"] {
+        assert!(stdout.contains(flag), "help must name `{flag}`: {stdout}");
+    }
+
+    // 处理面：`run -c <解析即拒的配置>` 走进工作台装配 → stderr 一行原因 +
+    // 退出码 1（不是拒绝桩的指引行，也不是 clap 的 2）。
+    let out = sebas()
+        .env("SEBAS_HOME", home.path())
+        .env("HOME", home.path())
+        .args(["run", "-c"])
+        .arg(&config)
+        .output()
+        .expect("spawn sebas run -c <config>");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "stderr={stderr}");
+    assert!(
+        stderr.contains("enabled"),
+        "workbench assembly must report the rejected key: {stderr}"
+    );
+    assert!(
+        !stderr.contains("unavailable"),
+        "`sebas run` must not print the refusal pointer: {stderr}"
+    );
+
+    // 未知旗标（旧 watchdog 形态 `--router` / `--debug`）按 clap 参数错误拒绝。
+    for flag in ["--router", "--debug"] {
+        let out = sebas()
+            .args(["run", flag])
+            .output()
+            .expect("spawn sebas run with retired flag");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !out.status.success(),
+            "`sebas run {flag}` must fail: stderr={stderr}"
+        );
+        assert!(
+            !stderr.contains("unavailable"),
+            "must be a clap error, not the refusal pointer: {stderr}"
+        );
+    }
 }
 
 #[test]
@@ -246,7 +305,7 @@ fn shell_is_a_retained_subcommand_not_a_refused_stub() {
     );
 }
 
-/// 15 个退休桩不因 `shell` 的加入而移位（`shell` 是保留子命令，不在桩清单）。
+/// 退休桩清单不因 `shell` 的加入而移位（`shell` 是保留子命令，不在桩清单）。
 #[test]
 fn shell_addition_leaves_the_retired_stub_list_intact() {
     assert!(
