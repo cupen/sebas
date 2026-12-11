@@ -577,8 +577,67 @@ pub async fn providers_fetch_models(
         .map_err(|e| format!("fetch_models: provider '{name}' 上游抓取失败: {e}"))
 }
 
-/// aliases 域 mutation 分发（5.3 admin 写路径通道代理）。
-/// payload `op` 子操作：
+/// 纯解析：provider 条目 → 检查目标 `(base_url, key)`。与
+/// [`provider_fetch_target`] 同一来源（条目明文 key，**不读任何环境变量**），
+/// 只是不拼 URL——[`sebas_provider::probe::check_model`] 自己拼 `/v1/messages`。
+/// 缺 `base_url` → Err；`fake://` 行同样 Err（检查面据 [`is_fake_provider_item`]
+/// 先走零网络分支）。
+pub fn provider_check_target(item: &Item) -> Result<(String, Option<String>), String> {
+    let base_url = item
+        .get("base_url")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "缺少 base_url".to_string())?;
+    if sebas_provider::inprocess::is_fake_base_url(base_url) {
+        return Err("fake:// 行没有上游端点".to_string());
+    }
+    let key = item
+        .get("api_key")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    Ok((base_url.to_string(), key))
+}
+
+/// providers 域单模型检查 op（与 [`providers_fetch_models`] 同一条只读 seam）：
+/// 以 provider 名从 store 解析条目，向 `{base_url}/v1/messages` 发一次
+/// `max_tokens: 1` 的最小回合，**同时判定凭据与模型名**。
+///
+/// 结论恒为 [`sebas_provider::probe::ModelCheck`]（分类词表见其文档；只含
+/// 状态码/类别，绝无 key 材料与上游 body）。**不改 provider 任何字段、不持久化**
+/// ——本函数从不调用 `save_persisted_state`。模型 id 不要求在 `models` 里：
+/// 检查的正是操作员正在输入的那个 id。`fake://` 行不拨号。
+pub async fn providers_check_model(
+    engine: &(dyn StateStoreEngine + Send + Sync),
+    name: &str,
+    model: &str,
+) -> Result<sebas_provider::probe::ModelCheck, String> {
+    let model = model.trim();
+    if model.is_empty() {
+        return Err("check_model: 缺少模型 id".to_string());
+    }
+    let state = engine.load_persisted_state().await;
+    let item = state
+        .providers
+        .get(name)
+        .ok_or_else(|| format!("check_model: provider '{name}' 不存在（store 无此条目）"))?;
+    if is_fake_provider_item(item) {
+        return Ok(sebas_provider::probe::ModelCheck::fake());
+    }
+    let (base_url, key) =
+        provider_check_target(item).map_err(|e| format!("check_model: provider '{name}' {e}"))?;
+    Ok(sebas_provider::probe::check_model(
+        &sebas_provider::probe::fetch_client(),
+        &base_url,
+        key.as_deref(),
+        model,
+    )
+    .await)
+}
+
+/// aliases 域 mutation 分发（5.3 admin 写路径通道代理）。/// payload `op` 子操作：
 /// - `{"op":"put","alias":"...","entry":{"provider":"...","upstream_model":"..."}}`
 /// - `{"op":"delete","alias":"..."}`
 /// - `{"op":"save","aliases":{alias: entry,...}}` → 全量替换
@@ -1139,6 +1198,53 @@ mod tests {
         );
         let err = validate_and_normalize_provider_item("lg", &mut item).unwrap_err();
         assert!(err.contains("models"), "{err}");
+    }
+
+    /// `model_facts` 随写路径存活（规范形状写回），无声明的条目归一后不落键，
+    /// 引用 models 之外的 id 被点名拒绝。
+    #[test]
+    fn model_facts_survive_the_write_path() {
+        let mut item = Map::new();
+        item.insert("base_url".into(), Value::String("https://x".into()));
+        item.insert("models".into(), serde_json::json!(["m1", "m2"]));
+        item.insert(
+            "model_facts".into(),
+            serde_json::json!({
+                "m1": {"text": true, "context_window": 200000},
+                "m2": {"video": false},
+            }),
+        );
+        validate_and_normalize_provider_item("ds", &mut item).expect("valid row");
+        assert_eq!(
+            item.get("model_facts"),
+            Some(&serde_json::json!({"m1": {"text": true, "vision": false, "video": false, "context_window": 200000}}))
+        );
+
+        let mut item = Map::new();
+        item.insert("base_url".into(), Value::String("https://x".into()));
+        item.insert("models".into(), serde_json::json!(["m1"]));
+        item.insert("model_facts".into(), serde_json::json!({"ghost": {"text": true}}));
+        let err = validate_and_normalize_provider_item("ds", &mut item).unwrap_err();
+        assert!(err.contains("ghost"), "{err}");
+    }
+
+    /// 检查目标只有一个来源：条目 `base_url` + 明文 key（不读环境变量）。
+    #[test]
+    fn check_target_is_the_plaintext_base_url_and_key() {
+        let mut item = Map::new();
+        item.insert(
+            "base_url".into(),
+            Value::String(" https://api.deepseek.com/anthropic ".into()),
+        );
+        item.insert("api_key".into(), Value::String("sk-plain".into()));
+        let (base_url, key) = provider_check_target(&item).expect("base_url resolves");
+        assert_eq!(base_url, "https://api.deepseek.com/anthropic");
+        assert_eq!(key.as_deref(), Some("sk-plain"));
+
+        assert!(provider_check_target(&Map::new()).is_err());
+        let mut fake = Map::new();
+        fake.insert("base_url".into(), Value::String("fake://".into()));
+        assert!(provider_check_target(&fake).is_err());
     }
 
     fn item_with(fields: &[(&str, &str)]) -> Item {

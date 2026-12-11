@@ -47,7 +47,7 @@ bd dolt push            # Push beads data to remote
 | `sebas-models` | core 各表的 **ActiveRecord struct**（一表一 struct、一行一实例）+ 返回 struct 实例的域查询。依赖 `sebas-db`/`sebas-domain`。 |
 | 根 crate `sebas_state` | 域接线：五表注册表（core 五表的手写 DDL 只在这里；webui 自有库 `auth.db` 的 DDL 归其写入者 crate `sebas-webui/src/auth_repo.rs`）、`DbStateEngine`（dispatch 端口实现）、`StateWriter` 域包装、PersistedState/CardConfig 存储胶水。 |
 | `sebas-llm` | **叶子 crate**（`cargo tree -p sebas-llm` 不得出现 `sebas-*`）：Anthropic / OpenAI wire、`Message`/`ContentBlock`/`Usage`/`LlmRequest`/`LlmEvent`、`trait LlmClient`、SSE 解析与脚本化 fake。 |
-| `sebas-provider` | provider 条目契约（`base_url` / `api_key` / `models` 三字段，唯一校验处）与探测；`test/<scenario>` 场景模型与 `sebas fake-provider`（`--listen` / `--journal` / `--scenario`）都在这里（wire 已归 `sebas-llm`）。前端模型目录与本地用量之外，provider 真值只有状态库注册表。 |
+| `sebas-provider` | provider 条目契约（`base_url` / `api_key` / `models` 三必填字段 + 可选 `model_facts`，唯一校验处）与探测（清单抓取 + 单模型检查 `check_model`）；`test/<scenario>` 场景模型与 `sebas fake-provider`（`--listen` / `--journal` / `--scenario`）都在这里（wire 已归 `sebas-llm`）。前端模型目录与本地用量之外，provider 真值只有状态库注册表。 |
 | `sebas-webui` | 浏览器唯一客户端：React 前端 + JSON HTTP API + WebSocket。鉴权按 `[service.webui] auth` 模式串可选：缺省/`""` 不开（Host 护栏 + WS 同源）、`"rbac"` 多账户四角色 + 密码（`auth.db` 归本 crate：`auth_repo.rs` + `user_store.rs`）、`"token"` 单 token 视为 root；行 struct 按写入者归属。 |
 | `sebas-acp` | 通用 ACP 会话驱动（agent-client-protocol v1 over stdio，任何 ACP CLI 都能接）；`claude` 桥已停放到 `drafts/claude-bridge/`。 |
 | `sebas-dispatch` | 会话调度与状态（`DispatchHandle`、会话表、用量账本写入者）。 |

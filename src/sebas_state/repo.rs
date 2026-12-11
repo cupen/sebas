@@ -26,8 +26,8 @@ use sebas_models::setting::SettingRow;
 /// settings / agents（add-agent-settings-and-session-titles）。DDL 只在"建新库/覆盖式重建"时执行, 与注册列逐一对应; 日常同步
 /// 只对比派生列 vs `PRAGMA table_info`。建表段与索引段分开注册
 /// （retire-schema-reset D3：覆盖式重建要以临时表名重组建表段）；providers
-/// 是类型化列，列名与 provider 条目的三个字段对齐（base_url / api_key /
-/// models）。
+/// 是类型化列，列名与 provider 条目的字段对齐（base_url / api_key / models /
+/// 可选 model_facts）。
 pub static SETTINGS_TABLES: &[TableSchema] = &[
     TableSchema {
         name: "providers",
@@ -36,6 +36,7 @@ pub static SETTINGS_TABLES: &[TableSchema] = &[
             base_url    TEXT,
             api_key     TEXT,
             models      TEXT,            -- JSON 文本（模型 id 字符串数组）
+            model_facts TEXT,            -- JSON 文本（模型 id → 事实对象，可空）
             deleted     INTEGER NOT NULL DEFAULT 0,
             created_at  INTEGER NOT NULL,
             updated_at  INTEGER NOT NULL
@@ -904,6 +905,7 @@ mod tests {
                     ("base_url", "TEXT"),
                     ("api_key", "TEXT"),
                     ("models", "TEXT"),
+                    ("model_facts", "TEXT"),
                     ("deleted", "INTEGER"),
                     ("created_at", "INTEGER"),
                     ("updated_at", "INTEGER"),
@@ -1421,15 +1423,16 @@ mod active_record_tests {
     /// 黄金样本（3.3）：生成的 upsert SQL 与既有仓储语义的规范化形态逐字
     /// 一致——`INSERT INTO t (全列) VALUES (?1..?n) ON CONFLICT(主键)
     /// DO UPDATE SET 非键列 = excluded.非键列`。逐表钉死，SQL 形状漂移即红。
-    /// providers 的列清单是类型化三字段形状。
+    /// providers 的列清单是类型化三字段形状（外加可空的 `model_facts`）。
     #[test]
     fn generated_upsert_sql_matches_golden_samples() {
         assert_eq!(
             upsert_sql::<ProviderRow>(),
-            "INSERT INTO providers (id, base_url, api_key, models, deleted, \
-             created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) \
+            "INSERT INTO providers (id, base_url, api_key, models, model_facts, \
+             deleted, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) \
              ON CONFLICT(id) DO UPDATE SET base_url = excluded.base_url, \
              api_key = excluded.api_key, models = excluded.models, \
+             model_facts = excluded.model_facts, \
              deleted = excluded.deleted, created_at = excluded.created_at, \
              updated_at = excluded.updated_at"
         );
@@ -1491,6 +1494,7 @@ mod active_record_tests {
             base_url: Some("https://x".into()),
             api_key: Some("sk-x".into()),
             models: Some(r#"["m"]"#.into()),
+            model_facts: Some(r#"{"m":{"text":true}}"#.into()),
             deleted: 0,
             created_at: 100,
             updated_at: 200,

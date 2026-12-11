@@ -611,6 +611,106 @@ test.describe('模型管理覆盖', () => {
 
       expect(collector.clean()).toEqual([])
     })
+
+    test('per-model facts persist; the row check reports its category without a console error', async ({
+      page,
+    }) => {
+      const settings = new SettingsModal(page)
+
+      await resetState(page.request)
+      const name = `facts-${Date.now()}`
+      // 死端点（端口 9 拒绝连接）：检查结论应为「不可达」，而不是误判 key/模型名。
+      const created = await page.request.post('/api/providers', {
+        data: { name, base_url: 'http://127.0.0.1:9', models: ['m-a', 'm-b'] },
+      })
+      expect(created.ok()).toBe(true)
+
+      await page.goto('/')
+      await settings.openViaSidebar()
+      await settings.openSection('模型')
+      const row = settings.panel.getByText(name, { exact: true }).locator('xpath=../..')
+      await expect(row).toBeVisible({ timeout: 10_000 })
+
+      await row.getByRole('button', { name: /编\s*辑/ }).click()
+      const editor = page.getByRole('dialog', { name: new RegExp(`编辑 provider：${name}`) })
+      const first = editor.getByRole('group', { name: '模型行 1' })
+      await first.getByRole('button', { name: cjk('文本') }).click()
+      await first.getByRole('button', { name: cjk('视觉') }).click()
+      await expect(first.getByRole('button', { name: cjk('视觉') })).toHaveAttribute(
+        'aria-pressed',
+        'true',
+      )
+      await expect(first.getByRole('button', { name: cjk('视频') })).toHaveAttribute(
+        'aria-pressed',
+        'false',
+      )
+      await first.getByLabel('上下文窗口').fill('200000')
+      await first.getByLabel('最大输出').fill('64000')
+      await editor.getByRole('button', { name: cjk('保存') }).click()
+      await expect(editor).toBeHidden({ timeout: 10_000 })
+
+      // API truth：事实落在 model_facts，只有声明过的那一行有条目。
+      const resp = await page.request.get('/api/providers')
+      expect(resp.ok()).toBe(true)
+      const body = (await resp.json()) as {
+        providers?: Array<{
+          name: string
+          models: string[]
+          model_facts?: Record<string, Record<string, unknown>>
+        }>
+      }
+      const stored = body.providers?.find((p) => p.name === name)
+      expect(stored?.models).toEqual(['m-a', 'm-b'])
+      expect(stored?.model_facts).toEqual({
+        'm-a': {
+          text: true,
+          vision: true,
+          video: false,
+          context_window: 200000,
+          max_output_tokens: 64000,
+        },
+      })
+
+      // 重开编辑器：事实回填；检查按钮打一次最小请求，结论恒 200 不污染控制台。
+      await row.getByRole('button', { name: /编\s*辑/ }).click()
+      const reopened = page.getByRole('dialog', { name: new RegExp(`编辑 provider：${name}`) })
+      await expect(reopened.getByLabel('上下文窗口').first()).toHaveValue('200000')
+      await expect(reopened.getByLabel('最大输出').first()).toHaveValue('64000')
+      await reopened
+        .getByRole('group', { name: '模型行 1' })
+        .getByRole('button', { name: '检查模型' })
+        .click()
+      await expect(reopened.getByText('不可达', { exact: true })).toBeVisible({ timeout: 15_000 })
+
+      // 改模型 id 即让结论失效。
+      await reopened.getByLabel('模型 id').first().fill('m-a2')
+      await expect(reopened.getByText('不可达', { exact: true })).toHaveCount(0)
+      await reopened.getByRole('button', { name: cjk('取消') }).click()
+      await expect(reopened).toBeHidden({ timeout: 10_000 })
+
+      // fake:// 行：检查不拨号，给中性结论。
+      const fakeName = `facts-fake-${Date.now()}`
+      await settings.panel.getByRole('button', { name: '新建 provider' }).click()
+      const creator = page.getByRole('dialog', { name: '新建 provider' })
+      await creator.getByLabel('provider 名称').fill(fakeName)
+      await creator.getByLabel('Base URL').fill('fake://')
+      await creator.getByLabel('Base URL').press('Tab')
+      await expect(creator.getByLabel('模型 id').first()).not.toHaveValue('', { timeout: 10_000 })
+      await creator
+        .getByRole('group', { name: '模型行 1' })
+        .getByRole('button', { name: '检查模型' })
+        .click()
+      await expect(creator.getByText('内置假上游', { exact: true })).toBeVisible({
+        timeout: 10_000,
+      })
+      await creator.getByRole('button', { name: cjk('取消') }).click()
+      await expect(creator).toBeHidden({ timeout: 10_000 })
+
+      await page.request.delete(`/api/providers/${name}`)
+      await settings.close()
+
+      expect(collector.clean()).toEqual([])
+    })
   })
 
   test.describe('agent 不可变的锁定提示（workbench-agent-wire-fix）', () => {

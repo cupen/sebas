@@ -2,8 +2,9 @@
 //! ActiveRecord struct + 按非键列的域查询。
 //!
 //! providers 表是**类型化列**：一行即一个 provider 实例，列名与 provider
-//! 条目的三个字段逐一对应（`base_url` / `api_key` / `models`），`models` 以
-//! JSON 文本进列（模型 id 字符串数组，强→弱，首条是默认模型）。条目校验在
+//! 条目的字段逐一对应（`base_url` / `api_key` / `models` / 可选的
+//! `model_facts`），JSON 值以文本进列（`models` 是模型 id 字符串数组，强→弱，
+//! 首条是默认模型；`model_facts` 是模型 id → 事实对象）。条目校验在
 //! `sebas_provider::config`（唯一事实源）；存储侧只见 `ProviderRow`——
 //! `Item = Map<String, Value>` 只是 [`ProviderRow::from_item`] /
 //! [`ProviderRow::to_item`] 边界上的 wire 形状。
@@ -28,6 +29,8 @@ pub struct ProviderRow {
     pub api_key: Option<String>,
     /// `models`：模型 id 字符串数组的 JSON 文本。
     pub models: Option<String>,
+    /// `model_facts`：模型 id → 事实对象的 JSON 文本（可选）。
+    pub model_facts: Option<String>,
     #[column(default = "0")]
     pub deleted: i64,
     pub created_at: i64,
@@ -44,10 +47,8 @@ impl ProviderRow {
             id: id.to_string(),
             base_url: string_slot(item, "base_url"),
             api_key: string_slot(item, "api_key"),
-            models: item
-                .get("models")
-                .filter(|v| !v.is_null())
-                .map(|v| serde_json::to_string(v).expect("serde_json::Value 序列化不会失败")),
+            models: json_slot(item, "models"),
+            model_facts: json_slot(item, "model_facts"),
             deleted: 0,
             created_at: now,
             updated_at: now,
@@ -71,6 +72,11 @@ impl ProviderRow {
         {
             item.insert("models".into(), v);
         }
+        if let Some(text) = &self.model_facts
+            && let Ok(v) = serde_json::from_str::<Value>(text)
+        {
+            item.insert("model_facts".into(), v);
+        }
         item
     }
 }
@@ -79,6 +85,13 @@ fn string_slot(item: &serde_json::Map<String, Value>, field: &str) -> Option<Str
     item.get(field)
         .and_then(Value::as_str)
         .map(str::to_string)
+}
+
+/// JSON 槽位：值以文本进列（null / 缺失 = `None`）。
+fn json_slot(item: &serde_json::Map<String, Value>, field: &str) -> Option<String> {
+    item.get(field)
+        .filter(|v| !v.is_null())
+        .map(|v| serde_json::to_string(v).expect("serde_json::Value 序列化不会失败"))
 }
 
 /// model_aliases 行（主键 alias；`provider` 列带 REFERENCES providers(id)
@@ -184,6 +197,7 @@ mod tests {
                 "base_url",
                 "api_key",
                 "models",
+                "model_facts",
                 "deleted",
                 "created_at",
                 "updated_at",
@@ -191,6 +205,24 @@ mod tests {
         );
         assert_eq!(ProviderRow::PK_COLUMNS, &["id"]);
         assert_eq!(ProviderRow::TABLE, "providers");
+    }
+
+    /// `model_facts` 是可选 JSON 槽位：缺失 / null 不产生键，存在则原样往返。
+    #[test]
+    fn model_facts_slot_round_trips_and_stays_absent_when_unset() {
+        let without = item(&[("base_url", Value::String("https://x".into()))]);
+        assert_eq!(ProviderRow::from_item("x", &without).model_facts, None);
+        assert!(!ProviderRow::from_item("x", &without).to_item().contains_key("model_facts"));
+
+        let facts = serde_json::json!({"m": {"text": true, "context_window": 200000}});
+        let with = item(&[
+            ("base_url", Value::String("https://x".into())),
+            ("models", serde_json::json!(["m"])),
+            ("model_facts", facts.clone()),
+        ]);
+        let row = ProviderRow::from_item("x", &with);
+        assert!(row.model_facts.is_some());
+        assert_eq!(row.to_item(), with);
     }
 
     /// 行的 CRUD 往返（save → find → 全等）：JSON 槽位以文本进列、按文本
@@ -206,6 +238,7 @@ mod tests {
                 base_url    TEXT,
                 api_key     TEXT,
                 models      TEXT,
+                model_facts TEXT,
                 deleted     INTEGER NOT NULL DEFAULT 0,
                 created_at  INTEGER NOT NULL,
                 updated_at  INTEGER NOT NULL
@@ -218,6 +251,7 @@ mod tests {
         let original = item(&[
             ("base_url", Value::String("fake://".into())),
             ("models", serde_json::json!(["test/text"])),
+            ("model_facts", serde_json::json!({"test/text": {"text": true}})),
         ]);
         let row = ProviderRow::from_item("fake", &original);
         row.save(&conn).unwrap();

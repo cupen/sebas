@@ -14,6 +14,7 @@ import {
   Dropdown,
   Empty,
   Input,
+  InputNumber,
   Modal,
   Popconfirm,
   Select,
@@ -33,6 +34,8 @@ import {
   type AuthMode,
   type ConfigSeededProvider,
   type EnvVarEntry,
+  type ModelCheckResult,
+  type ModelFacts,
   type ProviderAdmin,
   type ProviderPayload,
   type Role,
@@ -572,13 +575,18 @@ interface ProviderForm {
   name: string
   baseUrl: string
   apiKey: string
-  /** 一行一个模型 id（允许暂时空行，保存前归一）。 */
-  models: string[]
+  /** 一行一个模型 id（允许暂时空行，保存前归一）；事实与 id 同行，避免平行数组走位。 */
+  rows: ModelRow[]
   /** 编辑态：显式清空已存密钥（提交 `api_key: null`）。 */
   clearKey: boolean
   /** 编辑态：库内行的端点与密钥状态（抓取路由与换主机护栏用）。 */
   storedBaseUrl: string
   storedKeyConfigured: boolean
+}
+
+interface ModelRow {
+  id: string
+  facts: ModelFacts
 }
 
 function emptyProviderForm(): ProviderForm {
@@ -587,7 +595,7 @@ function emptyProviderForm(): ProviderForm {
     name: '',
     baseUrl: '',
     apiKey: '',
-    models: [''],
+    rows: [{ id: '', facts: {} }],
     clearKey: false,
     storedBaseUrl: '',
     storedKeyConfigured: false,
@@ -603,28 +611,123 @@ function splitModelIds(text: string): string[] {
     .filter(Boolean)
 }
 
-/** 行列表 → 提交用的有序 id 数组：拆行、去空、去重（保持顺序，首条即默认）。 */
-function normalizeModelRows(rows: readonly string[]): string[] {
-  const ids: string[] = []
+/** 行列表 → 提交用的有序行：拆行、去空、去重（保持顺序，首条即默认）；事实随
+ *  首次出现的那一行走，拆出来的新 id 无事实。 */
+function normalizeModelRows(rows: readonly ModelRow[]): ModelRow[] {
+  const out: ModelRow[] = []
   for (const row of rows) {
-    for (const id of splitModelIds(row)) {
-      if (!ids.includes(id)) ids.push(id)
-    }
+    splitModelIds(row.id).forEach((id, at) => {
+      if (!out.some((seen) => seen.id === id)) out.push({ id, facts: at === 0 ? row.facts : {} })
+    })
   }
-  return ids
+  return out
 }
 
 /** 重复 id 所在的行号：保存只保留一条，行内先标出来。 */
-function duplicateRowIndexes(rows: readonly string[]): Set<number> {
+function duplicateRowIndexes(rows: readonly ModelRow[]): Set<number> {
   const counts = new Map<string, number>()
   for (const row of rows) {
-    for (const id of splitModelIds(row)) counts.set(id, (counts.get(id) ?? 0) + 1)
+    for (const id of splitModelIds(row.id)) counts.set(id, (counts.get(id) ?? 0) + 1)
   }
   const duplicates = new Set<number>()
   rows.forEach((row, index) => {
-    if (splitModelIds(row).some((id) => (counts.get(id) ?? 0) > 1)) duplicates.add(index)
+    if (splitModelIds(row.id).some((id) => (counts.get(id) ?? 0) > 1)) duplicates.add(index)
   })
   return duplicates
+}
+
+const CAPABILITIES: { key: 'text' | 'vision' | 'video'; label: string }[] = [
+  { key: 'text', label: '文本' },
+  { key: 'vision', label: '视觉' },
+  { key: 'video', label: '视频' },
+]
+
+/** 该行是否有任何声明——无声明的行不落 `model_facts` 条目。 */
+function hasFacts(facts: ModelFacts): boolean {
+  return (
+    Boolean(facts.text) ||
+    Boolean(facts.vision) ||
+    Boolean(facts.video) ||
+    typeof facts.context_window === 'number' ||
+    typeof facts.max_output_tokens === 'number'
+  )
+}
+
+/** 事实 → payload：布尔三项恒带（显式），数字仅在声明时带。 */
+function factsToPayload(facts: ModelFacts): ModelFacts {
+  return {
+    text: Boolean(facts.text),
+    vision: Boolean(facts.vision),
+    video: Boolean(facts.video),
+    ...(typeof facts.context_window === 'number' ? { context_window: facts.context_window } : {}),
+    ...(typeof facts.max_output_tokens === 'number'
+      ? { max_output_tokens: facts.max_output_tokens }
+      : {}),
+  }
+}
+
+function factsPayload(rows: readonly ModelRow[]): Record<string, ModelFacts> {
+  const out: Record<string, ModelFacts> = {}
+  for (const row of rows) {
+    if (hasFacts(row.facts)) out[row.id] = factsToPayload(row.facts)
+  }
+  return out
+}
+
+/** 数字框 → 事实：只收正整数（服务端同样只收正整数），其余视作未声明。 */
+function positiveInt(value: number | null | undefined): number | null {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return null
+  const whole = Math.trunc(value)
+  return whole > 0 ? whole : null
+}
+
+/** 行内检查按钮的小图标（仓库不引图标库，用内联 SVG）。 */
+function CheckIcon() {
+  return (
+    <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+      <path
+        d="M8 1.5a6.5 6.5 0 1 0 0 13 6.5 6.5 0 0 0 0-13Zm2.85 4.4-3.6 4a.75.75 0 0 1-1.1 0L4.6 8.3a.75.75 0 1 1 1.1-1.02l1.05 1.13 3.06-3.38a.75.75 0 0 1 1.1 1.02Z"
+        fill="currentColor"
+      />
+    </svg>
+  )
+}
+
+interface RowCheck {
+  model: string
+  loading?: boolean
+  result?: ModelCheckResult
+  error?: string
+}
+
+function checkOutcome(check: RowCheck): { color: string; tag: string; text: string } {
+  const result = check.result
+  if (result === undefined) {
+    return { color: 'red', tag: '检查失败', text: check.error ?? '未知错误' }
+  }
+  const status = typeof result.status === 'number' ? `（HTTP ${result.status}）` : ''
+  switch (result.category) {
+    case 'ok':
+      return { color: 'green', tag: '可用', text: `API Key 与模型名都正确${status}` }
+    case 'auth':
+      return { color: 'red', tag: 'Key 无效', text: `API Key 无效或无权访问该模型${status}` }
+    case 'model':
+      return {
+        color: 'red',
+        tag: '模型名不存在',
+        text: `模型名不存在，或 Base URL 路径不对${status}`,
+      }
+    case 'rate_limited':
+      return { color: 'orange', tag: '无法判定', text: `上游限流${status}` }
+    case 'upstream':
+      return { color: 'orange', tag: '无法判定', text: `上游错误${status}` }
+    case 'unreachable':
+      return { color: 'orange', tag: '不可达', text: '端点不可达或超时' }
+    case 'fake':
+      return { color: 'default', tag: '内置假上游', text: 'fake:// 行不做真实校验' }
+    default:
+      return { color: 'red', tag: '检查失败', text: result.detail ?? '未知分类' }
+  }
 }
 
 function isFakeBaseUrl(url: string): boolean {
@@ -689,7 +792,7 @@ function validateProviderForm(
   }
   if (baseUrl === '') errors.baseUrl = 'Base URL 必填（Anthropic Messages 端点根，或 fake://）'
   else if (!isEndpointUrl(baseUrl)) errors.baseUrl = 'Base URL 需以 http(s):// 或 fake:// 开头'
-  if (!fake && normalizeModelRows(form.models).length === 0) {
+  if (!fake && normalizeModelRows(form.rows).length === 0) {
     errors.models = '真实端点至少需要一个模型 id（可点「从 URL 抓取模型」）'
   }
   if (
@@ -715,6 +818,8 @@ export function ModelsPanel({
   remove = api.providerDelete,
   fetchModels = api.fetchProviderModels,
   probeDraft = api.probeDraft,
+  checkModel = api.checkProviderModel,
+  checkDraftModel = api.checkDraftModel,
   setDefault = api.providerDefaultsSet,
   clearDefault = api.providerDefaultsClear,
 }: {
@@ -729,6 +834,12 @@ export function ModelsPanel({
   remove?: (name: string) => Promise<unknown>
   fetchModels?: (name: string) => Promise<{ models: string[] }>
   probeDraft?: (draft: { base_url: string; api_key?: string }) => Promise<{ models: string[] }>
+  checkModel?: (name: string, model: string) => Promise<ModelCheckResult>
+  checkDraftModel?: (draft: {
+    base_url: string
+    api_key?: string
+    model: string
+  }) => Promise<ModelCheckResult>
   setDefault?: (payload: { provider: string; model?: string }) => Promise<unknown>
   clearDefault?: () => Promise<unknown>
 }) {
@@ -749,6 +860,8 @@ export function ModelsPanel({
   const [saving, setSaving] = useState(false)
   const [rowBusy, setRowBusy] = useState<string | null>(null)
   const [defaultBusy, setDefaultBusy] = useState(false)
+  /** 行内检查结论（按行号存；任何会改变拨号或行结构的动作都清掉）。 */
+  const [checks, setChecks] = useState<Record<number, RowCheck>>({})
   const writable = canManageProviders(role)
   const rowRefs = useRef<Array<InputRef | null>>([])
   const autoProbed = useRef<string | null>(null)
@@ -757,7 +870,7 @@ export function ModelsPanel({
     () => (form === null ? NO_ERRORS : validateProviderForm(form, providers ?? [])),
     [form, providers],
   )
-  const duplicateRows = useMemo(() => duplicateRowIndexes(form?.models ?? []), [form])
+  const duplicateRows = useMemo(() => duplicateRowIndexes(form?.rows ?? []), [form])
 
   async function reload(): Promise<void> {
     try {
@@ -809,6 +922,7 @@ export function ModelsPanel({
     setFetchNote(null)
     setFetchHint(null)
     setTouched({})
+    setChecks({})
     autoProbed.current = null
   }
 
@@ -824,21 +938,104 @@ export function ModelsPanel({
       name: provider.name,
       baseUrl: provider.base_url,
       apiKey: '',
-      models: provider.models.length > 0 ? [...provider.models] : [''],
+      rows:
+        provider.models.length > 0
+          ? provider.models.map((id) => ({ id, facts: provider.model_facts?.[id] ?? {} }))
+          : [{ id: '', facts: {} }],
       clearKey: false,
       storedBaseUrl: provider.base_url,
       storedKeyConfigured: provider.api_key_configured,
     })
   }
 
+  /** 结构变化（增删 / 置顶 / 拆行）后行号失真 → 结论全清。 */
+  function clearChecks(): void {
+    setChecks({})
+  }
+
+  function clearCheck(index: number): void {
+    setChecks((current) => {
+      if (!(index in current)) return current
+      const next = { ...current }
+      delete next[index]
+      return next
+    })
+  }
+
   function setRow(index: number, value: string): void {
     setFormError(null)
+    clearCheck(index)
     setForm((current) => {
       if (current === null) return current
-      const rows = [...current.models]
-      rows[index] = value
-      return { ...current, models: rows }
+      const rows = [...current.rows]
+      const row = rows[index]
+      if (row === undefined) return current
+      rows[index] = { ...row, id: value }
+      return { ...current, rows }
     })
+  }
+
+  function setRowFacts(index: number, facts: ModelFacts): void {
+    setForm((current) => {
+      if (current === null) return current
+      const rows = [...current.rows]
+      const row = rows[index]
+      if (row === undefined) return current
+      rows[index] = { ...row, facts }
+      return { ...current, rows }
+    })
+  }
+
+  function toggleCapability(index: number, key: 'text' | 'vision' | 'video'): void {
+    const row = form?.rows[index]
+    if (row === undefined) return
+    setRowFacts(index, { ...row.facts, [key]: !row.facts[key] })
+  }
+
+  function setRowNumber(
+    index: number,
+    field: 'context_window' | 'max_output_tokens',
+    value: number | null,
+  ): void {
+    const row = form?.rows[index]
+    if (row === undefined) return
+    setRowFacts(index, { ...row.facts, [field]: positiveInt(value) })
+  }
+
+  /**
+   * 行内检查：点一下就知道「这组端点 + 密钥 + 这个模型名」能不能真跑通。打的是
+   * 表单里看到的东西——编辑态端点未变、未填 key、未点清空时走库内行（带已存
+   * key），否则走草稿检查（带表单明文 key）。结论恒 200，失败按分类呈现。
+   */
+  async function checkRow(index: number): Promise<void> {
+    if (form === null) return
+    const row = form.rows[index]
+    const model = (row?.id ?? '').trim()
+    if (model === '') return
+    const baseUrl = form.baseUrl.trim()
+    if (!isEndpointUrl(baseUrl)) {
+      setChecks((current) => ({ ...current, [index]: { model, error: '先填 Base URL' } }))
+      return
+    }
+    const key = form.apiKey.trim()
+    const stored =
+      form.mode === 'edit' &&
+      baseUrl === form.storedBaseUrl.trim() &&
+      key === '' &&
+      !form.clearKey
+    setChecks((current) => ({ ...current, [index]: { model, loading: true } }))
+    try {
+      const result = stored
+        ? await checkModel(form.name, model)
+        : await checkDraftModel({
+            base_url: baseUrl,
+            ...(key !== '' ? { api_key: key } : {}),
+            model,
+          })
+      setChecks((current) => ({ ...current, [index]: { model, result } }))
+    } catch (failure) {
+      setChecks((current) => ({ ...current, [index]: { model, error: errorText(failure) } }))
+    }
   }
 
   function focusRow(index: number): void {
@@ -846,34 +1043,37 @@ export function ModelsPanel({
   }
 
   function addRow(after?: number): void {
-    const at = after === undefined ? (form?.models.length ?? 0) : after + 1
+    const at = after === undefined ? (form?.rows.length ?? 0) : after + 1
     setFormError(null)
+    clearChecks()
     setForm((current) => {
       if (current === null) return current
-      const rows = [...current.models]
-      rows.splice(after === undefined ? rows.length : after + 1, 0, '')
-      return { ...current, models: rows }
+      const rows = [...current.rows]
+      rows.splice(after === undefined ? rows.length : after + 1, 0, { id: '', facts: {} })
+      return { ...current, rows }
     })
     focusRow(at)
   }
 
   function removeRow(index: number): void {
     setFormError(null)
+    clearChecks()
     setForm((current) => {
       if (current === null) return current
-      const rows = [...current.models]
+      const rows = [...current.rows]
       rows.splice(index, 1)
-      return { ...current, models: rows.length > 0 ? rows : [''] }
+      return { ...current, rows: rows.length > 0 ? rows : [{ id: '', facts: {} }] }
     })
   }
 
   function makeDefault(index: number): void {
+    clearChecks()
     setForm((current) => {
       if (current === null || index === 0) return current
-      const rows = [...current.models]
+      const rows = [...current.rows]
       const [row] = rows.splice(index, 1)
-      rows.unshift(row ?? '')
-      return { ...current, models: rows }
+      rows.unshift(row ?? { id: '', facts: {} })
+      return { ...current, rows }
     })
   }
 
@@ -881,13 +1081,14 @@ export function ModelsPanel({
   function splitRow(index: number): void {
     setForm((current) => {
       if (current === null) return current
-      const raw = current.models[index] ?? ''
+      const raw = current.rows[index]?.id ?? ''
       const ids = splitModelIds(raw)
       if (ids.length === 1 && ids[0] === raw) return current
-      const rows = [...current.models]
+      const rows = [...current.rows]
+      const facts = current.rows[index]?.facts ?? {}
       if (ids.length === 0) rows.splice(index, 1)
-      else rows.splice(index, 1, ...ids)
-      return { ...current, models: rows.length > 0 ? rows : [''] }
+      else rows.splice(index, 1, ...ids.map((id, at) => ({ id, facts: at === 0 ? facts : {} })))
+      return { ...current, rows: rows.length > 0 ? rows : [{ id: '', facts: {} }] }
     })
   }
 
@@ -896,19 +1097,21 @@ export function ModelsPanel({
     if (!MODEL_SEPARATOR.test(text)) return
     event.preventDefault()
     const ids = splitModelIds(text)
+    clearChecks()
     setForm((current) => {
       if (current === null) return current
-      const rows = [...current.models]
-      const known = new Set(normalizeModelRows(rows))
+      const rows = [...current.rows]
+      const known = new Set(normalizeModelRows(rows).map((row) => row.id))
       const fresh = ids.filter((id) => {
         if (known.has(id)) return false
         known.add(id)
         return true
       })
       if (fresh.length === 0) return current
-      if ((rows[index] ?? '').trim() === '') rows.splice(index, 1, ...fresh)
-      else rows.splice(index + 1, 0, ...fresh)
-      return { ...current, models: rows }
+      const added = fresh.map((id) => ({ id, facts: {} }))
+      if ((rows[index]?.id ?? '').trim() === '') rows.splice(index, 1, ...added)
+      else rows.splice(index + 1, 0, ...added)
+      return { ...current, rows }
     })
   }
 
@@ -920,8 +1123,8 @@ export function ModelsPanel({
     }
     if (
       event.key === 'Backspace' &&
-      (form?.models[index] ?? '') === '' &&
-      (form?.models.length ?? 0) > 1
+      (form?.rows[index]?.id ?? '') === '' &&
+      (form?.rows.length ?? 0) > 1
     ) {
       event.preventDefault()
       removeRow(index)
@@ -940,7 +1143,7 @@ export function ModelsPanel({
       if (suggestion !== '' && !taken) patch({ name: suggestion })
     }
     if (!isEndpointUrl(baseUrl)) return
-    if (normalizeModelRows(form.models).length > 0) return
+    if (normalizeModelRows(form.rows).length > 0) return
     if (autoProbed.current === baseUrl) return
     autoProbed.current = baseUrl
     void fetchFromUrl(true)
@@ -952,10 +1155,13 @@ export function ModelsPanel({
     if (Object.keys(validateProviderForm(form, providers ?? [])).length > 0) return
     const name = form.name.trim()
     const baseUrl = form.baseUrl.trim()
+    const rows = normalizeModelRows(form.rows)
     const payload: ProviderPayload = {
       name,
       base_url: baseUrl,
-      models: normalizeModelRows(form.models),
+      models: rows.map((row) => row.id),
+      // 永远显式下发事实表：缺省在服务端是「保留」，编辑器要能清空就得发 `{}`。
+      model_facts: factsPayload(rows),
       // 编辑时留空 = 保留库里的旧 key（服务端合并）；显式清空发 null；fake 行不带 key。
       ...(isFakeBaseUrl(baseUrl)
         ? {}
@@ -1031,17 +1237,24 @@ export function ModelsPanel({
               ...(key !== '' ? { api_key: key } : {}),
             })
           ).models
-      const ids = normalizeModelRows(models)
+      const ids = normalizeModelRows(models.map((model) => ({ id: model, facts: {} })))
       const latest = formRef.current
       if (latest === null || latest.baseUrl.trim() !== baseUrl) {
         setFetchHint('端点已变更，已丢弃抓取结果')
         return
       }
-      if (auto && normalizeModelRows(latest.models).length > 0) return
+      if (auto && normalizeModelRows(latest.rows).length > 0) return
+      clearChecks()
       setForm((current) => {
         if (current === null || current.baseUrl.trim() !== baseUrl) return current
-        if (auto && normalizeModelRows(current.models).length > 0) return current
-        return { ...current, models: ids.length > 0 ? ids : auto ? current.models : [''] }
+        if (auto && normalizeModelRows(current.rows).length > 0) return current
+        if (ids.length === 0) return auto ? current : { ...current, rows: [{ id: '', facts: {} }] }
+        // 整单替换，但已声明的事实按 id 留下——重抓一次不该抹掉填过的数字。
+        const factsById = new Map(current.rows.map((row) => [row.id.trim(), row.facts]))
+        return {
+          ...current,
+          rows: ids.map((row) => ({ id: row.id, facts: factsById.get(row.id) ?? {} })),
+        }
       })
       setFetchNote(`已从 URL 抓取 ${ids.length} 个模型（保存后才写入）`)
     } catch (failure) {
@@ -1245,7 +1458,10 @@ export function ModelsPanel({
                 placeholder="https://api.anthropic.com 或 fake://"
                 status={shownError('baseUrl') === undefined ? undefined : 'error'}
                 value={form.baseUrl}
-                onChange={(event) => patch({ baseUrl: event.target.value })}
+                onChange={(event) => {
+                  clearChecks()
+                  patch({ baseUrl: event.target.value })
+                }}
                 onBlur={baseUrlBlur}
               />
               {shownError('baseUrl') === undefined ? null : (
@@ -1274,13 +1490,23 @@ export function ModelsPanel({
                       size="small"
                       type="text"
                       danger
-                      onClick={() => patch({ clearKey: true, apiKey: '' })}
+                      onClick={() => {
+                        clearChecks()
+                        patch({ clearKey: true, apiKey: '' })
+                      }}
                     >
                       清空密钥
                     </Button>
                   ) : null}
                   {form.clearKey ? (
-                    <Button size="small" type="text" onClick={() => patch({ clearKey: false })}>
+                    <Button
+                      size="small"
+                      type="text"
+                      onClick={() => {
+                        clearChecks()
+                        patch({ clearKey: false })
+                      }}
+                    >
                       撤销
                     </Button>
                   ) : null}
@@ -1297,7 +1523,10 @@ export function ModelsPanel({
                   }
                   status={shownError('apiKey') === undefined ? undefined : 'error'}
                   value={form.apiKey}
-                  onChange={(event) => patch({ apiKey: event.target.value, clearKey: false })}
+                  onChange={(event) => {
+                    clearChecks()
+                    patch({ apiKey: event.target.value, clearKey: false })
+                  }}
                 />
                 {shownError('apiKey') === undefined ? null : (
                   <Typography.Text type="danger">{shownError('apiKey')}</Typography.Text>
@@ -1313,7 +1542,7 @@ export function ModelsPanel({
                     从 URL 抓取模型
                   </Button>
                 ) : null}
-                {form.baseUrl.trim() !== '' && normalizeModelRows(form.models).length > 0 ? (
+                {form.baseUrl.trim() !== '' && normalizeModelRows(form.rows).length > 0 ? (
                   <Typography.Text type="secondary">抓取会覆盖当前列表</Typography.Text>
                 ) : null}
                 <Button size="small" onClick={() => addRow()}>
@@ -1321,55 +1550,135 @@ export function ModelsPanel({
                 </Button>
               </div>
               <div className={styles.modelRows} role="group" aria-label="模型列表">
-                {form.models.map((row, index) => (
-                  <div className={styles.modelRow} key={index}>
-                    {index === 0 ? (
-                      <Tag color="blue" className={styles.modelMark}>
-                        默认
-                      </Tag>
-                    ) : (
-                      <Button
-                        size="small"
-                        type="text"
-                        className={styles.modelMark}
-                        onMouseDown={(event) => event.preventDefault()}
-                        onClick={() => makeDefault(index)}
-                      >
-                        设为默认
-                      </Button>
-                    )}
-                    <Input
-                      ref={(node) => {
-                        rowRefs.current[index] = node
-                      }}
-                      aria-label="模型 id"
-                      placeholder="模型 id"
-                      status={
-                        shownError('models') === undefined && !duplicateRows.has(index)
-                          ? undefined
-                          : 'error'
-                      }
-                      value={row}
-                      onChange={(event) => setRow(index, event.target.value)}
-                      onPaste={(event) => pasteRow(index, event)}
-                      onBlur={() => {
-                        touch('models')
-                        splitRow(index)
-                      }}
-                      onKeyDown={(event) => rowKeyDown(index, event)}
-                    />
-                    <Button
-                      size="small"
-                      type="text"
-                      danger
-                      aria-label="删除模型"
-                      onMouseDown={(event) => event.preventDefault()}
-                      onClick={() => removeRow(index)}
+                {form.rows.map((row, index) => {
+                  const check = checks[index]
+                  const outcome = check === undefined ? null : checkOutcome(check)
+                  return (
+                    <div
+                      className={styles.modelRow}
+                      key={index}
+                      role="group"
+                      aria-label={`模型行 ${index + 1}`}
                     >
-                      删除
-                    </Button>
-                  </div>
-                ))}
+                      <div className={styles.modelRowMain}>
+                        {index === 0 ? (
+                          <Tag color="blue" className={styles.modelMark}>
+                            默认
+                          </Tag>
+                        ) : (
+                          <Button
+                            size="small"
+                            type="text"
+                            className={styles.modelMark}
+                            onMouseDown={(event) => event.preventDefault()}
+                            onClick={() => makeDefault(index)}
+                          >
+                            设为默认
+                          </Button>
+                        )}
+                        <Input
+                          ref={(node) => {
+                            rowRefs.current[index] = node
+                          }}
+                          aria-label="模型 id"
+                          placeholder="模型 id"
+                          status={
+                            shownError('models') === undefined && !duplicateRows.has(index)
+                              ? undefined
+                              : 'error'
+                          }
+                          value={row.id}
+                          onChange={(event) => setRow(index, event.target.value)}
+                          onPaste={(event) => pasteRow(index, event)}
+                          onBlur={() => {
+                            touch('models')
+                            splitRow(index)
+                          }}
+                          onKeyDown={(event) => rowKeyDown(index, event)}
+                        />
+                        <Button
+                          size="small"
+                          type="text"
+                          aria-label="检查模型"
+                          title="检查 API Key 与模型名是否正确"
+                          disabled={row.id.trim() === ''}
+                          loading={check?.loading === true}
+                          onMouseDown={(event) => event.preventDefault()}
+                          onClick={() => void checkRow(index)}
+                        >
+                          <CheckIcon />
+                        </Button>
+                        <Button
+                          size="small"
+                          type="text"
+                          danger
+                          aria-label="删除模型"
+                          onMouseDown={(event) => event.preventDefault()}
+                          onClick={() => removeRow(index)}
+                        >
+                          删除
+                        </Button>
+                      </div>
+                      <div className={styles.modelFacts}>
+                        {CAPABILITIES.map((capability) => {
+                          const on = Boolean(row.facts[capability.key])
+                          return (
+                            <Button
+                              key={capability.key}
+                              size="small"
+                              type={on ? 'primary' : 'default'}
+                              aria-pressed={on}
+                              onMouseDown={(event) => event.preventDefault()}
+                              onClick={() => toggleCapability(index, capability.key)}
+                            >
+                              {capability.label}
+                            </Button>
+                          )
+                        })}
+                        <InputNumber
+                          aria-label="上下文窗口"
+                          placeholder="上下文窗口"
+                          min={1}
+                          step={1000}
+                          value={row.facts.context_window ?? null}
+                          onChange={(value) =>
+                            setRowNumber(
+                              index,
+                              'context_window',
+                              typeof value === 'number' ? value : null,
+                            )
+                          }
+                        />
+                        <InputNumber
+                          aria-label="最大输出"
+                          placeholder="最大输出"
+                          min={1}
+                          step={1000}
+                          value={row.facts.max_output_tokens ?? null}
+                          onChange={(value) =>
+                            setRowNumber(
+                              index,
+                              'max_output_tokens',
+                              typeof value === 'number' ? value : null,
+                            )
+                          }
+                        />
+                      </div>
+                      {check === undefined ? null : (
+                        <div className={styles.modelCheckResult}>
+                          {check.loading === true ? (
+                            <Typography.Text type="secondary">检查中…</Typography.Text>
+                          ) : outcome === null ? null : (
+                            <>
+                              <Tag color={outcome.color}>{outcome.tag}</Tag>
+                              <Typography.Text type="secondary">{outcome.text}</Typography.Text>
+                            </>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  )
+                })}
               </div>
               {shownError('models') === undefined ? null : (
                 <Typography.Text type="danger">{shownError('models')}</Typography.Text>

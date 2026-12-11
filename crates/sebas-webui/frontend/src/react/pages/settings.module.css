@@ -179,15 +179,46 @@
   width: 100%;
 }
 
+/* 一行模型 = 主行（默认标记 + id + 检查 + 删除）+ 事实行（能力开关 + 两个数字）
+   + 可选的检查结论行；弹窗宽度有限，事实另起一行才放得下。 */
 .modelRow {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 6px 8px;
+  border: 1px solid var(--sebas-border, #303030);
+  border-radius: 6px;
+}
+
+.modelRowMain {
   display: flex;
   align-items: center;
   gap: 6px;
 }
 
-.modelRow :global(.ant-input) {
+.modelRowMain :global(.ant-input) {
   flex: 1;
   min-width: 0;
+}
+
+.modelFacts {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding-left: 78px;
+}
+
+.modelFacts :global(.ant-input-number) {
+  width: 132px;
+}
+
+.modelCheckResult {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding-left: 78px;
+  font-size: 12px;
 }
 
 .modelMark {

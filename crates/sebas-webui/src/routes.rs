@@ -186,12 +186,15 @@ fn admin_provider_row(
         .get("api_key")
         .and_then(serde_json::Value::as_str)
         .is_some_and(|k| !k.is_empty());
-    let (usable, reason, models) =
+    let (usable, reason, models, model_facts) =
         match sebas_provider::config::validate_provider_item(name, item) {
-            Ok(entry) => (true, serde_json::Value::Null, entry.models),
+            Ok(entry) => {
+                let facts = entry.model_facts_value();
+                (true, serde_json::Value::Null, entry.models, facts)
+            }
             Err(e) => {
                 // 不可用行仍回传它自带的模型 id（编辑表单据此预填）；脏形状
-                // 只取字符串元素，其余丢弃。
+                // 只取字符串元素，其余丢弃。事实不替脏行做解释（`{}`）。
                 let ids = item
                     .get("models")
                     .and_then(serde_json::Value::as_array)
@@ -202,7 +205,12 @@ fn admin_provider_row(
                             .collect::<Vec<_>>()
                     })
                     .unwrap_or_default();
-                (false, serde_json::Value::String(e.to_string()), ids)
+                (
+                    false,
+                    serde_json::Value::String(e.to_string()),
+                    ids,
+                    serde_json::json!({}),
+                )
             }
         };
     serde_json::json!({
@@ -210,6 +218,7 @@ fn admin_provider_row(
         "base_url": base_url,
         "api_key_configured": api_key_configured,
         "models": models,
+        "model_facts": model_facts,
         "usable": usable,
         "reason": reason,
     })
@@ -543,6 +552,39 @@ fn merge_stored_api_key(item: &mut serde_json::Value, stored_key: Option<&serde_
     }
 }
 
+/// 更新面的模型事实合并：把 store 里的旧事实填回提交的条目。
+///
+/// 提交面**没给** `model_facts`（缺省）= 保留旧值——避免只改端点/密钥的写入方
+/// 静默抹掉事实；显式给出（对象 / `{}` / `null`）= 整体替换。保留时按新
+/// `models` 剪掉已删 id（事实引用 models 之外的 id 会被校验点名拒绝）。
+fn merge_stored_model_facts(item: &mut serde_json::Value, stored: Option<&serde_json::Value>) {
+    let Some(obj) = item.as_object_mut() else {
+        return;
+    };
+    if obj.contains_key("model_facts") {
+        return;
+    }
+    let Some(stored) = stored.and_then(serde_json::Value::as_object) else {
+        return;
+    };
+    if stored.is_empty() {
+        return;
+    }
+    let keep: Vec<&str> = obj
+        .get("models")
+        .and_then(serde_json::Value::as_array)
+        .map(|arr| arr.iter().filter_map(serde_json::Value::as_str).collect())
+        .unwrap_or_default();
+    let merged: serde_json::Map<String, serde_json::Value> = stored
+        .iter()
+        .filter(|(id, _)| keep.contains(&id.as_str()))
+        .map(|(id, facts)| (id.clone(), facts.clone()))
+        .collect();
+    if !merged.is_empty() {
+        obj.insert("model_facts".into(), serde_json::Value::Object(merged));
+    }
+}
+
 pub async fn provider_update(
     State(state): State<WebUiState>,
     Path(name): Path<String>,
@@ -570,6 +612,11 @@ pub async fn provider_update(
         .get(&name)
         .and_then(|old| old.get("api_key"));
     merge_stored_api_key(&mut item, stored_key);
+    // 同理合并模型事实：缺省保留（按新 models 剪枝）、显式给出则整体替换。
+    let stored_facts = stored_providers(&snapshot)
+        .get(&name)
+        .and_then(|old| old.get("model_facts"));
+    merge_stored_model_facts(&mut item, stored_facts);
     map_mutation_result(
         state
             .backend
@@ -698,6 +745,111 @@ pub async fn provider_probe_draft(
         )
             .into_response(),
     }
+}
+
+/// 检查结论 → 响应载荷（附上被检查的模型 id）。
+fn check_payload(check: &sebas_provider::probe::ModelCheck, model: &str) -> serde_json::Value {
+    let mut payload = check.to_value();
+    if let Some(obj) = payload.as_object_mut() {
+        obj.insert("model".into(), serde_json::Value::String(model.to_string()));
+    }
+    payload
+}
+
+/// POST /api/providers/{name}/check：单模型可用性检查（**库内行**）。
+///
+/// body `{model}`——打的是库内端点与已存密钥，向 `{base_url}/v1/messages` 发
+/// 一次 `max_tokens: 1` 的最小回合，**同时判定凭据与模型名**（列表抓取只能证明
+/// 模型在清单里）。**只读**：不改 provider 任何字段、不持久化；响应只含分类与
+/// 状态码，绝无 key 材料与上游 body。结论恒 200（诊断结果不是错误）；只有请求
+/// 本身非法才 404/400，状态库不可达 503。
+pub async fn provider_check(
+    State(state): State<WebUiState>,
+    Path(name): Path<String>,
+    axum::Json(body): axum::Json<serde_json::Value>,
+) -> axum::response::Response {
+    let model = body
+        .get("model")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let Some(model) = model else {
+        return bad_request("缺少 model 字段").into_response();
+    };
+    match state.backend.check_provider_model(&name, &model).await {
+        Ok(check) => {
+            let mut payload = check_payload(&check, &model);
+            if let Some(obj) = payload.as_object_mut() {
+                obj.insert("provider".into(), serde_json::Value::String(name));
+            }
+            axum::Json(payload).into_response()
+        }
+        Err(cause) => {
+            let sanitized = cause
+                .strip_prefix("state mutation rejected: ")
+                .unwrap_or(&cause);
+            if sanitized.contains("state store 未初始化")
+                || sanitized.contains("core 不可达")
+                || sanitized.contains("core providers 域未由此后端承载")
+            {
+                return err_503_core_unreachable();
+            }
+            if sanitized.contains("不存在") {
+                return not_found(sanitized).into_response();
+            }
+            if sanitized.contains("缺少 base_url") || sanitized.contains("缺少模型 id") {
+                return bad_request(sanitized).into_response();
+            }
+            (
+                axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                axum::Json(serde_json::json!({"error": sanitized})),
+            )
+                .into_response()
+        }
+    }
+}
+
+/// POST /api/providers/check-draft：草稿行（**未落库**）的单模型检查。
+///
+/// body `{base_url, api_key?, model}`——`model` 不是条目字段，校验前先剥掉，其余
+/// 走 [`sebas_provider::config::validate_draft_item`]（与落库行同一套规则）。打
+/// 表单里看到的那组端点与密钥，保存前就能验证。**不写状态库、不经
+/// `state_mutate`、不产生 provider 行**；`fake://` 短路不拨号（零网络）。结论恒
+/// 200，失败分类由 [`sebas_provider::probe::check_model`] 脱敏给出。
+pub async fn provider_check_draft(
+    axum::Json(body): axum::Json<serde_json::Value>,
+) -> axum::response::Response {
+    let Some(obj) = body.as_object() else {
+        return bad_request("请求体必须是 JSON 对象 {base_url, api_key?, model}").into_response();
+    };
+    let model = obj
+        .get("model")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let Some(model) = model else {
+        return bad_request("缺少 model 字段").into_response();
+    };
+    let mut item = obj.clone();
+    item.remove("model");
+    let entry = match sebas_provider::config::validate_draft_item(&item) {
+        Ok(entry) => entry,
+        Err(error) => return bad_request(&error.to_string()).into_response(),
+    };
+    let check = if entry.is_fake() {
+        sebas_provider::probe::ModelCheck::fake()
+    } else {
+        sebas_provider::probe::check_model(
+            &sebas_provider::probe::fetch_client(),
+            &entry.base_url,
+            entry.api_key.as_deref(),
+            &model,
+        )
+        .await
+    };
+    axum::Json(check_payload(&check, &model)).into_response()
 }
 
 /// router mutation 守卫（Task 6.3，语义与 admin_mutation_guard 一致但

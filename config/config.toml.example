@@ -101,17 +101,28 @@ port = 9797
 # ── Providers ───────────────────────────────────────────────────────────
 # Top-level [provider.<name>] seeds the Settings → Models form only — the
 # built-in `sebas` kernel reads the state-store registry, never this file.
-# An entry has exactly three fields and no others (any other field is rejected
+# An entry has exactly four fields and no others (any other field is rejected
 # by name): base_url (the Anthropic Messages endpoint root — turns POST
 # {base_url}/v1/messages, probes GET {base_url}/v1/models), api_key (omit =
-# anonymous) and models (model ids, strongest first; the first id is the
-# default). A real-endpoint row needs at least one model id. Credentials
-# normally live in Settings → Models (state DB).
+# anonymous), models (model ids, strongest first; the first id is the default)
+# and the optional model_facts (per-model declarations, see below). A
+# real-endpoint row needs at least one model id. Credentials normally live in
+# Settings → Models (state DB).
 #
 # [provider.my-gateway]
 # base_url = "https://my-gateway.example/anthropic"
 # api_key = "sk-..."
 # models = ["claude-sonnet-4-5", "claude-haiku-4-5"]
+#
+# model_facts is keyed by a model id that must appear in `models`; each value
+# declares text / vision / video (booleans) and context_window /
+# max_output_tokens (positive integers). It is recorded and displayed only —
+# the kernel's request behaviour does not read it.
+# [provider.my-gateway.model_facts."claude-sonnet-4-5"]
+# text = true
+# vision = true
+# context_window = 200000
+# max_output_tokens = 64000
 #
 # In-process fake upstream (zero process / zero port / zero credential):
 # [provider.fake]

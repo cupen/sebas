@@ -2705,6 +2705,16 @@ impl SessionBackend for DualSessionBackend {
         self.acp.fetch_provider_models(provider).await
     }
 
+    /// 单模型检查 op：与抓取同归属（只读、core 持有的共享数据面），转发到
+    /// 承载状态库的一侧。
+    async fn check_provider_model(
+        &self,
+        provider: &str,
+        model: &str,
+    ) -> Result<sebas_provider::probe::ModelCheck, String> {
+        self.acp.check_provider_model(provider, model).await
+    }
+
     /// （add-usage-statistics 2.2 / add-local-usage-statistics 4.1）usage 聚合
     /// 三口径：本复合后端跑在 core 进程内，与通道服务端的 usage 分支共用
     /// `usage_local::usage_timeseries_outcome` 同一编排单点（单一实现防两侧

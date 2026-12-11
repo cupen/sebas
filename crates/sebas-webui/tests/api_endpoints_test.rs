@@ -1515,6 +1515,11 @@ mod provider_role_gate {
         );
         backend.set_state_mutate_ok(true);
         backend.set_fetch_models_result("anthropic", Ok(vec!["model-a".to_string()]));
+        backend.set_check_model_result(
+            "anthropic",
+            "model-a",
+            Ok(sebas_provider::probe::ModelCheck::from_code(200)),
+        );
         backend
     }
 
@@ -1838,6 +1843,79 @@ mod provider_role_gate {
         )
         .await;
         assert_eq!(status, StatusCode::UNAUTHORIZED, "匿名草稿探测仍吃登录门");
+    }
+
+    /// spec 场景「Check stays ungated」：`POST /api/providers/{name}/check` 与 probe
+    /// 同为**库内**只读拨测——member / viewer 都被服务（200 + 分类结论），不吃
+    /// 403；匿名仍被登录门拦成 401。
+    #[tokio::test]
+    async fn provider_check_stays_open_to_every_authenticated_role() {
+        let (app, _dir) = rbac_app();
+        for (who, username) in [("member", "bob"), ("viewer", "vic")] {
+            let cookie = login(&app, username, PASSWORD).await;
+            let (status, v) = request(
+                &app,
+                "POST",
+                "/api/providers/anthropic/check",
+                Some(&cookie),
+                Some(r#"{"model":"model-a"}"#.into()),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{who} 的检查必须被服务: {v}");
+            assert_eq!(v["category"], "ok", "{v}");
+        }
+
+        let (status, _) = request(
+            &app,
+            "POST",
+            "/api/providers/anthropic/check",
+            None,
+            Some(r#"{"model":"model-a"}"#.into()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "匿名检查仍吃登录门");
+    }
+
+    /// spec 场景「Draft check is not a free dial」：`POST /api/providers/check-draft`
+    /// 由调用者自带端点与 key，等于一次任意端点拨号——member / viewer 一律 403
+    /// （handler 不可达，不发上游请求）；root 穿过角色门；匿名仍吃登录门。
+    #[tokio::test]
+    async fn provider_check_draft_is_role_gated_unlike_the_stored_check() {
+        let (app, _dir) = rbac_app();
+        for (who, username) in [("member", "bob"), ("viewer", "vic")] {
+            let cookie = login(&app, username, PASSWORD).await;
+            let (status, v) = request(
+                &app,
+                "POST",
+                "/api/providers/check-draft",
+                Some(&cookie),
+                Some(r#"{"base_url":"fake://","model":"test/text"}"#.into()),
+            )
+            .await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{who} 的草稿检查必须 403: {v}");
+        }
+
+        let root = login(&app, "alice", PASSWORD).await;
+        let (status, v) = request(
+            &app,
+            "POST",
+            "/api/providers/check-draft",
+            Some(&root),
+            Some(r#"{"base_url":"fake://","model":"test/text"}"#.into()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "root 的草稿检查必须被服务: {v}");
+        assert_eq!(v["category"], "fake", "{v}");
+
+        let (status, _) = request(
+            &app,
+            "POST",
+            "/api/providers/check-draft",
+            None,
+            Some(r#"{"base_url":"fake://","model":"test/text"}"#.into()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "匿名草稿检查仍吃登录门");
     }
 
     /// 认证门先于角色门：未登录的 provider 写是 401 而不是 403。

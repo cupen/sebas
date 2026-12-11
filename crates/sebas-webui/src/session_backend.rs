@@ -362,6 +362,18 @@ pub trait SessionBackend: Send + Sync {
         Err("模型列表抓取不可用：core providers 域未由此后端承载".into())
     }
 
+    /// providers 域单模型检查 op：按 provider 名解析 base url 与密钥，向
+    /// `{base_url}/v1/messages` 发一次 `max_tokens: 1` 的最小回合，同时判定
+    /// 凭据与模型名。检查不改任何字段、不持久化；结论只含状态码/类别，绝无
+    /// key 材料与上游 body。默认实现诚实不可用。
+    async fn check_provider_model(
+        &self,
+        _provider: &str,
+        _model: &str,
+    ) -> Result<sebas_provider::probe::ModelCheck, String> {
+        Err("模型可用性检查不可用：core providers 域未由此后端承载".into())
+    }
+
     /// （add-usage-statistics 3.1 / add-local-usage-statistics 4.1）usage 时序
     /// 聚合读模型：`source`（`router` | `local` | `all`，缺省 all 合计）、
     /// granularity（`day` | `hour`）、天窗口与分钟时区偏移透传给 core，成功
@@ -924,6 +936,17 @@ impl SessionBackend for InProcessBackend {
         sebas_dispatch::state_store::providers_fetch_models(engine, provider).await
     }
 
+    async fn check_provider_model(
+        &self,
+        provider: &str,
+        model: &str,
+    ) -> Result<sebas_provider::probe::ModelCheck, String> {
+        // 与 fetch_provider_models 同一条只读 seam（单一实现避免两侧漂移）。
+        let engine = sebas_dispatch::state_store::engine()
+            .ok_or_else(|| "check_model: state store 未初始化".to_string())?;
+        sebas_dispatch::state_store::providers_check_model(engine, provider, model).await
+    }
+
     fn permission_requests(&self) -> Option<broadcast::Receiver<PermissionNotice>> {
         Some(self.notices.subscribe())
     }
@@ -1217,6 +1240,11 @@ pub struct FakeBackend {
     /// add-fetch-models（route 层测试用）：按 provider 名注入的抓取结果。
     /// 未注入的名字走 trait 默认（诚实不可用）。
     fetch_models_results: std::sync::Mutex<HashMap<String, Result<Vec<String>, String>>>,
+    /// 按 `(provider, model)` 注入的单模型检查结果（route 层测试用）。未注入
+    /// 的组合走 trait 默认（诚实不可用）。
+    check_model_results: std::sync::Mutex<
+        HashMap<(String, String), Result<sebas_provider::probe::ModelCheck, String>>,
+    >,
     /// add-remote-execution-node 8.x：可注入的节点注册表视图。`None` = 该后端
     /// 不承载节点注册表（`nodes()` 如实回 Err，前端呈现「状态不可得」）。
     nodes: std::sync::Mutex<Option<Vec<NodeInfo>>>,
@@ -1286,6 +1314,7 @@ impl FakeBackend {
             execution_bodies: std::sync::Mutex::new(None),
             state_mutate_ok: std::sync::atomic::AtomicBool::new(false),
             fetch_models_results: std::sync::Mutex::new(HashMap::new()),
+            check_model_results: std::sync::Mutex::new(HashMap::new()),
             nodes: std::sync::Mutex::new(None),
             path_checks: std::sync::Mutex::new(HashMap::new()),
             last_spawn_node: std::sync::Mutex::new(None),
@@ -1441,6 +1470,19 @@ impl FakeBackend {
             .lock()
             .expect("fetch models results lock")
             .insert(provider.to_string(), result);
+    }
+
+    /// 注入某个 `(provider, model)` 的检查结果（route 层测试用）。
+    pub fn set_check_model_result(
+        &self,
+        provider: &str,
+        model: &str,
+        result: Result<sebas_provider::probe::ModelCheck, String>,
+    ) {
+        self.check_model_results
+            .lock()
+            .expect("check model results lock")
+            .insert((provider.to_string(), model.to_string()), result);
     }
 
     /// add-remote-execution-node 8.x：注入节点注册表视图（route 层测试用）。
@@ -1812,6 +1854,19 @@ impl SessionBackend for FakeBackend {
             .get(provider)
             .cloned()
             .unwrap_or_else(|| Err("fetch_models: core providers 域未由此后端承载".into()))
+    }
+
+    async fn check_provider_model(
+        &self,
+        provider: &str,
+        model: &str,
+    ) -> Result<sebas_provider::probe::ModelCheck, String> {
+        self.check_model_results
+            .lock()
+            .expect("check model results lock")
+            .get(&(provider.to_string(), model.to_string()))
+            .cloned()
+            .unwrap_or_else(|| Err("check_model: core providers 域未由此后端承载".into()))
     }
 
     async fn reachability(&self) -> Reachability {

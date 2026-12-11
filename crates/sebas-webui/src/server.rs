@@ -400,10 +400,16 @@ pub fn build_router_with_auth(
             axum::routing::put(routes::provider_update).delete(routes::provider_delete),
         )
         .route("/api/providers/{name}/probe", post(routes::provider_probe))
+        .route("/api/providers/{name}/check", post(routes::provider_check))
         // 草稿探测：未落库行抓模型（静态段，与 `/api/providers/{name}` 不冲突）。
         .route(
             "/api/providers/probe-draft",
             post(routes::provider_probe_draft),
+        )
+        // 草稿检查：未落库行的单模型可用性检查（静态段）。
+        .route(
+            "/api/providers/check-draft",
+            post(routes::provider_check_draft),
         )
         // add-agent-settings-and-session-titles 4.1：agent 管理面（增删改）；
         // 读面 GET /api/agents 在 core 路由里（driver-free catalog）。
@@ -467,7 +473,7 @@ fn is_protected_path(path: &str) -> bool {
 /// | 路由面 | 方法 | 权限 |
 /// |---|---|---|
 /// | `/api/users*`（列表/创建/改密/改角色/启停/删除） | 全部 | `users.manage`（仅 root） |
-/// | `/api/providers*` 写（增/改/删，含 key 材料） | 非安全方法 | `settings.manage`（root/admin）；`POST /api/providers/{name}/probe` 是只读拨测，豁免；`POST /api/providers/probe-draft` 虽不落库，但由调用者自带端点与 key，等于一次任意端点拨号，故同挂 `settings.manage` |
+    /// | `/api/providers*` 写（增/改/删，含 key 材料） | 非安全方法 | `settings.manage`（root/admin）；`POST /api/providers/{name}/probe` 与 `POST /api/providers/{name}/check` 是库内只读拨测，豁免；`POST /api/providers/probe-draft` 与 `POST /api/providers/check-draft` 虽不落库，但由调用者自带端点与 key，等于一次任意端点拨号，故同挂 `settings.manage` |
 /// | `/api/provider-defaults` 写（设默认 / 清默认） | 非安全方法 | `settings.manage`（root/admin）；GET 只读 |
 /// | `/api/skills*` 写（sync 投影 / 删除改仓） | 非安全方法 | `settings.manage` |
 /// | `/api/agents*` 写（增/改/删；`agents.manage` 折叠进 settings 档） | 非安全方法 | `settings.manage` |
@@ -487,9 +493,10 @@ pub fn required_permission(path: &str, method: &str) -> Option<Permission> {
         return Some(Permission::UsersManage);
     }
     // provider 管理面：变更面挂 settings.manage；读面保持登录门；
-    // `POST /api/providers/{name}/probe` 只读拨测不执法。
+    // `POST /api/providers/{name}/probe` 与 `…/check` 是库内只读拨测，不执法
+    // （草稿面自带端点与 key，仍挂 settings.manage）。
     if path == "/api/providers" || path.starts_with("/api/providers/") {
-        if method == "POST" && path.ends_with("/probe") {
+        if method == "POST" && (path.ends_with("/probe") || path.ends_with("/check")) {
             return None;
         }
         return mutating.then_some(Permission::SettingsManage);
@@ -2230,9 +2237,14 @@ mod auth_guard_tests {
             );
         }
         assert_eq!(required_permission("/api/providers/anthropic/probe", "POST"), None);
-        // 草稿探测自带端点与 key = 一次任意端点拨号，同挂 settings.manage。
+        assert_eq!(required_permission("/api/providers/anthropic/check", "POST"), None);
+        // 草稿探测/检查自带端点与 key = 一次任意端点拨号，同挂 settings.manage。
         assert_eq!(
             required_permission("/api/providers/probe-draft", "POST"),
+            Some(Permission::SettingsManage)
+        );
+        assert_eq!(
+            required_permission("/api/providers/check-draft", "POST"),
             Some(Permission::SettingsManage)
         );
         assert_eq!(required_permission("/api/providers", "GET"), None);

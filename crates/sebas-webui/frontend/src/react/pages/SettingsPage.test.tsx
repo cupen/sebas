@@ -84,7 +84,7 @@ describe('ModelsPanel', () => {
     return modelRows().map((input) => input.value)
   }
 
-  it('creates a provider from model rows with the three-field payload', async () => {
+  it('creates a provider from model rows with the four-field payload', async () => {
     const create = vi.fn(async () => ({}))
     render(
       <ModelsPanel
@@ -108,6 +108,7 @@ describe('ModelsPanel', () => {
         base_url: 'https://p1.test',
         api_key: 'sk-p1',
         models: ['m1', 'm2'],
+        model_facts: {},
       }),
     )
   })
@@ -201,6 +202,7 @@ describe('ModelsPanel', () => {
         base_url: 'https://p1.test',
         api_key: '',
         models: ['m1', 'm2'],
+        model_facts: {},
       }),
     )
   })
@@ -259,6 +261,7 @@ describe('ModelsPanel', () => {
         base_url: 'https://example.test',
         api_key: '',
         models: ['m9', 'm8'],
+        model_facts: {},
       }),
     )
   })
@@ -303,6 +306,7 @@ describe('ModelsPanel', () => {
         base_url: 'https://example.test',
         api_key: null,
         models: ['deepseek-chat'],
+        model_facts: {},
       }),
     )
   })
@@ -350,7 +354,12 @@ describe('ModelsPanel', () => {
     expect(screen.queryByLabelText('API Key')).toBeNull()
     fireEvent.click(screen.getByRole('button', { name: /创\s*建/ }))
     await waitFor(() =>
-      expect(create).toHaveBeenCalledWith({ name: 'fake-row', base_url: 'fake://', models: [] }),
+      expect(create).toHaveBeenCalledWith({
+        name: 'fake-row',
+        base_url: 'fake://',
+        models: [],
+        model_facts: {},
+      }),
     )
   })
 
@@ -449,6 +458,7 @@ describe('ModelsPanel', () => {
         base_url: 'https://p1.test',
         api_key: '',
         models: ['m2', 'm1'],
+        model_facts: {},
       }),
     )
   })
@@ -675,6 +685,269 @@ describe('ModelsPanel', () => {
     expect(await screen.findByText('seed')).toBeTruthy()
     expect(screen.getByText('config.toml · 只读')).toBeTruthy()
     expect(screen.queryByRole('button', { name: /编\s*辑/ })).toBeNull()
+  })
+
+  function rowGroup(index: number): HTMLElement {
+    return within(screen.getByRole('dialog')).getByRole('group', {
+      name: `模型行 ${index + 1}`,
+    })
+  }
+
+  function typeNumber(label: string, value: string): void {
+    const input = within(screen.getByRole('dialog')).getByLabelText(label)
+    fireEvent.change(input, { target: { value } })
+    fireEvent.blur(input)
+  }
+
+  it('declares capabilities and token sizes per model and submits them as model_facts', async () => {
+    const create = vi.fn(async () => ({}))
+    render(
+      <ModelsPanel
+        role="admin"
+        load={async () => ({ providers: [] })}
+        loadDefaults={noDefaults}
+        create={create}
+      />,
+    )
+    fireEvent.click(await screen.findByRole('button', { name: '新建 provider' }))
+    fireEvent.change(screen.getByLabelText('provider 名称'), { target: { value: 'p1' } })
+    fireEvent.change(screen.getByLabelText('Base URL'), { target: { value: 'https://p1.test' } })
+    fireEvent.change(modelRows()[0]!, { target: { value: 'm1' } })
+
+    const first = rowGroup(0)
+    expect(within(first).getByRole('button', { name: /文\s*本/ }).getAttribute('aria-pressed')).toBe(
+      'false',
+    )
+    fireEvent.click(within(first).getByRole('button', { name: /文\s*本/ }))
+    fireEvent.click(within(first).getByRole('button', { name: /视\s*觉/ }))
+    expect(within(first).getByRole('button', { name: /视\s*觉/ }).getAttribute('aria-pressed')).toBe(
+      'true',
+    )
+    expect(within(first).getByRole('button', { name: /视\s*频/ }).getAttribute('aria-pressed')).toBe(
+      'false',
+    )
+    typeNumber('上下文窗口', '200000')
+    typeNumber('最大输出', '64000')
+
+    fireEvent.click(screen.getByRole('button', { name: '添加模型' }))
+    fireEvent.change(modelRows()[1]!, { target: { value: 'm2' } })
+
+    fireEvent.click(screen.getByRole('button', { name: /创\s*建/ }))
+    await waitFor(() =>
+      expect(create).toHaveBeenCalledWith(
+        expect.objectContaining({
+          models: ['m1', 'm2'],
+          model_facts: {
+            m1: { text: true, vision: true, video: false, context_window: 200000, max_output_tokens: 64000 },
+          },
+        }),
+      ),
+    )
+  })
+
+  it('keeps the declared facts on the first id when a row splits', async () => {
+    const create = vi.fn(async () => ({}))
+    render(
+      <ModelsPanel
+        role="admin"
+        load={async () => ({ providers: [] })}
+        loadDefaults={noDefaults}
+        create={create}
+      />,
+    )
+    fireEvent.click(await screen.findByRole('button', { name: '新建 provider' }))
+    fireEvent.change(screen.getByLabelText('provider 名称'), { target: { value: 'p1' } })
+    fireEvent.change(screen.getByLabelText('Base URL'), { target: { value: 'https://p1.test' } })
+    fireEvent.change(modelRows()[0]!, { target: { value: 'a, b' } })
+    fireEvent.click(within(rowGroup(0)).getByRole('button', { name: /视\s*觉/ }))
+    fireEvent.blur(modelRows()[0]!)
+    expect(rowValues()).toEqual(['a', 'b'])
+
+    fireEvent.click(screen.getByRole('button', { name: /创\s*建/ }))
+    await waitFor(() =>
+      expect(create).toHaveBeenCalledWith(
+        expect.objectContaining({
+          models: ['a', 'b'],
+          model_facts: { a: { text: false, vision: true, video: false } },
+        }),
+      ),
+    )
+  })
+
+  it('gives the facts to the first id when a separator row is saved without splitting', async () => {
+    const create = vi.fn(async () => ({}))
+    render(
+      <ModelsPanel
+        role="admin"
+        load={async () => ({ providers: [] })}
+        loadDefaults={noDefaults}
+        create={create}
+      />,
+    )
+    fireEvent.click(await screen.findByRole('button', { name: '新建 provider' }))
+    fireEvent.change(screen.getByLabelText('provider 名称'), { target: { value: 'p1' } })
+    fireEvent.change(screen.getByLabelText('Base URL'), { target: { value: 'https://p1.test' } })
+    fireEvent.change(modelRows()[0]!, { target: { value: 'a, b' } })
+    fireEvent.click(within(rowGroup(0)).getByRole('button', { name: /视\s*觉/ }))
+    fireEvent.keyDown(modelRows()[0]!, { key: 'Enter', ctrlKey: true })
+    await waitFor(() =>
+      expect(create).toHaveBeenCalledWith(
+        expect.objectContaining({
+          models: ['a', 'b'],
+          model_facts: { a: { text: false, vision: true, video: false } },
+        }),
+      ),
+    )
+  })
+
+  it('prefills the editor with the stored facts and keeps them through a save', async () => {
+    const update = vi.fn(async () => ({}))
+    const withFacts: ProviderAdmin[] = [
+      {
+        ...providers[0]!,
+        models: ['m1', 'm2'],
+        model_facts: { m1: { text: true, vision: true, context_window: 200000 } },
+      },
+    ]
+    render(
+      <ModelsPanel
+        role="admin"
+        load={async () => ({ providers: withFacts })}
+        loadDefaults={noDefaults}
+        update={update}
+      />,
+    )
+    fireEvent.click(await screen.findByRole('button', { name: /编\s*辑/ }))
+    const first = rowGroup(0)
+    expect(within(first).getByRole('button', { name: /视\s*觉/ }).getAttribute('aria-pressed')).toBe(
+      'true',
+    )
+    expect(within(rowGroup(1)).getByRole('button', { name: /视\s*觉/ }).getAttribute('aria-pressed')).toBe(
+      'false',
+    )
+    expect(within(first).getByLabelText('上下文窗口')).toHaveProperty('value', '200000')
+
+    fireEvent.click(screen.getByRole('button', { name: /保\s*存/ }))
+    await waitFor(() =>
+      expect(update).toHaveBeenCalledWith(
+        'openrouter',
+        expect.objectContaining({
+          models: ['m1', 'm2'],
+          model_facts: {
+            m1: { text: true, vision: true, video: false, context_window: 200000 },
+          },
+        }),
+      ),
+    )
+  })
+
+  it('checks a stored row when nothing the check dials has changed', async () => {
+    const checkModel = vi.fn(async () => ({
+      model: 'deepseek-chat',
+      ok: true,
+      category: 'ok' as const,
+      status: 200,
+    }))
+    render(
+      <ModelsPanel
+        role="admin"
+        load={async () => ({ providers })}
+        loadDefaults={noDefaults}
+        checkModel={checkModel}
+        checkDraftModel={vi.fn(async () => {
+          throw new Error('draft check must not run')
+        })}
+      />,
+    )
+    fireEvent.click(await screen.findByRole('button', { name: /编\s*辑/ }))
+    fireEvent.click(within(rowGroup(0)).getByRole('button', { name: '检查模型' }))
+    await waitFor(() => expect(checkModel).toHaveBeenCalledWith('openrouter', 'deepseek-chat'))
+    expect(await screen.findByText('可用')).toBeTruthy()
+    expect(screen.getByText(/API Key 与模型名都正确/)).toBeTruthy()
+  })
+
+  it('checks the draft when the endpoint or key was edited and reports the category', async () => {
+    const checkDraftModel = vi.fn(async () => ({
+      model: 'm1',
+      ok: false,
+      category: 'auth' as const,
+      status: 401,
+    }))
+    render(
+      <ModelsPanel
+        role="admin"
+        load={async () => ({ providers: [] })}
+        loadDefaults={noDefaults}
+        create={vi.fn(async () => ({}))}
+        probeDraft={vi.fn(async () => ({ models: [] }))}
+        checkDraftModel={checkDraftModel}
+      />,
+    )
+    fireEvent.click(await screen.findByRole('button', { name: '新建 provider' }))
+    fireEvent.change(screen.getByLabelText('Base URL'), { target: { value: 'https://p1.test' } })
+    fireEvent.change(screen.getByLabelText('API Key'), { target: { value: 'sk-bad' } })
+    fireEvent.change(modelRows()[0]!, { target: { value: 'm1' } })
+    fireEvent.click(within(rowGroup(0)).getByRole('button', { name: '检查模型' }))
+    await waitFor(() =>
+      expect(checkDraftModel).toHaveBeenCalledWith({
+        base_url: 'https://p1.test',
+        api_key: 'sk-bad',
+        model: 'm1',
+      }),
+    )
+    expect(await screen.findByText('Key 无效')).toBeTruthy()
+
+    // 改模型 id 即让结论失效：结论不该跟着旧名字留着。
+    fireEvent.change(modelRows()[0]!, { target: { value: 'm2' } })
+    expect(screen.queryByText('Key 无效')).toBeNull()
+  })
+
+  it('refuses to check a row without a model id or a usable endpoint', async () => {
+    const checkDraftModel = vi.fn(async () => ({
+      model: 'm1',
+      ok: true,
+      category: 'ok' as const,
+    }))
+    render(
+      <ModelsPanel
+        role="admin"
+        load={async () => ({ providers: [] })}
+        loadDefaults={noDefaults}
+        probeDraft={vi.fn(async () => ({ models: [] }))}
+        checkDraftModel={checkDraftModel}
+      />,
+    )
+    fireEvent.click(await screen.findByRole('button', { name: '新建 provider' }))
+    expect(
+      within(rowGroup(0)).getByRole('button', { name: '检查模型' }).hasAttribute('disabled'),
+    ).toBe(true)
+    fireEvent.change(modelRows()[0]!, { target: { value: 'm1' } })
+    fireEvent.click(within(rowGroup(0)).getByRole('button', { name: '检查模型' }))
+    expect(await screen.findByText('先填 Base URL')).toBeTruthy()
+    expect(checkDraftModel).not.toHaveBeenCalled()
+  })
+
+  it('reports an unreachable endpoint without pretending the key is wrong', async () => {
+    const checkDraftModel = vi.fn(async () => ({
+      model: 'm1',
+      ok: false,
+      category: 'unreachable' as const,
+      status: null,
+    }))
+    render(
+      <ModelsPanel
+        role="admin"
+        load={async () => ({ providers: [] })}
+        loadDefaults={noDefaults}
+        probeDraft={vi.fn(async () => ({ models: [] }))}
+        checkDraftModel={checkDraftModel}
+      />,
+    )
+    fireEvent.click(await screen.findByRole('button', { name: '新建 provider' }))
+    fireEvent.change(screen.getByLabelText('Base URL'), { target: { value: 'https://dead.test' } })
+    fireEvent.change(modelRows()[0]!, { target: { value: 'm1' } })
+    fireEvent.click(within(rowGroup(0)).getByRole('button', { name: '检查模型' }))
+    expect(await screen.findByText('不可达')).toBeTruthy()
   })
 })
 

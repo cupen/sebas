@@ -25,7 +25,7 @@ sebas 是一个单进程 Agent 工作台：Web UI 与会话核心跑在同一个
 - **Agent 工作台**：一个 `sebas` 进程 = 会话核心 + Web UI；按项目组织会话，多会话并行、互不干扰。
 - **权限审批**：工具权限请求以按钮形式呈现，支持允许一次 / 允许本会话 / 拒绝（Auto 档直通）。
 - **两种 Agent 执行体**：`sebas`（**进程内**自研内核，无需安装任何二进制）、`acp`（任意 Agent Client Protocol CLI，如 `opencode`）。
-- **Provider 注册表**：一个 provider 三个字段——`base_url`（Anthropic Messages 端点根）、可选 `api_key`、模型 id 列表 `models`（首条即默认模型）；端点与密钥只存在状态库；前端模型目录与本地用量账本同源。
+- **Provider 注册表**：一个 provider 三个必填字段——`base_url`（Anthropic Messages 端点根）、可选 `api_key`、模型 id 列表 `models`（首条即默认模型）——外加可选 `model_facts`（每个模型的能力与 token 上限，只记录与展示）；端点与密钥只存在状态库；前端模型目录与本地用量账本同源。编辑器里每个模型行带一个检查按钮，点一下就知道 API Key 与模型名是否正确。
 - **项目与任务**：项目注册 / 目录浏览 / 会话归属；任务中心用 beads（`bd`）做存储，看板与认领竞速由 sebas 薄封装。
 - **Skills 仓**：agentskills 布局的本地 skill 仓，`sebas skills list|add|remove|sync` 与 Settings → Skills 同源。
 
@@ -139,9 +139,18 @@ docker run -d --name sebas \
 ## 模型与 Provider
 
 Provider 真相只有状态库注册表：Settings → Models（或 BFF `POST /api/providers`）登记的
-provider 只有三个字段——**一个** `base_url`（Anthropic Messages 端点根）、可选 `api_key`
+provider 只有三个必填字段——**一个** `base_url`（Anthropic Messages 端点根）、可选 `api_key`
 与模型 id 列表 `models`（首条即默认模型），内置 `sebas` 内核的会话在创建时把密钥经内存
 注入内核（不进子进程 env、不进 argv）。`config.toml` 的 `[provider.*]` 段只是表单种子。
+
+可选的第四字段 `model_facts` 按模型 id 记录操作员声明的事实——`text` / `vision` /
+`video` 能力开关与 `context_window` / `max_output_tokens` 两个正整数——**只记录与展示**，
+内核请求行为不读它（不作为请求上限、不裁历史、不拦附件），也不从模型名或本地表推断。
+
+编辑器里每个模型行带一个检查小图标：打一次最小真实请求（`POST {base_url}/v1/messages`、
+`max_tokens: 1`、prompt `ping`）同时判定凭据与模型名，结论按 `ok` / `auth`（Key 无效）/
+`model`（模型名不存在或路径不对）/ `rate_limited` / `upstream` / `unreachable` / `fake`
+分类行内呈现；结论恒 200，不落库、不回 key、不回上游 body。
 
 **已知限制（密钥落盘）**：provider 的 `api_key` 以**明文**存在状态库 `settings.db`——
 库文件收紧到 0600、状态目录 0700（破坏性迁移的整库备份同样收紧），但能读该文件的人

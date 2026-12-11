@@ -661,6 +661,256 @@ async fn provider_probe_draft_rejects_invalid_drafts_and_short_circuits_fake() {
     );
 }
 
+/// 模型事实（`model_facts`）随条目往返：创建即落库并出现在读面；PUT 缺省
+/// `model_facts` = 保留旧事实（按新 models 剪枝）；显式 `{}` = 整体清空。
+#[tokio::test]
+async fn provider_model_facts_round_trip_and_merge() {
+    let _g = reset_store().await;
+    let (app, _mem) = app_with_core_store().await;
+
+    let (status, body) = json_request(
+        &app,
+        "POST",
+        "/api/providers",
+        Some(
+            serde_json::json!({
+                "name": "factful",
+                "base_url": "https://api.example",
+                "api_key": "sk-facts-secret",
+                "models": ["sonnet", "opus"],
+                "model_facts": {
+                    "sonnet": {"text": true, "vision": true, "context_window": 200000, "max_output_tokens": 64000}
+                }
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+
+    let (_, body) = json_request(&app, "GET", "/api/providers", None).await;
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let row = &v["providers"][0];
+    assert_eq!(row["models"], serde_json::json!(["sonnet", "opus"]));
+    assert_eq!(row["model_facts"]["sonnet"]["vision"], serde_json::json!(true));
+    assert_eq!(
+        row["model_facts"]["sonnet"]["context_window"],
+        serde_json::json!(200000)
+    );
+    assert_eq!(
+        row["model_facts"]["sonnet"]["max_output_tokens"],
+        serde_json::json!(64000)
+    );
+    assert!(!body.contains("sk-facts-secret"), "no key in list: {body}");
+
+    // PUT 不带 model_facts → 保留（opus 被删，其事实本就为空）。
+    let (status, body) = json_request(
+        &app,
+        "PUT",
+        "/api/providers/factful",
+        Some(
+            serde_json::json!({"base_url": "https://api.example", "models": ["sonnet"]}).to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (_, body) = json_request(&app, "GET", "/api/providers", None).await;
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(
+        v["providers"][0]["model_facts"]["sonnet"]["context_window"],
+        serde_json::json!(200000),
+        "缺省 model_facts 必须保留旧事实: {body}"
+    );
+
+    // 显式空表 → 清空。
+    let (status, body) = json_request(
+        &app,
+        "PUT",
+        "/api/providers/factful",
+        Some(
+            serde_json::json!({
+                "base_url": "https://api.example",
+                "models": ["sonnet"],
+                "model_facts": {}
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (_, body) = json_request(&app, "GET", "/api/providers", None).await;
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(
+        v["providers"][0]["model_facts"],
+        serde_json::json!({}),
+        "显式空表必须清空: {body}"
+    );
+}
+
+/// 单模型检查（`POST /api/providers/{name}/check`）：打 `{base_url}/v1/messages`
+/// 的一次最小回合，**同时判定凭据与模型名**；结论恒 200（诊断结果不是错误），
+/// 分类按状态码；不落盘、响应无密钥材料与上游 body。
+#[tokio::test]
+async fn provider_check_answers_classified_result_without_persisting() {
+    let _g = reset_store().await;
+    let (ok_mock, seen) = spawn_models_mock("200 OK", r#"{"id":"msg_1"}"#);
+    let (auth_mock, _seen) = spawn_models_mock("401 Unauthorized", r#"{"error":"sk-check-secret leaked"}"#);
+    let (model_mock, _seen) = spawn_models_mock("404 Not Found", r#"{"error":"sk-check-secret leaked"}"#);
+    let (app, mem) = app_with_core_store().await;
+
+    for (name, base_url) in [
+        ("okrow", &ok_mock),
+        ("authrow", &auth_mock),
+        ("modelrow", &model_mock),
+    ] {
+        let (status, body) = json_request(
+            &app,
+            "POST",
+            "/api/providers",
+            Some(
+                serde_json::json!({
+                    "name": name,
+                    "base_url": base_url,
+                    "api_key": "sk-check-secret",
+                    "models": ["m1"]
+                })
+                .to_string(),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+    }
+
+    let before = serde_json::to_string(&mem.state.lock().unwrap().clone()).unwrap();
+
+    for (name, ok, category, code) in [
+        ("okrow", true, "ok", 200),
+        ("authrow", false, "auth", 401),
+        ("modelrow", false, "model", 404),
+    ] {
+        let (status, body) = json_request(
+            &app,
+            "POST",
+            &format!("/api/providers/{name}/check"),
+            Some(serde_json::json!({"model": "m1"}).to_string()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{name}: {body}");
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["ok"], serde_json::json!(ok), "{name}: {body}");
+        assert_eq!(v["category"], category, "{name}: {body}");
+        assert_eq!(v["status"], serde_json::json!(code), "{name}: {body}");
+        assert_eq!(v["model"], "m1", "{name}: {body}");
+        assert_eq!(v["provider"], name, "{name}: {body}");
+        assert!(!body.contains("sk-check-secret"), "no key: {body}");
+        assert!(!body.contains("leaked"), "no upstream body: {body}");
+    }
+
+    let last = seen.lock().unwrap().last().cloned().unwrap_or_default();
+    assert!(
+        last.starts_with("POST /v1/messages"),
+        "检查打 {ok_mock}/v1/messages: {last}"
+    );
+    assert!(
+        last.to_ascii_lowercase().contains("x-api-key: sk-check-secret"),
+        "upstream call authenticated: {last}"
+    );
+
+    let after = serde_json::to_string(&mem.state.lock().unwrap().clone()).unwrap();
+    assert_eq!(before, after, "检查不得落盘");
+
+    // 未知 provider → 404；缺 model → 400。
+    let (status, body) = json_request(
+        &app,
+        "POST",
+        "/api/providers/ghost/check",
+        Some(serde_json::json!({"model": "m1"}).to_string()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    let (status, body) = json_request(
+        &app,
+        "POST",
+        "/api/providers/okrow/check",
+        Some(serde_json::json!({"model": "  "}).to_string()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(body.contains("model"), "{body}");
+}
+
+/// 草稿检查（`check-draft`）：**未落库**行也能验证「这组端点 + 密钥 + 模型名」
+/// 能不能跑通——不写状态库、不产生 provider 行；非法草稿 400（点名原因）；
+/// `fake://` 短路不拨号。
+#[tokio::test]
+async fn provider_check_draft_answers_classified_result_without_persisting() {
+    let _g = reset_store().await;
+    let (auth_mock, seen) = spawn_models_mock("401 Unauthorized", r#"{"error":"sk-draft-check leaked"}"#);
+    let (app, mem) = app_with_core_store().await;
+    let before = serde_json::to_string(&mem.state.lock().unwrap().clone()).unwrap();
+
+    let (status, body) = json_request(
+        &app,
+        "POST",
+        "/api/providers/check-draft",
+        Some(
+            serde_json::json!({
+                "base_url": auth_mock,
+                "api_key": "sk-draft-check",
+                "model": "m1"
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "结论恒 200: {body}");
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["ok"], serde_json::json!(false));
+    assert_eq!(v["category"], "auth", "{body}");
+    assert_eq!(v["model"], "m1");
+    assert!(!body.contains("sk-draft-check"), "no key: {body}");
+    assert!(!body.contains("leaked"), "no upstream body: {body}");
+    let last = seen.lock().unwrap().last().cloned().unwrap_or_default();
+    assert!(last.starts_with("POST /v1/messages"), "{last}");
+
+    for (payload, needle) in [
+        (r#"{}"#, "model"),
+        (r#"{"base_url":"https://x"}"#, "model"),
+        (r#"{"base_url":"ftp://x","model":"m"}"#, "base_url"),
+        (r#"{"base_url":"https://x","model":"m","protocol":"anthropic"}"#, "protocol"),
+        (r#"{"base_url":"fake://","model":"m","api_key":"sk-x"}"#, "api_key"),
+        (r#"[{"base_url":"https://x","model":"m"}]"#, "JSON 对象"),
+    ] {
+        let (status, body) = json_request(
+            &app,
+            "POST",
+            "/api/providers/check-draft",
+            Some(payload.into()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{payload}: {body}");
+        assert!(body.contains(needle), "{payload}: {body}");
+    }
+
+    // fake:// 短路：零网络，结论如实标注。
+    let (status, body) = json_request(
+        &app,
+        "POST",
+        "/api/providers/check-draft",
+        Some(r#"{"base_url":"fake://","model":"test/text"}"#.into()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["category"], "fake", "{body}");
+
+    let after = serde_json::to_string(&mem.state.lock().unwrap().clone()).unwrap();
+    assert_eq!(before, after, "草稿检查不得落盘");
+    let (_, body) = json_request(&app, "GET", "/api/providers", None).await;
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["providers"].as_array().unwrap().len(), 0, "{body}");
+}
+
 /// 既有守卫不变：mutation 子 router 的 POST-only（GET → 405）+ 非 loopback
 /// origin → 403。
 #[tokio::test]

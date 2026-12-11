@@ -226,6 +226,29 @@ export interface ModelAliasEntry {
   upstream_model?: string
 }
 
+/** 操作员声明的模型事实（**只记录与展示**，内核请求行为不读它）。 */
+export interface ModelFacts {
+  text?: boolean
+  vision?: boolean
+  video?: boolean
+  /** 上下文窗口（token）；`null`/缺省 = 未声明。 */
+  context_window?: number | null
+  /** 单次回复上限（token）；`null`/缺省 = 未声明。 */
+  max_output_tokens?: number | null
+}
+
+/** 单模型可用性检查的结论：`category` 词表 = `ok` / `auth` / `model` /
+ *  `rate_limited` / `upstream` / `unreachable` / `fake`（进程内假上游，不拨号）。
+ *  结论恒 200——检查失败是诊断结果，不是请求错误。 */
+export interface ModelCheckResult {
+  model: string
+  provider?: string
+  ok: boolean
+  category: 'ok' | 'auth' | 'model' | 'rate_limited' | 'upstream' | 'unreachable' | 'fake'
+  status?: number | null
+  detail?: string
+}
+
 /** /api/providers 的列表行（BFF 透传 core 状态库投影）。 */
 export interface ProviderAdmin {
   name: string
@@ -235,6 +258,8 @@ export interface ProviderAdmin {
   api_key_configured: boolean
   /** 模型 id 列表（强→弱，首条是默认模型）。 */
   models: string[]
+  /** 模型 id → 事实（操作员声明；缺省/空表 = 未声明）。 */
+  model_facts?: Record<string, ModelFacts>
   /** 该行能否被内核解析；`false` 时 `reason` 点名原因（存量脏行）。 */
   usable: boolean
   reason: string | null
@@ -250,15 +275,17 @@ export interface ConfigSeededProvider {
   also_in_store: boolean
 }
 
-/** provider 创建/编辑 payload：条目只有三个字段（`name` 是映射键，服务端从
- *  条目里剥掉）。`api_key` 空串 = 匿名；编辑时留空 = 保留库里的旧值
- *  （`base_url` 改成 `fake://` 时旧值不再继承）；显式 `null` = 清空已存密钥。 */
+/** provider 创建/编辑 payload：条目三个必答字段 + 可选 `model_facts`（`name`
+ *  是映射键，服务端从条目里剥掉）。`api_key` 空串 = 匿名；编辑时留空 = 保留
+ *  库里的旧值（`base_url` 改成 `fake://` 时旧值不再继承）；显式 `null` = 清空
+ *  已存密钥。`model_facts` 缺省 = 保留旧事实；显式给出（含 `{}`）= 整体替换。 */
 export interface ProviderPayload {
   name?: string
   base_url: string
   api_key?: string | null
   /** 模型 id 列表，强→弱，首条是默认模型；`fake://` 行可留空。 */
   models: string[]
+  model_facts?: Record<string, ModelFacts>
 }
 
 export interface RouterInfo {
@@ -1407,6 +1434,16 @@ export const api = {
    */
   probeDraft: (draft: { base_url: string; api_key?: string }) =>
     post<{ models: string[] }>('/api/providers/probe-draft', draft),
+  /**
+   * 单模型可用性检查（**库内行**）：向 `{base_url}/v1/messages` 发一次
+   * `max_tokens: 1` 的最小回合，同时判定凭据与模型名。只读、不落库；结论恒
+   * 200（诊断结果不是请求错误），失败分类见 {@link ModelCheckResult}。
+   */
+  checkProviderModel: (name: string, model: string) =>
+    post<ModelCheckResult>(`/api/providers/${encodeURIComponent(name)}/check`, { model }),
+  /** 草稿行（**未落库**）的单模型检查：打表单里那组端点与密钥，保存前验证。 */
+  checkDraftModel: (draft: { base_url: string; api_key?: string; model: string }) =>
+    post<ModelCheckResult>('/api/providers/check-draft', draft),
 
   // Project registry (Workbench left rail).
   projects,

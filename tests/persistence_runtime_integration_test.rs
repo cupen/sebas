@@ -28,6 +28,7 @@ static FIXTURE_TABLES: &[TableSchema] = &[
             base_url    TEXT,
             api_key     TEXT,
             models      TEXT,
+            model_facts TEXT,
             deleted     INTEGER NOT NULL DEFAULT 0,
             created_at  INTEGER NOT NULL,
             updated_at  INTEGER NOT NULL
@@ -85,6 +86,23 @@ fn typed_provider_row(id: &str) -> ProviderRow {
     row.updated_at = 1;
     row
 }
+
+/// 缺列场景专用：providers 仍是加 `model_facts` 之前的七列——差集就是要被
+/// 启动同步原地补上的那一列（可空）。
+static LEGACY_PROVIDERS_TABLE: &[TableSchema] = &[TableSchema {
+    name: "providers",
+    create_table_ddl: "CREATE TABLE providers (
+        id          TEXT PRIMARY KEY,
+        base_url    TEXT,
+        api_key     TEXT,
+        models      TEXT,
+        deleted     INTEGER NOT NULL DEFAULT 0,
+        created_at  INTEGER NOT NULL,
+        updated_at  INTEGER NOT NULL
+    );",
+    index_ddls: &[],
+    columns: ProviderRow::schema_columns(),
+}];
 
 // ---- R1：第二库经共享配方拿到 foreign_keys=ON（行为级，不只 pragma 读数）----
 
@@ -208,8 +226,66 @@ fn added_column_reads_back_at_default_through_generated_crud() {
     assert_eq!(ProjectRow::find(&conn, "/legacy/p").unwrap().unwrap(), updated);
 }
 
-// ---- R4：非标准查询返回 struct 实例（aliases_for_provider 原为零覆盖）----
+/// 场景「Adding a column updates the mapping, not call sites」的 providers 面：
+/// 存量 settings.db 的 providers 表没有 `model_facts` 列，启动同步原地补列
+/// （可空）后旧行照读、新字段为 `None`，并且立刻能写事实——`model_facts` 上线
+/// 不需要迁移脚本。
+#[test]
+fn legacy_providers_table_gains_the_model_facts_column_on_sync() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("legacy-providers.db");
+    {
+        let conn = sebas_db::conn::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE providers (
+                id          TEXT PRIMARY KEY,
+                base_url    TEXT,
+                api_key     TEXT,
+                models      TEXT,
+                deleted     INTEGER NOT NULL DEFAULT 0,
+                created_at  INTEGER NOT NULL,
+                updated_at  INTEGER NOT NULL
+            );
+            CREATE TABLE schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+            INSERT INTO schema_meta (key, value) VALUES
+                ('version_format', 'date'),
+                ('version', '19990101');",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO providers (id, base_url, api_key, models, deleted, created_at, updated_at)
+             VALUES ('anthropic', 'https://api.anthropic.com', NULL, '[\"claude-sonnet-4\"]', 0, 1, 1)",
+            [],
+        )
+        .unwrap();
+    }
 
+    let (conn, outcome) = sebas_db::schema::open_and_sync(&path, LEGACY_PROVIDERS_TABLE).unwrap();
+    assert_eq!(
+        outcome,
+        SyncOutcome::Migrated {
+            added_columns: 1,
+            renamed: 0,
+            rebuilt: 0,
+            dropped: 0,
+        },
+        "缺的 model_facts 列应原地补齐"
+    );
+
+    let row = ProviderRow::find(&conn, "anthropic").unwrap().expect("旧行应可读");
+    assert_eq!(row.models.as_deref(), Some(r#"["claude-sonnet-4"]"#));
+    assert_eq!(row.model_facts, None, "补出的可空列读回 None");
+
+    let mut updated = row.clone();
+    updated.model_facts = Some(r#"{"claude-sonnet-4":{"text":true}}"#.into());
+    updated.save(&conn).unwrap();
+    assert_eq!(
+        ProviderRow::find(&conn, "anthropic").unwrap().unwrap(),
+        updated
+    );
+}
+
+// ---- R4：非标准查询返回 struct 实例（aliases_for_provider 原为零覆盖）----
 /// 场景「Non-standard queries still return instances」：按 provider（非键列）
 /// 查别名的域查询返回 `Vec<ModelAliasRow>`——过滤正确、按 alias 排序、字段
 /// 全等；不返回散值或无类型 map。

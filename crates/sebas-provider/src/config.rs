@@ -1,19 +1,21 @@
 //! provider 条目的契约：一条 Anthropic Messages 端点 + 凭据 + 模型面。
 //!
-//! provider 行只有三个字段（`name` 是键，不在条目里）：
+//! provider 行有三个必答字段 + 一个可选的模型事实映射（`name` 是键，不在条目里）：
 //!
 //! - `base_url`：内置内核唯一会拨的 Anthropic Messages 根——回合请求打
 //!   `{base_url}/v1/messages`，模型列表打 `{base_url}/v1/models`。
 //!   `fake://` 是进程内假上游的显式声明（零进程、零端口、零凭据）。
 //! - `api_key`：明文凭据；缺省 / 空串 = 匿名（本地网关）。
 //! - `models`：模型 id 列表，顺序即强→弱，首条是默认模型。
+//! - `model_facts`（可选）：模型 id → 操作员声明的事实（能力开关、上下文窗口、
+//!   最大输出）。**只记录与展示**，内核请求行为不读它；参数从不按模型名推断。
 //!
 //! 校验只此一处（状态库写路径与 `config.toml` 的 `[provider.*]` 种子共用），
 //! 且**写入即保证内核能用**：真端点行必须带至少一个模型 id，fake 行不带凭据。
 //! 于是注册表里不存在「存得进去却永远不可达」的行。
 
 use serde_json::{Map, Value};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 /// provider 定义解析错误。消息恒含 provider 名（写路径直接作为 400 body）。
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -23,8 +25,53 @@ pub struct ConfigError(pub String);
 pub type Result<T> = std::result::Result<T, ConfigError>;
 
 /// 条目的合法字段集。未知字段一律拒绝（不静默丢弃）。
-pub const KNOWN_FIELDS: &[&str] = &["base_url", "api_key", "models"];
+pub const KNOWN_FIELDS: &[&str] = &["base_url", "api_key", "models", "model_facts"];
 
+/// 单个模型事实的合法字段集（未知键点名拒绝）。
+pub const MODEL_FACT_FIELDS: &[&str] = &[
+    "text",
+    "vision",
+    "video",
+    "context_window",
+    "max_output_tokens",
+];
+
+/// 操作员声明的模型事实。**只记录与展示**——内核请求行为不读它。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ModelFacts {
+    pub text: bool,
+    pub vision: bool,
+    pub video: bool,
+    /// 上下文窗口（token）；`None` = 未声明。
+    pub context_window: Option<u64>,
+    /// 单次回复上限（token）；`None` = 未声明。
+    pub max_output_tokens: Option<u64>,
+}
+
+impl ModelFacts {
+    /// 没有任何声明 = 不落条目（空条目在归一时丢弃）。
+    pub fn is_empty(&self) -> bool {
+        !self.text
+            && !self.vision
+            && !self.video
+            && self.context_window.is_none()
+            && self.max_output_tokens.is_none()
+    }
+
+    fn to_value(self) -> Value {
+        let mut fact = Map::new();
+        fact.insert("text".into(), Value::Bool(self.text));
+        fact.insert("vision".into(), Value::Bool(self.vision));
+        fact.insert("video".into(), Value::Bool(self.video));
+        if let Some(v) = self.context_window {
+            fact.insert("context_window".into(), Value::from(v));
+        }
+        if let Some(v) = self.max_output_tokens {
+            fact.insert("max_output_tokens".into(), Value::from(v));
+        }
+        Value::Object(fact)
+    }
+}
 /// 校验后的 provider 条目。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProviderEntry {
@@ -33,6 +80,8 @@ pub struct ProviderEntry {
     pub api_key: Option<String>,
     /// 强→弱；首条是默认模型。
     pub models: Vec<String>,
+    /// 模型 id → 事实（只含 `models` 里的 id，且不含空条目）。
+    pub model_facts: BTreeMap<String, ModelFacts>,
 }
 
 impl ProviderEntry {
@@ -45,7 +94,8 @@ impl ProviderEntry {
         self.models.first().map(String::as_str)
     }
 
-    /// 条目 → wire 形状（写回状态库 / 种子投影共用）。
+    /// 条目 → wire 形状（写回状态库 / 种子投影共用）。`model_facts` 仅在非空
+    /// 时发出——三字段条目的往返形状逐字不变。
     pub fn to_item(&self) -> Map<String, Value> {
         let mut item = Map::new();
         item.insert("base_url".into(), Value::String(self.base_url.clone()));
@@ -56,7 +106,20 @@ impl ProviderEntry {
             "models".into(),
             Value::Array(self.models.iter().cloned().map(Value::String).collect()),
         );
+        if !self.model_facts.is_empty() {
+            item.insert("model_facts".into(), self.model_facts_value());
+        }
         item
+    }
+
+    /// 模型事实的读面形状（空表 = `{}`），供列表投影复用。
+    pub fn model_facts_value(&self) -> Value {
+        Value::Object(
+            self.model_facts
+                .iter()
+                .map(|(id, fact)| (id.clone(), fact.to_value()))
+                .collect::<Map<String, Value>>(),
+        )
     }
 }
 
@@ -81,7 +144,7 @@ fn validate_item(
     for key in item.keys() {
         if !KNOWN_FIELDS.contains(&key.as_str()) {
             return Err(ConfigError(format!(
-                "provider '{name}' 含未知字段 '{key}'（合法字段：base_url / api_key / models）"
+                "provider '{name}' 含未知字段 '{key}'（合法字段：base_url / api_key / models / model_facts）"
             )));
         }
     }
@@ -159,11 +222,106 @@ fn validate_item(
         )));
     }
 
+    let model_facts = parse_model_facts(name, item, &models)?;
+
     Ok(ProviderEntry {
         base_url,
         api_key,
         models,
+        model_facts,
     })
+}
+
+/// `model_facts` 解析：键必须是 `models` 里的 id，值里未知键点名拒绝，布尔
+/// 必须是布尔，两个数字必须是**正整数**（`null` = 未声明）。没有任何声明的
+/// 条目归一时丢弃——事实只按操作员声明落库，绝不按模型名推断。
+fn parse_model_facts(
+    name: &str,
+    item: &Map<String, Value>,
+    models: &[String],
+) -> Result<BTreeMap<String, ModelFacts>> {
+    let mut out = BTreeMap::new();
+    let Some(raw) = item.get("model_facts") else {
+        return Ok(out);
+    };
+    let Some(obj) = raw.as_object() else {
+        if raw.is_null() {
+            return Ok(out);
+        }
+        return Err(ConfigError(format!(
+            "provider '{name}' 字段 'model_facts' 必须是对象（模型 id → 事实）"
+        )));
+    };
+    for (id, value) in obj {
+        if !models.iter().any(|model| model == id) {
+            return Err(ConfigError(format!(
+                "provider '{name}' 字段 'model_facts' 引用了不在 models 里的模型 id '{id}'"
+            )));
+        }
+        let Some(fact) = value.as_object() else {
+            return Err(ConfigError(format!(
+                "provider '{name}' 字段 'model_facts' 的 '{id}' 必须是对象"
+            )));
+        };
+        for key in fact.keys() {
+            if !MODEL_FACT_FIELDS.contains(&key.as_str()) {
+                return Err(ConfigError(format!(
+                    "provider '{name}' 字段 'model_facts' 的 '{id}' 含未知字段 '{key}'（合法字段：text / vision / video / context_window / max_output_tokens）"
+                )));
+            }
+        }
+        let facts = ModelFacts {
+            text: parse_flag(name, id, "text", fact.get("text"))?,
+            vision: parse_flag(name, id, "vision", fact.get("vision"))?,
+            video: parse_flag(name, id, "video", fact.get("video"))?,
+            context_window: parse_positive_int(
+                name,
+                id,
+                "context_window",
+                fact.get("context_window"),
+            )?,
+            max_output_tokens: parse_positive_int(
+                name,
+                id,
+                "max_output_tokens",
+                fact.get("max_output_tokens"),
+            )?,
+        };
+        if !facts.is_empty() {
+            out.insert(id.clone(), facts);
+        }
+    }
+    Ok(out)
+}
+
+fn parse_flag(name: &str, id: &str, field: &str, raw: Option<&Value>) -> Result<bool> {
+    match raw {
+        None | Some(Value::Null) => Ok(false),
+        Some(Value::Bool(b)) => Ok(*b),
+        Some(_) => Err(ConfigError(format!(
+            "provider '{name}' 字段 'model_facts' 的 '{id}.{field}' 必须是布尔"
+        ))),
+    }
+}
+
+fn parse_positive_int(
+    name: &str,
+    id: &str,
+    field: &str,
+    raw: Option<&Value>,
+) -> Result<Option<u64>> {
+    match raw {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Number(n)) => match n.as_u64() {
+            Some(v) if v > 0 => Ok(Some(v)),
+            _ => Err(ConfigError(format!(
+                "provider '{name}' 字段 'model_facts' 的 '{id}.{field}' 必须是正整数"
+            ))),
+        },
+        Some(_) => Err(ConfigError(format!(
+            "provider '{name}' 字段 'model_facts' 的 '{id}.{field}' 必须是正整数"
+        ))),
+    }
 }
 
 fn is_http_url(url: &str) -> bool {
@@ -365,6 +523,129 @@ api_key_env = "ANTHROPIC_API_KEY"
         assert!(err.to_string().contains("未知字段"), "{err}");
 
         assert!(parse_provider_seeds("").expect("no provider section").is_empty());
+    }
+
+    #[test]
+    fn model_facts_are_parsed_and_survive_the_wire_round_trip() {
+        let e = validate_provider_item(
+            "x",
+            &item(json!({
+                "base_url": "https://x",
+                "models": ["sonnet", "opus"],
+                "model_facts": {
+                    "sonnet": {
+                        "text": true,
+                        "vision": true,
+                        "context_window": 200000,
+                        "max_output_tokens": 64000,
+                    },
+                    "opus": {"video": false},
+                },
+            })),
+        )
+        .expect("valid");
+        let sonnet = e.model_facts["sonnet"];
+        assert!(sonnet.text && sonnet.vision && !sonnet.video);
+        assert_eq!(sonnet.context_window, Some(200_000));
+        assert_eq!(sonnet.max_output_tokens, Some(64_000));
+        assert!(
+            !e.model_facts.contains_key("opus"),
+            "无任何声明的条目归一时丢弃"
+        );
+
+        let back = validate_provider_item("x", &e.to_item()).expect("round trip");
+        assert_eq!(back, e);
+        assert_eq!(
+            e.to_item()["model_facts"]["sonnet"]["context_window"],
+            json!(200_000)
+        );
+    }
+
+    #[test]
+    fn entries_without_facts_stay_three_field_on_the_wire() {
+        for facts in [json!({}), json!(null)] {
+            let e = validate_provider_item(
+                "x",
+                &item(json!({"base_url": "https://x", "models": ["m"], "model_facts": facts})),
+            )
+            .expect("valid");
+            assert!(e.model_facts.is_empty());
+            assert!(!e.to_item().contains_key("model_facts"));
+        }
+    }
+
+    #[test]
+    fn model_facts_reject_unknown_ids_keys_and_values() {
+        let err = validate_provider_item(
+            "x",
+            &item(json!({
+                "base_url": "https://x",
+                "models": ["m"],
+                "model_facts": {"ghost": {"text": true}},
+            })),
+        )
+        .expect_err("id outside models must be rejected");
+        assert!(err.to_string().contains("ghost"), "{err}");
+
+        let err = validate_provider_item(
+            "x",
+            &item(json!({
+                "base_url": "https://x",
+                "models": ["m"],
+                "model_facts": {"m": {"audio": true}},
+            })),
+        )
+        .expect_err("unknown fact key must be rejected");
+        assert!(err.to_string().contains("audio"), "{err}");
+
+        for bad in [
+            json!({"text": "yes"}),
+            json!({"vision": 1}),
+            json!({"context_window": 0}),
+            json!({"context_window": -1}),
+            json!({"context_window": 1.5}),
+            json!({"max_output_tokens": "8000"}),
+            json!("text"),
+        ] {
+            let err = validate_provider_item(
+                "x",
+                &item(json!({
+                    "base_url": "https://x",
+                    "models": ["m"],
+                    "model_facts": {"m": bad},
+                })),
+            )
+            .expect_err("bad fact value must be rejected");
+            assert!(err.to_string().contains("model_facts"), "{bad}: {err}");
+        }
+
+        let err = validate_provider_item(
+            "x",
+            &item(json!({"base_url": "https://x", "models": ["m"], "model_facts": ["m"]})),
+        )
+        .expect_err("model_facts must be an object");
+        assert!(err.to_string().contains("model_facts"), "{err}");
+    }
+
+    #[test]
+    fn seeds_accept_a_model_facts_table() {
+        let seeds = parse_provider_seeds(
+            r#"
+[provider.anthropic]
+base_url = "https://api.anthropic.com"
+models = ["claude-sonnet-4-5"]
+
+[provider.anthropic.model_facts."claude-sonnet-4-5"]
+text = true
+vision = true
+context_window = 200000
+"#,
+        )
+        .expect("seeds parse");
+        let facts = seeds["anthropic"].model_facts["claude-sonnet-4-5"];
+        assert!(facts.text && facts.vision && !facts.video);
+        assert_eq!(facts.context_window, Some(200_000));
+        assert_eq!(facts.max_output_tokens, None);
     }
 
     #[test]

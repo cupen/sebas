@@ -850,6 +850,7 @@ mod router_info_tests {
                 base_url: "https://api.anthropic.com".into(),
                 api_key: Some("sk-x".into()),
                 models: vec!["claude-sonnet-4".into()],
+                model_facts: Default::default(),
             },
         )])
     }
