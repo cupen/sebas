@@ -9,6 +9,7 @@
  *
  * 选择器只用类名与媒体条件，不做截图，也不依赖 hash 后的类名。
  */
+/// <reference types="node" />
 import { readFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
