@@ -504,9 +504,11 @@ pub async fn run(
     });
     // （agent-task-center 5.1~5.3）会话终态 → 任务 `in-review` 联动：引擎裁决
     // 通过后才调用；钩子内部异步 spawn `bd`，绝不阻塞会话生命周期主循环。
-    router.set_session_terminal_hook(sebas_webui::task_hook::make_hook(
-        sebas_webui::beads_client::BeadsClient::new(),
-    ));
+    // 同一个钩子实例同时装给引擎（ACP 会话）与 Dual 复合后端（内置会话，
+    // sebas-9wyq）：两条终态路径写同一份 `bd update --add-label in-review`。
+    let task_terminal_hook =
+        sebas_webui::task_hook::make_hook(sebas_webui::beads_client::BeadsClient::new());
+    router.set_session_terminal_hook(task_terminal_hook.clone());
     // native 直连回合的本地落账（design D1 双算规避）：native 回合恒直连
     // 上游，恒由本地记。
     let native_local_sink = Some(local_usage_sink.clone());
@@ -632,7 +634,7 @@ pub async fn run(
     let webui_backend: std::sync::Arc<dyn sebas_webui::SessionBackend> = {
         // （own-sebas-agent 5e）复用启动期已恢复的 native 后端实例——恢复出来
         // 的休眠会话必须出现在 webui 的第一个快照里（sink 已在恢复前注入）。
-        crate::agent_backend::DualSessionBackend::with_usage_sources(
+        let dual = crate::agent_backend::DualSessionBackend::with_usage_sources(
             std::sync::Arc::new(sebas_webui::session_backend::InProcessBackend::new(
                 router.clone(),
             )),
@@ -642,7 +644,9 @@ pub async fn run(
             Some(local_usage_sink.query_handle().clone()),
             // （lean-workbench-phase1 D5）没有独立 router 进程可拨。
             None,
-        )
+        );
+        dual.set_session_terminal_hook(task_terminal_hook);
+        dual
     };
 
     // The core IS this process: serve the dashboard over the in-process

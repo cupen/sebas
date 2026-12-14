@@ -3551,14 +3551,30 @@ fn next_emoji(current: &str, event: &DriverEvent) -> Option<&'static str> {
     match event {
         DriverEvent::Finished { .. } => Some(DONE),
         DriverEvent::Error { terminal: true, .. } => Some(FAILED),
+        DriverEvent::Error {
+            terminal: false,
+            message,
+            ..
+        } => {
+            // 模式/模型切换被拒是控制面契约错误，不是回合内容：把它当
+            // SEED→WORKING 的内容转移，会在空激活（无在飞回合）的会话上
+            // 制造一个永不收尾的「在途回合」，后续首条消息被排队饿死
+            // （sebas-8gtb / 聚焦拉起后立刻发消息）。
+            if message.contains(MODE_UNCHANGED_MARKER)
+                || message.contains(sebas_acp::MODEL_UNCHANGED_MARKER)
+            {
+                None
+            } else if current == SEED {
+                Some(WORKING)
+            } else {
+                None
+            }
+        }
         DriverEvent::TextDelta { .. }
         | DriverEvent::ThinkingDelta { .. }
         | DriverEvent::ToolStart { .. }
         | DriverEvent::ToolProgress { .. }
-        | DriverEvent::ToolEnd { .. }
-        | DriverEvent::Error {
-            terminal: false, ..
-        } => {
+        | DriverEvent::ToolEnd { .. } => {
             if current == SEED {
                 Some(WORKING)
             } else {

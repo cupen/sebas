@@ -190,8 +190,16 @@ async fn handle_web_spawn(
         idle_timeout,
         Some(mgr.clone()),
     );
-    // Flush prompts queued during spawn.
-    if let Err(e) = flush_pending_prompts(mgr, &session_id, pending).await {
+    // 激活（空 prompt）期间暂存的提交：走引擎的正常首条消息路径（种子化
+    // 卡片 / 写 transcript prompt / 状态推进 / 标题触发），而不是把文本直接
+    // 灌给 ACP——否则界面看不到提交条目、会话也可能停在半开轮状态。
+    // 带 prompt 的 spawn 仍沿用既有 flush 语义（暂存文本已由出站路径接管）。
+    if prompt.is_empty() && !pending.is_empty() {
+        let combined = pending.join("\n");
+        if let Err(e) = router.web_send_message(key.clone(), combined).await {
+            warn!(?e, "web_spawn: delivering staged submissions failed");
+        }
+    } else if let Err(e) = flush_pending_prompts(mgr, &session_id, pending).await {
         warn!(?e, "web_spawn: flush_pending_prompts failed");
     }
     Ok(())
@@ -269,7 +277,14 @@ async fn handle_spawn_resume_without_feishu(
         idle_timeout,
         Some(mgr.clone()),
     );
-    if let Err(e) = flush_pending_prompts(mgr, &session_id, pending).await {
+    // 同 web_spawn：空 prompt 激活（聚焦拉起休眠会话）期间暂存的提交，走
+    // 引擎的正常提交路径，保证提交在 transcript 可见且状态/队列一致。
+    if prompt.is_empty() && !pending.is_empty() {
+        let combined = pending.join("\n");
+        if let Err(e) = router.web_send_message(key.clone(), combined).await {
+            warn!(?e, "resume: delivering staged submissions failed");
+        }
+    } else if let Err(e) = flush_pending_prompts(mgr, &session_id, pending).await {
         warn!(?e, "resume: flush_pending_prompts failed");
     }
     Ok(())

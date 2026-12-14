@@ -1315,3 +1315,44 @@ async fn default_mode_switch_at_creation_writes_no_receipt() {
         "空切换不写成功回执: {turns:?}"
     );
 }
+
+/// 模式切换被拒是控制面契约错误，不是回合内容：空激活（没有在飞回合）的
+/// 会话收到它后不得被推进成 Working/占用回合，否则紧随其后的首条消息会
+/// 被永久排在一个不存在的回合后面（sebas-8gtb / 聚焦拉起后的消息饿死）。
+#[tokio::test]
+async fn mode_switch_failure_does_not_mark_an_idle_session_turn_engaged() {
+    use sebas_channels::ChannelKey;
+    use sebas_dispatch::engine::MODE_UNCHANGED_MARKER;
+    use sebas_dispatch::state::{Mapping, SessionMap};
+
+    let map = SessionMap::new();
+    let key = ChannelKey::feishu("oc_mode_idle", None);
+    map.insert(key.clone(), Mapping::active("s1"))
+        .await
+        .unwrap();
+    let (router, _out_rx) = DispatchHandle::new(map);
+
+    router
+        .apply_event(
+            "s1",
+            &DriverEvent::Error {
+                session_id: "s1".into(),
+                message: format!(
+                    "set mode \"ask\" 需要支持权限模式的执行体；当前 ACP agent 未广告任何会话模式（{MODE_UNCHANGED_MARKER}）"
+                ),
+                terminal: false,
+            },
+        )
+        .await;
+
+    let info = router
+        .session_info_snapshot()
+        .await
+        .into_iter()
+        .find(|i| i.channel == key.channel.as_str() && i.key == key.reference)
+        .expect("session info");
+    assert!(
+        !info.turn_engaged,
+        "模式切换被拒不得把空闲会话标成回合在飞: {info:?}"
+    );
+}

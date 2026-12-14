@@ -24,8 +24,8 @@ use sebas_agent::{
 use sebas_channels::ChannelKey;
 use sebas_channels::card::AppUsage;
 use sebas_dispatch::{
-    PendingApproval, PendingSubmission, SessionEvent, SessionIdentity, SessionInfo, TurnEntry,
-    TurnStreamEvent, count_chat_messages,
+    PendingApproval, PendingSubmission, SessionEvent, SessionIdentity, SessionInfo,
+    SessionTerminalHook, SessionTerminalTask, TurnEntry, TurnStreamEvent, count_chat_messages,
 };
 use sebas_domain::session::CardPhase;
 use sebas_domain::vocabulary::SessionMode;
@@ -125,9 +125,31 @@ struct NativeSession {
     /// （own-sebas-agent 5e）会话推进的 beads 任务 id（任务中心关联）；
     /// 随 session_map 行持久化。
     task_id: Option<String>,
+    /// （sebas-9wyq）最近一次完成的回合结算状态（200/499/500）。会话终态
+    /// 联动据此判定「最后一轮正常完成」——与 ACP 引擎的 `last_turn_status`
+    /// 同口径；尚无完成回合 / 恢复出来的休眠会话为 `None`。
+    last_turn_status: Option<u16>,
+    /// （sebas-9wyq）最近一次会话活动时刻（秒）：任务终态联动的「最新会话」
+    /// 裁决需要跨执行体比较，native 不能再让 `info()` 每次读都返回 `now()`。
+    last_active_unix: i64,
+}
+
+/// （sebas-9wyq）内置会话关闭前的终态联动候选：只含 native 自己能裁决的
+/// 事实；「同任务最新会话」要跨 ACP/native 比较，由 `DualSessionBackend`
+/// 裁决后调用终态钩子。
+pub struct NativeTerminalCandidate {
+    pub task_id: String,
+    pub project_dir: Option<String>,
+    pub actor: Option<String>,
+    pub last_active_unix: i64,
 }
 
 impl NativeSession {
+    /// （sebas-9wyq）会话活动打点：任务终态联动按「最近活跃」判定最新会话。
+    fn touch(&mut self) {
+        self.last_active_unix = chrono::Utc::now().timestamp();
+    }
+
     /// Append one content entry (position assigned monotonically from the
     /// transcript length) and return the landed entry for the live turn
     /// event. The clone keeps the transcript authoritative; the returned
@@ -152,6 +174,7 @@ impl NativeSession {
             tool_use_id,
             failure_class: None,
         };
+        self.touch();
         self.transcript.push(entry.clone());
         entry
     }
@@ -170,6 +193,7 @@ impl NativeSession {
             tool_use_id: None,
             failure_class: None,
         };
+        self.touch();
         self.transcript.push(entry.clone());
         entry
     }
@@ -823,6 +847,46 @@ impl NativeAgentBackend {
         self.assembly.clone()
     }
 
+    /// （sebas-9wyq）会话关闭前的终态联动候选：无在飞回合、任务关联非空、
+    /// 最近完成回合正常收尾（200）才返回。跨执行体的「同任务最新会话」判定
+    /// 与钩子调用在 `DualSessionBackend`（只有它能同时看见两侧的会话）。
+    pub async fn terminal_candidate(&self, key: &ChannelKey) -> Option<NativeTerminalCandidate> {
+        let encoded = Self::encode_key(key);
+        let g = self.sessions.read().await;
+        let session = g.get(&encoded)?;
+        if session.in_flight {
+            return None;
+        }
+        let task_id = session.task_id.clone().filter(|t| !t.trim().is_empty())?;
+        if session.last_turn_status != Some(crate::usage_local::TURN_STATUS_FINISHED) {
+            return None;
+        }
+        Some(NativeTerminalCandidate {
+            task_id,
+            project_dir: session.workdir.clone(),
+            // 内置会话绑定的 agent kind 恒为 `sebas`（落 bd 审计 actor）。
+            actor: Some("sebas".into()),
+            last_active_unix: session.last_active_unix,
+        })
+    }
+
+    /// （sebas-9wyq）同任务是否存在比 `after` 更新的 native 会话（排除正在
+    /// 关闭的会话键）。ACP 侧的同任务比较由 `DualSessionBackend` 合并。
+    pub async fn has_newer_native_session_for_task(
+        &self,
+        closing: &ChannelKey,
+        task_id: &str,
+        after: i64,
+    ) -> bool {
+        let closing_encoded = Self::encode_key(closing);
+        let g = self.sessions.read().await;
+        g.iter().any(|(encoded, session)| {
+            *encoded != closing_encoded
+                && session.task_id.as_deref() == Some(task_id)
+                && session.last_active_unix > after
+        })
+    }
+
     /// 发布一个新的内核会话 id（`agent-{8-hex}`）：内核单会话无身份，参考形
     /// 由宿主生成（单调计数混入纳秒时间，跨进程重启也不易撞）。
     fn new_session_id(&self) -> String {
@@ -1273,14 +1337,15 @@ impl NativeAgentBackend {
                         // （add-local-usage-statistics 3.2）回合终态观察：非
                         // terminal 的「turn cancelled」= 操作者中性取消（499），
                         // 其余 Error（含 terminal 崩坏）= 失败（500）。
-                        last_terminal = Some((
-                            if !terminal && message == "turn cancelled" {
-                                crate::usage_local::TURN_STATUS_CANCELLED
-                            } else {
-                                crate::usage_local::TURN_STATUS_FAILED
-                            },
-                            Some(message.clone()),
-                        ));
+                        let turn_status = if !terminal && message == "turn cancelled" {
+                            crate::usage_local::TURN_STATUS_CANCELLED
+                        } else {
+                            crate::usage_local::TURN_STATUS_FAILED
+                        };
+                        // （sebas-9wyq）最后一轮完成状态随会话落定，供关闭时的
+                        // 任务终态联动裁决（取消/失败不推进任务）。
+                        session.last_turn_status = Some(turn_status);
+                        last_terminal = Some((turn_status, Some(message.clone())));
                         // 回合已终：内核对悬空审批 fail-closed，泊车登记随之清除。
                         pending_approvals.write().await.remove(&encoded);
                         // （2.2 review 补修）回合已终：排队队头等 summary 落账
@@ -1310,6 +1375,9 @@ impl NativeAgentBackend {
                         // （add-local-usage-statistics 3.2）回合终态观察：
                         // Finished = 完成（200）。
                         last_terminal = Some((crate::usage_local::TURN_STATUS_FINISHED, None));
+                        // （sebas-9wyq）正常完成的回合才允许推进任务。
+                        session.last_turn_status =
+                            Some(crate::usage_local::TURN_STATUS_FINISHED);
                         // （fix-webui-qa-round11 1.2）正常结束的卡相位真值 =
                         // Done（rail/历史/计数随 derive 单点推进 done，native
                         // 会话不再永远 Queued）。
@@ -1442,6 +1510,7 @@ impl NativeAgentBackend {
                     session.transcript.len() as u64,
                     serde_json::json!({ "from": from, "to": model_id }),
                 );
+                session.touch();
                 session.transcript.push(entry.clone());
                 (Ok(Some(entry)), Some(row))
             }
@@ -1529,6 +1598,9 @@ impl NativeAgentBackend {
                     // （own-sebas-agent 5e）创建期的任务关联与命名。
                     label: None,
                     task_id: task_id.filter(|t| !t.is_empty()),
+                    // （sebas-9wyq）新会话尚无完成回合；活跃时刻从建立起算。
+                    last_turn_status: None,
+                    last_active_unix: chrono::Utc::now().timestamp(),
                 },
             );
             let session = g.get_mut(&encoded).expect("just inserted");
@@ -1789,6 +1861,10 @@ impl NativeAgentBackend {
                 first_prompt_preview: row.prompt_preview.filter(|p| !p.is_empty()),
                 session_usage,
                 label: row.label.filter(|l| !l.is_empty()),
+                // （sebas-9wyq）恢复会话沿用持久化的活跃时刻——跨重启后
+                // 同任务会话的新旧排序不因恢复动作本身而漂移。
+                last_active_unix: row.last_active_unix,
+                last_turn_status: None,
                 task_id: row.task_id.filter(|t| !t.is_empty()),
             };
             restored.push((encoded, key, session));
@@ -2222,6 +2298,8 @@ impl SessionBackend for NativeAgentBackend {
                 first_prompt_preview: prompt_preview.filter(|p| !p.is_empty()),
                 session_usage: None,
                 label: label.filter(|l| !l.is_empty()),
+                last_active_unix: chrono::Utc::now().timestamp(),
+                last_turn_status: None,
                 task_id: None,
             };
             let row = session.session_row(&key);
@@ -2447,6 +2525,10 @@ pub struct DualSessionBackend {
     /// `usage_local::usage_timeseries_outcome` 同一编排单点。`None` = 账本未
     /// 装配（测试装配）——local/all 如实回全零窗口。
     local_usage: Option<sebas_db::writer::StateHandle>,
+    /// （sebas-9wyq）内置会话终态 → 任务 `in-review` 联动钩子。与 router 的
+    /// `set_session_terminal_hook` 注入同一份实现；内置会话关闭不经引擎，
+    /// 由本复合后端完成「同任务最新会话」裁决后调用。
+    terminal_hook: std::sync::RwLock<Option<SessionTerminalHook>>,
 }
 
 impl DualSessionBackend {
@@ -2585,6 +2667,49 @@ impl DualSessionBackend {
             notices,
             usage_listen,
             local_usage,
+            terminal_hook: std::sync::RwLock::new(None),
+        })
+    }
+
+    /// （sebas-9wyq）会话终态 → 任务联动的统一钩子装配点（run.rs 与
+    /// `DispatchHandle::set_session_terminal_hook` 注入同一份实例）。
+    pub fn set_session_terminal_hook(&self, hook: SessionTerminalHook) {
+        *self
+            .terminal_hook
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = Some(hook);
+    }
+
+    /// （sebas-9wyq）内置会话关闭的任务终态联动裁决：native 自身满足三条
+    /// （无在飞回合 / 有 task_id / 最后一轮 200）后，再跨两个执行体确认
+    /// 本会话是同任务的最新活跃会话（按 `last_active_unix`，与引擎同一
+    /// 口径；同秒并列按 spec 已知边界放行，`bd update` 幂等）。
+    async fn native_terminal_task_on_close(&self, key: &ChannelKey) -> Option<SessionTerminalTask> {
+        let candidate = self.native.terminal_candidate(key).await?;
+        // ACP 侧：同任务的非 native 会话是否更新（快照里的 native 回放行
+        // 不是自己的事实源，与 Dual::snapshot 的去重判据同一份）。
+        let acp_newer = self.acp.snapshot().await.iter().any(|s| {
+            !is_native_reference(&s.channel, &s.key)
+                && s.task_id.as_deref() == Some(candidate.task_id.as_str())
+                && s.last_active_unix > candidate.last_active_unix
+        });
+        if acp_newer {
+            return None;
+        }
+        if self
+            .native
+            .has_newer_native_session_for_task(key, &candidate.task_id, candidate.last_active_unix)
+            .await
+        {
+            return None;
+        }
+        Some(SessionTerminalTask {
+            channel: key.channel_str().to_string(),
+            key: key.reference.clone(),
+            task_id: candidate.task_id,
+            project_dir: candidate.project_dir,
+            actor: candidate.actor,
+            reason: "closed",
         })
     }
 
@@ -2846,7 +2971,28 @@ impl SessionBackend for DualSessionBackend {
     }
 
     async fn close(&self, key: ChannelKey) -> Result<CloseReport, SessionRejection> {
-        self.route(&key).close(key).await
+        // （sebas-9wyq）内置会话的显式关闭是任务进入评审的终态入口：引擎
+        // 侧只裁决 ACP 会话，native 会话此前永不触发联动。条件与钩子调用
+        // 都在关闭前的同一份会话事实上裁决，关闭成功后才真正发 `bd`。
+        let pending = if Self::is_native(&key) {
+            self.native_terminal_task_on_close(&key).await
+        } else {
+            None
+        };
+        let result = self.route(&key).close(key).await;
+        if result.is_ok()
+            && let Some(task) = pending
+        {
+            let hook = self
+                .terminal_hook
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            if let Some(hook) = hook {
+                hook(task);
+            }
+        }
+        result
     }
 
     /// 归档恢复（fix-webui-qa-defects 2.2）：按 key 分发到归属执行体后端。
@@ -5632,5 +5778,120 @@ mod tests {
         assert!(turns.iter().any(|t| t.content.contains("recovered answer")));
 
         backend.close(key).await.unwrap();
+    }
+
+    // ---- sebas-9wyq：内置 sebas 会话也是一个任务推进主体 ----
+
+    /// 记录型终态钩子。
+    fn recording_terminal_hook() -> (
+        SessionTerminalHook,
+        Arc<Mutex<Vec<sebas_dispatch::SessionTerminalTask>>>,
+    ) {
+        let calls: Arc<Mutex<Vec<sebas_dispatch::SessionTerminalTask>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let sink = calls.clone();
+        let hook: SessionTerminalHook = Arc::new(move |task| {
+            sink.lock().expect("terminal sink").push(task);
+        });
+        (hook, calls)
+    }
+
+    /// 正例：内置 sebas 会话在正常完成回合后被操作者关闭 → 触发一次
+    /// `in-review` 联动（task_id / project_dir / actor=sebas / reason=closed）。
+    #[tokio::test]
+    async fn closing_a_builtin_task_session_invokes_the_task_terminal_hook() {
+        let acp: Arc<dyn SessionBackend> = Arc::new(
+            sebas_webui::session_backend::InProcessBackend::new(make_router().await),
+        );
+        let native = NativeAgentBackend::with_assembly(plain_manager());
+        let dual = DualSessionBackend::new(acp, native.clone());
+        let (hook, calls) = recording_terminal_hook();
+        dual.set_session_terminal_hook(hook);
+        let ws = tempfile::tempdir().unwrap();
+        let dir = ws.path().to_string_lossy().to_string();
+
+        let key = dual
+            .spawn_with(
+                "go".into(),
+                Some(dir.clone()),
+                "sebas",
+                None,
+                None,
+                None,
+                Some("bd-42".into()),
+            )
+            .await
+            .expect("spawn builtin task session");
+        // 正常完成的一轮 = native 侧三条裁决全部成立。
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if native.terminal_candidate(&key).await.is_some() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("native turn must finish normally before close");
+
+        dual.close(key.clone()).await.expect("close");
+        let calls = calls.lock().expect("calls");
+        assert_eq!(
+            calls.len(),
+            1,
+            "内置会话关闭必须触发一次任务联动: {calls:?}"
+        );
+        assert_eq!(calls[0].task_id, "bd-42");
+        assert_eq!(calls[0].reason, "closed");
+        assert_eq!(calls[0].actor.as_deref(), Some("sebas"));
+        assert_eq!(calls[0].project_dir.as_deref(), Some(dir.as_str()));
+    }
+
+    /// 反例：同任务已有更新的内置会话时，关闭较旧会话不得回溯改任务状态。
+    #[tokio::test]
+    async fn an_older_builtin_task_session_does_not_advance_the_task() {
+        let acp: Arc<dyn SessionBackend> = Arc::new(
+            sebas_webui::session_backend::InProcessBackend::new(make_router().await),
+        );
+        let native = NativeAgentBackend::with_assembly(plain_manager());
+        let dual = DualSessionBackend::new(acp, native.clone());
+        let (hook, calls) = recording_terminal_hook();
+        dual.set_session_terminal_hook(hook);
+
+        let key_a = dual
+            .spawn_with(
+                "go".into(),
+                None,
+                "sebas",
+                None,
+                None,
+                None,
+                Some("bd-42".into()),
+            )
+            .await
+            .expect("spawn first task session");
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if native.terminal_candidate(&key_a).await.is_some() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("first turn must finish normally");
+        // 秒级粒度：等过秒界，第二条会话的 last_active 才严格更大。
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        let key_b = dual
+            .create_placeholder(None, "sebas", None, None, None, Some("bd-42".into()))
+            .await
+            .expect("newer builtin task session");
+
+        dual.close(key_a).await.expect("close older session");
+        assert!(
+            calls.lock().expect("calls").is_empty(),
+            "关闭较旧的内置会话不得把任务推进到评审"
+        );
+        dual.close(key_b).await.expect("close newer session");
     }
 }

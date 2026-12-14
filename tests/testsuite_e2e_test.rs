@@ -1508,6 +1508,61 @@ mod session_lifecycle {
         assert_eq!(body["status"], "already-running", "activate #2: {body}");
     }
 
+    /// 聚焦拉起与首个提交撞在 spawn 窗口：消息先被暂存，激活后必须按正常
+    /// 首条消息路径落成 transcript prompt（并完成回合），不得被静默吞掉
+    /// 或直接灌给执行体（sebas-8gtb / 聚焦拉起竞态回归）。
+    #[tokio::test]
+    #[ignore = "process-level e2e; run with -- --ignored or invoke testsuite-e2e"]
+    async fn a_message_staged_during_focus_activation_still_lands_its_prompt() {
+        let sb = Sandbox::new("testsuite_e2e", "activate-staged-message");
+        sb.append_acp_args(&["--delay-init-ms", "1500", "--default-reply", "hello world"]);
+        let cli = http_client();
+        let _core = sb.spawn_core();
+        wait_reachable(&cli, &sb).await;
+
+        let project_id = scene_project_id(&cli, &sb).await;
+        let key = create_project_placeholder(&cli, &sb, &project_id, "staged").await;
+
+        // 聚焦拉起先发；子进程握手被拖慢到 1.5s，紧随其后的消息必落暂存窗。
+        let (status, body) = post_json(
+            &cli,
+            &format!("{}/api/sessions/{key}/activate", sb.webui_url()),
+            serde_json::json!({}),
+        )
+        .await
+        .expect("activate placeholder");
+        assert_eq!(status, 200, "activate: {body}");
+        let (status, body) = post_json(
+            &cli,
+            &format!("{}/api/sessions/{key}/message", sb.webui_url()),
+            serde_json::json!({ "message": "hello" }),
+        )
+        .await
+        .expect("message into the spawning session");
+        assert_eq!(status, 200, "message: {body}");
+
+        let detail_url = format!("{}/api/sessions/{key}", sb.webui_url());
+        wait_turn_done(&cli, &sb, &detail_url).await;
+        let (_status, detail) = get_json_status(&cli, &detail_url)
+            .await
+            .expect("detail after staged activation");
+        let entries = detail["entries"].as_array().expect("entries");
+        assert!(
+            entries
+                .iter()
+                .any(|e| e["kind"] == "prompt" && e["content"] == "hello"),
+            "staged submission must land as a prompt entry: {detail}"
+        );
+        assert!(
+            entries.iter().any(|e| {
+                e["content"]
+                    .as_str()
+                    .is_some_and(|c| c.contains("hello world"))
+            }),
+            "the activated turn must complete with the agent reply: {detail}"
+        );
+    }
+
     /// fix-webui-qa-defects 3.3（session-lifecycle「idle placeholder is never
     /// stall-settled」的进程级回归）：0-turn 占位经聚焦拉起（activate：无 prompt
     /// spawn、握手 lazy seed 出 SEED 卡、transcript 恒空——QA 幽灵回合的实体）
@@ -10537,6 +10592,130 @@ mod task_center {
                 .send(tokio_tungstenite::tungstenite::Message::Close(None))
                 .await;
         }
+    }
+
+    /// 内置 `sebas` 会话推进任务（sebas-9wyq）：默认执行体上「从任务开会话 →
+    /// 回合正常完成 → 操作者关闭」必须把任务推进到 `in-review`——此前只有
+    /// ACP 引擎路径会调用终态钩子，内置会话关闭永远不动任务。
+    #[tokio::test]
+    #[ignore = "process-level e2e; run with -- --ignored or invoke testsuite-e2e"]
+    async fn builtin_kernel_task_session_advances_to_in_review() {
+        if !bd_available() {
+            panic!(
+                "任务中心 e2e 需要 bd >= 1.3.4：把 {} 指向可执行文件或加入 PATH",
+                sebas_webui::beads_client::BD_BIN_ENV
+            );
+        }
+        let sb = Sandbox::new("testsuite_e2e", "task-center-builtin");
+        let root = task_center_root();
+        let project_dir = root.path().join("builtin-task-project");
+        std::fs::create_dir_all(&project_dir).expect("mkdir builtin task project");
+        let project_path = forward_slash(&project_dir);
+        let root_path = forward_slash(root.path());
+        let extra: Vec<(&str, &str)> = vec![
+            ("SEBAS_WORKSPACE_ROOT", &root_path),
+            ("BEADS_ACTOR", "alice"),
+        ];
+        let cli = http_client();
+        let _core = sb.spawn_core_extra(&extra);
+        support::wait_reachable(&cli, &sb).await;
+
+        // 内置内核可达：进程内 fake provider，模型面选纯正文场景模型
+        // （`test/text`）——不触发工具审批，回合正常完成。
+        let (status, body) = post_json(
+            &cli,
+            &format!("{}/api/providers", sb.webui_url()),
+            serde_json::json!({
+                "name": "sebasup",
+                "base_url": "fake://",
+                "models": ["test/text"],
+            }),
+        )
+        .await
+        .expect("register in-process fake provider");
+        assert_eq!(status, 201, "fake provider create: {body}");
+
+        let (status, project) = post_json(
+            &cli,
+            &format!("{}/api/projects", sb.webui_url()),
+            serde_json::json!({ "path": project_path }),
+        )
+        .await
+        .expect("register builtin task project");
+        assert_eq!(status, 201, "register project: {project}");
+        let project_id = project["id"].as_str().expect("project id").to_string();
+        let tasks_url = format!("{}/api/projects/{project_id}/tasks", sb.webui_url());
+
+        // 任务面板首访（惰性 bd init），再建任务。
+        let (status, board) = get_json_status(&cli, &tasks_url)
+            .await
+            .expect("first task panel visit");
+        assert_eq!(status, 200, "task board init: {board}");
+        let (status, created) = post_json(
+            &cli,
+            &tasks_url,
+            serde_json::json!({ "title": "Built-in kernel task" }),
+        )
+        .await
+        .expect("create task");
+        assert_eq!(status, 201, "create task: {created}");
+        let task_id = created["id"].as_str().expect("task id").to_string();
+        // 人认领 → in_progress（任务推进的合法前提；in-review 是 label）。
+        let (status, claimed) = post_json(
+            &cli,
+            &format!("{tasks_url}/{task_id}/claim"),
+            serde_json::json!({}),
+        )
+        .await
+        .expect("claim task");
+        assert_eq!(status, 200, "claim task: {claimed}");
+        assert_eq!(claimed["status"], "in_progress");
+
+        // 任务 → 内置 sebas 会话（默认执行体）。
+        let (status, session) = post_json(
+            &cli,
+            &format!("{}/api/sessions", sb.webui_url()),
+            serde_json::json!({
+                "prompt": "hello",
+                "agent": "sebas",
+                "model": "test/text",
+                "project_id": project_id,
+                "task_id": task_id,
+            }),
+        )
+        .await
+        .expect("create builtin session from task");
+        assert_eq!(status, 201, "create builtin session: {session}");
+        let key = session["key"].as_str().expect("session key").to_string();
+        let detail_url = format!("{}/api/sessions/{key}", sb.webui_url());
+        wait_turn_done(&cli, &sb, &detail_url).await;
+
+        let (status, closed) = post_json(
+            &cli,
+            &format!("{}/api/sessions/{key}/close", sb.webui_url()),
+            serde_json::json!({}),
+        )
+        .await
+        .expect("close builtin session");
+        assert_eq!(status, 200, "close session: {closed}");
+
+        let task_url = format!("{tasks_url}/{task_id}");
+        let reviewed = wait_task(
+            &cli,
+            &sb,
+            &task_url,
+            "builtin session close advances the task to in-review",
+            |v| {
+                v["labels"]
+                    .as_array()
+                    .is_some_and(|labels| labels.iter().any(|label| label == "in-review"))
+            },
+        )
+        .await;
+        assert_eq!(
+            reviewed["status"], "in_progress",
+            "in-review 是 label 而非 status: {reviewed}"
+        );
     }
 
     /// 11.1 总开关完整性：`task_center_enabled = false` 时**每一个**任务面

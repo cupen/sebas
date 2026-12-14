@@ -100,6 +100,17 @@ export function WorkbenchHome({
     void conversation.open(sessionKey)
   }, [sessionKey, conversation])
 
+  // 聚焦即拉起（sebas-8gtb / workbench-live-conversation-flow 3.1）：0-turn
+  // 占位与休眠会话由聚焦面板后台拉起（幂等；已活/在途返回 already-running）。
+  // 只对仍在活列表里（有 rail 行）的会话发起——归档会话的只读视图没有行，
+  // 对其 POST /activate 只会得到一个 400 控制台噪音。等行出现再发（新建
+  // 会话的行使列表/事件流补齐），不依赖会话详情先成功。
+  const focusedRowPresent = focusedRow !== null
+  useEffect(() => {
+    if (sessionKey === null || !focusedRowPresent) return
+    void api.activateSession(sessionKey).catch(() => {})
+  }, [sessionKey, focusedRowPresent])
+
   const project = projects.find((item) => item.id === selectedProjectId) ?? null
   const focused = summary?.active_session ?? null
   const detail = conv.detail
