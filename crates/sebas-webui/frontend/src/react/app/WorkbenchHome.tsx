@@ -14,6 +14,15 @@ import styles from './workbench.module.css'
 
 export type { StageTab }
 
+/**
+ * （fix-webui-realtime-state 1.1，D1）正文 store 的生产接线：detail 端点的
+ * 第二参就是 `entries_after`——这一处丢掉它，会话面板的增量刷新会静默退化
+ * 成整份重取。导出给单测，避免测试复制一份假接线。
+ */
+export function createConversationStore(): ConversationStore {
+  return new ConversationStore({ session: api.session })
+}
+
 const NO_AGENTS: ReadonlySet<string> = new Set()
 /** `useSyncExternalStore` 快照必须稳定：缺省列表用模块级常量，不每次新建。 */
 const EMPTY_ROWS: SessionRow[] = []
@@ -59,12 +68,15 @@ export function WorkbenchHome({
   agentIds = NO_AGENTS,
 }: WorkbenchHomeProps) {
   const summary = useStore(sessions.store, (state) => state.summary)
+  // （fix-webui-realtime-state D3）提交门与 fatal 横幅同读归一后的可达性状态
+  // （store 的来源是 `core.reachability` 推送 / `core.reachability.get`），
+  // 不再消费 summary 快照的 reachability 段。
+  const reachability = useStore(sessions.store, (state) => state.reachability)
   const projects = useStore(sessions.store, (state) => state.projects)
   const sessionRows = useStore(sessions.store, (state) => state.list?.recent_sessions ?? EMPTY_ROWS)
-  const conversation = useMemo(
-    () => new ConversationStore({ session: (key) => api.session(key) }),
-    [],
-  )
+  // （D1）游标接线透传：ConversationStore 的 `entries_after` 直接落到
+  // `api.session` 的第二参——接线丢掉它会让增量刷新退化成整份重取。
+  const conversation = useMemo(createConversationStore, [])
   const conv = useStore(conversation.store, (state) => state)
   // The rail's rename writes the shared session row; the focused header reads
   // the same row so it follows immediately instead of waiting for a detail
@@ -173,7 +185,7 @@ export function WorkbenchHome({
           <ConversationPane
             sessionKey={sessionKey}
             conversation={conversation}
-            reachability={summary?.reachability ?? null}
+            reachability={reachability}
             canWrite={canCreate}
           />
         </div>

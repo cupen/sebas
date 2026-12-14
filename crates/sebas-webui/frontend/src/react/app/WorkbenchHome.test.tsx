@@ -7,8 +7,9 @@ import {
   type SessionRow,
   type Summary,
 } from '../../api/client.js'
+import type { WsEvent } from '../../api/ws.js'
 import { SessionStore } from '../state/session-store.js'
-import { WorkbenchHome } from './WorkbenchHome.js'
+import { createConversationStore, WorkbenchHome } from './WorkbenchHome.js'
 
 afterEach(cleanup)
 
@@ -36,8 +37,8 @@ const row: SessionRow = {
   desired_mode: 'ask',
 }
 
-async function store(): Promise<SessionStore> {
-  const summary: Summary = {
+function summaryFixture(): Summary {
+  return {
     active_count: 1,
     dormant_count: 0,
     spawning_count: 1,
@@ -66,7 +67,10 @@ async function store(): Promise<SessionStore> {
     active_session_key: row.encoded_key,
     reachability: { ok: true },
   }
-  const list: SessionList = {
+}
+
+function listFixture(): SessionList {
+  return {
     recent_sessions: [row],
     active_count: 1,
     dormant_count: 0,
@@ -74,9 +78,12 @@ async function store(): Promise<SessionStore> {
     total_sessions: 3,
     active_session_key: row.encoded_key,
   }
+}
+
+async function store(): Promise<SessionStore> {
   const sessions = new SessionStore({
-    summary: async () => summary,
-    sessions: async () => list,
+    summary: async () => summaryFixture(),
+    sessions: async () => listFixture(),
     projects: async () => ({ projects: [] }),
   })
   await sessions.refresh()
@@ -143,9 +150,73 @@ describe('WorkbenchHome', () => {
     const transcript = await screen.findByTestId('react-transcript')
     expect(within(transcript).getByText('重构登录')).toBeTruthy()
     expect(within(transcript).getByText('开始处理')).toBeTruthy()
-    expect(session).toHaveBeenCalledWith('oc_zoom%2F1')
+    // `open` 建立基线 = 全量（无 entries_after）。
+    expect(session).toHaveBeenCalledWith('oc_zoom%2F1', undefined)
     expect(screen.getByText('oc_zoom%2F1')).toBeTruthy()
     expect(screen.getAllByText('deepseek-chat').length).toBeGreaterThan(0)
+    session.mockRestore()
+  })
+
+  it('passes the local cursor through to the detail endpoint on refresh', async () => {
+    // （1.1）生产接线本身：WorkbenchHome 用的就是这条 store 接线。
+    const session = vi.spyOn(api, 'session').mockResolvedValue(detail)
+    const conversation = createConversationStore()
+    await conversation.open('oc_zoom%2F1')
+    await conversation.refresh()
+
+    expect(session).toHaveBeenLastCalledWith('oc_zoom%2F1', 1)
+    session.mockRestore()
+  })
+
+  it('gates the composer from the same normalized reachability state', async () => {
+    const handlers = new Set<(event: WsEvent) => void>()
+    const sessions = new SessionStore(
+      {
+        summary: async () => summaryFixture(),
+        sessions: async () => listFixture(),
+        projects: async () => ({ projects: [] }),
+      },
+      {
+        realtime: {
+          subscribe: (handler) => {
+            handlers.add(handler)
+            return () => {
+              handlers.delete(handler)
+            }
+          },
+          request: async () => ({ ok: true }),
+        },
+      },
+    )
+    await sessions.refresh()
+    const session = vi.spyOn(api, 'session').mockResolvedValue(detail)
+    render(
+      <WorkbenchHome
+        sessionKey="oc_zoom%2F1"
+        sessions={sessions}
+        selectedProjectId={null}
+        canCreate
+        onRequestCreate={() => {}}
+        onFocus={() => {}}
+      />,
+    )
+    await screen.findByTestId('react-transcript')
+    fireEvent.change(screen.getByLabelText('输入消息'), { target: { value: '继续' } })
+    const submit = (): HTMLButtonElement =>
+      screen.getByRole('button', { name: /^发\s*送$/ }) as HTMLButtonElement
+    expect(submit().disabled).toBe(false)
+
+    // 推送翻转：提交门与横幅同读一份状态，不等待 summary 刷新。
+    for (const handler of [...handlers]) {
+      handler({ type: 'core.reachability', ok: false, kind: 'disconnected', cause: 'down' })
+    }
+    await waitFor(() => expect(submit().disabled).toBe(true))
+    expect(screen.getByText('核心不可达，提交已暂停：down')).toBeTruthy()
+
+    for (const handler of [...handlers]) handler({ type: 'core.reachability', ok: true })
+    await waitFor(() => expect(submit().disabled).toBe(false))
+    expect(screen.queryByText('核心不可达，提交已暂停：down')).toBeNull()
+    sessions.dispose()
     session.mockRestore()
   })
 

@@ -6,8 +6,8 @@ import type {
   SessionSummary,
   Summary,
 } from '../../api/client.js'
-import type { SessionPhaseFrame } from '../../api/ws.js'
-import { SessionStore, type SessionApi } from './session-store.js'
+import type { SessionPhaseFrame, WsEvent } from '../../api/ws.js'
+import { SessionStore, type SessionApi, type SessionRealtimePort } from './session-store.js'
 
 function deferred<T>() {
   let resolve!: (value: T) => void
@@ -15,6 +15,43 @@ function deferred<T>() {
     resolve = res
   })
   return { promise, resolve }
+}
+
+/** In-memory stand-in for the shared WS client (frames + reachability RPC). */
+function realtime(): {
+  port: SessionRealtimePort
+  emit: (event: WsEvent) => void
+  request: ReturnType<typeof vi.fn>
+  subscribeCalls: number
+} {
+  const handlers = new Set<(event: WsEvent) => void>()
+  const request = vi.fn(async () => ({ ok: true }))
+  let subscribeCalls = 0
+  const port: SessionRealtimePort = {
+    subscribe: (handler) => {
+      subscribeCalls += 1
+      handlers.add(handler)
+      return () => {
+        handlers.delete(handler)
+      }
+    },
+    request,
+  }
+  return {
+    port,
+    emit: (event) => {
+      for (const handler of [...handlers]) handler(event)
+    },
+    request,
+    get subscribeCalls() {
+      return subscribeCalls
+    },
+  }
+}
+
+/** Let queued renders/reconverge timers and promise jobs settle. */
+function flush(): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, 0))
 }
 
 function row(patch: Partial<SessionRow> = {}): SessionRow {
@@ -197,6 +234,217 @@ describe('SessionStore', () => {
       recent_sessions: [],
       total_sessions: 0,
     })
+  })
+
+  it('subscribes the frame fan-out once and never refetches on a list change', async () => {
+    const rt = realtime()
+    const sessions = vi.fn(async () => list([row()]))
+    const store = new SessionStore(api({ sessions }), { realtime: rt.port })
+    await store.refresh()
+
+    rt.emit(frame())
+    await store.refresh()
+
+    // （D2）帧订阅是 store 的构造期事实：列表变化不重订阅、也不重发 refresh。
+    expect(rt.subscribeCalls).toBe(1)
+    expect(sessions).toHaveBeenCalledTimes(2)
+    expect(store.getState().list!.recent_sessions[0]!.msg_count).toBe(7)
+    store.dispose()
+  })
+
+  it('lights the waiting badge for a session created after the list loaded', async () => {
+    const rt = realtime()
+    const store = new SessionStore(api(), { realtime: rt.port })
+    await store.refresh()
+    rt.emit(frame({ type: 'session.created', session_id: 'oc_new' }))
+    rt.emit({
+      type: 'permission.requested',
+      request_id: 'r1',
+      session_id: 'oc_new',
+      tool_name: 'bash',
+      args: {},
+      reason: '',
+    })
+
+    const created = store.getState().list!.recent_sessions.find((row) => row.encoded_key === 'oc_new')
+    expect(created?.status_slug).toBe('waiting')
+    store.dispose()
+  })
+
+  it('resolves a ChannelKey-shaped request id against the current rows', async () => {
+    const rt = realtime()
+    const store = new SessionStore(api(), { realtime: rt.port })
+    await store.refresh()
+    rt.emit({
+      type: 'permission.requested',
+      request_id: 'r2',
+      session_id: JSON.stringify({ reference: 'oc_1' }),
+      tool_name: 'bash',
+      args: {},
+      reason: '',
+    })
+    expect(store.getState().list!.recent_sessions[0]!.status_slug).toBe('waiting')
+    store.dispose()
+  })
+
+  it('refetches the list on session.resync so non-focused rows converge', async () => {
+    const rt = realtime()
+    let round = 0
+    const store = new SessionStore(
+      api({
+        sessions: async () =>
+          round++ === 0 ? list([row({ msg_count: 3, status_slug: 'working' })]) : list([row({ msg_count: 9, status_slug: 'done' })]),
+      }),
+      { realtime: rt.port },
+    )
+    await store.refresh()
+    expect(store.getState().list!.recent_sessions[0]!.msg_count).toBe(3)
+
+    rt.emit({ type: 'session.resync' })
+    await flush()
+    const converged = store.getState().list!.recent_sessions[0]!
+    expect(converged.msg_count).toBe(9)
+    expect(converged.status_slug).toBe('done')
+    store.dispose()
+  })
+
+  it('reconverges when a phase frame invalidates an in-flight snapshot', async () => {
+    const rt = realtime()
+    const pending = deferred<SessionList>()
+    let round = 0
+    const sessions = vi.fn(async () => {
+      round += 1
+      if (round === 2) return pending.promise
+      if (round === 1) return list([row({ status_slug: 'working', msg_count: 3 })])
+      return list([row({ status_slug: 'done', msg_count: 9 })])
+    })
+    const store = new SessionStore(api({ sessions }), { realtime: rt.port })
+    await store.refresh()
+
+    const inFlight = store.refresh()
+    // 快照在途时来相位帧：帧更新，快照被作废。
+    rt.emit(frame({ status_slug: 'done', msg_count: 9 }))
+    pending.resolve(list([row({ status_slug: 'working', msg_count: 3 })]))
+    await inFlight
+    await flush()
+
+    // 作废后重新收敛：排了一次新快照，不停留在旧值。
+    expect(sessions).toHaveBeenCalledTimes(3)
+    const rowState = store.getState().list!.recent_sessions[0]!
+    expect(rowState.status_slug).toBe('done')
+    expect(rowState.msg_count).toBe(9)
+    store.dispose()
+  })
+
+  it('commits the snapshot under continuous frames instead of starving', async () => {
+    const rt = realtime()
+    let fetches = 0
+    const summaryApi = vi.fn(async () => {
+      fetches += 1
+      // 装载后的每次快照请求在途时都来一条相位帧：世代令牌被推进。
+      if (fetches > 1) rt.emit(frame({ msg_count: fetches }))
+      return summary({ reachability: { ok: true } })
+    })
+    const store = new SessionStore(api({ summary: summaryApi }), { realtime: rt.port })
+    await store.refresh()
+    void store.refresh()
+    for (let tick = 0; tick < 12; tick += 1) await flush()
+
+    expect(store.getState().loading).toBe(false)
+    expect(store.getState().list).not.toBeNull()
+    // 有界收敛：初始一次 + 重排上限内提交，帧不得无限期作废快照。
+    expect(summaryApi.mock.calls.length).toBeGreaterThan(1)
+    expect(summaryApi.mock.calls.length).toBeLessThanOrEqual(5)
+    store.dispose()
+  })
+
+  it('keeps one normalized reachability state: push wins over the summary seed', async () => {
+    const rt = realtime()
+    const store = new SessionStore(api({ summary: async () => summary({ reachability: { ok: true } }) }), {
+      realtime: rt.port,
+    })
+    await store.refresh()
+    expect(store.getState().reachability).toEqual({ ok: true })
+
+    rt.emit({ type: 'core.reachability', ok: false, kind: 'disconnected', cause: 'down' })
+    expect(store.getState().reachability).toEqual({
+      ok: false,
+      kind: 'disconnected',
+      cause: 'down',
+    })
+
+    // summary 仍报可达：推送事实不被快照回写覆盖（单一事实源）。
+    await store.refresh()
+    expect(store.getState().reachability).toEqual({
+      ok: false,
+      kind: 'disconnected',
+      cause: 'down',
+    })
+
+    rt.emit({ type: 'core.reachability', ok: true })
+    expect(store.getState().reachability).toEqual({ ok: true })
+    store.dispose()
+  })
+
+  it('leaves reachability untouched when the summary request fails', async () => {
+    const rt = realtime()
+    let failing = false
+    const store = new SessionStore(
+      api({
+        summary: async () => {
+          if (failing) throw new Error('summary down')
+          return summary({ reachability: { ok: true } })
+        },
+      }),
+      { realtime: rt.port },
+    )
+    await store.refresh()
+    failing = true
+    const state = await store.refresh()
+
+    expect(state.error).toBe('summary down')
+    expect(state.reachability).toEqual({ ok: true })
+    store.dispose()
+  })
+
+  it('carries the connection and refetch signals as store subscriptions', async () => {
+    const rt = realtime()
+    let round = 0
+    const store = new SessionStore(
+      api({
+        sessions: async () =>
+          round++ === 0 ? list([row({ msg_count: 1 })]) : list([row({ msg_count: 42 })]),
+      }),
+      { realtime: rt.port },
+    )
+    await store.refresh()
+
+    window.dispatchEvent(new CustomEvent('sebas:ws-state', { detail: { connected: true } }))
+    expect(store.getState().connected).toBe(true)
+    await flush()
+    expect(rt.request).toHaveBeenCalledWith('core.reachability.get')
+
+    window.dispatchEvent(new CustomEvent('sebas:refetch'))
+    await flush()
+    expect(store.getState().list!.recent_sessions[0]!.msg_count).toBe(42)
+    store.dispose()
+  })
+
+  it('does not resurrect a removed session from a buffered frame', async () => {
+    const rt = realtime()
+    let round = 0
+    const store = new SessionStore(
+      api({ sessions: async () => (round++ === 0 ? list([row()]) : list([])) }),
+      { realtime: rt.port },
+    )
+    await store.refresh()
+    rt.emit(frame())
+    rt.emit({ type: 'session.removed', session_id: 'oc_1' })
+    expect(store.getState().list!.recent_sessions).toHaveLength(0)
+
+    await store.refresh()
+    expect(store.getState().list!.recent_sessions).toHaveLength(0)
+    store.dispose()
   })
 
   it('exposes the focused session from the summary', async () => {

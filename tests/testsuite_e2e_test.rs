@@ -5520,6 +5520,144 @@ mod streaming_and_transcript {
         );
     }
 
+    /// fix-webui-realtime-state 6.1（进程级）：实时状态的两条服务端事实。
+    ///
+    /// - **审批相位**：泊车审批经 `permission.requested` 帧下发的同时，
+    ///   `GET /api/sessions` 行的相位即 `waiting`——rail 的等待徽标 /
+    ///   相位文案与 composer 的提交门读的是同一份服务端事实（浏览器侧的
+    ///   「推送翻转 → 同帧收敛」由 `testsuite-webui` 的 realtime-resync.spec
+    ///   承担）。
+    /// - **增量刷新**：等待相位下的刷新只走 `entries_after=<cursor>`，响应
+    ///   只含游标之后的条目——重同步与刷新都不重取整份转录（长转录的响应
+    ///   有界性由 `summary_stays_small_while_transcript_is_large` 钉住）。
+    #[tokio::test]
+    #[ignore = "process-level e2e; run with -- --ignored or invoke testsuite-e2e"]
+    async fn parked_gate_surfaces_waiting_and_refreshes_incrementally() {
+        let sb = Sandbox::new("testsuite_e2e", "realtime-state");
+        let cli = http_client();
+        let _core = sb.spawn_core();
+        wait_reachable(&cli, &sb).await;
+
+        let project_id = scene_project_id(&cli, &sb).await;
+        let (status, body) = post_json(
+            &cli,
+            &format!("{}/api/sessions", sb.webui_url()),
+            serde_json::json!({
+                "project_id": project_id.clone(),
+                "prompt": "hello",
+                "agent": "claude",
+            }),
+        )
+        .await
+        .expect("create session");
+        assert_eq!(status, 201, "create session: {body}");
+        let key = body["key"].as_str().expect("key").to_string();
+        let detail_url = format!("{}/api/sessions/{key}", sb.webui_url());
+        let list_url = format!("{}/api/sessions", sb.webui_url());
+        let hint = sb.path.clone();
+        wait_turn_done(&cli, &sb, &detail_url).await;
+
+        // 基线的游标：已落账条目的最高位置。
+        let full: serde_json::Value = cli
+            .get(&detail_url)
+            .send()
+            .await
+            .expect("detail")
+            .json()
+            .await
+            .expect("detail json");
+        let cursor = full["entries"]
+            .as_array()
+            .and_then(|entries| entries.last())
+            .and_then(|entry| entry["position"].as_u64())
+            .expect("the first turn must land entries");
+
+        // 单审批剧本：帧必须先到，行相位随后（同一份状态投影）。
+        let mut ws = ws_subscribe(&sb).await;
+        let (status, body) = post_json(
+            &cli,
+            &format!("{detail_url}/message"),
+            serde_json::json!({ "message": "perm" }),
+        )
+        .await
+        .expect("send perm");
+        assert!((200..300).contains(&status), "send perm: {status} {body}");
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        let mut saw_permission = false;
+        while tokio::time::Instant::now() < deadline {
+            let ev = match tokio::time::timeout_at(deadline, next_ws_frame(&mut ws)).await {
+                Ok(ev) => ev,
+                Err(_) => break,
+            };
+            if ev["method"] == "permission.requested" && frame_targets_session(&ev, &key) {
+                saw_permission = true;
+                break;
+            }
+        }
+        assert!(
+            saw_permission,
+            "the parked gate must ride a permission.requested frame for the session"
+        );
+
+        wait_for(
+            "the session row to surface the parked gate as waiting",
+            Duration::from_secs(20),
+            &hint,
+            {
+                let cli = cli.clone();
+                let url = list_url.clone();
+                let key = key.clone();
+                move || {
+                    let cli = cli.clone();
+                    let url = url.clone();
+                    let key = key.clone();
+                    Box::pin(async move {
+                        let (_status, list) = get_json_status(&cli, &url).await.ok()?;
+                        let row = list["recent_sessions"]
+                            .as_array()?
+                            .iter()
+                            .find(|row| row["encoded_key"].as_str() == Some(key.as_str()))?;
+                        (row["status_slug"].as_str() == Some("waiting")).then_some(row.clone())
+                    })
+                }
+            },
+        )
+        .await;
+
+        let row = listed_row(&cli, &sb, &key).await;
+        assert_eq!(
+            row["status_slug"].as_str(),
+            Some("waiting"),
+            "the rail row must report the parked gate: {row}"
+        );
+        assert!(
+            row.get("msg_count").and_then(|v| v.as_u64()).is_some(),
+            "the rail row must carry the unread badge source: {row}"
+        );
+
+        // 等待相位下的增量刷新：只取游标之后的条目，不重取整份转录。
+        let tail: serde_json::Value = cli
+            .get(format!("{detail_url}?entries_after={cursor}"))
+            .send()
+            .await
+            .expect("cursor detail")
+            .json()
+            .await
+            .expect("cursor json");
+        let tail_entries = tail["entries"].as_array().expect("tail entries");
+        assert!(
+            !tail_entries.is_empty(),
+            "the parked turn appends its prompt entry after the cursor"
+        );
+        assert!(
+            tail_entries.iter().all(|entry| {
+                entry["position"].as_u64().is_some_and(|position| position > cursor)
+            }),
+            "an incremental refresh returns only entries after the cursor: {tail_entries:?}"
+        );
+    }
+
     // ---------------------------------------------------------------------------
     // fix-webui-qa-defects 2.4 的进程级回归（本 change
     // fix-webui-approval-restore-and-session-identity 7.2 遗留债）：归档 → 恢复 →

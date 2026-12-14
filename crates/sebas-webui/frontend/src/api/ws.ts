@@ -169,7 +169,8 @@ export type WsEvent = WsEvents[keyof WsEvents]
 /**
  * （add-core-reachability-ws-push D4）结构化核心可达性状态：`core.reachability`
  * 推送与 `core.reachability.get` 响应归一后的形状（`type` 标签不入状态）。
- * app-shell 独占持有，横幅渲染与 composer 提交门（下传）同源消费。
+ * （fix-webui-realtime-state D3）由 `SessionStore` 独占持有：横幅与 composer
+ * 提交门同读那一份状态，不再有第二条读取路径。
  */
 export interface CoreReachabilityState {
   ok: boolean

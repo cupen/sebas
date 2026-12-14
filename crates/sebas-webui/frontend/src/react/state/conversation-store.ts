@@ -3,6 +3,11 @@
  * late detail response from the previous key can never leak into the new
  * transcript; `turn.append` frames merge by position with duplicate-proof
  * ordering.
+ *
+ * （fix-webui-realtime-state D1）正文只有一条读取路径：`open` 全量建立基线，
+ * 之后的 `refresh` 带 `entries_after = cursor` 只取增量并按 position 合并
+ * （不替换）。世代矛盾（会话标识变化 / 重同步 `resetCursor`）回退全量，
+ * 长转录不必为一次刷新重取整份。
  */
 
 import type { ConversationEntryView, SessionDetail } from '../../api/client.js'
@@ -63,13 +68,20 @@ export class ConversationStore {
     return this.load(sessionKey, undefined, token)
   }
 
-  /** Explicit refresh of the current session (generation invalidates old I/O). */
+  /**
+   * Explicit refresh of the current session (generation invalidates old I/O).
+   * Incremental: the request carries the local cursor and the response is
+   * merged by position, so a long transcript is never re-fetched wholesale.
+   * No baseline cursor yet (fresh open / after `resetCursor`) → full snapshot.
+   */
   async refresh(): Promise<ConversationState> {
-    const key = this.getState().sessionKey
+    const state = this.getState()
+    const key = state.sessionKey
     if (key === null) return this.getState()
     const token = this.generation.next()
     this.store.setState((prev) => ({ ...prev, loading: true, error: null }))
-    return this.load(key, undefined, token)
+    const after = state.cursor >= 0 ? state.cursor : undefined
+    return this.load(key, after, token)
   }
 
   /** Invalidate in-flight responses; the next open/refresh wins. */
@@ -140,13 +152,26 @@ export class ConversationStore {
     try {
       const detail = await this.api.session(sessionKey, entriesAfter)
       if (!this.generation.isCurrent(token)) return this.getState()
+      // A cursor belongs to one transcript generation: an incremental response
+      // for a different session identity means the log was rebuilt under it.
+      // Drop the cursor and take the authoritative snapshot (webui: stale
+      // cursor after a restart converges by full refetch).
+      if (entriesAfter !== undefined && detail.encoded_key !== sessionKey) {
+        this.store.setState((prev) => ({ ...prev, cursor: -1 }))
+        return this.load(sessionKey, undefined, this.generation.next())
+      }
+      const current = entriesAfter === undefined ? [] : this.getState().entries
+      const entries =
+        entriesAfter === undefined
+          ? sortEntries(detail.entries)
+          : mergeEntries(current, detail.entries)
       this.store.setState({
         sessionKey,
         detail,
-        entries: sortEntries(detail.entries),
+        entries,
         loading: false,
         error: null,
-        cursor: detail.entries.reduce((max, entry) => Math.max(max, entry.position), -1),
+        cursor: entries.reduce((max, entry) => Math.max(max, entry.position), -1),
       })
       return this.getState()
     } catch (error) {

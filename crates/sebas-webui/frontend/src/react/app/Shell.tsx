@@ -9,7 +9,7 @@ import {
   type ReactNode,
 } from 'react'
 import { Button, Drawer, Dropdown, Modal, Tag } from 'antd'
-import { api, type AuthMode, type Role, type SessionRow } from '../../api/client.js'
+import { api, type AuthMode, type Role } from '../../api/client.js'
 import { sharedWs } from '../../api/shared-ws.js'
 import { notify, setFatal, setWsDown } from '../../notify.js'
 import { canCreateSessions } from '../../views/role-visibility.js'
@@ -70,28 +70,6 @@ function initialRailWidth(): number {
   return stored === null ? RAIL_DEFAULT_PX : clampRail(stored)
 }
 
-/**
- * `permission.requested` may carry a ChannelKey JSON text on some backends
- * while the rail keys are the canonical encoded form. Match either shape.
- */
-export function resolveSessionKey(raw: string, rows: readonly SessionRow[]): string {
-  if (rows.some((row) => row.encoded_key === raw)) return raw
-  let reference: string | null = null
-  try {
-    const parsed: unknown = JSON.parse(raw)
-    if (typeof parsed === 'object' && parsed !== null) {
-      const value = (parsed as { reference?: unknown }).reference
-      if (typeof value === 'string') reference = value
-    }
-  } catch {
-    /* already an encoded key */
-  }
-  const hit = reference
-    ? rows.find((row) => row.encoded_key.endsWith(reference!))
-    : undefined
-  return hit?.encoded_key ?? raw
-}
-
 export function Shell({ sessions, role, username, authMode = 'off', onLogout }: ShellProps) {
   const { pathname, route } = useRoute()
   const summary = useStore(sessions.store, (state) => state.summary)
@@ -116,7 +94,9 @@ export function Shell({ sessions, role, username, authMode = 'off', onLogout }: 
   const railWidthRef = useRef(railWidth)
   const dragOrigin = useRef<{ x: number; width: number } | null>(null)
   const settingsReturnFocus = useRef<HTMLElement | null>(null)
-  const [connected, setConnected] = useState<boolean | null>(null)
+  // （fix-webui-realtime-state D6）连接态由 store 订阅 `sebas:ws-state`；
+  // 布局组件只读快照，不再自己挂着 window 事件。
+  const connected = useStore(sessions.store, (state) => state.connected)
   const [create, setCreate] = useState<{
     open: boolean
     projectId: string | null
@@ -295,13 +275,15 @@ export function Shell({ sessions, role, username, authMode = 'off', onLogout }: 
     })
   }
 
-  // Fatal vs. recovery bookkeeping lives outside the store: the notice layer
-  // only holds the current slot, so the transition fact has to be observed
-  // here (Lit app-shell applies reachability through the same two-slot model:
-  // enter fatal → lock screen, leave fatal → clear + 「核心已恢复」info).
+  // （fix-webui-realtime-state D3）可达性只有一份事实：横幅（notice 层的
+  // fatal 槽位）与 composer 提交门同读 store 里归一后的状态，不再是
+  // 「横幅读推送帧 / 提交门读 summary 快照」的双源。通知层只持有当前槽位，
+  // 进/出 fatal 的转换事实仍在这里观察（enter → 锁屏；leave → 清除 +
+  // 「核心已恢复」info）。
+  const reachability = useStore(sessions.store, (state) => state.reachability)
   const fatalWasActive = useRef(false)
-  const applyFatal = useCallback((next: { kind?: 'startup_failed' | 'auth_rejected' | 'disconnected'; cause?: string } | null) => {
-    if (next === null) {
+  useEffect(() => {
+    if (reachability === null || reachability.ok) {
       if (fatalWasActive.current) {
         fatalWasActive.current = false
         notify({ level: 'info', message: '核心已恢复' })
@@ -310,21 +292,19 @@ export function Shell({ sessions, role, username, authMode = 'off', onLogout }: 
       return
     }
     fatalWasActive.current = true
-    setFatal(next)
-  }, [])
+    setFatal({ kind: reachability.kind, cause: reachability.cause })
+  }, [reachability])
 
-  const probeReachability = useCallback(async () => {
-    try {
-      const payload = (await sharedWs.request('core.reachability.get')) as {
-        ok: boolean
-        kind?: 'startup_failed' | 'auth_rejected' | 'disconnected'
-        cause?: string
-      }
-      applyFatal(payload.ok ? null : { kind: payload.kind, cause: payload.cause })
-    } catch {
-      /* not connected yet; the ws-state listener covers the transition */
+  // 断线横幅与任务面板重订阅按连接态驱动——连接态同样来自 store 的
+  // `sebas:ws-state` 订阅（D6：两条 window 事件不再由 app-shell 持有）。
+  useEffect(() => {
+    setWsDown(connected === false)
+    if (connected === true) {
+      // `tasks.watch` 是连接级转发：重连后旧订阅已随连接消失，必须按仍打开
+      // 的任务面板重新订阅（否则看板停在「实时更新未连接」）。
+      void taskStore.rewatchAll()
     }
-  }, [applyFatal])
+  }, [connected, taskStore])
 
   useEffect(() => {
     const narrowQuery = window.matchMedia('(max-width: 600px)')
@@ -341,23 +321,21 @@ export function Shell({ sessions, role, username, authMode = 'off', onLogout }: 
     }
   }, [])
 
+  // （D2/D6）会话帧的**状态扇出**（相位 / 移除 / 审批 / 重同步 / 可达性）
+  // 已下沉到 store：app-shell 只剩「浮层 + 路由」类副作用——回合结束通知、
+  // 待执行丢弃提示、任务面板帧，以及被移除会话的路由复位。
   useEffect(() => {
     sharedWs.setAuthGated(false)
     const off = sharedWs.subscribe((event) => {
       switch (event.type) {
         case 'session.created':
         case 'session.updated':
-          sessions.applyPhaseFrame(event)
           // Non-focused turn endpoints surface through the notice layer; a
           // focused session settles in its transcript instead (round11 3.1).
           observeTurnFrame(event)
           break
         case 'session.removed':
-          sessions.applyRemoved(event.session_id)
           if (window.location.pathname === `/sessions/${event.session_id}`) navigate('/')
-          break
-        case 'permission.requested':
-          sessions.markWaiting(resolveSessionKey(event.session_id, list?.recent_sessions ?? []))
           break
         case 'session.pending_dropped': {
           const texts = event.dropped.map((item) => item.text).join('、')
@@ -367,50 +345,20 @@ export function Shell({ sessions, role, username, authMode = 'off', onLogout }: 
           })
           break
         }
-        case 'config.updated':
-          void sessions.refresh()
-          break
         case 'task_updated':
         case 'task_resync':
           // 任务面板的实时面（7.5）：事件载荷是完整 issue 快照，直接替换本地
           // 状态，不回查 `bd show`（store 负责缓冲未加载窗口）。
           taskStore.applyEvent(event)
           break
-        case 'core.reachability':
-          applyFatal(
-            event.ok
-              ? null
-              : { kind: event.kind, cause: event.cause },
-          )
-          break
         default:
           break
       }
     })
-    const onWsState = (event: Event) => {
-      const next = (event as CustomEvent<{ connected: boolean }>).detail.connected
-      setConnected(next)
-      setWsDown(!next)
-      if (next) {
-        void probeReachability()
-        // `tasks.watch` 是连接级转发：重连后旧订阅已随连接消失，必须按仍
-        // 打开的任务面板重新订阅（否则看板停在「实时更新未连接」）。
-        void taskStore.rewatchAll()
-      }
-    }
-    const onRefetch = () => {
-      void sessions.refresh()
-    }
-    window.addEventListener('sebas:ws-state', onWsState)
-    window.addEventListener('sebas:refetch', onRefetch)
     sharedWs.reconnectNow()
     void sessions.refresh()
-    return () => {
-      off()
-      window.removeEventListener('sebas:ws-state', onWsState)
-      window.removeEventListener('sebas:refetch', onRefetch)
-    }
-  }, [sessions, taskStore, probeReachability, applyFatal])
+    return off
+  }, [sessions, taskStore])
 
   useEffect(() => {
     document.title = project ? `${project.name} · sebas` : 'sebas 工作台'
