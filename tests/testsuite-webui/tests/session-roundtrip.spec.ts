@@ -46,6 +46,9 @@ test.describe('agent 对话覆盖', () => {
       await page.goto('/')
       await expect(workbench.noFocusHint).toBeVisible()
       await rail.openNewSessionDialog(projectName)
+      // This journey needs the sandbox ACP stub's deterministic reply, so pick
+      // its explicit agent instead of the dialog's new sebas default.
+      await rail.pickDialogAgent('claude')
 
       // Confirming creates AND activates the 0-turn placeholder (server-side
       // set_focus) — the dialog closes and the composer enters follow mode.

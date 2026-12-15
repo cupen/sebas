@@ -1,14 +1,17 @@
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { AgentKindInfo, Project } from '../../api/client.js'
-import type { LoadedCatalog } from '../../api/model-catalog.js'
+import { LAST_USED_PAIR_KEY, type LoadedCatalog } from '../../api/model-catalog.js'
 import {
   SessionCreateModal,
   createDraftError,
   createSessionPayload,
 } from './SessionCreateModal.js'
 
-afterEach(cleanup)
+afterEach(() => {
+  cleanup()
+  localStorage.removeItem(LAST_USED_PAIR_KEY)
+})
 
 const projects: Project[] = [{ id: 'p1', name: 'alpha', path: '/work/alpha', added_at: 1 }]
 
@@ -23,6 +26,7 @@ const catalog: LoadedCatalog = {
 }
 
 const agents: AgentKindInfo[] = [
+  { id: 'sebas', display: 'sebas', reachable: true },
   { id: 'codex', display: 'Codex', reachable: true },
   { id: 'broken', display: 'Broken', reachable: false, cause: 'spawn failed' },
 ] as AgentKindInfo[]
@@ -60,7 +64,23 @@ describe('session create payload', () => {
 })
 
 describe('SessionCreateModal', () => {
-  it('shows an inline error when the agent is missing', async () => {
+  it('shows an inline error when the project is missing', async () => {
+    render(
+      <SessionCreateModal
+        open
+        projects={projects}
+        onClose={() => {}}
+        onCreated={() => {}}
+        loadAgents={async () => ({ agents })}
+        loadCatalog={async () => catalog}
+        createSession={vi.fn()}
+      />,
+    )
+    fireEvent.click(screen.getByRole('button', { name: /创\s*建$/ }))
+    expect((await screen.findByRole('alert')).textContent).toContain('请选择项目')
+  })
+
+  it('drops the redundant title and task-description fields', async () => {
     render(
       <SessionCreateModal
         open
@@ -73,8 +93,55 @@ describe('SessionCreateModal', () => {
         createSession={vi.fn()}
       />,
     )
+    await waitFor(() => expect(screen.getByRole('combobox', { name: 'Agent' })).toBeTruthy())
+    expect(screen.queryByRole('textbox', { name: /标\s*题/ })).toBeNull()
+    expect(screen.queryByRole('textbox', { name: '任务描述' })).toBeNull()
+  })
+
+  it('defaults the agent to sebas and preselects the last-used model', async () => {
+    localStorage.setItem(
+      LAST_USED_PAIR_KEY,
+      JSON.stringify({ provider: 'openrouter', model: 'mem-second' }),
+    )
+    const createSession = vi.fn(async () => ({ key: 'oc_new' }))
+    const onCreated = vi.fn()
+    render(
+      <SessionCreateModal
+        open
+        projectId="p1"
+        projects={projects}
+        onClose={() => {}}
+        onCreated={onCreated}
+        loadAgents={async () => ({ agents })}
+        loadCatalog={async () => ({
+          catalog: {
+            pairs: [
+              { provider: 'openrouter', model: 'mem-first' },
+              { provider: 'openrouter', model: 'mem-second' },
+            ],
+            defaultProvider: null,
+            defaultModel: null,
+          },
+          aliases: [],
+          unavailable: false,
+        })}
+        createSession={createSession}
+      />,
+    )
+    await waitFor(() =>
+      expect(screen.getByText('openrouter / mem-second')).toBeTruthy(),
+    )
     fireEvent.click(screen.getByRole('button', { name: /创\s*建$/ }))
-    expect((await screen.findByRole('alert')).textContent).toContain('请选择 agent')
+    await waitFor(() =>
+      expect(createSession).toHaveBeenCalledWith({
+        agent: 'sebas',
+        projectId: 'p1',
+        prompt: null,
+        model: 'mem-second',
+        mode: 'ask',
+      }),
+    )
+    expect(onCreated).toHaveBeenCalledWith('oc_new')
   })
 
   it('submits the selected agent with the preselected catalog model', async () => {

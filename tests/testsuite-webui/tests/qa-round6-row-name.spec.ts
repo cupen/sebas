@@ -48,8 +48,9 @@ test.describe('fix-webui-qa-round6 占位会话行名', () => {
     await rail.ensureProjectExpanded(projectName)
 
     // 经创建对话框建 0-turn 占位（spec 场景的字面入口：creation dialog、
-    // 尚无任何消息）。缺省预选 agent 即可，不关心模式。
+    // 尚无任何消息）。首条消息要走 sandbox ACP 桩，显式选其 agent。
     await rail.openNewSessionDialog(projectName)
+    await rail.pickDialogAgent('claude')
     await rail.confirmNewSessionDialog()
     await expect(rail.newSessionDialog()).toBeHidden()
 

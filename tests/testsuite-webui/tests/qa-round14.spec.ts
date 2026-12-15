@@ -111,29 +111,3 @@ test.describe('rail 历史组展开态持久（round14 4.4，agent-workbench del
     })
   })
 })
-
-test.describe('创建弹窗可选预命名（round14 4.7，agent-workbench delta）', () => {
-  test('带 title 创建：rail 行即显该名，免单独改名步骤', async ({ page, request }) => {
-    test.setTimeout(60_000)
-    await resetState(request)
-    const { name: projectName } = await ensureSceneProject(request)
-
-    await page.goto('/')
-    const rail = new ProjectRail(page)
-    await rail.ensureProjectExpanded(projectName)
-    await rail.openNewSessionDialog(projectName)
-    await rail.pickDialogAgent('claude')
-
-    // React 创建弹窗尚未提供「可选标题」输入（实现缺口）：按语义寻找标题
-    // 字段；缺席时本断言如实失败，不删除旅程。
-    const titleInput = rail
-      .newSessionDialog()
-      .getByRole('textbox', { name: /标\s*题/ })
-    await titleInput.click()
-    await titleInput.pressSequentially('gui-round14-titled')
-    await rail.confirmNewSessionDialog()
-
-    // 占位会话以该名出现在 rail（创建后立即重命名兜底链的可见半边）。
-    await expect(rail.sessionItem('gui-round14-titled')).toBeVisible({ timeout: 15_000 })
-  })
-})

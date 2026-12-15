@@ -273,8 +273,6 @@ test.describe('task center GUI', () => {
     const dialog = page.getByRole('dialog', { name: `推进任务 ${task.id}：${task.title}` })
     await expect(dialog).toBeVisible({ timeout: 15_000 })
     await pickSelectOption(page, dialog.getByRole('combobox', { name: 'Agent' }), 'claude')
-    const prompt = `推进 ${task.id}`
-    await dialog.getByRole('textbox', { name: '任务描述' }).fill(prompt)
     await dialog.getByRole('button', { name: /创\s*建/ }).click()
 
     // 确认后 stage 切回会话视图（详情退出），URL 指向新会话。
@@ -290,7 +288,7 @@ test.describe('task center GUI', () => {
 
     // 新会话出现在 rail 对应项目下（项目行需先展开）。
     await rail.ensureProjectExpanded(project.name)
-    await expect(rail.sessionRow(prompt)).toBeVisible({ timeout: 20_000 })
+    await expect(rail.sessionRow('未命名会话')).toBeVisible({ timeout: 20_000 })
 
     expect(collector.clean()).toEqual([])
   })

@@ -1,7 +1,6 @@
 import { useEffect, useMemo, useState } from 'react'
-import { Alert, Form, Input, Modal, Select } from 'antd'
+import { Alert, Form, Modal, Select } from 'antd'
 import { api, errorText, MODEL_SLOTS, type AgentKindInfo, type Project } from '../../api/client.js'
-import { notify } from '../../notify.js'
 import { MODE_OPTIONS } from '../../views/mode-vocabulary.js'
 import {
   loadLastUsedPair,
@@ -24,8 +23,6 @@ export interface CreateSessionDraft {
   prompt: string
   mode: string | null
   model: string | null
-  /** 可选预命名（qa-round14 4.7）：创建后立即作为会话 label 写回。 */
-  title?: string
   /** （agent-task-center 8.5）推进的 beads 任务 id。 */
   taskId?: string | null
 }
@@ -71,8 +68,6 @@ export interface SessionCreateModalProps {
   loadAgents?: () => Promise<{ agents: AgentKindInfo[] }>
   loadCatalog?: () => Promise<LoadedCatalog>
   createSession?: typeof api.createSession
-  /** 带 title 创建后的兜底重命名链（走既有 label 写面）。 */
-  renameSession?: typeof api.setSessionLabel
 }
 
 /** Real session creation against `POST /api/sessions` (3.5). */
@@ -86,16 +81,13 @@ export function SessionCreateModal({
   loadAgents = api.agents,
   loadCatalog = loadModelCatalog,
   createSession = api.createSession,
-  renameSession = api.setSessionLabel,
 }: SessionCreateModalProps) {
   const [selectedProject, setSelectedProject] = useState<string | null>(projectId ?? null)
-  const [agent, setAgent] = useState<string | null>(null)
+  const [agent, setAgent] = useState<string | null>('sebas')
   const [mode, setMode] = useState<string | null>('ask')
   const [model, setModel] = useState<string | null>(null)
   const [provider, setProvider] = useState<string | null>(null)
   const [catalog, setCatalog] = useState<LoadedCatalog | null>(null)
-  const [prompt, setPrompt] = useState('')
-  const [title, setTitle] = useState('')
   const [agents, setAgents] = useState<AgentKindInfo[]>([])
   const [agentsError, setAgentsError] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
@@ -104,13 +96,11 @@ export function SessionCreateModal({
   useEffect(() => {
     if (!open) return
     setSelectedProject(projectId ?? null)
-    setAgent(null)
+    setAgent('sebas')
     setMode('ask')
     setModel(null)
     setProvider(null)
     setCatalog(null)
-    setPrompt('')
-    setTitle('')
     setError(null)
     setBusy(false)
     setAgentsError(null)
@@ -212,7 +202,7 @@ export function SessionCreateModal({
     const draft: CreateSessionDraft = {
       projectId: selectedProject,
       agent,
-      prompt,
+      prompt: '',
       mode,
       model,
       taskId: task?.id ?? null,
@@ -235,20 +225,6 @@ export function SessionCreateModal({
           (candidate) => candidate.provider === provider && candidate.model === model,
         ) === true
       if (known) saveLastUsedPair({ provider, model })
-      // Optional title: rename right after creation (the rail row shows it
-      // without a separate manual rename step). A failed rename must not lose
-      // the created session — surface it and continue into the session.
-      const wanted = title.trim()
-      if (wanted !== '') {
-        try {
-          await renameSession(response.key, wanted)
-        } catch (failure) {
-          notify({
-            level: 'warn',
-            message: `会话已创建，但标题「${wanted}」未生效：${errorText(failure)}`,
-          })
-        }
-      }
       onCreated(response.key)
     } catch (failure) {
       // One alert only: the dialog's inline error is the action-point notice.
@@ -282,14 +258,6 @@ export function SessionCreateModal({
             placeholder="选择项目"
             options={projects.map((project) => ({ value: project.id, label: project.name }))}
             onChange={(value) => setSelectedProject(value)}
-          />
-        </Form.Item>
-        <Form.Item label="标题（可选）">
-          <Input
-            aria-label="标题"
-            value={title}
-            onChange={(event) => setTitle(event.target.value)}
-            placeholder="给这次会话起个名字（可留空）"
           />
         </Form.Item>
         <Form.Item label="Agent" required>
@@ -344,15 +312,6 @@ export function SessionCreateModal({
             />
           </Form.Item>
         )}
-        <Form.Item label="任务描述">
-          <Input.TextArea
-            aria-label="任务描述"
-            rows={3}
-            value={prompt}
-            onChange={(event) => setPrompt(event.target.value)}
-            placeholder="描述这次会话要完成的工作（可留空）"
-          />
-        </Form.Item>
         {agentsError !== null ? <Alert type="warning" showIcon title={`Agent 目录加载失败：${agentsError}`} /> : null}
         {error !== null ? <Alert type="error" showIcon title={error} role="alert" /> : null}
       </Form>

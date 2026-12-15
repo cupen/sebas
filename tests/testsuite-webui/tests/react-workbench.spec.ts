@@ -97,11 +97,13 @@ test.describe('React 工作台旅程', () => {
       await expect(dialog.dialog).toBeVisible()
       // Agent is an explicit choice, never implicit.
       await pickSelectOption(page, dialog.agentSelect, 'claude')
-      await dialog.promptInput.fill('react create journey')
       await dialog.create()
 
       await expect(page).toHaveURL(/\/sessions\/[^/]+$/)
       await expect(workbench.sessionPage).toBeVisible({ timeout: 15_000 })
+      // The dialog no longer carries a prompt: the placeholder opens unnamed
+      // and the first composer message gives it its preview title.
+      await workbench.send('react create journey')
       await expect(workbench.title).toHaveText('react create journey', { timeout: 15_000 })
       // Operator bubble + agent reply are real WS projections.
       await expect(workbench.operatorUnit('react create journey')).toBeVisible()
