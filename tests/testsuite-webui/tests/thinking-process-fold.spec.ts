@@ -57,13 +57,13 @@ test.describe('agent 对话覆盖', () => {
         .first()
       await expect(assistantTurn).toBeVisible()
 
-      // 1) 两段 thinking 各成一个原生 <details> 过程折叠，且**默认收起**。
-      const folds = assistantTurn.locator('details')
+      // 1) 两段 thinking 各成一个原生 <details> 过程折叠（大折叠），且**默认收起**。
+      const folds = assistantTurn.locator('details[data-process-fold]')
       await expect(folds).toHaveCount(2, { timeout: 15_000 })
       for (let i = 0; i < 2; i += 1) {
         await expect(folds.nth(i)).not.toHaveAttribute('open', '')
         // 折叠行的可读标签点名这是 thinking（不是正文；也不是工具）。
-        await expect(folds.nth(i).locator('summary')).toContainText('thinking')
+        await expect(folds.nth(i).locator(':scope > summary')).toContainText('thinking')
       }
 
       // 2) 正文独立于折叠之外，run 序 text → fold → text → fold（顺序保持）。
@@ -83,11 +83,17 @@ test.describe('agent 对话覆盖', () => {
       const secondBox = await secondBody.boundingBox()
       expect(firstBox!.y).toBeLessThan(secondBox!.y)
 
-      // 3.5) 展开两段折叠：thinking 内容即在场（默认收起的折叠体同样携带
-      // 完整内容，不存在占位词顶替）。
+      // 3.5) 展开两段大折叠：只露出默认收起的 thinking 子折叠，再展开子折叠
+      // 后 thinking 内容即在场（不存在占位词顶替）。
       for (let i = 0; i < 2; i += 1) {
-        await folds.nth(i).locator('summary').click()
+        await folds.nth(i).locator(':scope > summary').click()
         await expect(folds.nth(i)).toHaveAttribute('open', '')
+        const item = folds.nth(i).locator('details[data-item-fold]')
+        await expect(item).toHaveCount(1)
+        await expect(item).not.toHaveAttribute('open', '')
+        await item.locator(':scope > summary').click()
+        await expect(item).toHaveAttribute('open', '')
+        await expect(item.locator(':scope > div')).toHaveCount(1)
       }
       const oneClickText = (await folds.allInnerTexts()).join(' | ')
       expect(oneClickText).toContain('hmm')

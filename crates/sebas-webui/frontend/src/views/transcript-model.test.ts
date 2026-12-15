@@ -20,6 +20,7 @@ import {
   deniedLabel,
   entriesAwaitReceipt,
   errorEntryLabel,
+  formatToolContent,
   foldCrossRunToolResults,
   groupConversation,
   isDecidedToolResult,
@@ -28,11 +29,18 @@ import {
   mergeToolCalls,
   middleTruncate,
   processItemLabel,
+  processRunNodes,
   processRunDenied,
   processRunKind,
+  processRunOutcome,
   processRunSummary,
   resolveAgentDisplay,
   splitAgentRuns,
+  stripToolInvocationHeader,
+  stripToolResultHeader,
+  toolCallBlockFilePath,
+  toolCallBlockPreviewRequest,
+  toolCallBlockLabel,
   toolCallBlockDenied,
   toolCallBlockOutcome,
   toolResultDenied,
@@ -377,6 +385,126 @@ describe('processRunSummary (D3)', () => {
     expect(processRunSummary(r).label).toBe('thinking')
     r.items.push({ elementType: 'tool', content: 'x', title: 'write · a.rs', position: 2 })
     expect(processRunSummary(r).label).toBe('write · a.rs')
+  })
+})
+
+describe('process run messages and tool payloads', () => {
+  const run = (items: ProcessItem[]): ProcessRun => ({
+    type: 'process',
+    items,
+    position: items[0]?.position ?? 0,
+  })
+
+  it('processRunNodes counts merged messages: adjacent thinking + one tool call block', () => {
+    const r = run([
+      { elementType: 'thinking', content: 'a', title: null, position: 1 },
+      { elementType: 'thinking', content: 'b', title: null, position: 2 },
+      { elementType: 'tool', content: '📖 **bash**', title: 'bash · ls', toolUseId: 'tc-1', position: 3 },
+      { elementType: 'tool', content: '✓ **bash**\nok', title: '✓ bash', toolUseId: 'tc-1', position: 4 },
+    ])
+    const nodes = processRunNodes(r)
+    expect(nodes).toHaveLength(2)
+    expect(nodes[0]?.elementType).toBe('thinking')
+    expect(nodes[1] && 'type' in nodes[1] && nodes[1].result?.position).toBe(4)
+    expect(processRunSummary(r).label).toBe('bash · ls')
+    expect(processRunOutcome(r)).toBe('ok')
+  })
+
+  it('toolCallBlockLabel drops the status prefix; the outcome badge states it once', () => {
+    const [block] = mergeToolCalls([
+      { elementType: 'tool', content: '✓ **bash**', title: '✓ bash', position: 2 },
+    ]) as ToolCallBlock[]
+    expect(toolCallBlockLabel(block!)).toEqual({ label: 'bash', full: 'bash' })
+    expect(toolCallBlockOutcome(block!)).toBe('ok')
+  })
+
+  it('strips the duplicated tool/status header lines from block payloads', () => {
+    expect(stripToolInvocationHeader('📖 **Bash**\n```json\n{}\n```')).toBe('```json\n{}\n```')
+    expect(stripToolResultHeader('✓ **Bash**\nlines')).toBe('lines')
+    expect(stripToolResultHeader('plain output')).toBe('plain output')
+  })
+
+  it('extracts file preview targets only from file-oriented tool calls', () => {
+    const block = (content: string, title: string): ToolCallBlock => ({
+      type: 'tool_call',
+      invocation: { elementType: 'tool', content, title, position: 1 },
+      result: null,
+      position: 1,
+    })
+    expect(
+      toolCallBlockFilePath(
+        block('📖 **read**\n```json\n{"file_path":"src/main.rs"}\n```', 'read · src/main.rs'),
+      ),
+    ).toBe('src/main.rs')
+    expect(
+      toolCallBlockFilePath(
+        block('📖 **write**\n```json\n{"path":"notes/a.txt","content":"x"}\n```', 'write · notes/a.txt'),
+      ),
+    ).toBe('notes/a.txt')
+    expect(
+      toolCallBlockFilePath(
+        block('📖 **bash**\n```json\n{"command":"ls"}\n```', 'bash · ls'),
+      ),
+    ).toBeNull()
+    expect(
+      toolCallBlockPreviewRequest(
+        block(
+          '📖 **edit**\n```json\n{"path":"notes/a.txt","old_string":"old","new_string":"new"}\n```',
+          'edit · notes/a.txt',
+        ),
+      ),
+    ).toEqual({
+      path: 'notes/a.txt',
+      kind: 'diff',
+      diff: { before: 'old', after: 'new' },
+    })
+    expect(
+      toolCallBlockPreviewRequest(
+        block('📖 **write**\n```json\n{"path":"notes/a.txt","content":"x"}\n```', 'write · notes/a.txt'),
+      ),
+    ).toEqual({ path: 'notes/a.txt', kind: 'file' })
+  })
+
+  it('formatToolContent pretty-prints JSON fences with two spaces and leaves bad JSON alone', () => {
+    expect(formatToolContent('```json\n{"command":"ls","timeout":5}\n```')).toBe(
+      '```json\n{\n  "command": "ls",\n  "timeout": 5\n}\n```',
+    )
+    expect(formatToolContent('```json\nnot json\n```')).toBe('```json\nnot json\n```')
+    expect(formatToolContent('no fence\n```\n{"a":1}\n```')).toBe('no fence\n```\n{"a":1}\n```')
+  })
+})
+
+describe('hidden approval and policy audit traces', () => {
+  it('drops ⏳/🛡 traces so a tool call stays one foldable run', () => {
+    const entry = (
+      position: number,
+      element_type: ConversationEntryView['element_type'],
+      content: string,
+      extra: Partial<ConversationEntryView> = {},
+    ): ConversationEntryView => ({
+      position,
+      kind: 'content',
+      element_type,
+      content,
+      created_at_unix: FIXED_DATES.T1,
+      ...extra,
+    })
+    const units = groupConversation([
+      { position: 0, kind: 'prompt', element_type: 'markdown', content: 'perm', created_at_unix: FIXED_DATES.T1 },
+      entry(1, 'tool', '📖 **bash**', { title: 'bash · ls', tool_use_id: 'tc-1' }),
+      entry(2, 'markdown', '⏳ **bash** awaits approval — gated'),
+      entry(3, 'markdown', '🛡 **bash** policy: allowed_session'),
+      entry(4, 'tool', '✓ **bash**\nok', { title: '✓ bash', tool_use_id: 'tc-1' }),
+      entry(5, 'markdown', 'done.'),
+    ])
+    const agent = units.find((u) => u.kind === 'agent')
+    if (!agent || agent.kind !== 'agent') return expect.unreachable()
+    expect(agent.runs.map((r) => r.type)).toEqual(['process', 'text'])
+    const process = agent.runs[0] as ProcessRun
+    expect(mergeToolCalls(process.items)).toHaveLength(1)
+    expect(unitSegmentCount(agent)).toBe(1)
+    expect(JSON.stringify(units)).not.toContain('awaits approval')
+    expect(JSON.stringify(units)).not.toContain('policy: allowed_session')
   })
 })
 

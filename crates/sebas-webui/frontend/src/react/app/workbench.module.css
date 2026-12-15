@@ -1,7 +1,20 @@
 .page {
+  width: 100%;
   padding: 18px 22px 32px;
+  /* 书面阅读：宽屏不铺满，保持窄栏居中（预览打开时由右侧预览栏占用剩余宽度）。 */
   max-width: 1000px;
   margin: 0 auto;
+}
+
+/* 会话页占满剩余高度：头部 + stage/输入区用 flex 分配，避免固定
+ * calc(100vh - …) 在手机上随浏览器工具栏高度漂移，也让宽屏纵向空间不被
+ * 一大段固定留白浪费。 */
+.sessionPage {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
 }
 
 /* stage 容器：任务视图占满宽度（看板三列需要比会话页更宽）。 */
@@ -9,11 +22,55 @@
   display: flex;
   flex-direction: column;
   min-width: 0;
+  min-height: 0;
+  height: 100%;
+}
+
+.stageBody {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: auto;
+}
+
+.stageBody[hidden] {
+  display: none;
+}
+
+.split {
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  width: 100%;
+  gap: 12px;
+}
+
+.conversationColumn {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+/* PC 预览栏：与左侧会话并排，占右侧一小半；窄屏改成整屏覆盖。 */
+.previewColumn {
+  flex: 0 1 42%;
+  min-width: 360px;
+  max-width: 760px;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
 }
 
 .tabs {
   display: flex;
   gap: 4px;
+  width: 100%;
+  max-width: 1000px;
+  margin: 0 auto;
   padding: 10px 22px 0;
   border-bottom: 1px solid var(--sebas-border);
 }
@@ -63,7 +120,7 @@
 }
 
 .key {
-  max-width: 520px;
+  max-width: min(520px, 100%);
   overflow: hidden;
   text-overflow: ellipsis;
 }
@@ -149,10 +206,51 @@
 
 @media (max-width: 900px) {
   .page {
-    padding: 14px 12px 24px;
+    padding: 10px 12px 20px;
+  }
+
+  .tabs {
+    padding: 8px 12px 0;
   }
 
   .stats {
     grid-template-columns: 1fr;
+  }
+}
+
+@media (max-width: 1100px) {
+  .previewColumn {
+    position: fixed;
+    inset: 0;
+    z-index: 50;
+    width: 100%;
+    max-width: none;
+    min-width: 0;
+    height: 100dvh;
+    padding: 0;
+    background: var(--sebas-canvas);
+  }
+}
+
+@media (max-width: 600px) {
+  .page {
+    padding: 8px 12px calc(12px + env(safe-area-inset-bottom));
+  }
+
+  .head {
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+
+  .title {
+    font-size: 20px !important;
+  }
+
+  .key {
+    max-width: 100%;
+  }
+
+  .sessionPage {
+    padding-bottom: calc(8px + env(safe-area-inset-bottom));
   }
 }

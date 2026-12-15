@@ -132,43 +132,64 @@ test.describe('工具调用合并块（fold-tool-calls-into-process-tree，nativ
         .locator('[data-testid="react-transcript"] [data-unit-key]:has-text("agent")')
         .first()
       await expect(assistantTurn).toBeVisible()
-      const folds = assistantTurn.locator('details')
+      const folds = assistantTurn.locator('details[data-process-fold]')
       await expect(folds).toHaveCount(1, { timeout: 15_000 })
-      // 单棵过程树：过程条目只在折叠体内，不存在顶层结果块。
-      const orphanItems = await assistantTurn
-        .locator('details > div > div')
-        .evaluateAll((els) => els.filter((el) => el.closest('details') === null).length)
-      expect(orphanItems, 'no process item outside the fold tree').toBe(0)
 
-      // 汇总行（收起即可读）：计数 = 调用+结果两条，摘要跟踪 run 尾。
+      // 汇总行（收起即可读）：计数 = 合并后的消息条数（调用+结果是一块），
+      // 摘要跟踪 run 尾的调用标题。
       const fold = folds.nth(0)
-      const summary = fold.locator('summary')
+      const summary = fold.locator(':scope > summary')
       await expect(fold).not.toHaveAttribute('open', '')
-      await expect(summary).toContainText('2 项')
+      await expect(summary).toContainText('1 项')
       await expect(summary).toContainText('bash')
 
-      // 展开父折叠（到达，纯导航）：逐个过程条目在场，内容含参数与结果。
+      // 展开父折叠：只露出默认收起的工具调用子折叠，载荷尚未进入 DOM。
       await summary.click()
       await expect(fold).toHaveAttribute('open', '')
-      const items = fold.locator(':scope > div > div')
-      await expect(items).toHaveCount(2)
-      await expect(fold).toContainText(GATED_COMMAND)
-      await expect(fold.locator('pre')).not.toHaveCount(0)
+      const items = fold.locator('details[data-item-fold]')
+      await expect(items).toHaveCount(1)
+      await expect(items.first()).not.toHaveAttribute('open', '')
+      await expect(items.first().locator(':scope > summary')).toContainText(
+        `bash · ${GATED_COMMAND}`,
+      )
+      await expect(fold.locator('pre')).toHaveCount(0)
 
-      // 父折叠保持展开：React 只有一层过程树，条目内容默认随展开可见。
+      // 打开子折叠：参数（格式化 JSON）与结果都可达；摘要行与正文不重复
+      // 「✓ bash」。
+      await items.first().locator(':scope > summary').click()
+      await expect(items.first()).toHaveAttribute('open', '')
+      await expect(items.first().locator('[data-tool-section="args"] pre')).toHaveCount(1)
+      await expect(items.first().locator('[data-tool-section="args"]')).toContainText(
+        GATED_COMMAND,
+      )
+      await expect(items.first().locator('[data-tool-section="result"]')).toHaveCount(1)
+      await expect(items.first()).not.toContainText('✓ **bash**')
+
+      // 子折叠开合不影响父折叠（D7 层级不死锁）。
+      await items.first().locator(':scope > summary').click()
+      await expect(items.first()).not.toHaveAttribute('open', '')
       await expect(fold).toHaveAttribute('open', '')
+
+      // 父折叠本身也能关闭（展开大折叠后可收回，不淹没页面）。
+      await summary.click()
+      await expect(fold).not.toHaveAttribute('open', '')
+      await expect(fold.locator('details')).toHaveCount(0)
 
       // 7.3 刷新一致性：配对是纯派生——刷新后单折叠、条目、摘要全部不变。
       await page.reload()
       const reloadedFolds = page
         .locator('[data-testid="react-transcript"] [data-unit-key]:has-text("agent")')
         .first()
-        .locator('details')
+        .locator('details[data-process-fold]')
       await expect(reloadedFolds).toHaveCount(1, { timeout: 15_000 })
-      const reloadedSummary = reloadedFolds.nth(0).locator('summary')
-      await expect(reloadedSummary).toContainText('2 项')
+      const reloadedSummary = reloadedFolds.nth(0).locator(':scope > summary')
+      await expect(reloadedSummary).toContainText('1 项')
       await reloadedSummary.click()
-      await expect(reloadedFolds.nth(0)).toContainText(`bash · ${GATED_COMMAND}`)
+      const reloadedItem = reloadedFolds.nth(0).locator('details[data-item-fold]')
+      await expect(reloadedItem).toHaveCount(1)
+      await expect(reloadedItem.locator(':scope > summary')).toContainText(
+        `bash · ${GATED_COMMAND}`,
+      )
 
       expect(collector.clean()).toEqual([])
     })
@@ -263,94 +284,92 @@ test.describe('工具调用合并块（fold-tool-calls-into-process-tree，nativ
         expect(resultTool, `call ${id} result pairs with its own invocation`).toBe(invTool)
       }
 
-      // ── GUI 面：只展开**父折叠**（直接子级 link；子块 link 也叫
-      // fold-link，不能混进来，否则后面的段数循环首击会变成收起）。
-      //
-      // 阶段形状：折叠按**过程 run** 分组，不是按调用硬切——连续未被门控打断
-      // 的只读调用同属一个 run（内置内核把只读段并行批量执行，无 policy 条目
-      // 插在中间），于是 read+write / glob+grep 各共用一个折叠块；被门控打断
-      // 的调用（bash、write→edit 的 policy 留痕）各自成块。稳定不变量是：
-      // 每个调用贡献参数段 + 结果段各一、且调用与其结果**同块**（F1 按 id
-      // 跨 run 重聚），零丢失零重复。
+      // ── GUI 面：展开所有层级。单棵过程树 = 过程 run 的大折叠（按 run
+      // 分组）→ 每个工具调用一个子折叠（调用+结果按 id 合并为一块）。
+      // 稳定不变量：每个 id 恰有一个工具块，参数段与结果段各一，
+      // 且所有工具块都在过程大折叠内（F1 跨 run 重聚）。
       const assistantTurn = page
         .locator('[data-testid="react-transcript"] [data-unit-key]:has-text("agent")')
         .first()
-      // React 的过程折叠是原生 details/summary；全部展开后按 run 数块。
-      const allSummaries = assistantTurn.locator('details:not([open]) > summary')
-      for (let guard = 0; guard < 60; guard += 1) {
-        if ((await allSummaries.count()) === 0) break
-        await allSummaries.first().click()
-      }
-      const blocks = assistantTurn.locator('details')
-      const blockCount = await blocks.count()
-      expect(blockCount, 'the turn renders process folds').toBeGreaterThan(0)
-      expect(blockCount, 'folds group calls, never more folds than calls').toBeLessThanOrEqual(
+      const processFolds = assistantTurn.locator('details[data-process-fold]')
+      const processCount = await processFolds.count()
+      expect(processCount, 'the turn renders process folds').toBeGreaterThan(0)
+      expect(processCount, 'folds group calls, never more folds than calls').toBeLessThanOrEqual(
         ids.length,
       )
-      // 单棵过程树：所有过程条目都在 details 内（无顶层结果块）。
-      const orphans = await assistantTurn
-        .locator('details > div > div')
-        .evaluateAll((els) => els.filter((el) => el.closest('details') === null).length)
-      expect(orphans, 'no top-level process item outside the fold tree').toBe(0)
+      // 原生 details/summary：父层逐个展开，再展开其下每个子折叠。
+      for (let i = 0; i < processCount; i += 1) {
+        const fold = processFolds.nth(i)
+        if ((await fold.getAttribute('open')) === null) {
+          await fold.locator(':scope > summary').click()
+        }
+        await expect(fold).toHaveAttribute('open', '')
+        // 展开后折叠体由 React 挂载（异步），等它到位再数子折叠。
+        await expect(fold.locator(':scope > div')).toHaveCount(1)
+        const items = fold.locator('details[data-item-fold]')
+        const itemCount = await items.count()
+        for (let j = 0; j < itemCount; j += 1) {
+          const item = items.nth(j)
+          if ((await item.getAttribute('open')) === null) {
+            await item.locator(':scope > summary').click()
+          }
+          await expect(item).toHaveAttribute('open', '')
+        }
+      }
+      const blocks = assistantTurn.locator('details[data-item-fold]')
+      const blockCount = await blocks.count()
+      expect(blockCount, 'every tool call pairs into exactly one tool block').toBe(ids.length)
+      const orphanBlocks = await blocks.evaluateAll((els) =>
+        els.filter((el) => el.closest('details[data-process-fold]') === null).length,
+      )
+      expect(orphanBlocks, 'no tool block outside the process fold tree').toBe(0)
 
-      let sectionCount = 0
-      let mergedBlocks = 0
       const titles: string[] = []
       for (let i = 0; i < blockCount; i += 1) {
         const b = blocks.nth(i)
-        const summary = b.locator('summary')
+        const summary = b.locator(':scope > summary')
         titles.push(((await summary.innerText()) || '').trim())
-        if (!(await b.getAttribute('open'))) await summary.click()
-        const items = b.locator(':scope > div > div')
-        const itemCount = await items.count()
-        const hasArgs = (await b.locator('pre').count()) > 0
-        const hasResult = (await b.innerText()).includes('✓') || (await b.innerText()).includes('✗')
-        expect(hasArgs || hasResult, `block ${titles[i]} renders at least one section`).toBe(
-          true,
-        )
-        // 每块内部调用与结果成对（F1 重聚后不存在半对）。
-        expect(itemCount % 2, `block ${titles[i]} pairs every invocation with its result`).toBe(0)
-        sectionCount += itemCount
-        if (itemCount >= 2) mergedBlocks += 1
+        if ((await b.getAttribute('open')) === null) await summary.click()
+        await expect(b.locator('[data-tool-section="args"]'), `block ${titles[i]} args`).toHaveCount(1)
+        await expect(
+          b.locator('[data-tool-section="result"]'),
+          `block ${titles[i]} result`,
+        ).toHaveCount(1)
       }
-      expect(
-        sectionCount,
-        'args + result sections are conserved across blocks (2 per call)',
-      ).toBe(ids.length * 2)
-      expect(mergedBlocks, 'every block merges at least one pair (F1 fixed)').toBe(blockCount)
       expect(
         new Set(titles).size,
         `block titles distinct: ${titles.join(' | ')}`,
       ).toBe(titles.length)
 
       // 每个调用（API 的 tool_use_id 视角）在 GUI 里**恰属一块**：调用标题
-      // （工具 + 关键参数）唯一，且其结果章（✓/✗ + 工具名）落在同一块里。
+      // （工具 + 关键参数）唯一，且结果章（✓ 已执行 / ✗ 已拒绝）落在同一块里。
       for (const id of ids) {
         const invocation = (byId.get(id) ?? []).find(
           (e) => !/^[✓✗]/.test((e.title ?? '').trim()),
         )
         const invTitle = (invocation?.title ?? '').trim()
-        const tool = invToolOf(id)
         expect(invTitle.length, `call ${id} carries a rendering title`).toBeGreaterThan(0)
         const owner = blocks.filter({ hasText: invTitle })
         await expect(owner, `call ${id} (${invTitle}) renders in exactly one block`).toHaveCount(1)
-        // 结果段在折叠**体内**（summary 的 ✓/✗ 章不算）：body 里出现
-        // 「✓/✗ 工具名」才是真正的配对落点。
         await expect(
-          owner.first().locator(':scope > div').first(),
-          `call ${id} pairs with its own result inside the block`,
-        ).toContainText(new RegExp(`[✓✗]\\s*${tool}`))
+          owner.first().locator('[data-testid="tool-outcome"], [data-testid="tool-outcome-denied"]'),
+          `call ${id} pairs with its own result outcome`,
+        ).toHaveCount(1)
       }
 
       // bash 块的参数就是自己的命令（互不串扰的最小确定性钉子）：标题里的
       // 关键参数与展开参数段一致，且各块命令后缀互异（场景契约 -<index>）。
-      const bashBlocks = blocks.filter({ hasText: 'mkdir -p .sebas-probe' })
+      const bashBlocks = blocks.filter({
+        has: page.locator('summary', { hasText: 'bash · mkdir -p .sebas-probe' }),
+      })
       const bashCount = await bashBlocks.count()
       expect(bashCount, 'the gated bash call has its own block').toBe(1)
       const bashArgs = new Set<string>()
       for (let i = 0; i < bashCount; i += 1) {
         const b = bashBlocks.nth(i)
-        if (!(await b.getAttribute('open'))) await b.locator('summary').click()
+        if ((await b.getAttribute('open')) === null) {
+          await b.locator(':scope > summary').click()
+        }
         const text = await b.innerText()
         bashArgs.add(text.match(/mkdir -p \.sebas-probe-\d+/)?.[0] ?? '')
       }
@@ -359,13 +378,13 @@ test.describe('工具调用合并块（fold-tool-calls-into-process-tree，nativ
       )
 
       // 拒绝决策可辨识（permission-flow「拒绝结果可辨识」）：bash 块的汇总行
-      // 挂 ✗ / 「已拒绝」，转录另留「🛡 bash policy: denied」；API 结果正文
-      // 亦点名 denied。三种证据同源，互相钉死。
+      // 挂 ✗ / 「已拒绝」；审计痕迹（⏳/🛡）留在 API 转录但不显示在 GUI，
+      // 避免残留正文打断过程折叠。
       await expect(bashBlocks.first()).toContainText('✗')
       await expect(bashBlocks.first()).toContainText('已拒绝')
       await expect(
-        page.locator('[data-testid="react-transcript"]').getByText(/policy: denied/).first(),
-      ).toBeVisible({ timeout: 15_000 })
+        page.locator('[data-testid="react-transcript"]').getByText(/⏳|🛡/),
+      ).toHaveCount(0)
       const bashId = ids.find((id) => invToolOf(id) === 'bash')
       expect(bashId, 'the gated bash call is in the turn').toBeTruthy()
       const bashResult = (byId.get(bashId!) ?? []).find((e) =>
@@ -375,14 +394,90 @@ test.describe('工具调用合并块（fold-tool-calls-into-process-tree，nativ
         'denied',
       )
 
-      // D7 层级不死锁：React 只有一层过程折叠；展开任一折叠不影响其余折叠
-      // 的开态（逐个守门）。
-      const multiFold = blocks.last()
-      const multiSummary = multiFold.locator('summary')
-      if (!(await multiFold.getAttribute('open'))) await multiSummary.click()
-      await expect(multiFold).toHaveAttribute('open', '')
-      await expect(blocks.first()).toHaveAttribute('open', '')
+      // D7 层级不死锁：收起一个工具子折叠不影响其所属过程大折叠，其余工具块
+      // 也保持展开。
+      const ownerFold = processFolds.first()
+      await expect(ownerFold).toHaveAttribute('open', '')
+      const firstBlock = blocks.first()
+      await firstBlock.locator(':scope > summary').click()
+      await expect(firstBlock).not.toHaveAttribute('open', '')
+      await expect(ownerFold).toHaveAttribute('open', '')
+      await expect(blocks.last()).toHaveAttribute('open', '')
 
+      expect(collector.clean()).toEqual([])
+    })
+  })
+
+  test.describe('工具调用的文件预览（preview pane）', () => {
+    test('desktop splits conversation and file preview; phone turns it into a full-screen overlay', async ({
+      page,
+    }) => {
+      await resetState(page.request)
+      await ensureSceneProject(page.request)
+      const key = await createSession(page.request, {
+        prompt: null,
+        agent: 'sebas',
+        mode: 'allow',
+      })
+      await setModel(page.request, key, 'test/tools-parallel')
+      await page.goto(`/sessions/${key}`)
+      await sendMessage(page.request, key, 'preview please')
+
+      const transcript = page.locator('[data-testid="react-transcript"]')
+      await expect(transcript).toContainText(TERMINAL_TEXT, { timeout: 60_000 })
+      const assistantTurn = transcript.locator('[data-unit-key]:has-text("agent")').first()
+      const processFolds = assistantTurn.locator('details[data-process-fold]')
+      const processCount = await processFolds.count()
+      for (let i = 0; i < processCount; i += 1) {
+        const fold = processFolds.nth(i)
+        if ((await fold.getAttribute('open')) === null) {
+          await fold.locator(':scope > summary').click()
+        }
+        await expect(fold).toHaveAttribute('open', '')
+        await expect(fold.locator(':scope > div')).toHaveCount(1)
+        const items = fold.locator('details[data-item-fold]')
+        const itemCount = await items.count()
+        for (let j = 0; j < itemCount; j += 1) {
+          const item = items.nth(j)
+          if ((await item.getAttribute('open')) === null) {
+            await item.locator(':scope > summary').click()
+          }
+          await expect(item).toHaveAttribute('open', '')
+        }
+      }
+
+      const writeBlock = assistantTurn
+        .locator('details[data-item-fold]')
+        .filter({ hasText: 'write · ok' })
+        .first()
+      await expect(writeBlock).toBeVisible()
+      await writeBlock.getByRole('button', { name: /预览文件/ }).click()
+
+      const pane = page.getByTestId('preview-pane')
+      await expect(pane).toBeVisible()
+      await expect(pane.getByTestId('preview-content')).toContainText('ok')
+
+      // PC: the preview sits beside the conversation, not over it.
+      const viewport = page.viewportSize()!
+      const desktopBox = await pane.boundingBox()
+      expect(desktopBox).not.toBeNull()
+      expect(desktopBox!.x).toBeGreaterThan(0)
+      expect(desktopBox!.width).toBeLessThan(viewport.width)
+      expect(desktopBox!.y).toBeGreaterThanOrEqual(0)
+      expect(desktopBox!.y + desktopBox!.height).toBeLessThanOrEqual(viewport.height + 1)
+      await expect(transcript).toBeVisible()
+
+      // Phone: the same preview pane becomes a full-screen overlay.
+      await page.setViewportSize({ width: 375, height: 812 })
+      const phoneBox = await pane.boundingBox()
+      expect(phoneBox).not.toBeNull()
+      expect(phoneBox!.x).toBeLessThanOrEqual(1)
+      expect(phoneBox!.width).toBeGreaterThanOrEqual(374)
+      expect(phoneBox!.y).toBeLessThanOrEqual(1)
+      expect(phoneBox!.height).toBeGreaterThanOrEqual(811)
+
+      await pane.getByRole('button', { name: '关闭预览' }).click()
+      await expect(pane).toHaveCount(0)
       expect(collector.clean()).toEqual([])
     })
   })

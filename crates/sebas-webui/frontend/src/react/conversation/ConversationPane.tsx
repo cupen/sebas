@@ -20,6 +20,7 @@ import { Composer } from './Composer.js'
 import { TranscriptView } from './TranscriptView.js'
 import { mirrorScrollSurface } from './pane-scroll.js'
 import styles from './conversation.module.css'
+import type { PreviewRequest } from '../../views/preview-model.js'
 
 export interface ConversationPaneProps {
   sessionKey: string
@@ -27,6 +28,8 @@ export interface ConversationPaneProps {
   reachability: { ok: boolean; cause?: string } | null
   /** Role capability: viewers get a read-only transcript, no composer (2.5). */
   canWrite?: boolean
+  /** Open the preview pane for a file or edit diff referenced by a tool call. */
+  onPreview?: (request: PreviewRequest) => void
 }
 
 interface Approval {
@@ -87,6 +90,7 @@ export function ConversationPane({
   conversation,
   reachability,
   canWrite = true,
+  onPreview,
 }: ConversationPaneProps) {
   const state = useStore(conversation.store, (value) => value)
   const [approvals, setApprovals] = useState<readonly Approval[]>([])
@@ -436,20 +440,43 @@ export function ConversationPane({
           />
         ) : null}
         {detail !== null ? (
-          <TranscriptView entries={entries} seamAnchor={seam} live={detail.turn_engaged} />
+          <TranscriptView
+            key={sessionKey}
+            entries={entries}
+            seamAnchor={seam}
+            live={detail.turn_engaged}
+            onPreview={onPreview}
+          />
+        ) : null}
+        {showJump ? (
+          <div className={styles.jumpDock}>
+            <Button
+              className={styles.jump}
+              shape="round"
+              aria-label="跳到最新"
+              onClick={jumpToLatest}
+            >
+              <svg
+                viewBox="0 0 16 16"
+                width="14"
+                height="14"
+                aria-hidden="true"
+                focusable="false"
+              >
+                <path
+                  d="M8 2.75v10M4.25 9 8 12.75 11.75 9"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="1.5"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                />
+              </svg>
+              跳到最新
+            </Button>
+          </div>
         ) : null}
       </div>
-
-      {showJump ? (
-        <Button
-          size="small"
-          className={styles.jump}
-          aria-label="跳到最新"
-          onClick={jumpToLatest}
-        >
-          跳到最新
-        </Button>
-      ) : null}
 
       {approvals.length > 0 ? (
         <div className={styles.approvals} aria-label="待审批工具调用">
@@ -556,6 +583,7 @@ export function ConversationPane({
             <Composer
               sessionKey={sessionKey}
               detail={detail}
+              entries={entries}
               reachability={reachability}
               onRefresh={async () => { await conversation.refresh() }}
             />

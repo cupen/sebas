@@ -1770,6 +1770,22 @@ pub async fn browse_dirs(
     }
 }
 
+/// GET /api/fs/preview?path=...&root=... — read one text file inside the
+/// workspace root for the workbench's file-preview pane. `root` is the focused
+/// project directory for relative paths; absolute paths still must stay inside
+/// the workspace root. Binary content returns an explicit flag, and large
+/// files return an honest truncation mark.
+pub async fn fs_preview(
+    axum::extract::Query(params): axum::extract::Query<crate::fs::BrowseParams>,
+    State(state): State<WebUiState>,
+) -> Response {
+    let path = params.path.as_deref().unwrap_or("");
+    match crate::fs::preview_file(path, params.root.as_deref(), &state.workspace_root) {
+        Ok(resp) => Json(resp).into_response(),
+        Err(e) => api_error(StatusCode::BAD_REQUEST, e),
+    }
+}
+
 /// POST /api/fs/mkdir 的请求体（add-webui-round7-gaps 3.1）：`path` 是父目录
 /// （browse-dirs 的回显形态；空 = workspace root），`name` 是新子目录名
 /// （单段，非路径）。

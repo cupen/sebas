@@ -11,6 +11,7 @@
 //! outside the root.
 
 use serde::{Deserialize, Serialize};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 /// One entry in a directory listing.
@@ -100,27 +101,15 @@ pub fn canonicalize_plain(path: &Path) -> std::io::Result<String> {
     Ok(s)
 }
 
-/// Resolve a browse request to the directory to list as `(canonical target,
-/// echo form)`. The single owner of browse path semantics.
-///
-/// Root precedence: the request's explicit `root` beats the injected
-/// `workspace_root` (which is also the no-param browse start). The root must
-/// exist; there is no silent raw-path fallback (a non-canonical root would
-/// weaken the bounds check below). The request `path` is normalized before
-/// joining (verbatim prefixes undone, separators unified, doubled separators
-/// collapsed), so any form a client echoes back resolves; an absolute request
-/// replaces the root base — the historical `Path::join` semantics. The bounds
-/// check is component-wise against the canonicalized root, so `..`, absolute
-/// escapes, and symlinks pointing outside the root are rejected.
-///
-/// workspace root（add-workspace-root）：显式 `root` 必须落在 workspace root
-/// 之内，否则「路径超出允许范围」（候选不可解析同罪，fail-closed）；无参
-/// 请求的浏览起点就是 workspace root 本身。
-pub fn safe_path(
+/// Resolve a request under the same root semantics every fs endpoint shares,
+/// returning `(canonical target, canonical root, echo form)`. Callers decide
+/// whether the target must be a directory or a file; containment is decided
+/// here once.
+fn resolve_target(
     path: &str,
     explicit_root: Option<&str>,
     workspace_root: &Path,
-) -> Result<(PathBuf, String), String> {
+) -> Result<(PathBuf, PathBuf, String), String> {
     let root = explicit_root
         .filter(|r| !r.is_empty())
         .map(PathBuf::from)
@@ -161,6 +150,32 @@ pub fn safe_path(
     if !target.starts_with(&root_canonical) {
         return Err("路径超出根目录范围".to_string());
     }
+    let echo = dunce::simplified(&target).to_string_lossy().to_string();
+    Ok((target, root_canonical, echo))
+}
+
+/// Resolve a browse request to the directory to list as `(canonical target,
+/// echo form)`. The single owner of browse path semantics.
+///
+/// Root precedence: the request's explicit `root` beats the injected
+/// `workspace_root` (which is also the no-param browse start). The root must
+/// exist; there is no silent raw-path fallback (a non-canonical root would
+/// weaken the bounds check below). The request `path` is normalized before
+/// joining (verbatim prefixes undone, separators unified, doubled separators
+/// collapsed), so any form a client echoes back resolves; an absolute request
+/// replaces the root base — the historical `Path::join` semantics. The bounds
+/// check is component-wise against the canonicalized root, so `..`, absolute
+/// escapes, and symlinks pointing outside the root are rejected.
+///
+/// workspace root（add-workspace-root）：显式 `root` 必须落在 workspace root
+/// 之内，否则「路径超出允许范围」（候选不可解析同罪，fail-closed）；无参
+/// 请求的浏览起点就是 workspace root 本身。
+pub fn safe_path(
+    path: &str,
+    explicit_root: Option<&str>,
+    workspace_root: &Path,
+) -> Result<(PathBuf, String), String> {
+    let (target, _root, echo) = resolve_target(path, explicit_root, workspace_root)?;
     if !target.is_dir() {
         // 错误体不回显服务端解析后的路径（webui 暴露到非 loopback 时会泄露
         // 目录布局）；完整路径只进日志。
@@ -168,8 +183,69 @@ pub fn safe_path(
         return Err("不是目录".to_string());
     }
 
-    let echo = dunce::simplified(&target).to_string_lossy().to_string();
     Ok((target, echo))
+}
+
+/// File preview ceiling (bytes). Preview is a reading convenience, not a
+/// download path: larger files return an honest truncation mark.
+pub const FILE_PREVIEW_MAX_BYTES: usize = 256 * 1024;
+
+/// Response for GET /api/fs/preview.
+#[derive(Debug, Clone, Serialize)]
+pub struct PreviewResponse {
+    pub path: String,
+    pub name: String,
+    /// UTF-8 text, or `None` when the content looks binary.
+    pub text: Option<String>,
+    pub size: u64,
+    pub truncated: bool,
+    pub binary: bool,
+}
+
+/// Preview one file under the workspace root. Relative paths resolve against
+/// `explicit_root` (the focused project directory); absolute paths replace the
+/// base but still must stay inside `workspace_root`. Directories, missing
+/// paths and out-of-workspace targets are typed rejections.
+pub fn preview_file(
+    path: &str,
+    explicit_root: Option<&str>,
+    workspace_root: &Path,
+) -> Result<PreviewResponse, String> {
+    let (target, _root, echo) = resolve_target(path, explicit_root, workspace_root)?;
+    if !target.is_file() {
+        return Err("不是文件".to_string());
+    }
+    let metadata =
+        std::fs::metadata(&target).map_err(|e| format!("读取文件信息失败: {e}"))?;
+    let size = metadata.len();
+    let mut file = std::fs::File::open(&target).map_err(|e| format!("读取文件失败: {e}"))?;
+    let mut bytes = Vec::new();
+    file.by_ref()
+        .take(FILE_PREVIEW_MAX_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("读取文件失败: {e}"))?;
+    let truncated = bytes.len() > FILE_PREVIEW_MAX_BYTES;
+    if truncated {
+        bytes.truncate(FILE_PREVIEW_MAX_BYTES);
+    }
+    let binary = bytes.iter().take(8192).any(|byte| *byte == 0);
+    let text = if binary {
+        None
+    } else {
+        Some(String::from_utf8_lossy(&bytes).into_owned())
+    };
+    let name = target
+        .file_name()
+        .map(|name| name.to_string_lossy().to_string())
+        .unwrap_or_default();
+    Ok(PreviewResponse {
+        path: echo,
+        name,
+        text,
+        size,
+        truncated,
+        binary,
+    })
 }
 
 /// POST /api/fs/mkdir 的响应（add-webui-round7-gaps 3.1）：父目录回显（与
@@ -1023,5 +1099,56 @@ mod tests {
         assert_eq!(validate_dir_name("..").unwrap_err(), "目录名不能是「..」");
         assert!(validate_dir_name("a/b").unwrap_err().contains("分隔符"));
         assert!(validate_dir_name(r"a\b").unwrap_err().contains("分隔符"));
+    }
+
+    #[test]
+    fn preview_file_reads_text_under_the_workspace_root() {
+        let (dir, sub) = dir_with_sub();
+        std::fs::write(sub.join("note.txt"), "hello\nworld").unwrap();
+        let resp = preview_file("note.txt", Some(sub.to_str().unwrap()), dir.path()).unwrap();
+        assert_eq!(resp.name, "note.txt");
+        assert_eq!(resp.text.as_deref(), Some("hello\nworld"));
+        assert_eq!(resp.size, 11);
+        assert!(!resp.truncated);
+        assert!(!resp.binary);
+        // Absolute in-workspace paths also resolve (base replaced by the absolute).
+        let absolute = sub.join("note.txt");
+        let resp = preview_file(absolute.to_str().unwrap(), None, dir.path()).unwrap();
+        assert_eq!(resp.text.as_deref(), Some("hello\nworld"));
+    }
+
+    #[test]
+    fn preview_file_marks_truncation_and_binary_content() {
+        let dir = tempfile::tempdir().unwrap();
+        let large = vec![b'a'; FILE_PREVIEW_MAX_BYTES + 16];
+        std::fs::write(dir.path().join("large.txt"), large).unwrap();
+        let resp = preview_file("large.txt", None, dir.path()).unwrap();
+        assert!(resp.truncated);
+        assert_eq!(resp.text.as_ref().map(String::len), Some(FILE_PREVIEW_MAX_BYTES));
+        assert!(resp.size > FILE_PREVIEW_MAX_BYTES as u64);
+
+        std::fs::write(dir.path().join("binary.bin"), [0u8, 1, 2, 3]).unwrap();
+        let resp = preview_file("binary.bin", None, dir.path()).unwrap();
+        assert!(resp.binary);
+        assert_eq!(resp.text, None);
+    }
+
+    #[test]
+    fn preview_file_rejects_directories_missing_and_out_of_bounds_paths() {
+        let (dir, sub) = dir_with_sub();
+        assert_eq!(
+            preview_file("sub", None, dir.path()).unwrap_err(),
+            "不是文件"
+        );
+        assert!(preview_file("ghost.txt", None, dir.path()).is_err());
+        let (sibling, _) = dir_with_sub();
+        let outside = sibling.path().join("file.txt");
+        assert_eq!(
+            preview_file(outside.to_str().unwrap(), None, dir.path()).unwrap_err(),
+            "路径超出根目录范围"
+        );
+        // Relative traversal escapes the explicit project root.
+        let err = preview_file("../outside", None, sub.as_path()).unwrap_err();
+        assert!(err.contains("路径") || err.contains("不存在"), "{err}");
     }
 }

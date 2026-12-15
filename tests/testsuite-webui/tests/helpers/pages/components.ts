@@ -172,10 +172,10 @@ export class ProjectRail {
 
   async confirmNewSessionDialog(): Promise<void> {
     const dialog = this.newSessionDialog()
-    // React does not preselect an agent (the Lit dialog did). Journeys that
-    // only care about "create the placeholder" keep their old intent by
-    // filling the default agent; journeys that exercise agent choice pick it
-    // explicitly first. AntD 6 renders the selected label as text inside
+    // The dialog now preselects the built-in sebas agent. Journeys that need
+    // another agent pick it explicitly first; the fallback keeps a missing
+    // selection from silently creating a session with no agent. AntD 6 renders
+    // the selected label as text inside
     // `.ant-select-content` (the inner search input stays empty), so probe
     // that instead of inputValue().
     const agent = dialog.getByRole('combobox', { name: 'Agent' })
@@ -277,7 +277,6 @@ export class SessionsPage {
   readonly page: Page
   readonly host: Locator
   readonly pageTitle: Locator
-  readonly promptInput: Locator
   readonly newSessionButton: Locator
   readonly cards: Locator
   readonly closeDialog: Locator
@@ -286,9 +285,6 @@ export class SessionsPage {
     this.page = page
     this.host = page.getByTestId('sessions-page')
     this.pageTitle = this.host.getByRole('heading', { level: 3, name: '会话总览' })
-    this.promptInput = this.page.getByRole('dialog', { name: '新建会话' }).getByRole('textbox', {
-      name: '任务描述',
-    })
     this.newSessionButton = this.host.getByRole('button', { name: cjk('新建会话') })
     this.cards = this.host.locator('.ant-card')
     this.closeDialog = this.page.getByRole('dialog', { name: '归档会话' })

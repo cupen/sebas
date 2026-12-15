@@ -1,4 +1,4 @@
-import { useEffect, useMemo, type ReactNode } from 'react'
+import { useCallback, useEffect, useMemo, useState, type ReactNode } from 'react'
 import { Button, Card, Empty, Spin, Tag, Typography } from 'antd'
 import { api, type Role, type SessionRow } from '../../api/client.js'
 import { armOpeningSeam, peekOpeningSeam, readAnchorCount } from '../../views/unread-cursor.js'
@@ -6,6 +6,8 @@ import { ConversationStore } from '../state/conversation-store.js'
 import type { SessionStore } from '../state/session-store.js'
 import { useStore } from '../state/use-store.js'
 import { ConversationPane } from '../conversation/ConversationPane.js'
+import { PreviewPane } from '../preview/PreviewPane.js'
+import type { PreviewRequest, PreviewTarget } from '../../views/preview-model.js'
 import { TaskStage } from '../tasks/TaskStage.js'
 import type { TaskStore } from '../tasks/task-store.js'
 import type { StageTab } from '../tasks/stage-tabs.js'
@@ -85,6 +87,11 @@ export function WorkbenchHome({
     sessions.store,
     (state) => state.list?.recent_sessions.find((row) => row.encoded_key === sessionKey) ?? null,
   )
+  const [preview, setPreview] = useState<PreviewTarget | null>(null)
+
+  useEffect(() => {
+    setPreview(null)
+  }, [sessionKey, selectedProjectId])
 
   useEffect(() => {
     if (sessionKey === null) {
@@ -112,6 +119,20 @@ export function WorkbenchHome({
   }, [sessionKey, focusedRowPresent])
 
   const project = projects.find((item) => item.id === selectedProjectId) ?? null
+  const openPreview = useCallback(
+    (request: PreviewRequest) => {
+      const trimmed = request.path.trim()
+      if (trimmed === '') return
+      const absolute = /^([A-Za-z]:[\\/]|[\\/])/.test(trimmed)
+      setPreview({
+        ...request,
+        path: trimmed,
+        root: absolute ? null : (project?.path ?? null),
+        title: request.kind === 'diff' ? `修改：${trimmed}` : trimmed,
+      })
+    },
+    [project?.path],
+  )
   const focused = summary?.active_session ?? null
   const detail = conv.detail
   const taskTabActive = tab === 'tasks' && project !== null && tasks !== null
@@ -148,14 +169,20 @@ export function WorkbenchHome({
     // the placeholder becomes indistinguishable from real content.
     if (detail === null && conv.error === null) {
       conversationBody = (
-        <div className={styles.page} data-testid="workbench-session-loading">
+        <div
+          className={`${styles.page} ${styles.sessionPage}`}
+          data-testid="workbench-session-loading"
+        >
           <Spin />
         </div>
       )
     } else {
       const taskId = (detail?.task_id ?? '').trim()
       conversationBody = (
-        <div className={styles.page} data-testid="workbench-session">
+        <div
+          className={`${styles.page} ${styles.sessionPage}`}
+          data-testid="workbench-session"
+        >
           <header className={styles.head}>
             <div>
               <Typography.Title level={3} className={styles.title}>
@@ -198,6 +225,7 @@ export function WorkbenchHome({
             conversation={conversation}
             reachability={reachability}
             canWrite={canCreate}
+            onPreview={openPreview}
           />
         </div>
       )
@@ -267,7 +295,16 @@ export function WorkbenchHome({
         切到任务视图时会话面板保持挂载（hidden 只影响渲染，不断事件流）——
         spec「switching tabs does not affect sessions」：流式回合继续、焦点不变。
       */}
-      <div hidden={taskTabActive}>{conversationBody}</div>
+      <div className={styles.stageBody} hidden={taskTabActive}>
+        <div className={styles.split}>
+          <div className={styles.conversationColumn}>{conversationBody}</div>
+          {preview !== null ? (
+            <div className={styles.previewColumn} data-testid="preview-overlay-host">
+              <PreviewPane target={preview} onClose={() => setPreview(null)} />
+            </div>
+          ) : null}
+        </div>
+      </div>
       {taskTabActive && tasks !== null && taskProjectId !== null ? (
         <TaskStage
           projectId={taskProjectId}

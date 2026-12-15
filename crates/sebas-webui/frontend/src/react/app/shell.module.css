@@ -1,6 +1,7 @@
 .app {
   display: flex;
   min-height: 100vh;
+  min-height: 100dvh;
   background: var(--sebas-canvas);
   color: var(--sebas-text);
 }
@@ -13,6 +14,8 @@
   flex-direction: column;
   min-height: 100vh;
   max-height: 100vh;
+  min-height: 100dvh;
+  max-height: 100dvh;
   padding: 12px 10px;
   background: var(--sebas-surface);
   border-right: 1px solid var(--sebas-border);
@@ -259,6 +262,7 @@
   display: flex;
   flex-direction: column;
   max-height: 100vh;
+  max-height: 100dvh;
 }
 
 .topbar {
@@ -274,6 +278,10 @@
 .projectName {
   font-weight: 500;
   font-size: 13px;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .projectPath {
@@ -414,6 +422,20 @@
  * resident rail for the navigation Drawer (Shell.tsx `narrow`), so these rules
  * grow the drawer's hit areas only; the desktop rail keeps its 28–32px rows. */
 @media (max-width: 600px) {
+  .topbar {
+    gap: 8px;
+    min-height: 44px;
+    padding-inline: 12px;
+  }
+
+  .projectPath {
+    display: none;
+  }
+
+  .conn {
+    white-space: nowrap;
+  }
+
   .navItem {
     min-height: 44px;
     padding-block: 0;

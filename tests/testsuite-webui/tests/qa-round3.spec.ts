@@ -732,10 +732,10 @@ test.describe('fix-webui-qa-round3 review 补层', () => {
       await expect(assistantTurn).toBeVisible()
 
       // 两个 thinking 过程折叠：每折 summary 标着思考 run 的词「thinking」。
-      const folds = assistantTurn.locator('details')
+      const folds = assistantTurn.locator('details[data-process-fold]')
       await expect(folds).toHaveCount(2, { timeout: 15_000 })
       for (let i = 0; i < 2; i += 1) {
-        await expect(folds.nth(i).locator('summary')).toContainText('thinking')
+        await expect(folds.nth(i).locator(':scope > summary')).toContainText('thinking')
       }
 
       // 缺省（收起）形态与正文可区分：折叠摘要的标签胶囊带宽**非透明**底色

@@ -2,10 +2,9 @@
   display: flex;
   flex-direction: column;
   gap: 12px;
-  /* 蓝图 §3：正文最大可读宽度 760px、1440 下居中两侧留白；窄视口自适应
-   *（768 档主区 764px 仍可容纳，375 单列不受影响）。 */
+  /* 书面阅读窄栏：宽屏正文最大 760px 居中；窄视口自适应父容器。 */
   width: 100%;
-  max-width: 760px;
+  max-width: var(--sebas-conversation-column, 760px);
   margin-inline: auto;
 }
 
@@ -26,7 +25,15 @@
 }
 
 .operator {
-  border-left: 3px solid var(--sebas-accent, #4096ff);
+  /* Chat-style: the operator's own message sits on the right as a compact
+   * tinted bubble, while agent turns stay left-aligned in the reading column. */
+  align-self: flex-end;
+  width: fit-content;
+  max-width: min(82%, 560px);
+  margin-inline-start: auto;
+  border: 0;
+  border-radius: 12px 12px 4px 12px;
+  background: var(--sebas-accent-soft, rgba(139, 147, 255, 0.13));
 }
 
 .agent {
@@ -160,6 +167,37 @@
   background: rgba(255, 255, 255, 0.03);
 }
 
+.itemFold {
+  padding: 4px 8px;
+  border-radius: 4px;
+  background: rgba(255, 255, 255, 0.03);
+}
+
+.itemHead {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  cursor: pointer;
+  list-style: none;
+}
+
+.itemHead::-webkit-details-marker {
+  display: none;
+}
+
+.itemBody {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.toolSection + .toolSection {
+  padding-top: 8px;
+  border-top: 1px solid var(--sebas-border, #303030);
+}
+
 .processHead {
   display: flex;
   align-items: center;
@@ -179,6 +217,24 @@
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.previewLink {
+  align-self: flex-start;
+  padding: 2px 0;
+  border: 0;
+  background: transparent;
+  color: var(--sebas-accent, #4096ff);
+  font: inherit;
+  font-size: 12px;
+  line-height: 20px;
+  cursor: pointer;
+  text-align: left;
+  word-break: break-all;
+}
+
+.previewLink:hover {
+  text-decoration: underline;
 }
 
 .outcomeOk,
@@ -228,4 +284,10 @@
   height: 1px;
   background: currentColor;
   opacity: 0.4;
+}
+
+@media (max-width: 600px) {
+  .operator {
+    max-width: 88%;
+  }
 }

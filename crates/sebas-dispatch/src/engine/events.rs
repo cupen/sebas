@@ -36,6 +36,14 @@ pub fn count_chat_messages(entries: &[TurnEntry]) -> u64 {
             // 空条目对前端不可见：不计数、不打断当前段。
             continue;
         }
+        // 审批/策略审计痕迹是引擎记账，不是可见回复；前端同样隐藏它们
+        //（transcript-model `isHiddenProgressMarkdown`），计数口径保持一致。
+        if matches!(e.element_type, TurnElementType::Markdown)
+            && (e.content.trim_start().starts_with("⏳ ")
+                || e.content.trim_start().starts_with("🛡 "))
+        {
+            continue;
+        }
         if e.kind != TurnKind::Content {
             in_markdown_run = false;
             continue;
@@ -586,6 +594,20 @@ fn chat_message_count_merges_adjacent_markdown_deltas() {
     ];
     // 段 1（三连 delta）+ 工具/thinking 打断后的段 2 + 两条 error 逐条 = 4。
     assert_eq!(count_chat_messages(&log), 4, "{log:?}");
+}
+
+/// 审批/策略审计行是隐藏进度，不构成可见回复段；它们也不打断相邻正文。
+#[test]
+fn chat_message_count_ignores_hidden_approval_and_policy_traces() {
+    let log = vec![
+        TurnEntry::prompt(0, "perm"),
+        TurnEntry::tool(1, "📖 **bash**"),
+        TurnEntry::markdown(2, "⏳ **bash** awaits approval — gated"),
+        TurnEntry::tool(3, "✓ **bash**\nok"),
+        TurnEntry::markdown(4, "🛡 **bash** policy: allowed_session"),
+        TurnEntry::markdown(5, "done."),
+    ];
+    assert_eq!(count_chat_messages(&log), 1, "{log:?}");
 }
 
 /// rail-declutter-unread D2（计数口径）：process noise 不计数——只有

@@ -9,6 +9,7 @@
  */
 
 import type { ConversationEntryView } from '../api/client.js'
+import type { PreviewRequest } from './preview-model.js'
 
 /**
  * 曾以「空流」（0 回合）渲染过的会话 key（polish-workbench-walkthrough-ux 3.1）：
@@ -281,6 +282,21 @@ function isProcessEntry(e: ConversationEntryView): boolean {
 }
 
 /**
+ * Native audit traces (`⏳ ... awaits approval`, `🛡 ... policy: ...`) are
+ * engine bookkeeping, not conversation. They stay in the persisted transcript
+ * (audit/API truth) but are hidden from the rendered flow so they neither add
+ * stray prose nor split a tool call's invocation/result into separate folds.
+ */
+export function isHiddenProgressMarkdown(e: {
+  element_type?: string
+  content: string
+}): boolean {
+  if (e.element_type !== undefined && e.element_type !== 'markdown') return false
+  const content = e.content.trimStart()
+  return content.startsWith('⏳ ') || content.startsWith('🛡 ')
+}
+
+/**
  * （fix-webui-qa-round2 1.3，D-C3a）工具结果条目的已决判定（纯函数）：仅
  * `tool` 条目参与——完成态标题带 ✓/✗ 前缀（引擎 ToolEnd 的稳定约定），或
  * 内容携带显式拒绝记号。thinking 条目绝不参与（正文提及「denied」不属于
@@ -454,6 +470,115 @@ export function mergeToolCalls(items: ProcessItem[]): ProcessNode[] {
 }
 
 /**
+ * 过程 run 的可见消息序列：先把相邻 thinking 增量聚成一段，再按
+ * `tool_use_id` 把工具调用与结果合并成一块。折叠计数与展示都以这份
+ * 序列为准——计数 = 操作者看到的子折叠/消息条数，绝不再按原始条目数虚高。
+ */
+export function processRunNodes(run: ProcessRun): ProcessNode[] {
+  return mergeToolCalls(mergeAdjacentThinking(run.items))
+}
+
+/** 合并块标题：调用条目的结构化标题（无状态前缀），状态由结果章表达。 */
+export function toolCallBlockLabel(block: ToolCallBlock): { label: string; full: string | null } {
+  const base = processItemLabel(block.invocation)
+  return {
+    label: base.label.replace(/^[✓✗]\s*/, ''),
+    full: base.full === null ? null : base.full.replace(/^[✓✗]\s*/, ''),
+  }
+}
+
+/**
+ * 工具调用正文里首行的状态/工具名（`📖 **bash**` / `✓ **bash**`）在合并块
+ * 摘要行已经给出（结构化标题 + 结果章），展开体只保留载荷本身，避免每个
+ * 工具消息出现第二份「✓ bash」。
+ */
+export function stripToolInvocationHeader(content: string): string {
+  return content.replace(/^📖[^\n]*(?:\n|$)/, '')
+}
+
+/** 结果条目的首行状态/工具名；与 {@link stripToolInvocationHeader} 同口径。 */
+export function stripToolResultHeader(content: string): string {
+  return content.replace(/^[✓✗][^\n]*(?:\n|$)/, '')
+}
+
+function toolInvocationName(block: ToolCallBlock): string {
+  const header = /^📖\s+\*\*([^*]+)\*\*/.exec(block.invocation.content)?.[1]
+  const titleName = block.invocation.title?.split('·')[0]
+  return (header ?? titleName ?? '').trim().toLowerCase()
+}
+
+function toolInvocationArgs(block: ToolCallBlock): Record<string, unknown> | null {
+  const fence = /```(?:json)?[^\n]*\r?\n([\s\S]*?)\r?\n```/i.exec(block.invocation.content)
+  if (!fence?.[1]) return null
+  try {
+    const value: unknown = JSON.parse(fence[1])
+    return typeof value === 'object' && value !== null
+      ? (value as Record<string, unknown>)
+      : null
+  } catch {
+    // Malformed arguments are not a preview target.
+    return null
+  }
+}
+
+function toolInvocationFilePath(block: ToolCallBlock): { name: string; path: string } | null {
+  const toolName = toolInvocationName(block)
+  if (!['read', 'write', 'edit', 'str_replace_editor'].includes(toolName)) return null
+  const payload = toolInvocationArgs(block)
+  if (payload === null) return null
+  for (const key of ['file_path', 'path']) {
+    const value = payload[key]
+    if (typeof value === 'string' && value.trim() !== '') {
+      return { name: toolName, path: value.trim() }
+    }
+  }
+  return null
+}
+
+/**
+ * File target of a file-oriented tool call (read/write/edit), extracted from
+ * the invocation JSON. Returns `null` for tools without a file path so the
+ * transcript only offers a preview action where one is meaningful.
+ */
+export function toolCallBlockFilePath(block: ToolCallBlock): string | null {
+  return toolInvocationFilePath(block)?.path ?? null
+}
+
+/**
+ * Preview request produced by a file tool call: edit-style calls carry their
+ * before/after snippet for a diff view; other file calls preview the current
+ * file content.
+ */
+export function toolCallBlockPreviewRequest(block: ToolCallBlock): PreviewRequest | null {
+  const target = toolInvocationFilePath(block)
+  if (target === null) return null
+  if (target.name === 'edit' || target.name === 'str_replace_editor') {
+    const payload = toolInvocationArgs(block)
+    const before = payload?.['old_string']
+    const after = payload?.['new_string']
+    if (typeof before === 'string' && typeof after === 'string') {
+      return { path: target.path, kind: 'diff', diff: { before, after } }
+    }
+  }
+  return { path: target.path, kind: 'file' }
+}
+
+/**
+ * 工具正文里的 ```json 代码块按 2 空格缩进重排（解析失败原样返回）：
+ * 兼容旧持久化条目/上游紧凑 JSON，也确保 bash 参数等 JSON 在展开体里
+ * 是格式化代码块而非一行原始载荷。
+ */
+export function formatToolContent(content: string): string {
+  return content.replace(/```json[ \t]*\r?\n([\s\S]*?)\r?\n```/gi, (match, body: string) => {
+    try {
+      return '```json\n' + JSON.stringify(JSON.parse(body), null, 2) + '\n```'
+    } catch {
+      return match
+    }
+  })
+}
+
+/**
  * （fold-tool-calls-into-process-tree 4.2，纯函数）合并块的执行结果章：
  * 已配对 → 结果条目定章（显式拒绝记号 = 已拒绝，否则已执行）；未配对但
  * 调用条目自带已决标记（截断转录里的孤立 ✓/✗）→ 从调用条目定章；调用
@@ -534,6 +659,7 @@ export function groupConversation(entries: ErrorCountedView[]): TurnUnit[] {
   }
   for (const e of entries) {
     if (!e.content) continue
+    if (isHiddenProgressMarkdown(e)) continue
     if (e.element_type === 'error') {
       flush()
       units.push({ kind: 'error', entry: e })
@@ -838,10 +964,13 @@ export function processRunKind(run: ProcessRun): 'thinking' | 'tool' | 'mixed' {
  * summary tracks it live, no extra event needed. Callers pair the label
  * with the entry count.
  */
-export function processRunSummary(run: ProcessRun): { label: string; full: string | null } {
-  const last = run.items[run.items.length - 1]
+export function processRunSummary(
+  run: ProcessRun,
+  nodes: ProcessNode[] = processRunNodes(run),
+): { label: string; full: string | null } {
+  const last = nodes[nodes.length - 1]
   if (!last) return { label: 'process', full: null }
-  return processItemLabel(last)
+  return 'type' in last ? toolCallBlockLabel(last) : processItemLabel(last)
 }
 
 /**
@@ -850,11 +979,13 @@ export function processRunSummary(run: ProcessRun): { label: string; full: strin
  * `null` = 仍在跑（无完成标记）。折叠 summary 行据此直接呈现
  * 「已执行/已拒绝」章——决策结果不再只藏在两层折叠之内。
  */
-export function processRunOutcome(run: ProcessRun): 'ok' | 'denied' | null {
-  const last = run.items[run.items.length - 1]
+export function processRunOutcome(
+  run: ProcessRun,
+  nodes: ProcessNode[] = processRunNodes(run),
+): 'ok' | 'denied' | null {
+  const last = nodes[nodes.length - 1]
   if (!last) return null
-  if (toolResultDenied(last.content, last.title)) return 'denied'
-  if (typeof last.title === 'string' && /^[\u2713\u2717]/.test(last.title.trim())) return 'ok'
+  if ('type' in last) return toolCallBlockOutcome(last)
   return null
 }
 /**

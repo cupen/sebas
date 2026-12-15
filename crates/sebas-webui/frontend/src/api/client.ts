@@ -1464,6 +1464,9 @@ export const api = {
   // root 省略（null/undefined/空串）→ 服务端默认 work root（拾取器即用此）。
   fsBrowseDirs: (path: string, root?: string | null) =>
     get<FsBrowseResponse>(withQuery('/api/fs/browse-dirs', { path, root: root ?? undefined })),
+  /** Read one text file under the workspace root for the preview pane. */
+  fsPreview: (path: string, root?: string | null) =>
+    get<FsPreviewResponse>(withQuery('/api/fs/preview', { path, root: root ?? undefined })),
   /**
    * （add-webui-round7-gaps 3.1）在 `path`（父目录，browse-dirs 回显形态；
    * 空 = workspace root）下单层新建名为 `name` 的子目录。父须已存在（拒绝
@@ -1614,6 +1617,16 @@ export interface ArchiveDetail {
 export interface FsBrowseResponse {
   path: string
   entries: { name: string; is_dir: boolean; has_subdirs?: boolean }[]
+}
+
+/** Response from GET /api/fs/preview. */
+export interface FsPreviewResponse {
+  path: string
+  name: string
+  text: string | null
+  size: number
+  truncated: boolean
+  binary: boolean
 }
 
 async function unwrapText(resp: Response, path?: string, method = 'GET'): Promise<string> {

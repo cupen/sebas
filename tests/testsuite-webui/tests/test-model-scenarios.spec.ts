@@ -345,7 +345,7 @@ test.describe('场景模型（native）呈现（extend-test-model-scenarios）',
         .filter({ hasText: terminalText })
       await expect(secondTurn).toHaveCount(1)
       await expect(secondTurn.locator('[data-testid="turn-model"]')).toHaveText('test/tool-use')
-      await expect(secondTurn.locator('details')).toHaveCount(1)
+      await expect(secondTurn.locator('details[data-process-fold]')).toHaveCount(1)
       await expect(firstTurn).toHaveCount(1)
       await expect(firstTurn.locator('details')).toHaveCount(0)
       await expect(firstTurn.locator('[data-testid="turn-model"]')).toHaveCount(0)

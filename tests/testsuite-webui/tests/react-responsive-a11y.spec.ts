@@ -386,4 +386,55 @@ test.describe('React 响应式与可访问性旅程', () => {
       expect(collector.clean()).toEqual([])
     })
   })
+
+  test.describe('书面阅读栏与竖屏', () => {
+    test('wide desktop keeps a narrow readable column; phone portrait keeps the stage full-bleed', async ({
+      page,
+    }) => {
+      await resetState(page.request)
+      const { key } = await idle(page.request, 'adaptive layout')
+      const workbench = new ReactWorkbench(page)
+
+      // Wide desktop: the transcript stays a narrow reading column instead of
+      // stretching across the entire screen.
+      await page.setViewportSize({ width: 1920, height: 1080 })
+      await page.goto(`/sessions/${key}`)
+      await expect(workbench.title).toHaveText('adaptive layout', { timeout: 15_000 })
+      const transcript = await workbench.transcript.boundingBox()
+      expect(transcript, 'transcript renders').not.toBeNull()
+      expect(
+        transcript!.width,
+        'wide desktop keeps the 760px reading column',
+      ).toBeLessThanOrEqual(780)
+      expect(transcript!.width, 'the reading column remains usefully wide').toBeGreaterThan(700)
+      const composer = await page.getByTestId('composer').boundingBox()
+      expect(composer, 'composer renders').not.toBeNull()
+      expect(
+        Math.abs(composer!.x - transcript!.x),
+        'composer shares the reading column left edge',
+      ).toBeLessThanOrEqual(2)
+      expect(
+        Math.abs(composer!.x + composer!.width - (transcript!.x + transcript!.width)),
+        'composer shares the reading column right edge',
+      ).toBeLessThanOrEqual(2)
+      expect(await docOverflow(page)).toBeLessThanOrEqual(1)
+
+      // Phone portrait: full-bleed single column, composer stays inside the
+      // viewport, and the page never scrolls horizontally.
+      await page.setViewportSize({ width: 375, height: 812 })
+      await page.goto(`/sessions/${key}`)
+      await expect(workbench.title).toHaveText('adaptive layout', { timeout: 15_000 })
+      const phoneTranscript = await workbench.transcript.boundingBox()
+      const phoneComposer = await page.getByTestId('composer').boundingBox()
+      expect(phoneTranscript, 'phone transcript renders').not.toBeNull()
+      expect(phoneComposer, 'phone composer renders').not.toBeNull()
+      expect(phoneTranscript!.width).toBeGreaterThan(300)
+      expect(phoneComposer!.x).toBeGreaterThanOrEqual(0)
+      expect(phoneComposer!.x + phoneComposer!.width).toBeLessThanOrEqual(375)
+      expect(phoneComposer!.y + phoneComposer!.height).toBeLessThanOrEqual(813)
+      expect(await docOverflow(page)).toBeLessThanOrEqual(1)
+
+      expect(collector.clean()).toEqual([])
+    })
+  })
 })

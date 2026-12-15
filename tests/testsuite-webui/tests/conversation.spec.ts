@@ -87,6 +87,20 @@ test.describe('对话视图（workbench-conversation-view）', () => {
           expect(text.trimStart().startsWith('你'), `turn ${i} must be operator-styled`).toBe(true)
         }
       }
+      // Chat layout: the operator bubble hugs the right edge of the reading
+      // column instead of spanning the full transcript width.
+      const transcriptBox = await detail.transcript.boundingBox()
+      const userBox = await detail.userTurn(q1).locator('article').boundingBox()
+      expect(transcriptBox).not.toBeNull()
+      expect(userBox).not.toBeNull()
+      expect(
+        Math.abs(userBox!.x + userBox!.width - (transcriptBox!.x + transcriptBox!.width)),
+        'operator bubble right edge aligns with the transcript column right edge',
+      ).toBeLessThanOrEqual(2)
+      expect(
+        userBox!.x - transcriptBox!.x,
+        'operator bubble is narrower than the full transcript column',
+      ).toBeGreaterThan(20)
 
       expect(collector.clean()).toEqual([])
     })
@@ -112,29 +126,39 @@ test.describe('对话视图（workbench-conversation-view）', () => {
       await expect(cards.all()).toHaveCount(0, { timeout: 15_000 })
 
       // React renders the turn's process run as one native <details> fold:
-      // summary = structured tail title (tool · args) + item count, body =
-      // every process item (call arguments and result together). The fold is
-      // collapsed by default and has no nested details (the Lit nested
-      // tool-result block was retired).
+      // summary = structured tail title (tool · args) + message count, body =
+      // one collapsed sub-fold per tool call (invocation + result merged).
       const fold = detail.processFold().first()
       await expect(fold).toBeVisible({ timeout: 15_000 })
-      const summary = fold.locator('summary')
+      const summary = fold.locator(':scope > summary')
       await expect(summary).toContainText('Bash')
-      await expect(summary).toContainText('2 项')
+      await expect(summary).toContainText('1 项')
       await expect(fold).not.toHaveAttribute('open', '')
       await expect(fold.locator('details')).toHaveCount(0)
 
-      // Expand: arguments and result are readable in the same fold body.
+      // Expand the process fold: only the collapsed tool-call row appears
+      // (payload stays out of the DOM until the sub-fold opens).
       await summary.click()
       await expect(fold).toHaveAttribute('open', '')
-      const body = fold.locator('pre')
-      await expect(body.filter({ hasText: 'rm -rf /' }).first()).toBeVisible()
-      await expect(body.filter({ hasText: 'perm done' }).first()).toBeVisible()
-      await expect(fold.locator('details')).toHaveCount(0)
+      const toolBlock = fold.locator('details[data-item-fold]')
+      await expect(toolBlock).toHaveCount(1)
+      await expect(toolBlock).not.toHaveAttribute('open', '')
+      await expect(toolBlock.locator(':scope > summary')).toContainText('Bash · rm -rf /')
+      await expect(fold.locator('pre')).toHaveCount(0)
 
-      // Collapse again: the single process fold stays the only layer.
+      // Open the sub-fold: arguments and result are readable, without the
+      // duplicated `✓ **Bash**` header line.
+      await toolBlock.locator(':scope > summary').click()
+      await expect(toolBlock).toHaveAttribute('open', '')
+      const body = toolBlock.locator('pre')
+      await expect(body.filter({ hasText: 'rm -rf /' }).first()).toBeVisible()
+      await expect(toolBlock).toContainText('perm done')
+      await expect(toolBlock).not.toContainText('✓ **Bash**')
+
+      // Collapse the parent again: releasing the big fold hides the sub-fold.
       await summary.click()
       await expect(fold).not.toHaveAttribute('open', '')
+      await expect(fold.locator('details')).toHaveCount(0)
 
       expect(collector.clean()).toEqual([])
     })
@@ -266,6 +290,8 @@ test.describe('对话视图（workbench-conversation-view）', () => {
         await expect(modelSelect).toBeVisible({ timeout: 15_000 })
         const selectedContent = (text: string) =>
           rail.newSessionDialog().locator('.ant-select-content').filter({ hasText: text })
+        // The creation dialog defaults the agent to the built-in sebas.
+        await expect(selectedContent('sebas')).toBeVisible()
         await expect(selectedContent('mem-first')).toBeVisible()
 
         // Choose the SECOND model and confirm — the confirmation is the only

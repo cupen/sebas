@@ -150,18 +150,19 @@ export class FocusedSession {
     return this.turnWith(text).filter({ has: this.page.getByText('agent', { exact: true }) })
   }
 
-  /** Collapsed process/tool folds are React `<details>` elements. */
+  /** Top-level process folds are the React `<details>` elements carrying data-process-fold. */
   processFold(): Locator {
-    return this.transcript.locator('details')
+    return this.transcript.locator('details[data-process-fold]')
   }
 
+  /** Second-level thinking/tool sub-folds inside a process fold. */
   processItems(): Locator {
-    return this.transcript.locator('details')
+    return this.transcript.locator('details[data-item-fold]')
   }
 
   async expandAllFolds(): Promise<void> {
     const collapsed = this.transcript.locator('details:not([open]) > summary')
-    for (let guard = 0; guard < 20; guard++) {
+    for (let guard = 0; guard < 200; guard++) {
       if ((await collapsed.count()) === 0) return
       await collapsed.first().click()
     }

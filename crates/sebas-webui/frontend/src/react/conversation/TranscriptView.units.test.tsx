@@ -1,5 +1,5 @@
 import { cleanup, fireEvent, render, screen } from '@testing-library/react'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { ConversationElementType, ConversationEntryView } from '../../api/client.js'
 import { ERROR_MERGE_WINDOW_SECS, TRUNCATE_LINES } from '../../views/transcript-model.js'
 import { TranscriptView } from './TranscriptView.js'
@@ -161,22 +161,102 @@ describe('TranscriptView process folds', () => {
 
   it('renders one collapsed process fold per run, opened on demand', () => {
     const view = render(<TranscriptView entries={toolEntries()} />)
-    const folds = view.container.querySelectorAll('details')
+    const folds = view.container.querySelectorAll('details[data-process-fold]')
     expect(folds).toHaveLength(1)
     const fold = folds[0]!
     expect(fold.hasAttribute('open')).toBe(false)
     const summary = fold.querySelector('summary')!
-    // 摘要跟踪 run 尾（结果条目）：结果是 `✓ Bash`。
-    expect(summary.textContent).toContain('Bash')
-    expect(summary.textContent).toContain('2 项')
+    // 计数 = 合并后的消息数（调用+结果是一块工具调用，不是两条）。
+    expect(summary.textContent).toContain('Bash · rm -rf /')
+    expect(summary.textContent).toContain('1 项')
     expect(summary.textContent).toContain('✓ 已执行')
 
     fireEvent.click(summary)
     expect(fold.hasAttribute('open')).toBe(true)
-    expect(fold.textContent).toContain('rm -rf /')
-    expect(fold.textContent).toContain('perm done')
-    // 单层过程树：折叠体内没有嵌套的 details。
-    expect(fold.querySelectorAll('details')).toHaveLength(0)
+    // 展开大折叠只露出子折叠行，内容仍按子折叠默认收起（不淹没页面）。
+    const toolBlock = fold.querySelector('details[data-item-fold]')!
+    expect(toolBlock).toBeTruthy()
+    expect(toolBlock.hasAttribute('open')).toBe(false)
+    expect(toolBlock.textContent).toContain('Bash · rm -rf /')
+    expect(toolBlock.querySelector('pre')).toBeNull()
+
+    fireEvent.click(toolBlock.querySelector('summary')!)
+    expect(toolBlock.textContent).toContain('rm -rf /')
+    expect(toolBlock.textContent).toContain('perm done')
+    expect(toolBlock.querySelector('pre')).not.toBeNull()
+    // 摘要行已经给出工具名与状态，展开体里不再出现第二份「✓ **Bash**」。
+    expect(toolBlock.textContent).not.toContain('✓ **Bash**')
+
+    // 点击大折叠 summary 仍能收起（原生 details 状态不被受控属性锁死）。
+    fireEvent.click(summary)
+    expect(fold.hasAttribute('open')).toBe(false)
+  })
+
+  it('counts merged thinking segments and paired tool calls as messages', () => {
+    const view = render(
+      <TranscriptView
+        entries={[
+          entry(0, 'content', 'thinking', 'one'),
+          entry(1, 'content', 'thinking', 'two'),
+          entry(2, 'content', 'thinking', 'three'),
+          entry(3, 'content', 'tool', '📖 **Bash**', { title: 'Bash · x', tool_use_id: 'tc-1' }),
+          entry(4, 'content', 'tool', '✓ **Bash**\nok', { title: '✓ Bash', tool_use_id: 'tc-1' }),
+        ]}
+      />,
+    )
+    const fold = view.container.querySelector('details[data-process-fold]')!
+    // 3 条 thinking 增量合并成 1 段，调用+结果合并成 1 块 → 2 条消息。
+    expect(fold.querySelector('summary')!.textContent).toContain('2 项')
+    fireEvent.click(fold.querySelector('summary')!)
+    expect(fold.querySelectorAll('details[data-item-fold]')).toHaveLength(2)
+  })
+
+  it('formats bash arguments as two-space-indented JSON in the tool body', () => {
+    const view = render(
+      <TranscriptView
+        entries={[
+          entry(
+            0,
+            'content',
+            'tool',
+            '📖 **Bash**\n```json\n{"command":"echo hi","timeout":5}\n```',
+            { title: 'Bash · echo hi', tool_use_id: 'tc-json' },
+          ),
+        ]}
+      />,
+    )
+    const fold = view.container.querySelector('details[data-process-fold]')!
+    fireEvent.click(fold.querySelector('summary')!)
+    const block = fold.querySelector('details[data-item-fold]')!
+    fireEvent.click(block.querySelector('summary')!)
+    const code = block.querySelector('pre code')?.textContent ?? ''
+    expect(code).toContain('{\n  "command": "echo hi",\n  "timeout": 5\n}')
+  })
+
+  it('offers a preview action for file tool calls once the block is open', () => {
+    const onPreview = vi.fn()
+    const view = render(
+      <TranscriptView
+        onPreview={onPreview}
+        entries={[
+          entry(
+            0,
+            'content',
+            'tool',
+            '📖 **read**\n```json\n{"file_path":"src/main.rs"}\n```',
+            { title: 'read · src/main.rs', tool_use_id: 'tc-read' },
+          ),
+        ]}
+      />,
+    )
+    const parent = view.container.querySelector('details[data-process-fold]')!
+    fireEvent.click(parent.querySelector('summary')!)
+    const block = parent.querySelector('details[data-item-fold]')!
+    expect(block.hasAttribute('open')).toBe(false)
+    fireEvent.click(block.querySelector('summary')!)
+    fireEvent.click(screen.getByRole('button', { name: /预览文件/ }))
+    expect(onPreview).toHaveBeenCalledWith({ path: 'src/main.rs', kind: 'file' })
+    expect(block.hasAttribute('open')).toBe(true)
   })
 
   it('keeps a denied tool result marked ✗ while collapsed', () => {
@@ -197,12 +277,15 @@ describe('TranscriptView process folds', () => {
     )
     expect(fold.querySelector('[data-testid="tool-outcome"]')).toBeNull()
     fireEvent.click(fold.querySelector('summary')!)
+    const block = fold.querySelector('details[data-item-fold]')!
+    fireEvent.click(block.querySelector('summary')!)
     // 展开体首行的 ✓ 同样改写为 ✗（折叠标题与详情口径一致）。
-    const body = fold.textContent ?? ''
+    const body = block.textContent ?? ''
     expect(body).not.toContain('✓ **Bash**')
+    expect(body).toContain('denied by policy')
   })
 
-  it('renders thinking content inline by default and merges adjacent increments', () => {
+  it('renders merged thinking as a collapsed sub-fold whose content opens on demand', () => {
     const view = render(
       <TranscriptView
         entries={[
@@ -214,8 +297,11 @@ describe('TranscriptView process folds', () => {
     )
     const fold = view.container.querySelector('details')!
     fireEvent.click(fold.querySelector('summary')!)
-    const items = fold.querySelectorAll('[data-element-type="thinking"]')
+    const items = fold.querySelectorAll('details[data-element-type="thinking"]')
     expect(items).toHaveLength(1)
+    expect(items[0]!.hasAttribute('open')).toBe(false)
+    expect(items[0]!.textContent).not.toContain('hmm again')
+    fireEvent.click(items[0]!.querySelector('summary')!)
     expect(items[0]!.textContent).toContain('hmm')
     expect(items[0]!.textContent).toContain('hmm again')
   })
@@ -251,33 +337,39 @@ describe('TranscriptView truncation + view-all', () => {
     )
     const fold = view.container.querySelector('details')!
     fireEvent.click(fold.querySelector('summary')!)
-    const note = fold.querySelector('[data-testid="truncation-note"]')!
+    const item = fold.querySelector('details[data-item-fold]')!
+    fireEvent.click(item.querySelector('summary')!)
+    const note = item.querySelector('[data-testid="truncation-note"]')!
     expect(note).toBeTruthy()
     expect(note.textContent).toContain('已截断：省略 10 行')
     // 预览之外的行不在折叠体里（dom 只承载预览）。
-    expect(fold.textContent).not.toContain('line-49')
-    expect(fold.textContent).toContain('line-0')
+    expect(item.textContent).not.toContain('line-49')
+    expect(item.textContent).toContain('line-0')
   })
 
   it('renders under-threshold entries in full with no truncation note', () => {
     const view = render(<TranscriptView entries={[entry(0, 'content', 'thinking', 'short')]} />)
     const fold = view.container.querySelector('details')!
     fireEvent.click(fold.querySelector('summary')!)
-    expect(fold.querySelector('[data-testid="truncation-note"]')).toBeNull()
-    expect(fold.textContent).toContain('short')
+    const item = fold.querySelector('details[data-item-fold]')!
+    fireEvent.click(item.querySelector('summary')!)
+    expect(item.querySelector('[data-testid="truncation-note"]')).toBeNull()
+    expect(item.textContent).toContain('short')
   })
 
   it('opens the full content in an isolated dialog and unmounts it on close', () => {
     const view = render(<TranscriptView entries={[entry(0, 'content', 'thinking', longContent)]} />)
     const fold = view.container.querySelector('details')!
     fireEvent.click(fold.querySelector('summary')!)
+    const item = fold.querySelector('details[data-item-fold]')!
+    fireEvent.click(item.querySelector('summary')!)
     fireEvent.click(screen.getByText('查看全部'))
 
     const dialog = screen.getByRole('dialog')
     expect(dialog).toBeTruthy()
     expect(dialog.textContent).toContain('line-49')
     // 对话滚动面不承载弹层内容（AntD portal 到 body，隔离于转录容器之外）。
-    expect(fold.textContent).not.toContain('line-49')
+    expect(item.textContent).not.toContain('line-49')
 
     fireEvent.click(screen.getByRole('button', { name: 'Close' }))
     expect(screen.queryByRole('dialog')).toBeNull()

@@ -311,6 +311,8 @@ pub fn build_router_with_auth(
             get(api::projects_list).post(api::projects_add),
         )
         .route("/api/fs/browse-dirs", get(api::browse_dirs))
+        // 文件预览读面（工作台右侧预览栏）。
+        .route("/api/fs/preview", get(api::fs_preview))
         // add-webui-round7-gaps 3.1：目录选择器新建子目录（写面）。
         .route("/api/fs/mkdir", post(api::mkdir))
         .route("/api/archive", get(api::archive_list))

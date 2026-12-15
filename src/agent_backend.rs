@@ -3618,14 +3618,11 @@ mod tests {
             .into_iter()
             .find(|s| s.channel_key() == key)
             .expect("native session in snapshot");
-        // fold-tool-calls-into-process-tree 3.3：工具痕迹升为一等 tool 条目
-        // 后，`count_chat_messages` 对它与 ACP 面同口径——tool 不计数但打断
-        // markdown 连续段。段落变为：⏳ 审批痕迹一段 + 🛡 策略痕迹与收尾正文
-        // 一段 = 2（工具痕迹自身恒 0——「tool traces must not add」不回归；
-        // 增量来自 markdown 段被 tool 打断，非工具计数）。
+        // 审批/策略审计痕迹（⏳/🛡）由前端隐藏且不再计入可见回复段，
+        // 计数只剩收尾正文一段（工具痕迹自身恒 0）。
         assert_eq!(
-            info.msg_count, 2,
-            "tool traces add nothing; the approval trace and the policy+reply run count one each"
+            info.msg_count, 1,
+            "hidden approval/policy traces and tool traces add nothing; only the reply counts"
         );
 
         backend.close(key).await.unwrap();

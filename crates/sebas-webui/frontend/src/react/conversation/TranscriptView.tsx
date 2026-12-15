@@ -1,4 +1,11 @@
-import { memo, useCallback, useMemo, useRef, useState } from 'react'
+import {
+  memo,
+  useCallback,
+  useMemo,
+  useRef,
+  useState,
+  type SyntheticEvent,
+} from 'react'
 import { Button, Modal, Tag } from 'antd'
 import type { ConversationEntryView } from '../../api/client.js'
 import { renderMarkdown } from '../../components/markdown.js'
@@ -6,22 +13,34 @@ import {
   awaitingReceipt,
   deniedDetailContent,
   errorEntryLabel,
+  formatToolContent,
   groupConversation,
-  mergeAdjacentThinking,
+  isDecidedToolResult,
   mergeSpawnErrors,
   parseEscalateDowngradePayload,
   parseModeResultPayload,
   parseModelChangePayload,
   processItemLabel,
+  processRunKind,
+  processRunNodes,
   processRunOutcome,
   processRunSummary,
+  stripToolInvocationHeader,
+  stripToolResultHeader,
+  toolCallBlockDenied,
+  toolCallBlockPreviewRequest,
+  toolCallBlockLabel,
+  toolCallBlockOutcome,
   truncateHtml,
   turnObservedModels,
   unitSegmentCount,
   type AgentRun,
   type ProcessItem,
+  type ProcessNode,
+  type ToolCallBlock,
   type TurnUnit,
 } from '../../views/transcript-model.js'
+import type { PreviewRequest } from '../../views/preview-model.js'
 import styles from './transcript.module.css'
 
 export interface TranscriptViewProps {
@@ -39,6 +58,8 @@ export interface TranscriptViewProps {
   onUnitRender?: (key: string) => void
   /** Perf harness hook: one call per Markdown parse. */
   onMarkdownRender?: () => void
+  /** Open the preview pane for a file or edit diff referenced by a tool call. */
+  onPreview?: (request: PreviewRequest) => void
 }
 
 const Markdown = memo(function Markdown({
@@ -90,21 +111,13 @@ export function TranscriptView({
   live = false,
   onUnitRender,
   onMarkdownRender,
+  onPreview,
 }: TranscriptViewProps) {
-  const [openFolds, setOpenFolds] = useState<ReadonlySet<string>>(new Set())
   const [viewAll, setViewAll] = useState<ViewAllEntry | null>(null)
   const units = useStableUnits(entries)
   // Observed-model timeline (fix-webui-qa-round10 2.4): the badge belongs to
   // the turn it started in; a later switch never rewrites history.
   const models = useMemo(() => turnObservedModels(units), [units])
-  const onToggle = useCallback((id: string) => {
-    setOpenFolds((prev) => {
-      const next = new Set(prev)
-      if (next.has(id)) next.delete(id)
-      else next.add(id)
-      return next
-    })
-  }, [])
   const onViewAll = useCallback((entry: ViewAllEntry) => setViewAll(entry), [])
 
   if (units.length === 0) return <p className={styles.empty}>{emptyText}</p>
@@ -127,9 +140,8 @@ export function TranscriptView({
           unit={unit}
           model={unit.kind === 'agent' ? (models.get(unit.position) ?? '') : ''}
           receipt={receipt && index === units.length - 1}
-          openFolds={openFolds}
-          onToggle={onToggle}
           onViewAll={onViewAll}
+          onPreview={onPreview}
           liveTail={live && index === units.length - 1}
           onUnitRender={onUnitRender}
           onMarkdownRender={onMarkdownRender}
@@ -194,9 +206,8 @@ const Unit = memo(function Unit({
   unit,
   model,
   receipt,
-  openFolds,
-  onToggle,
   onViewAll,
+  onPreview,
   liveTail,
   onUnitRender,
   onMarkdownRender,
@@ -204,9 +215,8 @@ const Unit = memo(function Unit({
   unit: TurnUnit
   model: string
   receipt: boolean
-  openFolds: ReadonlySet<string>
-  onToggle: (id: string) => void
   onViewAll: (entry: ViewAllEntry) => void
+  onPreview?: (request: PreviewRequest) => void
   liveTail: boolean
   onUnitRender?: (key: string) => void
   onMarkdownRender?: () => void
@@ -319,11 +329,9 @@ const Unit = memo(function Unit({
       {unit.runs.map((run, index) => (
         <AgentRunView
           key={`${unit.position}-${run.position}-${run.type}`}
-          unitPosition={unit.position}
           run={run}
-          open={openFolds.has(`${unit.position}:${run.position}`)}
-          onToggle={onToggle}
           onViewAll={onViewAll}
+          onPreview={onPreview}
           liveTail={liveTail && index === unit.runs.length - 1}
           onMarkdownRender={onMarkdownRender}
         />
@@ -333,19 +341,15 @@ const Unit = memo(function Unit({
 })
 
 function AgentRunView({
-  unitPosition,
   run,
-  open,
-  onToggle,
   onViewAll,
+  onPreview,
   liveTail,
   onMarkdownRender,
 }: {
-  unitPosition: number
   run: AgentRun
-  open: boolean
-  onToggle: (id: string) => void
   onViewAll: (entry: ViewAllEntry) => void
+  onPreview?: (request: PreviewRequest) => void
   liveTail: boolean
   onMarkdownRender?: () => void
 }) {
@@ -357,25 +361,22 @@ function AgentRunView({
       <Markdown content={run.content} onRender={onMarkdownRender} />
     )
   }
-  const summary = processRunSummary(run)
-  const outcome = processRunOutcome(run)
-  const id = `${unitPosition}:${run.position}`
-  // Adjacent thinking increments collapse into one paragraph before the body
-  // renders (streamed deltas must not become a screen of fragments).
-  const items = mergeAdjacentThinking(run.items)
+  const nodes = processRunNodes(run)
+  const summary = processRunSummary(run, nodes)
+  const outcome = processRunOutcome(run, nodes)
+  const { open, onToggle } = useNativeFold()
   return (
     <details
       className={styles.fold}
-      open={open}
-      onToggle={(event) => {
-        const next = (event.currentTarget as HTMLDetailsElement).open
-        if (next !== open) onToggle(id)
-      }}
+      data-process-fold="true"
+      data-process-id={run.position}
+      data-process-count={nodes.length}
+      data-kind={processRunKind(run)}
+      onToggle={onToggle}
     >
       <summary className={styles.foldHead}>
-        <Tag>{summary.label}</Tag>
-        <span className={styles.foldFull}>{summary.full}</span>
-        <span className={styles.foldCount}>{run.items.length} 项</span>
+        <Tag title={summary.full ?? undefined}>{summary.label}</Tag>
+        <span className={styles.foldCount}>{nodes.length} 项</span>
         {outcome === 'ok' ? (
           <span className={styles.outcomeOk} data-testid="tool-outcome">
             ✓ 已执行
@@ -387,17 +388,50 @@ function AgentRunView({
           </span>
         ) : null}
       </summary>
-      <div className={styles.foldBody}>
-        {items.map((item) => (
-          <ProcessItemView key={`item-${item.position}`} item={item} onViewAll={onViewAll} />
-        ))}
-      </div>
+      {open ? (
+        <div className={styles.foldBody}>
+          {nodes.map((node) =>
+            isToolCallBlock(node) ? (
+              <ToolCallBlockView
+                key={`tc-${node.position}`}
+                block={node}
+                onViewAll={onViewAll}
+                onPreview={onPreview}
+                onMarkdownRender={onMarkdownRender}
+              />
+            ) : (
+              <ThinkingItemView key={`th-${node.position}`} item={node} onViewAll={onViewAll} />
+            ),
+          )}
+        </div>
+      ) : null}
     </details>
   )
 }
 
-/** Second-level process entry with its content inline (no nested fold). */
-function ProcessItemView({
+/**
+ * Native `<details>` whose open state is owned by the browser. The body mounts
+ * only while open (markdown/code stays out of the DOM when collapsed), and
+ * because we never pass a controlled `open` prop, opening and closing can
+ * never desync from the operator's click.
+ */
+function useNativeFold(): {
+  open: boolean
+  onToggle: (event: SyntheticEvent<HTMLDetailsElement>) => void
+} {
+  const [open, setOpen] = useState(false)
+  const onToggle = useCallback((event: SyntheticEvent<HTMLDetailsElement>) => {
+    setOpen(event.currentTarget.open)
+  }, [])
+  return { open, onToggle }
+}
+
+function isToolCallBlock(node: ProcessNode): node is ToolCallBlock {
+  return 'type' in node
+}
+
+/** Second-level thinking fold: collapsed by default, content inside on open. */
+function ThinkingItemView({
   item,
   onViewAll,
 }: {
@@ -405,21 +439,174 @@ function ProcessItemView({
   onViewAll: (entry: ViewAllEntry) => void
 }) {
   const { label, full } = processItemLabel(item)
+  const { open, onToggle } = useNativeFold()
   return (
-    <div
-      className={styles.processItem}
+    <details
+      className={styles.itemFold}
+      data-item-fold="true"
       data-position={item.position}
       data-element-type={item.elementType}
+      onToggle={onToggle}
     >
-      <div className={styles.processHead}>
+      <summary className={styles.itemHead}>
         <span className={styles.processKind}>
           {item.elementType === 'thinking' ? '思考' : '工具'}
         </span>
         <span className={styles.processTitle} data-testid="thinking-item-head" title={full ?? undefined}>
           {label}
         </span>
-      </div>
-      <ItemBody item={item} onViewAll={onViewAll} />
+      </summary>
+      {open ? (
+        <div className={styles.itemBody}>
+          <ItemBody item={item} onViewAll={onViewAll} />
+        </div>
+      ) : null}
+    </details>
+  )
+}
+
+/**
+ * Second-level tool call block (fold-tool-calls-into-process-tree): the
+ * collapsed row is the invocation's structured title + one outcome badge;
+ * the expanded body holds the invocation payload and the paired result with
+ * their redundant `📖 **tool**` / `✓ **tool**` headers stripped (the row
+ * already states them). Both sections render through Markdown so bash args
+ * show as a properly indented JSON code block.
+ */
+function ToolCallBlockView({
+  block,
+  onViewAll,
+  onPreview,
+  onMarkdownRender,
+}: {
+  block: ToolCallBlock
+  onViewAll: (entry: ViewAllEntry) => void
+  onPreview?: (request: PreviewRequest) => void
+  onMarkdownRender?: () => void
+}) {
+  const { label, full } = toolCallBlockLabel(block)
+  const previewRequest = toolCallBlockPreviewRequest(block)
+  const outcome = toolCallBlockOutcome(block)
+  const denied = toolCallBlockDenied(block)
+  const { open, onToggle } = useNativeFold()
+  const loneResult =
+    block.result === null &&
+    isDecidedToolResult({
+      element_type: block.invocation.elementType,
+      content: block.invocation.content,
+      title: block.invocation.title,
+    })
+  const sections: { key: string; label: string; content: string }[] = []
+  if (loneResult) {
+    const content = formatToolContent(stripToolResultHeader(block.invocation.content))
+    if (content.trim() !== '') sections.push({ key: 'result', label: '结果', content })
+  } else {
+    const args = formatToolContent(stripToolInvocationHeader(block.invocation.content))
+    if (args.trim() !== '') sections.push({ key: 'args', label: '参数', content: args })
+    if (block.result !== null) {
+      const result = formatToolContent(stripToolResultHeader(block.result.content))
+      if (result.trim() !== '') sections.push({ key: 'result', label: '结果', content: result })
+    }
+  }
+  return (
+    <details
+      className={styles.itemFold}
+      data-item-fold="true"
+      data-testid="tool-result-entry"
+      data-position={block.position}
+      data-denied={denied || undefined}
+      onToggle={onToggle}
+    >
+      <summary className={styles.itemHead} data-testid="tool-result-link">
+        <span className={styles.processKind}>工具</span>
+        <span className={styles.processTitle} title={full ?? undefined}>
+          {label}
+        </span>
+        {outcome === 'ok' ? (
+          <span className={styles.outcomeOk} data-testid="tool-outcome">
+            ✓ 已执行
+          </span>
+        ) : null}
+        {outcome === 'denied' ? (
+          <span className={styles.outcomeDenied} data-testid="tool-outcome-denied">
+            ✗ 已拒绝
+          </span>
+        ) : null}
+      </summary>
+      {open ? (
+        <div className={styles.itemBody}>
+          {previewRequest !== null && onPreview !== undefined ? (
+            <button
+              type="button"
+              className={styles.previewLink}
+              data-testid="preview-file"
+              title={
+                previewRequest.kind === 'diff'
+                  ? `预览修改 ${previewRequest.path}`
+                  : `预览文件 ${previewRequest.path}`
+              }
+              onClick={() => onPreview(previewRequest)}
+            >
+              {previewRequest.kind === 'diff' ? '预览修改：' : '预览文件：'}
+              {previewRequest.path}
+            </button>
+          ) : null}
+          {sections.map((section) => (
+            <div
+              key={section.key}
+              className={styles.toolSection}
+              data-tool-section={section.key}
+            >
+              <ToolSection
+                content={section.content}
+                sectionLabel={section.label}
+                title={label}
+                onViewAll={onViewAll}
+                onMarkdownRender={onMarkdownRender}
+              />
+            </div>
+          ))}
+        </div>
+      ) : null}
+    </details>
+  )
+}
+
+/** Markdown tool payload with the shared truncation + view-all contract. */
+function ToolSection({
+  content,
+  sectionLabel,
+  title,
+  onViewAll,
+  onMarkdownRender,
+}: {
+  content: string
+  sectionLabel: string
+  title: string
+  onViewAll: (entry: ViewAllEntry) => void
+  onMarkdownRender?: () => void
+}) {
+  const cut = truncateHtml({ content })
+  // A leading section label keeps a fence-only payload out of the root-fragment
+  // `<pre>` edge case in the sanitizer while making args/result distinguishable.
+  const body = (
+    <Markdown content={`${sectionLabel}\n\n${cut.preview}`} onRender={onMarkdownRender} />
+  )
+  if (!cut.truncated) return body
+  return (
+    <div data-truncated>
+      {body}
+      <p className={styles.truncationNote} data-testid="truncation-note">
+        已截断：省略 {cut.omittedLines} 行 / {cut.omittedChars} 字符
+        <Button
+          type="link"
+          size="small"
+          className={styles.viewAll}
+          onClick={() => onViewAll({ title, content })}
+        >
+          查看全部
+        </Button>
+      </p>
     </div>
   )
 }

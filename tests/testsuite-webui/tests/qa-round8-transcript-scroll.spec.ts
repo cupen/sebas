@@ -114,6 +114,21 @@ test.describe('转录滚动跟随与跳到最新（fix-webui-qa-round8）', () =
     // 缝在场时新条目到达：浮标出现——新内容不要求操作者手动滚动。
     await sendMessage(page.request, keyA, 'table')
     await expect(pill(page)).toBeVisible({ timeout: 20_000 })
+    // 浮标停在正文列中线上、输入区上方——不贴右缘悬在任意高度。
+    const pillBox = await pill(page).boundingBox()
+    const transcriptBox = await page.getByTestId('react-transcript').boundingBox()
+    const composerBox = await page.getByTestId('composer').boundingBox()
+    expect(pillBox, 'jump pill renders').not.toBeNull()
+    expect(transcriptBox, 'transcript renders').not.toBeNull()
+    expect(composerBox, 'composer renders').not.toBeNull()
+    expect(
+      Math.abs(pillBox!.x + pillBox!.width / 2 - (transcriptBox!.x + transcriptBox!.width / 2)),
+      'jump pill centers on the reading column',
+    ).toBeLessThanOrEqual(2)
+    expect(
+      pillBox!.y + pillBox!.height,
+      'jump pill sits above the composer',
+    ).toBeLessThanOrEqual(composerBox!.y)
 
     // 点浮标：回底 + 浮标消失 + 此后自动跟随（sticky 重新咬合）。
     await pill(page).click()

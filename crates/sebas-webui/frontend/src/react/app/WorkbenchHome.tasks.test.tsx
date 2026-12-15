@@ -145,7 +145,7 @@ describe('WorkbenchHome stage tabs', () => {
     expect(await screen.findByTestId('task-board')).toBeTruthy()
     expect(screen.getByTestId('stage-tab-tasks').getAttribute('aria-pressed')).toBe('true')
     // 会话区仍在 DOM 里（隐藏），切换回来时内容原样保留。
-    expect(screen.getByTestId('workbench-home').parentElement?.hasAttribute('hidden')).toBe(true)
+    expect(screen.getByTestId('workbench-home').closest('[hidden]')).not.toBeNull()
   })
 
   it('hides the tabs when no project is selected', async () => {

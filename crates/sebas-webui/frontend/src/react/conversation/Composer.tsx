@@ -6,6 +6,7 @@ import {
   errorText,
   NetworkError,
   type AvailableCommandInfo,
+  type ConversationEntryView,
   type SessionDetail,
   type SessionUsage,
 } from '../../api/client.js'
@@ -28,11 +29,14 @@ import {
   type SubmitState,
 } from './composer-model.js'
 import { renderMarkdown } from '../../components/markdown.js'
+import { LiveOutputSpeedChip } from './LiveOutputSpeedChip.js'
 import styles from './composer.module.css'
 
 export interface ComposerProps {
   sessionKey: string
   detail: SessionDetail
+  /** Streaming transcript entries feeding the live output-speed estimate. */
+  entries?: readonly ConversationEntryView[]
   reachability: { ok: boolean; cause?: string } | null
   onRefresh: () => void | Promise<void>
   send?: (key: string, text: string) => Promise<unknown>
@@ -59,6 +63,7 @@ const ACTION_LABEL: Record<SubmitState, string> = {
 export function Composer({
   sessionKey,
   detail,
+  entries = [],
   reachability,
   onRefresh,
   send = api.sendMessage,
@@ -356,6 +361,11 @@ export function Composer({
             <Typography.Text type="secondary">模型未上报</Typography.Text>
           )}
           <UsageChip usage={detail.usage ?? null} />
+          <LiveOutputSpeedChip
+            sessionKey={sessionKey}
+            entries={entries}
+            active={detail.turn_engaged}
+          />
         </Space>
         <Button
           type={state === 'stop' || state === 'stopping' ? 'default' : 'primary'}

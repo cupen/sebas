@@ -341,7 +341,7 @@ export class ReactWorkbench {
   /** Open every collapsed process fold (details/summary) in the transcript. */
   async expandAllFolds(): Promise<void> {
     const collapsed = this.transcript.locator('details:not([open]) > summary')
-    for (let guard = 0; guard < 20; guard++) {
+    for (let guard = 0; guard < 200; guard++) {
       if ((await collapsed.count()) === 0) return
       await collapsed.first().click()
     }
@@ -390,10 +390,6 @@ export class ReactSessionCreateDialog {
 
   get modeSelect(): Locator {
     return this.dialog.getByRole('combobox', { name: '权限模式' })
-  }
-
-  get promptInput(): Locator {
-    return this.dialog.getByRole('textbox', { name: '任务描述' })
   }
 
   async pickAgent(agent: string): Promise<void> {
